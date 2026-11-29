@@ -32,7 +32,7 @@ type Config struct {
 	StatePath      string // SRV_WAZUH_STATE, registration store
 	// AssetPrefix (SRV_WAZUH_ASSET_PREFIX) prefixes a guest's name to form
 	// its asset ID and agent name, so srv hosts sharing a manager stay
-	// distinct, e.g. "gpu-rig-".
+	// distinct, e.g. "host-a-".
 	AssetPrefix string
 }
 

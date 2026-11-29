@@ -341,7 +341,7 @@ func TestEndToEndEnrollment(t *testing.T) {
 	// First enroll: registered, delivered over SSH, installed by the guest
 	// script, and reporting with the key the manager issued.
 	guest := newSSHGuest(t, api, "vm-a")
-	id, err := guest.enroll(c, "nrc:asset-1", incA, "vm-a")
+	id, err := guest.enroll(c, "inventory:asset-1", incA, "vm-a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestEndToEndEnrollment(t *testing.T) {
 	// process reading the same state) reuses the registration.
 	api.disconnectAll()
 	c = e2eCoordinator(t, srv.URL, srv.Client(), state)
-	again, err := guest.enroll(c, "nrc:asset-1", incA, "vm-a")
+	again, err := guest.enroll(c, "inventory:asset-1", incA, "vm-a")
 	if err != nil || again != id || api.posts != 1 || len(api.byName("vm-a")) != 1 || api.byName("vm-a")[0].status != "active" {
 		t.Fatalf("reboot: %v, %s -> %s, posts %d", err, id, again, api.posts)
 	}
@@ -376,12 +376,12 @@ func TestEndToEndEnrollment(t *testing.T) {
 	// Clean rebuild: a new incarnation with the same hostname on a fresh
 	// disk replaces only this asset's registration.
 	other := newSSHGuest(t, api, "vm-z")
-	otherID, err := other.enroll(c, "nrc:asset-2", incA, "vm-z")
+	otherID, err := other.enroll(c, "inventory:asset-2", incA, "vm-z")
 	if err != nil {
 		t.Fatal(err)
 	}
 	rebuilt := newSSHGuest(t, api, "vm-a")
-	newID, err := rebuilt.enroll(c, "nrc:asset-1", Incarnation{ID: "inst-b", Seq: 2}, "vm-a")
+	newID, err := rebuilt.enroll(c, "inventory:asset-1", Incarnation{ID: "inst-b", Seq: 2}, "vm-a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +392,7 @@ func TestEndToEndEnrollment(t *testing.T) {
 		t.Fatalf("rebuild touched another asset: %+v", agents)
 	}
 	// The old incarnation cannot come back and claim the asset.
-	if _, err := guest.enroll(c, "nrc:asset-1", incA, "vm-a"); !errors.Is(err, ErrStaleIncarnation) {
+	if _, err := guest.enroll(c, "inventory:asset-1", incA, "vm-a"); !errors.Is(err, ErrStaleIncarnation) {
 		t.Fatalf("old incarnation after rebuild: %v", err)
 	}
 }

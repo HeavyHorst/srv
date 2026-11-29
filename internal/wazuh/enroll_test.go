@@ -220,7 +220,7 @@ var (
 func TestEnrollDeliversIdentity(t *testing.T) {
 	f := newFixture()
 	g := f.guest()
-	id, err := f.c.Enroll(context.Background(), "nrc:asset-1", incA, "vm-a", g)
+	id, err := f.c.Enroll(context.Background(), "inventory:asset-1", incA, "vm-a", g)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +236,7 @@ func TestEnrollDeliversIdentity(t *testing.T) {
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("identity = %v\nwant %v", got, want)
 	}
-	if r := f.mapping(t, "nrc:asset-1"); r.Incarnation != incA || r.AgentID != id || r.State != StateRegistered {
+	if r := f.mapping(t, "inventory:asset-1"); r.Incarnation != incA || r.AgentID != id || r.State != StateRegistered {
 		t.Fatalf("mapping = %+v", r)
 	}
 }

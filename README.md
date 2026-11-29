@@ -38,10 +38,16 @@ reference them. Both builders produce SHA-256 entries binding the kernel and
 base disk in the manifest. Older Arch builds without those entries must be
 rebuilt. Deploy matching versions of `srv` and `srv-vm-runner` first.
 
+After updating the existing image catalog entry, restart `srv.service` before
+upgrading any guests. `srv` reads the catalog at startup.
+
 Upgrade asks the running helper to authorize and resolve boot files using its
 effective `--images-dir` and legacy boot configuration. An older helper without
 this API rejects the upgrade before the active disk is changed. Private upgrade
 and rollback kernels do not require a configured images directory.
+If the guest uses a legacy kernel outside `SRV_IMAGES_DIR`, keep the runner's
+configured kernel and initrd paths pointing to that exact old pair until the
+upgrade has copied the old boot artifacts for rollback.
 
 ```bash
 ssh srv stop demo
@@ -277,7 +283,7 @@ When debugging a failed host run, start with `ssh srv inspect <name>`, then comp
 - When provider API keys such as `SRV_ZEN_API_KEY` or `SRV_DEEPSEEK_API_KEY` are configured, `srv` also binds per-instance HTTP proxies on that instance's host/gateway IP and forwards `/v1/...` requests to the upstream provider APIs with host keys injected. The proxies only serve requests from that instance's guest IP, and guest bootstrap writes both `/root/.config/opencode/opencode.json` and Pi config under `/root/.pi/agent/` so the preinstalled `opencode` and `pi` CLIs target those per-VM gateways by default without storing the real provider keys inside the guest.
 - Generic HTTP integrations use a separate per-instance host-side gateway on `SRV_INTEGRATION_GATEWAY_PORT`. Admins define integrations once, reference only host env secret names such as `SRV_SECRET_OPENAI_PROD`, enable them per VM, and guests reach them under `/integrations/<name>/...` on their gateway IP without learning the underlying credentials.
 - `snapshot create` is an admin-only control-plane barrier; while it is active, all other SSH commands are rejected until the local readonly snapshot bundle has been created.
-- Existing stopped guests pick up the currently configured `SRV_BASE_KERNEL` and optional `SRV_BASE_INITRD` on their next `start` or `restart`.
+- Existing guests retain their stored kernel and initrd paths on start or restart. Use [`upgrade`](#upgrade-a-vms-kernel-and-modules) to switch the kernel and modules together.
 - Rootfs changes only affect newly created guests after you rebuild the base image artifacts and refresh `SRV_BASE_ROOTFS`.
 
 The current Arch guest image expects a boot-time service that reads MMDS, sets the hostname, starts `tailscaled`, manages the root account's default OpenCode and Pi configs for per-VM provider gateways when enabled, and runs `tailscale up --auth-key=... --ssh` on the first authenticated boot only.

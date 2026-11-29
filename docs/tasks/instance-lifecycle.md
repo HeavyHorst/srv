@@ -118,7 +118,7 @@ is not reported as a successful new save.
 ssh srv start <name>
 ```
 
-Boots a previously stopped VM. Stopped guests pick up the currently configured `SRV_BASE_KERNEL` and optional `SRV_BASE_INITRD` on their next start.
+Boots a previously stopped VM with its stored kernel and initrd paths. To change the kernel and modules, follow the [kernel rollout procedure](../reference/operations.md#kernel-rollout-for-existing-guests).
 
 If saved RAM exists, start resumes it automatically. To discard it and boot fresh:
 

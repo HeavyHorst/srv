@@ -57,44 +57,73 @@ or symbol CRCs: always take the kernel and module tree from the **same build**.
 The builder checks the vmlinux release banner and a module's vermagic, requires
 real .ko files, and regenerates depmod metadata in Debian.
 
-From the repository root, export modules from retained Arch build work (adjust
-7.3.1 if that build used another KERNEL_VERSION):
+If you built natively on Arch and kept the kernel build directory, export the
+modules from the repository root (adjust 7.3.1 if that build used another
+KERNEL_VERSION):
 
 ```bash
 kernel_work="$PWD/images/arch-base/out/work/linux-7.3.1"
-module_stage="$PWD/images/debian-base/out/shared-kernel"
+module_stage=$(mktemp -d)
 kernel_release=$(cat "$kernel_work/include/config/kernel.release")
-sudo mkdir -p "$module_stage"
+kernel_image="$kernel_work/vmlinux"
 sudo make -C "$kernel_work" INSTALL_MOD_PATH="$module_stage" modules_install
-sudo env \
-  KERNEL_IMAGE="$kernel_work/vmlinux" \
-  KERNEL_MODULES_DIR="$module_stage/lib/modules/$kernel_release" \
-  ./images/debian-base/build.sh
 ```
 
 `modules_install` does not rebuild the kernel; it requires the original built
-modules and make/toolchain utilities used by Arch. If the Arch build ran in a
-container, run that command inside the same privileged Arch build environment.
+modules and make/toolchain utilities used by Arch.
 `kernel_work/vmlinux` is the exact kernel copied to the Arch output at build time.
 
-Alternatively extract the modules already installed in the completed Arch image
-(this path needs mount/loop privileges but no compiler):
+If you built Arch in a container, extract the installed modules from the finished
+Arch image on the host. This also works for native builds and needs mount/loop
+privileges but no compiler. Use the output directory from that Arch build:
 
 ```bash
-sudo bash <<'EOF'
+arch_output="$PWD/images/arch-base/out"
+module_stage=$(mktemp -d)
+sudo bash -s -- "$module_stage" "$arch_output" <<'EOF'
 set -euo pipefail
-stage="$PWD/images/debian-base/out/shared-kernel"
+stage=$1
 mnt=$(mktemp -d)
 trap 'umount "$mnt" && rmdir "$mnt"' EXIT
-mount -o loop,ro images/arch-base/out/rootfs-base.img "$mnt"
+mount -o loop,ro "$2/rootfs-base.img" "$mnt"
 mkdir -p "$stage/lib/modules"
 cp -a "$mnt/lib/modules/." "$stage/lib/modules/"
 EOF
 # Substitute the release directory copied above, e.g. 7.3.1:
-sudo env KERNEL_IMAGE="$PWD/images/arch-base/out/vmlinux" \
-  KERNEL_MODULES_DIR="$PWD/images/debian-base/out/shared-kernel/lib/modules/7.3.1" \
+kernel_release=7.3.1
+kernel_image="$arch_output/vmlinux"
+```
+
+For a KVM-enabled Debian image, run this check after staging the modules and
+before invoking `build.sh`. All three results must be files in the staged module tree:
+
+```bash
+(
+  set -e
+  for module in kvm kvm_intel kvm_amd; do
+    file=$(sudo modinfo -b "$module_stage" -k "$kernel_release" -F filename "$module")
+    if [[ "$file" != "$module_stage/lib/modules/$kernel_release/"* || ! -f "$file" ]]; then
+      printf 'Not a staged module file for %s: %s\n' "$module" "$file" >&2
+      exit 1
+    fi
+    printf '%s\n' "$file"
+  done
+)
+```
+
+If a module is missing, stop and stage a fresh module tree from the build that
+produced your `vmlinux`. This check confirms the modules are present; it does not
+prove that the tree and kernel came from the same build.
+
+Build the Debian image with the staged module tree:
+
+```bash
+sudo env KERNEL_IMAGE="$kernel_image" \
+  KERNEL_MODULES_DIR="$module_stage/lib/modules/$kernel_release" \
   ./images/debian-base/build.sh
 ```
+
+Remove the temporary staging directory when you no longer need it for image builds.
 
 ## External-only guest image
 
@@ -105,7 +134,7 @@ sudo env KERNEL_IMAGE="$PWD/images/arch-base/out/vmlinux" \
 Set `SRV_AMP_ORB=1` alongside the required kernel inputs:
 
 ```bash
-sudo env SRV_AMP_ORB=1 KERNEL_IMAGE="$kernel_work/vmlinux" \
+sudo env SRV_AMP_ORB=1 KERNEL_IMAGE="$kernel_image" \
   KERNEL_MODULES_DIR="$module_stage/lib/modules/$kernel_release" \
   ./images/debian-base/build.sh
 ```
@@ -151,6 +180,12 @@ wake-up still need host validation. Stop/start does not preserve desktop session
 
 ## Install and configure
 
+Use the fixed path below only for an initial install. For a rebuild, install
+all three artifacts into a new image directory and follow the
+[golden rootfs rollout](../../docs/reference/operations.md#golden-rootfs-rollout).
+Do not overwrite a kernel that existing guests may still boot. To update those
+guests, use the [kernel and module upgrade](../../docs/reference/operations.md#kernel-rollout-for-existing-guests).
+
 ```bash
 sudo install -d /var/lib/srv/images/debian-base
 sudo cp --sparse=always images/debian-base/out/rootfs-base.img \
@@ -161,7 +196,8 @@ sudo install -m 0644 images/debian-base/out/vmlinux \
 
 Register these paths as `debian-13` in `SRV_IMAGES_FILE` (see
 [image configuration](../../docs/reference/configuration.md#guest-artifacts)),
-then create guests with `ssh srv new demo --image debian-13`. Keep the runtime
+restart `srv.service` if it is already running, then create guests with
+`ssh srv new demo --image debian-13`. Keep the runtime
 base rootfs on the reflink-capable filesystem used for srv instance storage.
 
 Optional build variables: `OUTPUT_DIR` (default `images/debian-base/out`),

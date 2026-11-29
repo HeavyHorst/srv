@@ -53,6 +53,9 @@ Docker is installed but not started during boot. The image enables `docker.socke
 - Enables Landlock and adds it to `CONFIG_LSM` (keeps pacman's download sandbox working)
 - Enables virtio ballooning and page reporting so fixed and pooled VMs can return idle guest pages to the host
 - Builds real `.ko` module files for Docker, overlay, br_netfilter, and nftables
+- Builds KVM and its Intel and AMD drivers as modules for Arch and Debian images built with this kernel and its matching module tree. For nested KVM, the host and VMM must expose virtualization extensions to the guest. In the guest, load `kvm_intel` or `kvm_amd` with `modprobe` before starting a nested VM.
+
+To add KVM modules to an existing guest, [upgrade its kernel and module tree together](operations.md#kernel-rollout-for-existing-guests).
 
 ## DNS
 

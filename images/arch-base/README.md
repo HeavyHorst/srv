@@ -73,7 +73,7 @@ sudo KERNEL_VERSION=6.1.167 ./images/arch-base/build.sh
 
 By default the script writes artifacts under `images/arch-base/out/`, which is ignored by git.
 
-To write directly into the service's expected runtime image directory:
+For an initial install with no guests referencing the target directory, you can write directly into the service's expected runtime image directory:
 
 ```bash
 sudo OUTPUT_DIR=/var/lib/srv/images/arch-base ./images/arch-base/build.sh
@@ -217,7 +217,7 @@ sudo podman run --rm --privileged --network host \
 
 That keeps the build logic in one place: the host only needs `podman`, while the container supplies `pacstrap`, `pacman`, and the expected Arch userspace.
 
-If you want the built artifacts to land directly in the installed `srv` runtime path on the host, pass `OUTPUT_DIR` through to the containerized build:
+For an initial install, you can pass `OUTPUT_DIR` through to the containerized build to write directly into the runtime image directory:
 
 ```bash
 sudo install -d -m 0755 /var/lib/srv/images/arch-base
@@ -239,11 +239,11 @@ Notes for the containerized path:
 - `--privileged` is required because the builder uses `losetup`, `mkfs.ext4`, and `mount`.
 - `--network host` keeps mirror and kernel downloads simple and avoids container DNS surprises during `pacstrap`.
 - The output directory should still be on the same reflink-capable filesystem as `SRV_DATA_DIR` when you intend to use `rootfs-base.img` with an installed host.
-- If you build into the default repo-local output directory, move or copy `vmlinux` and `rootfs-base.img` to the paths configured by `SRV_BASE_KERNEL` and `SRV_BASE_ROOTFS` in `/etc/srv/srv.env` before creating guests.
+- For an initial install from the repo-local output directory, install `vmlinux`, `rootfs-base.img`, and `manifest.txt` together before creating guests.
 
 Changes under `overlay/` only reach new guests after you rebuild `rootfs-base.img` and refresh the host's configured base rootfs artifact.
 
-Rebuilt `vmlinux` artifacts can be picked up by existing stopped guests on their next `start` or `restart` once the host's `SRV_BASE_KERNEL` points at the refreshed kernel path.
+For existing guests, build into a new image directory and follow the [kernel and module rollout](../../docs/reference/operations.md#kernel-rollout-for-existing-guests). Do not overwrite artifacts that guests may still reference.
 
 ## Outputs
 

@@ -273,6 +273,9 @@ validate_kernel_config() {
 	# Docker on Arch uses the iptables-nft userspace, so the guest kernel needs
 	# both the nf_tables family implementations and the classic xtables pieces.
 	require_kernel_config "${kernel_config}" 'CONFIG_MODULES=y' 'loadable module support'
+	require_kernel_config "${kernel_config}" 'CONFIG_KVM=m' 'guest KVM host support'
+	require_kernel_config "${kernel_config}" 'CONFIG_KVM_INTEL=m' 'Intel KVM support'
+	require_kernel_config "${kernel_config}" 'CONFIG_KVM_AMD=m' 'AMD KVM support'
 	require_kernel_config "${kernel_config}" 'CONFIG_NETFILTER=y' 'the netfilter core'
 	require_kernel_config "${kernel_config}" 'CONFIG_NF_CONNTRACK=[ym]' 'connection tracking'
 	require_kernel_config "${kernel_config}" 'CONFIG_NF_CT_NETLINK=[ym]' 'conntrack netlink support'

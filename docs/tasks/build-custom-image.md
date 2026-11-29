@@ -10,7 +10,7 @@ and select it with `ssh srv new demo --image debian-13`.
 
 ## Default image builder
 
-The `images/arch-base/` directory contains the official builder:
+The `images/arch-base/` directory contains the official builder. The fixed output path in the examples below is for an initial install only. On a host with existing guests, use a new image directory so you do not overwrite artifacts they may still use.
 
 ```bash
 sudo OUTPUT_DIR=/var/lib/srv/images/arch-base ./images/arch-base/build.sh
@@ -69,12 +69,7 @@ sudo podman run --rm --privileged --network host \
 
 The `images/arch-base/overlay/` directory contains files that are copied into the guest rootfs during the build. Changes here only affect new guests after you rebuild `rootfs-base.img` and refresh `SRV_BASE_ROOTFS`.
 
-After modifying the overlay:
-
-```bash
-sudo OUTPUT_DIR=/var/lib/srv/images/arch-base ./images/arch-base/build.sh
-# Then update SRV_BASE_ROOTFS in /etc/srv/srv.env to point at the new image
-```
+After modifying the overlay, build into a new image directory and point the image catalog entry at the new artifacts before creating guests. Restart `srv.service` to load the updated catalog.
 
 ## Rolling out a new image
 
@@ -82,7 +77,7 @@ Rootfs changes only affect newly created guests. Existing guests keep their own 
 
 To migrate an existing guest to a new base image:
 
-1. Rebuild and update `SRV_BASE_ROOTFS`
+1. Follow the [golden rootfs rollout](../reference/operations.md#golden-rootfs-rollout) to make the new kernel and rootfs available together
 2. Create a new guest with `ssh srv new <name>`
 3. Migrate workload data to the new guest
 4. Delete the old guest
@@ -91,11 +86,4 @@ Or manage the existing guest locally with `pacman -Syu`, accepting guest-local d
 
 ## Kernel rollout
 
-Kernel roll-forward is simpler. Existing stopped guests pick up the currently configured `SRV_BASE_KERNEL` and optional `SRV_BASE_INITRD` on their next `start` or `restart`:
-
-1. Rebuild the kernel artifact
-2. Update `SRV_BASE_KERNEL` (and `SRV_BASE_INITRD` if applicable) in `/etc/srv/srv.env`
-3. Restart the units if needed
-4. Stop and start guests, or let stopped guests pick up the new kernel on their next start
-
-Rollback: point the path back to the previous artifact and restart guests again.
+Existing guests keep their stored boot paths on restart. To update the kernel without replacing the guest's OS, build a complete image and follow the [kernel and module rollout](../reference/operations.md#kernel-rollout-for-existing-guests). Use `stop`, `upgrade`, then `start` so the guest gets both the new kernel and its matching modules. Do not replace the kernel file in place.

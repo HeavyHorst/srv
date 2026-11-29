@@ -1,7 +1,7 @@
 // Package wazuh registers srv guests with a Wazuh manager and delivers each
 // guest its agent identity.
 //
-// The controller owns every registration. A stable asset (the NRC asset ID)
+// The controller owns every registration. A stable asset (the inventory asset ID)
 // maps to one srv incarnation (an instance ID with a monotonic sequence), which
 // maps to one Wazuh agent. Enroll on the mapped incarnation reuses its agent,
 // so an ordinary boot never re-registers. Enroll on a newer incarnation (a clean

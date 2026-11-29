@@ -127,9 +127,9 @@ An existing guest that predates the agent image can get the same agent in place:
 `cmd/srv-wazuh-enroll` (package `internal/wazuh`) enrolls a booted guest by hand:
 
 ```bash
-srv-wazuh-enroll enroll -asset <NRC asset> -incarnation <instance ID> -seq <N> -name <hostname> \
+srv-wazuh-enroll enroll -asset <asset ID> -incarnation <instance ID> -seq <N> -name <hostname> \
 	-guest <guest>:22 -host-key SHA256:<guest host key> [-ssh-key <file>]
-srv-wazuh-enroll retire -asset <NRC asset> -incarnation <instance ID> -seq <N>
+srv-wazuh-enroll retire -asset <asset ID> -incarnation <instance ID> -seq <N>
 ```
 
 It registers the agent with `POST /agents` (the manager's local authd), reads its key with `GET /agents/{id}/key`, writes `/run/srv-wazuh/enrollment.json` over SSH as root (pinned host key), starts `srv-wazuh-enroll.service`, and waits until the manager reports the agent `active`. Each asset maps to one incarnation and one agent: re-enrolling the same incarnation reuses its agent, a higher `-seq` (clean rebuild) deletes only the agent mapped to that asset before registering again, an older one is refused, and a disconnected agent is never deleted. It reads its configuration from the environment:
@@ -142,7 +142,7 @@ It registers the agent with `POST /agents` (the manager's local authd), reads it
 | `SRV_WAZUH_API_CA_FILE` | PEM CA for the API certificate (system roots if unset) |
 | `SRV_WAZUH_MANAGER_ADDRESS`, `SRV_WAZUH_MANAGER_PORT` | Where agents connect (port defaults to 1514) |
 | `SRV_WAZUH_STATE` | Registration state file, shared by controllers on one host |
-| `SRV_WAZUH_ASSET_PREFIX` | Optional prefix for asset IDs in the srv service's registration store, such as `gpu-rig-` |
+| `SRV_WAZUH_ASSET_PREFIX` | Optional prefix for asset IDs in the srv service's registration store, such as `host-a-` |
 
 The srv service also needs the tailnet policy to allow its tags to SSH as `root` to guest tags with action `accept` (not `check`).
 

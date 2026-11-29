@@ -254,7 +254,7 @@ func newMonitorHarness(t *testing.T) *monitorHarness {
 			PollInterval:   time.Millisecond,
 			ReportTimeout:  time.Second,
 		},
-		AssetPrefix: "gpu-rig-",
+		AssetPrefix: "host-a-",
 		OpenGuest: func(_ context.Context, addr, hostKey string) (wazuh.Guest, io.Closer, error) {
 			h.mu.Lock()
 			h.opened = append(h.opened, addr+" "+hostKey)

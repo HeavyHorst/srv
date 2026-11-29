@@ -34,7 +34,7 @@ func run(args []string) error {
 		return fmt.Errorf("usage: srv-wazuh-enroll enroll|retire [flags]")
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	asset := fs.String("asset", "", "stable asset ID (NRC asset)")
+	asset := fs.String("asset", "", "stable asset ID (inventory asset)")
 	incID := fs.String("incarnation", "", "srv instance ID")
 	seq := fs.Int64("seq", 0, "incarnation sequence, increasing with every clean rebuild")
 	name := fs.String("name", "", "agent name (the guest hostname)")

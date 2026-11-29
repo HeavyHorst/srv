@@ -14,7 +14,7 @@ Hybrid memory pools are now part of the supported runtime model:
 ## Supported Upgrade Lanes
 
 - Guest-local maintenance is still guest-local. Running `pacman -Syu` inside a guest is supported when you want that guest to drift independently, but it is not the control plane's golden-image rollout path.
-- Kernel roll-forward is a host-managed lane. Existing stopped guests pick up the current `SRV_BASE_KERNEL` and optional `SRV_BASE_INITRD` on their next `start` or `restart`.
+- Kernel and module upgrades for existing guests use [`srv upgrade`](#kernel-rollout-for-existing-guests). Starting or restarting a guest keeps its stored boot paths.
 - Rootfs golden-image rollout is a new-guest lane. Updating `SRV_BASE_ROOTFS` changes what future `new` clones from, but it does not rewrite existing guests' writable disks.
 - Schema rollout is tied to the control-plane binary. SQLite migrations run during `srv` startup and are currently additive; rollback means restoring the pre-upgrade backup together with the previous binary set.
 
@@ -528,22 +528,20 @@ is not a substitute for the restore-based procedure below.
 
 ### Kernel Rollout For Existing Guests
 
-1. Rebuild the kernel artifact under [images/arch-base/](../../images/arch-base/README.md).
-2. Update `SRV_BASE_KERNEL` and optional `SRV_BASE_INITRD` in `/etc/srv/srv.env`.
-3. Restart the units if needed so the runner sees the new base paths.
-4. Stop and start guests one at a time, or let already stopped guests pick up the new boot artifacts on their next `start`.
-5. Use a canary guest first, then roll wider once it passes the workload check you care about.
+1. Install the new `vmlinux`, `rootfs-base.img`, and `manifest.txt` together in a new image directory. Point the guest's image configuration at that directory; do not overwrite artifacts that guests may still reference.
+2. Run `sudo systemctl restart srv.service` to load the updated image catalog.
+3. Follow the [kernel and module upgrade procedure](../../README.md#upgrade-a-vms-kernel-and-modules): stop a canary guest, run `ssh srv upgrade <name>`, then start it and verify its workload before upgrading more guests.
 
-Rollback is just pointing `SRV_BASE_KERNEL` or `SRV_BASE_INITRD` back to the previous artifact and restarting the affected guests again.
+Changing `SRV_BASE_KERNEL` or `SRV_BASE_INITRD` does not update an existing guest's stored boot paths. Use `upgrade` to replace the kernel and module tree together, even if the kernel release string is unchanged. To roll back, stop the guest and run `ssh srv upgrade <name> --rollback` before starting it again. Rollback restores the entire pre-upgrade disk, so guest writes since the upgrade are lost.
 
 ### Golden Rootfs Rollout
 
-1. Rebuild `rootfs-base.img` under [images/arch-base/](../../images/arch-base/README.md).
-2. Point `SRV_BASE_ROOTFS` at the new image.
-3. Create a canary guest with `ssh srv new <name>` and validate it.
+1. Build the new image and install `vmlinux`, `rootfs-base.img`, and `manifest.txt` together in a new image directory. Keep the previous artifacts available for existing guests and rollback.
+2. Update the [image catalog entry](configuration.md#guest-artifacts) to point to the new kernel and rootfs together, including the matching initrd if used. Restart `srv.service` to load the catalog. If using the legacy defaults instead, switch `SRV_BASE_KERNEL`, `SRV_BASE_ROOTFS`, and any `SRV_BASE_INITRD` together and make sure both services load their updated settings. If existing guests rely on the runner's exact legacy boot pair outside `SRV_IMAGES_DIR`, use the catalog path and keep that legacy boot configuration unchanged.
+3. Create a canary guest with `ssh srv new <name> --image <image>` (omit `--image` for the default `arch` image) and validate it.
 4. After the canary passes, new guests will clone from the new base image.
 
-Rollback for the golden rootfs lane is also path-based: point `SRV_BASE_ROOTFS` back to the previous image before creating more guests.
+Switch the paths as a pair even if the kernel release string did not change. To roll back for future guests, restore the previous pair and any matching initrd in the configuration, then reload it as in step 2. This does not revert any guests already created from the new image.
 
 Important caveat: existing guests keep their own writable `rootfs.img`. There is no host-driven in-place existing-rootfs conversion workflow yet. For an existing guest that needs OS updates today, the supported choices are:
 

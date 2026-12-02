@@ -398,6 +398,9 @@ func (p *Provisioner) requireBackupVM(ctx context.Context, name string) (model.I
 	if inst.KindName() != model.KindVM {
 		return model.Instance{}, errors.New("backup and restore are only supported for normal VMs, not Orbs")
 	}
+	if inst.NanosReadyPort != 0 {
+		return model.Instance{}, errors.New("backup and restore are not supported for Nanos instances")
+	}
 	return inst, nil
 }
 
@@ -528,6 +531,9 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 	inst, err := p.requireStoppedInstance(ctx, name)
 	if err != nil {
 		return PortableArtifactInfo{}, err
+	}
+	if inst.NanosReadyPort != 0 {
+		return PortableArtifactInfo{}, errors.New("export is not supported for Nanos instances")
 	}
 
 	exportedAt := time.Now().UTC()
@@ -692,6 +698,9 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 	image, err := p.cfg.ResolveImage(manifest.Instance.Image)
 	if err != nil {
 		return model.Instance{}, PortableArtifactInfo{}, err
+	}
+	if image.NanosReadyPort != 0 {
+		return model.Instance{}, PortableArtifactInfo{}, errors.New("import is not supported for Nanos images")
 	}
 	resolvedVCPUCount := p.effectiveVCPUCount(model.Instance{VCPUCount: manifest.Instance.VCPUCount})
 	resolvedMemoryMiB := p.effectiveMemoryMiB(model.Instance{MemoryMiB: manifest.Instance.MemoryMiB})

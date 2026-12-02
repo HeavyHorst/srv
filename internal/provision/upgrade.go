@@ -188,6 +188,9 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 	if err != nil {
 		return inst, err
 	}
+	if inst.NanosReadyPort != 0 {
+		return inst, errors.New("kernel upgrades are not supported for Nanos instances; rebuild the image and recreate the instance")
+	}
 	if err := p.migrationOnlyFence(ctx, name); err != nil {
 		return inst, err
 	}
@@ -299,6 +302,9 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 	image, err := p.cfg.ResolveImage(inst.ImageName())
 	if err != nil {
 		return inst, err
+	}
+	if image.NanosReadyPort != 0 {
+		return inst, errors.New("cannot upgrade a Linux VM to a Nanos image")
 	}
 	if image.Initrd != "" {
 		return inst, errors.New("kernel upgrade currently requires an initrd-free base image")

@@ -140,6 +140,8 @@ func TestLoadImageCatalog(t *testing.T) {
 		{"missing rootfs", `{"debian-13":{"kernel":"/images/vmlinux"}}`, "absolute kernel and rootfs"},
 		{"relative initrd", `{"debian-13":{"kernel":"/kernel","rootfs":"/rootfs","initrd":"relative.img"}}`, "absolute initrd"},
 		{"invalid name", `{"../debian":{"kernel":"/kernel","rootfs":"/rootfs"}}`, "invalid image name"},
+		{"Nanos invalid port", `{"nanos-http":{"kernel":"/kernel","rootfs":"/rootfs","nanos_ready_port":65536}}`, "nanos_ready_port"},
+		{"Nanos with initrd", `{"nanos-http":{"kernel":"/kernel","rootfs":"/rootfs","initrd":"/initrd","nanos_ready_port":8080}}`, "does not use an initrd"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resetFlagsForTest(t, []string{"srv.test"})

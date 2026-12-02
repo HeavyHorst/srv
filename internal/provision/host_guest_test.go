@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -211,6 +213,80 @@ func TestHostGuestLifecycleWithoutGuestTailscale(t *testing.T) {
 	imported, _, err := dest.ImportInstance(ctx, actor, bytes.NewReader(artifact.Bytes()), nil)
 	if err != nil || imported.GuestNetwork != model.GuestNetworkHost {
 		t.Fatalf("imported guest network: %+v, %v", imported, err)
+	}
+}
+
+func TestNanosHostGuestLifecycle(t *testing.T) {
+	ctx := context.Background()
+	p, runner, _, cfg := hostGuestTestProvisioner(t, "hello")
+	runner.report = false // Nanos has no serial bootstrap protocol.
+	p.cfg.VMNetworkCIDR = "127.77.42.0/30"
+	p.cfg.GuestReadyTimeout = time.Second
+	listen := func(addr string) net.Listener {
+		t.Helper()
+		l, err := net.Listen("tcp4", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = l.Close() })
+		return l
+	}
+	guest := listen("127.77.42.2:0")
+	port := guest.Addr().(*net.TCPAddr).Port
+	p.cfg.Images = map[string]config.Image{"nanos-http": {Kernel: cfg.BaseKernelPath, RootFS: cfg.BaseRootFSPath, NanosReadyPort: port}}
+	actor := model.Actor{UserLogin: "owner"}
+	opts := CreateOptions{Image: "nanos-http", MemoryMiB: 128}
+	if runtime.GOARCH != "amd64" {
+		opts.GuestNetwork = model.GuestNetworkHost
+		if _, err := p.Create(ctx, "hello", actor, opts); err == nil || !strings.Contains(err.Error(), "x86_64") {
+			t.Fatalf("Nanos accepted unsupported host architecture: %v", err)
+		}
+		if result := p.Placement(ctx, "hello", opts); result.Eligible || !strings.Contains(result.Reason, "x86_64") {
+			t.Fatalf("Nanos placement accepted unsupported host architecture: %+v", result)
+		}
+		return
+	}
+	if _, err := p.Create(ctx, "hello", actor, opts); err == nil || !strings.Contains(err.Error(), "--guest-network host") {
+		t.Fatalf("Nanos accepted default tailnet networking: %v", err)
+	}
+	opts.GuestNetwork = model.GuestNetworkHost
+	tooLarge := opts
+	tooLarge.RootFSSizeBytes = 32 << 20
+	if _, err := p.Create(ctx, "hello", actor, tooLarge); err == nil || !strings.Contains(err.Error(), "custom disk sizes") {
+		t.Fatalf("Nanos accepted custom disk size: %v", err)
+	}
+	now := time.Now().UTC()
+	pool := model.MemoryPool{ID: "pool-id", Name: "dev", ReservedBytes: 2 << 30, CreatedAt: now, UpdatedAt: now}
+	if err := p.store.CreateMemoryPool(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	opts.MemoryPoolName = pool.Name
+	inst, err := p.Create(ctx, "hello", actor, opts)
+	if !errors.Is(err, errGuestNotReady) || inst.State != model.StateAwaitingGuest || inst.NanosReadyPort != port || !strings.Contains(inst.LastError, "local to the host") {
+		t.Fatalf("Nanos accepted a host listener at the exact guest IP and port: %+v, %v", inst, err)
+	}
+	if req := runner.starts[0]; req.Validate() != nil || !req.Nanos || req.Bootstrap.GuestNetwork != model.GuestNetworkHost ||
+		req.MemoryMode != model.MemoryModePool || req.MemoryPoolName != pool.Name || req.MemoryPoolSizeBytes != pool.ReservedBytes ||
+		req.Bootstrap.Hostname != "" || req.Bootstrap.BootNonce != "" || req.Bootstrap.TailscaleAuthKey != "" || req.KernelArgs != "" {
+		t.Fatalf("incorrect Nanos runner request: %+v", req)
+	}
+	if _, err := p.Stop(ctx, inst.Name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.CheckRootFS(ctx, inst.Name); err == nil || !strings.Contains(err.Error(), "Nanos disks") {
+		t.Fatalf("fsck accepted a Nanos disk: %v", err)
+	}
+	if _, err := p.ExportInstance(ctx, inst.Name, io.Discard); err == nil || !strings.Contains(err.Error(), "Nanos instances") {
+		t.Fatalf("export accepted a Nanos instance: %v", err)
+	}
+	delete(p.cfg.Images, opts.Image)
+	pending, err := p.Start(ctx, inst.Name)
+	if !errors.Is(err, errGuestNotReady) || pending.State != model.StateAwaitingGuest || pending.NanosReadyPort != port ||
+		!strings.Contains(pending.LastError, "local to the host") || len(runner.starts) != 2 || !runner.starts[1].Nanos {
+		t.Fatalf("Nanos restart without catalog entry: %+v, %v, %d launches", pending, err, len(runner.starts))
+	}
+	if _, err := p.Start(ctx, inst.Name); !errors.Is(err, errGuestNotReady) || len(runner.starts) != 2 {
+		t.Fatalf("readiness retry should not launch another VM: %v, %d launches", err, len(runner.starts))
 	}
 }
 

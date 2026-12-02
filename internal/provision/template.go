@@ -99,6 +99,9 @@ func (p *Provisioner) createTemplate(ctx context.Context, name, templateID strin
 	if !strings.EqualFold(inst.CreatedByUser, actor.UserLogin) {
 		return errors.New("template source belongs to another owner")
 	}
+	if inst.NanosReadyPort != 0 {
+		return errors.New("templates are not supported for Nanos instances")
+	}
 	if err := p.resolveRuntime(ctx, &inst); err != nil {
 		return err
 	}

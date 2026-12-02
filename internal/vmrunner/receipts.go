@@ -99,7 +99,10 @@ func (s *Server) lockNameInherited(ctx context.Context, name string) (context.Co
 	if s.config.JailerBaseDir == "" {
 		return ctx, nil, errors.New("jailer base directory required for lifecycle locking")
 	}
-	dir := s.receiptDir(name)
+	return s.lockReceiptDirectory(ctx, s.receiptDir(name))
+}
+
+func (s *Server) lockReceiptDirectory(ctx context.Context, dir string) (context.Context, func(), error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return ctx, nil, err
 	}
@@ -150,6 +153,10 @@ func (s *Server) writeReceipt(r startReceipt) error {
 	if err != nil {
 		return err
 	}
+	return writeReceiptFile(dir, receiptKey(r.RequestID)+".json", b)
+}
+
+func writeReceiptFile(dir, name string, b []byte) error {
 	f, err := os.CreateTemp(dir, ".pending-")
 	if err != nil {
 		return err
@@ -165,7 +172,7 @@ func (s *Server) writeReceipt(r startReceipt) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := os.Rename(f.Name(), filepath.Join(dir, receiptKey(r.RequestID)+".json")); err != nil {
+	if err := os.Rename(f.Name(), filepath.Join(dir, name)); err != nil {
 		return err
 	}
 	return syncDirectory(dir)
@@ -493,6 +500,20 @@ func (s *Server) receiptStart(ctx context.Context, req StartRequest) (StartRespo
 			return StartResponse{}, errors.Join(err, writeErr)
 		}
 		return StartResponse{Outcome: StartAbsent, Reason: err.Error()}, nil
+	}
+	if req.NanosData != "" {
+		dir := filepath.Join(s.config.JailerBaseDir, ".nanos-data", receiptKey(req.NanosData))
+		_, unlockVolume, err := s.lockReceiptDirectory(ctx, dir)
+		if err != nil {
+			return StartResponse{}, err
+		}
+		defer unlockVolume()
+		if err := s.claimNanosData(dir, q); err != nil {
+			if writeErr := s.writeReceipt(*r); writeErr != nil {
+				return StartResponse{}, errors.Join(err, writeErr)
+			}
+			return StartResponse{Outcome: StartAbsent, Reason: err.Error()}, nil
+		}
 	}
 	r.State = "accepted"
 	r.ResumeConfig = resumeConfig(req)

@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -24,6 +25,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/clientcredentials"
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/v2"
 
@@ -125,6 +128,7 @@ type CreateOptions struct {
 	MemoryPoolName  string
 	FixedMemory     bool
 	RootFSSizeBytes int64
+	nanosData       string
 }
 
 func New(cfg config.Config, logger *slog.Logger, st *store.Store) (*Provisioner, error) {
@@ -320,6 +324,21 @@ func (p *Provisioner) DeleteMemoryPool(ctx context.Context, name string) (model.
 }
 
 func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor, opts CreateOptions) (inst model.Instance, err error) {
+	image, err := p.cfg.ResolveImage(opts.Image)
+	if err != nil {
+		return model.Instance{}, err
+	}
+	return p.create(ctx, name, actor, opts, image)
+}
+
+// CreateNanosRelease uses a trusted, preinstalled kernel and a packaged disk.
+func (p *Provisioner) CreateNanosRelease(ctx context.Context, name string, actor model.Actor, image config.Image, opts CreateOptions, nanosData string) (model.Instance, error) {
+	opts.Image, opts.Kind, opts.GuestNetwork = "nanos-release", model.KindVM, model.GuestNetworkHost
+	opts.nanosData = nanosData
+	return p.create(ctx, name, actor, opts, image)
+}
+
+func (p *Provisioner) create(ctx context.Context, name string, actor model.Actor, opts CreateOptions, image config.Image) (inst model.Instance, err error) {
 	if !validName.MatchString(name) {
 		return model.Instance{}, fmt.Errorf("invalid instance name %q", name)
 	}
@@ -336,8 +355,7 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 	if imageName == "" {
 		imageName = "arch"
 	}
-	image, err := p.cfg.ResolveImage(imageName)
-	if err != nil {
+	if err := validateNanosCreate(image, opts); err != nil {
 		return model.Instance{}, err
 	}
 	var template templateManifest
@@ -440,6 +458,8 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 			ID:              uuid.NewString(),
 			Kind:            opts.Kind,
 			GuestNetwork:    opts.GuestNetwork,
+			NanosReadyPort:  image.NanosReadyPort,
+			NanosData:       opts.nanosData,
 			Name:            name,
 			Image:           imageName,
 			State:           model.StateProvisioning,
@@ -499,7 +519,8 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 		}
 	}()
 
-	if err := p.cloneInstanceDisk(ctx, image.RootFS, inst.RootFSPath, opts.Template != ""); err != nil {
+	// Release disks are disposable per-instance artifacts, not shared base images.
+	if err := p.cloneInstanceDisk(ctx, image.RootFS, inst.RootFSPath, opts.Template != "" || imageName == "nanos-release"); err != nil {
 		inst.LastError = err.Error()
 		return inst, err
 	}
@@ -632,11 +653,27 @@ func (p *Provisioner) RestoreInstance(ctx context.Context, name string) error {
 }
 
 func (p *Provisioner) restoreInstance(ctx context.Context, inst model.Instance) error {
+	return p.restoreInstanceWithIntent(ctx, inst, shouldAutoStartAfterStartup(inst))
+}
+
+// RetryNanosStartupRestore resumes an already admitted restore under the
+// instance lock, including if the previous attempt stopped the stale runtime.
+func (p *Provisioner) RetryNanosStartupRestore(ctx context.Context, inst model.Instance) error {
+	if inst.State == model.StateStopping {
+		var err error
+		inst, err = p.Stop(ctx, inst.Name)
+		if err != nil {
+			return err
+		}
+	}
+	return p.restoreInstanceWithIntent(ctx, inst, true)
+}
+
+func (p *Provisioner) restoreInstanceWithIntent(ctx context.Context, inst model.Instance, shouldAutoStart bool) error {
 	if err := p.migrationFence(ctx, inst.Name); err != nil {
 		// Even a preparing transfer must not resurrect a previous runtime.
 		return err
 	}
-	shouldAutoStart := shouldAutoStartAfterStartup(inst)
 	if err := p.resolveRuntime(ctx, &inst); err != nil {
 		return err
 	}
@@ -644,6 +681,10 @@ func (p *Provisioner) restoreInstance(ctx context.Context, inst model.Instance) 
 		return nil // Reconciliation resumes shutdown intent without auto-starting.
 	}
 	if inst.FirecrackerPID > 0 && processExists(inst.FirecrackerPID) && !serialLogShowsGuestHalted(inst.SerialLogPath) {
+		if inst.NanosReadyPort != 0 && inst.State == model.StateAwaitingGuest {
+			_, err := p.waitForNanos(ctx, inst)
+			return err
+		}
 		if inst.ExternalOnly() {
 			// The running guest keeps its old rules across a service restart;
 			// bring them in line with the current configuration.
@@ -835,6 +876,9 @@ func (p *Provisioner) CheckRootFS(ctx context.Context, name string) (model.Insta
 	if err != nil {
 		return model.Instance{}, err
 	}
+	if inst.NanosReadyPort != 0 {
+		return inst, errors.New("fsck is not supported for Nanos disks")
+	}
 	if inst.State == model.StateDeleted {
 		return inst, fmt.Errorf("instance %q is deleted", name)
 	}
@@ -877,6 +921,9 @@ func (p *Provisioner) Resize(ctx context.Context, name string, opts CreateOption
 			return err
 		}
 		inst = current
+		if current.NanosReadyPort != 0 && opts.RootFSSizeBytes != 0 {
+			return errors.New("Nanos disk resize is not supported")
+		}
 		if current.State == model.StateDeleted {
 			return fmt.Errorf("instance %q is deleted", name)
 		}
@@ -1960,6 +2007,10 @@ func (p *Provisioner) guestAuthTagsForUser(userLogin string) []string {
 }
 
 func (p *Provisioner) mintGuestAuthKey(ctx context.Context, tags []string) (secret string, keyID string, err error) {
+	return p.mintAuthKey(ctx, p.tsClient.Keys(), tags)
+}
+
+func (p *Provisioner) mintAuthKey(ctx context.Context, keys *tailscale.KeysResource, tags []string) (secret string, keyID string, err error) {
 	caps := tailscale.KeyCapabilities{
 		Devices: struct {
 			Create struct {
@@ -1974,7 +2025,7 @@ func (p *Provisioner) mintGuestAuthKey(ctx context.Context, tags []string) (secr
 	caps.Devices.Create.Ephemeral = false
 	caps.Devices.Create.Preauthorized = true
 	caps.Devices.Create.Tags = tags
-	meta, err := p.tsClient.Keys().CreateAuthKey(ctx, tailscale.CreateKeyRequest{
+	meta, err := keys.CreateAuthKey(ctx, tailscale.CreateKeyRequest{
 		Capabilities:  caps,
 		ExpirySeconds: int64(p.cfg.GuestAuthExpiry / time.Second),
 	})
@@ -1986,6 +2037,40 @@ func (p *Provisioner) mintGuestAuthKey(ctx context.Context, tags []string) (secr
 		secret = meta.Key
 	}
 	return secret, keyID, nil
+}
+
+// NanosProxyAuthKey enrolls a host-side proxy, never a guest. The key is
+// single-use and non-ephemeral, like the keys for normal guest enrollment.
+func (p *Provisioner) NanosProxyAuthKey(ctx context.Context) (string, func(context.Context) error, error) {
+	if p.tsClient == nil || len(p.cfg.NanosDeployTags) == 0 {
+		return "", nil, errors.New("Nanos proxy enrollment requires Tailnet OAuth and tags")
+	}
+	base, err := url.Parse(strings.TrimRight(firstNonEmpty(p.cfg.TailscaleAPIBaseURL, "https://api.tailscale.com"), "/"))
+	if err != nil {
+		return "", nil, err
+	}
+	// The SDK's default OAuth source refreshes with context.Background().
+	// Fetch the scoped token under the enrollment deadline instead; key
+	// revocation uses the same token under its own cleanup deadline.
+	oauth := clientcredentials.Config{
+		ClientID: firstNonEmpty(p.cfg.TailscaleClientID, "srv-control-plane"), ClientSecret: p.cfg.TailscaleClientSecret,
+		TokenURL: base.String() + "/api/v2/oauth/token",
+	}
+	token, err := oauth.Token(ctx)
+	if err != nil {
+		return "", nil, fmt.Errorf("fetch Nanos proxy OAuth token: %w", err)
+	}
+	client := &tailscale.Client{BaseURL: base, Tailnet: p.cfg.Tailnet, UserAgent: "srv-control-plane",
+		HTTP: &http.Client{Transport: &oauth2.Transport{Source: oauth2.StaticTokenSource(token)}},
+	}
+	keys := client.Keys()
+	secret, id, err := p.mintAuthKey(ctx, keys, p.cfg.NanosDeployTags)
+	return secret, func(ctx context.Context) error {
+		if id == "" {
+			return nil
+		}
+		return keys.Delete(ctx, id)
+	}, err
 }
 
 func (p *Provisioner) deleteAuthKey(ctx context.Context, id string) error {
@@ -2029,13 +2114,22 @@ func (p *Provisioner) startFirecracker(ctx context.Context, inst *model.Instance
 	if bootstrap.TailscaleAuthKey != "" {
 		bootstrap.EnrollmentNonce = inst.StartRequestID
 	}
-	if inst.KindName() == model.KindVM && !inst.GuestTailnet() {
+	args := kernelArgs(p.cfg.ExtraKernelArgs)
+	if inst.KindName() == model.KindVM && !inst.GuestTailnet() && inst.NanosReadyPort == 0 {
 		bootstrap.BootNonce = inst.StartRequestID
+	}
+	if inst.NanosReadyPort != 0 {
+		// Only send the network mode. A pre-Nanos runner rejects the missing
+		// bootstrap hostname instead of launching the image as a Linux guest.
+		bootstrap = guestBootstrap{GuestNetwork: inst.GuestNetwork}
+		args = ""
 	}
 	resp, err := p.vmRunner.StartInstanceVM(ctx, vmrunner.StartRequest{
 		InstanceID: inst.ID, RequestID: inst.StartRequestID, HostBootID: inst.StartBootID,
 		DiscardState:        discardState,
 		Kind:                inst.KindName(),
+		Nanos:               inst.NanosReadyPort != 0,
+		NanosData:           inst.NanosData,
 		KernelPath:          inst.KernelPath,
 		InitrdPath:          inst.InitrdPath,
 		Name:                inst.Name,
@@ -2049,7 +2143,7 @@ func (p *Provisioner) startFirecracker(ctx context.Context, inst *model.Instance
 		MemoryMode:          inst.NormalizedMemoryMode(),
 		MemoryPoolName:      pool.Name,
 		MemoryPoolSizeBytes: pool.ReservedBytes,
-		KernelArgs:          kernelArgs(p.cfg.ExtraKernelArgs),
+		KernelArgs:          args,
 		Bootstrap:           bootstrap,
 	})
 	if err != nil {

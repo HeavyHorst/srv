@@ -34,7 +34,7 @@ func (a *App) offloadExpiredDisks(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if inst.State != model.StateStopped {
+		if inst.State != model.StateStopped || inst.Image == "nanos-release" {
 			continue
 		}
 		lease, err := a.beginCommand()

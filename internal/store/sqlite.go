@@ -68,8 +68,8 @@ func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
 			vcpu_count, memory_mib, memory_mode, memory_pool_id, rootfs_size_bytes,
 			rootfs_path, kernel_path, initrd_path, socket_path, log_path, serial_log_path,
 			tap_device, guest_mac, network_cidr, host_addr, guest_addr, gateway_addr,
-			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network, nanos_ready_port, nanos_data
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		inst.ID,
 		inst.Name,
@@ -100,7 +100,7 @@ func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
 		inst.TailscaleIP,
 		inst.LastError,
 		nullableTime(inst.DeletedAt),
-		inst.StartRequestID, inst.StartBootID, inst.TailnetNodeID, inst.Image, inst.KindName(), inst.GuestNetwork,
+		inst.StartRequestID, inst.StartBootID, inst.TailnetNodeID, inst.Image, inst.KindName(), inst.GuestNetwork, inst.NanosReadyPort, inst.NanosData,
 	)
 	if err != nil {
 		return fmt.Errorf("insert instance: %w", err)
@@ -188,7 +188,7 @@ func (s *Store) GetInstance(ctx context.Context, name string) (model.Instance, e
 			vcpu_count, memory_mib, memory_mode, memory_pool_id, rootfs_size_bytes,
 			rootfs_path, kernel_path, initrd_path, socket_path, log_path, serial_log_path,
 			tap_device, guest_mac, network_cidr, host_addr, guest_addr, gateway_addr,
-			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network
+			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network, nanos_ready_port, nanos_data
 		FROM instances
 		WHERE name = ?
 	`, name)
@@ -252,7 +252,7 @@ func (s *Store) DeleteInstance(ctx context.Context, name string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM instance_events WHERE instance_id = ?`, inst.ID); err != nil {
 		return fmt.Errorf("delete instance events for %s: %w", name, err)
 	}
-	for _, table := range []string{"migrations", "import_receipts"} {
+	for _, table := range []string{"migrations", "import_receipts", "nanos_restore"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE instance_id = ?", inst.ID); err != nil {
 			return err
 		}
@@ -269,7 +269,7 @@ func (s *Store) ListInstances(ctx context.Context, includeDeleted bool) ([]model
 			vcpu_count, memory_mib, memory_mode, memory_pool_id, rootfs_size_bytes,
 			rootfs_path, kernel_path, initrd_path, socket_path, log_path, serial_log_path,
 			tap_device, guest_mac, network_cidr, host_addr, guest_addr, gateway_addr,
-			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network
+			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network, nanos_ready_port, nanos_data
 		FROM instances
 	`
 	if !includeDeleted {
@@ -668,6 +668,8 @@ func (s *Store) migrate(ctx context.Context) error {
 	stmts := []string{
 		`PRAGMA journal_mode = WAL;`,
 		`PRAGMA synchronous = FULL;`,
+		`CREATE TABLE IF NOT EXISTS nanos_apps (name TEXT PRIMARY KEY, state TEXT NOT NULL);`,
+		`CREATE TABLE IF NOT EXISTS nanos_restore (instance_id TEXT PRIMARY KEY, app_name TEXT NOT NULL);`,
 		`CREATE TABLE IF NOT EXISTS lifecycle_requests (id TEXT PRIMARY KEY, actor TEXT NOT NULL, command TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, phase TEXT NOT NULL, exit_code INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);`,
 		`CREATE TABLE IF NOT EXISTS enrollment_keys (instance_id TEXT PRIMARY KEY, key_id TEXT NOT NULL);`,
 		`CREATE TABLE IF NOT EXISTS cleanup_receipts (request_id TEXT PRIMARY KEY REFERENCES lifecycle_requests(id), actor TEXT NOT NULL, receipt TEXT NOT NULL);`,
@@ -805,6 +807,8 @@ func (s *Store) migrate(ctx context.Context) error {
 		{name: "image", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "kind", decl: "TEXT NOT NULL DEFAULT 'vm' CHECK (kind IN ('vm', 'orb'))"},
 		{name: "guest_network", decl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "nanos_ready_port", decl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "nanos_data", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "wazuh_in_place", decl: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "stopped_since", decl: "TEXT"},
 	} {
@@ -936,7 +940,7 @@ func scanInstance(scan func(dest ...any) error) (model.Instance, error) {
 		&inst.TailscaleIP,
 		&inst.LastError,
 		&deletedAt,
-		&inst.StartRequestID, &inst.StartBootID, &inst.TailnetNodeID, &inst.Image, &inst.Kind, &inst.GuestNetwork,
+		&inst.StartRequestID, &inst.StartBootID, &inst.TailnetNodeID, &inst.Image, &inst.Kind, &inst.GuestNetwork, &inst.NanosReadyPort, &inst.NanosData,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.Instance{}, err

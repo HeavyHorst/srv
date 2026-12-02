@@ -22,6 +22,9 @@ func (p *Provisioner) waitForHostOnlyReadiness(ctx context.Context, inst model.I
 	if inst.KindName() == model.KindOrb {
 		return p.waitForOrb(ctx, inst)
 	}
+	if inst.NanosReadyPort != 0 {
+		return p.waitForNanos(ctx, inst)
+	}
 	return p.waitForBootReport(ctx, inst)
 }
 

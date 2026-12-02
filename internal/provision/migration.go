@@ -113,6 +113,9 @@ func (p *Provisioner) PrepareMigration(ctx context.Context, name, target, token 
 	if target == "" || token == "" || inst.State == model.StateDeleted || inst.State == model.StateDeleting {
 		return model.Migration{}, fmt.Errorf("invalid migration source, target or token")
 	}
+	if inst.NanosReadyPort != 0 {
+		return model.Migration{}, fmt.Errorf("migration is not supported for Nanos instances")
+	}
 	if err := opts.Validate(inst.UsesMemoryPool()); err != nil {
 		return model.Migration{}, err
 	}

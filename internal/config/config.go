@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"tailscale.com/tailcfg"
+
 	"srv/internal/identity"
 )
 
@@ -56,6 +58,10 @@ type Config struct {
 	BaseKernelPath           string
 	BaseInitrdPath           string
 	BaseRootFSPath           string
+	NanosDeployPort          int
+	NanosDeployKernel        string
+	NanosDeployBuilder       string
+	NanosDeployTags          []string
 	Images                   map[string]Image
 	NetHelperSocketPath      string
 	VMRunnerSocketPath       string
@@ -93,9 +99,10 @@ type Config struct {
 }
 
 type Image struct {
-	Kernel string `json:"kernel"`
-	Initrd string `json:"initrd,omitempty"`
-	RootFS string `json:"rootfs"`
+	Kernel         string `json:"kernel"`
+	Initrd         string `json:"initrd,omitempty"`
+	RootFS         string `json:"rootfs"`
+	NanosReadyPort int    `json:"nanos_ready_port,omitempty"`
 }
 
 var imageName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
@@ -136,6 +143,10 @@ func Load() (Config, error) {
 	flag.StringVar(&cfg.BaseKernelPath, "base-kernel", getenv("SRV_BASE_KERNEL", ""), "path to the Firecracker kernel image")
 	flag.StringVar(&cfg.BaseInitrdPath, "base-initrd", getenv("SRV_BASE_INITRD", ""), "path to the optional initrd image")
 	flag.StringVar(&cfg.BaseRootFSPath, "base-rootfs", getenv("SRV_BASE_ROOTFS", ""), "path to the base rootfs image stored on the same btrfs filesystem as the SRV_DATA_DIR subvolume")
+	flag.IntVar(&cfg.NanosDeployPort, "nanos-deploy-port", getenvInt("SRV_NANOS_DEPLOY_PORT", 0), "HTTP port on each deployed app's Tailnet node; 0 disables deploy")
+	flag.StringVar(&cfg.NanosDeployKernel, "nanos-deploy-kernel", os.Getenv("SRV_NANOS_DEPLOY_KERNEL"), "trusted preinstalled Nanos kernel for deploy")
+	flag.StringVar(&cfg.NanosDeployBuilder, "nanos-deploy-builder", os.Getenv("SRV_NANOS_DEPLOY_BUILDER"), "trusted executable that packages a Nanos release disk")
+	nanosTags := flag.String("nanos-deploy-tags", os.Getenv("SRV_NANOS_DEPLOY_TAGS"), "comma-separated Tailnet tags for Nanos app proxies")
 	flag.StringVar(&cfg.NetHelperSocketPath, "net-helper-socket", getenv("SRV_NET_HELPER_SOCKET", defaultNetHelperSocket), "unix socket used to reach the privileged network helper")
 	flag.StringVar(&cfg.VMRunnerSocketPath, "vm-runner-socket", getenv("SRV_VM_RUNNER_SOCKET", defaultVMRunnerSocket), "unix socket used to reach the Firecracker runner helper")
 	flag.StringVar(&cfg.FirecrackerBinary, "firecracker-bin", getenv("SRV_FIRECRACKER_BIN", defaultFirecrackerBin), "firecracker binary path")
@@ -171,6 +182,7 @@ func Load() (Config, error) {
 	cfg.AdminUsers = splitCSV(*adminUsers)
 	cfg.TrustedFrontends = splitCSV(*trustedFrontends)
 	cfg.TailscaleAdvertiseTags = splitCSV(*advertiseTags)
+	cfg.NanosDeployTags = splitCSV(*nanosTags)
 	cfg.VMDNSServers = splitCSV(*vmDNS)
 	cfg.ExternalUplinks = splitCSV(*externalUplinks)
 	cfg.ExternalDenyCIDRs = splitCSV(*externalDeny)
@@ -221,6 +233,17 @@ func (c Config) Validate() error {
 	if c.TailscalePort < 0 || c.TailscalePort > 65535 {
 		return errors.New("tailscale port must be between 0 and 65535")
 	}
+	if c.NanosDeployPort < 0 || c.NanosDeployPort > 65535 || (c.NanosDeployPort != 0 && (!filepath.IsAbs(c.NanosDeployKernel) || !filepath.IsAbs(c.NanosDeployBuilder))) {
+		return errors.New("Nanos deploy requires a valid Tailnet HTTP port and absolute kernel and builder paths")
+	}
+	if c.NanosDeployPort != 0 && (c.Tailnet == "" || c.TailscaleClientSecret == "" || len(c.NanosDeployTags) == 0) {
+		return errors.New("Nanos deploy requires TS_TAILNET, TS_CLIENT_SECRET and SRV_NANOS_DEPLOY_TAGS")
+	}
+	for _, tag := range c.NanosDeployTags {
+		if err := tailcfg.CheckTag(tag); err != nil {
+			return fmt.Errorf("Nanos deploy tags: %w", err)
+		}
+	}
 	if c.ColdStorageAfterStop && c.ColdStorageHost == "" {
 		return errors.New("cold-storage-after-stop requires cold-storage-host")
 	}
@@ -239,11 +262,17 @@ func (c Config) Validate() error {
 		}
 	}
 	for name, image := range c.Images {
+		if name == "nanos-release" {
+			return errors.New("image name nanos-release is reserved for managed releases")
+		}
 		if !imageName.MatchString(name) {
 			return fmt.Errorf("invalid image name %q", name)
 		}
 		if !filepath.IsAbs(image.Kernel) || !filepath.IsAbs(image.RootFS) || (image.Initrd != "" && !filepath.IsAbs(image.Initrd)) {
 			return fmt.Errorf("image %q requires absolute kernel and rootfs paths and an optional absolute initrd path", name)
+		}
+		if image.NanosReadyPort < 0 || image.NanosReadyPort > 65535 || (image.NanosReadyPort != 0 && image.Initrd != "") {
+			return fmt.Errorf("image %q: nanos_ready_port must be 1–65535 for Nanos (0 for Linux), and Nanos does not use an initrd", name)
 		}
 	}
 	if c.Hostname == "" {

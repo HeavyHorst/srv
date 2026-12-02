@@ -66,6 +66,12 @@ type App struct {
 	lockMu             sync.Mutex
 	locks              map[string]*instanceLockEntry
 	backendID          string
+	nanosMu            sync.Mutex
+	nanosProxyMu       sync.Mutex
+	nanosProxies       map[string]*nanosProxy
+	nanosProxyStarting map[string]struct{}
+	newNanosProxyNode  func(*tsnet.Server) nanosProxyNode
+	nanosProxyContext  context.Context
 }
 
 type instanceLockEntry struct {
@@ -128,6 +134,7 @@ type inspectInstanceJSON struct {
 	Name                string          `json:"name"`
 	Kind                string          `json:"kind"`
 	GuestNetwork        string          `json:"guest_network,omitempty"`
+	NanosReadyPort      int             `json:"nanos_ready_port,omitempty"`
 	Image               string          `json:"image"`
 	State               string          `json:"state"`
 	MigrationPhase      string          `json:"migration_phase,omitempty"`
@@ -334,7 +341,7 @@ func maybeUnsupportedJSONCommand(command string, format outputFormat) (commandRe
 		return commandResult{}, nil, false
 	}
 	switch command {
-	case "logs", "export", "import", "snapshot", "help", "top":
+	case "logs", "export", "import", "snapshot", "help", "top", "deploy", "rollback", "app":
 		result, err := unsupportedJSONResult(command)
 		return result, err, true
 	default:
@@ -390,6 +397,7 @@ func (a *App) inspectPayload(inst model.Instance, poolName string, integrations 
 			Name:              inst.Name,
 			Kind:              inst.KindName(),
 			GuestNetwork:      inst.GuestNetwork,
+			NanosReadyPort:    inst.NanosReadyPort,
 			Image:             inst.ImageName(),
 			State:             inst.State,
 			CreatedByUser:     inst.CreatedByUser,
@@ -528,6 +536,10 @@ func (a *App) Run(ctx context.Context) error {
 	if err := a.store.InterruptLifecycleRequests(ctx); err != nil {
 		return fmt.Errorf("fence interrupted lifecycle requests: %w", err)
 	}
+	// Record intent before SSH can admit commands that reconcile runtime state.
+	if err := a.admitNanosStartupRestores(ctx); err != nil {
+		return fmt.Errorf("admit Nanos startup restores: %w", err)
+	}
 
 	hostSigner, err := ensureHostSigner(a.cfg.HostKeyPath())
 	if err != nil {
@@ -570,6 +582,7 @@ func (a *App) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", a.cfg.ListenAddr, err)
 	}
+	defer listener.Close()
 
 	a.sshServer = &gssh.Server{
 		Handler:     a.handleSession,
@@ -587,6 +600,7 @@ func (a *App) Run(ctx context.Context) error {
 		return err
 	}
 	g, groupCtx := errgroup.WithContext(ctx)
+	a.nanosProxyContext = groupCtx
 	g.Go(func() error {
 		err := a.sshServer.Serve(listener)
 		// Shutdown on cancellation makes Serve return ErrServerClosed.
@@ -620,6 +634,7 @@ func (a *App) Run(ctx context.Context) error {
 		<-groupCtx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		a.shutdownSSHAndNanos(shutdownCtx)
 		if a.integrationGateway != nil {
 			a.integrationGateway.Close()
 		}
@@ -631,9 +646,6 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		if a.deepseekGateway != nil {
 			a.deepseekGateway.Close()
-		}
-		if a.sshServer != nil {
-			_ = a.sshServer.Shutdown(shutdownCtx)
 		}
 		if a.tailscale != nil {
 			_ = a.tailscale.Close()
@@ -652,21 +664,40 @@ func (a *App) Run(ctx context.Context) error {
 
 func (a *App) restoreInstances(ctx context.Context) {
 	a.mu.Lock()
+	a.nanosMu.Lock()
+	apps, appErr := a.store.ListNanosApps(ctx)
+	if appErr != nil && ctx.Err() == nil {
+		a.log.Error("restore Nanos apps", "err", appErr)
+	}
+	active := make(map[string]bool, len(apps))
+	for _, app := range apps {
+		active[app.Active.ID] = true
+	}
 	instances, err := a.store.ListInstances(ctx, false)
 	if err == nil {
 		for _, inst := range instances {
 			if ctx.Err() != nil {
 				break
 			}
+			if inst.Image == "nanos-release" && !active[inst.ID] {
+				continue
+			}
 			unlock := a.lockInstance(inst.Name)
-			restoreErr := a.provisioner.RestoreInstance(ctx, inst.Name)
+			var restoreErr error
+			if inst.Image != "nanos-release" {
+				restoreErr = a.provisioner.RestoreInstance(ctx, inst.Name)
+			} else {
+				restoreErr = a.restoreNanosAtStartup(ctx, inst)
+			}
 			unlock()
 			if restoreErr != nil {
 				a.log.Error("restore instance on startup", "name", inst.Name, "err", restoreErr)
 			}
 		}
 	}
+	a.nanosMu.Unlock()
 	a.mu.Unlock()
+	a.reconcileNanosApps(ctx)
 	a.syncManagedGatewaysBestEffort()
 	if err != nil && ctx.Err() == nil {
 		a.log.Error("restore instances on startup", "err", err)
@@ -767,6 +798,7 @@ func (a *App) runReconciliation(ctx context.Context) {
 			return
 		case <-ticker.C:
 			a.reconcileInstances(ctx)
+			a.reconcileNanosApps(ctx)
 		}
 	}
 }
@@ -790,7 +822,11 @@ func (a *App) reconcileInstances(ctx context.Context) {
 			continue
 		}
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, err = a.provisioner.ReconcileInstance(attempt, candidate.Name)
+		if candidate.Image == "nanos-release" {
+			err = a.reconcileNanosInstance(attempt, candidate)
+		} else {
+			_, err = a.provisioner.ReconcileInstance(attempt, candidate.Name)
+		}
 		cancel()
 		unlock()
 		lease.Release()
@@ -871,6 +907,9 @@ func (a *App) handleSession(sess gssh.Session) {
 	if command == "migration-disk" && via == "" {
 		allowed, reason = false, "native migration requires an authenticated trusted frontend"
 	}
+	if (command == "deploy" || command == "rollback" || command == "app") && via != "" {
+		allowed, reason = false, "Nanos releases require a direct SSH connection to the backend"
+	}
 	if via != "" {
 		reason += "; forwarded by " + via
 	}
@@ -892,7 +931,9 @@ func (a *App) handleSession(sess gssh.Session) {
 		_ = sess.Exit(1)
 		return
 	}
-	if result, err, rejected := maybeUnsupportedJSONCommand(req.args[0], req.format); rejected {
+	appConfigShow := command == "app" && len(req.args) >= 3 && req.args[1] == "config" && req.args[2] == "show"
+	appConfigPut := command == "app" && len(req.args) >= 3 && req.args[1] == "config" && req.args[2] == "put"
+	if result, err, rejected := maybeUnsupportedJSONCommand(req.args[0], req.format); rejected && (command != "app" || appConfigPut) {
 		if result.stderr != "" {
 			_, _ = io.WriteString(sess.Stderr(), result.stderr)
 		}
@@ -902,6 +943,38 @@ func (a *App) handleSession(sess gssh.Session) {
 	}
 	stopKeepAlive := startCommandKeepAlive(sess, req.args, 30*time.Second)
 	defer stopKeepAlive()
+	if command == "deploy" || command == "rollback" || command == "app" {
+		var err error
+		if command == "app" && !appConfigPut {
+			var result commandResult
+			if appConfigShow {
+				result, err = a.showNanosConfig(sess.Context(), req.args)
+			} else {
+				result, err = a.cmdNanosApp(sess.Context(), req.args)
+			}
+			if err == nil {
+				_, _ = io.WriteString(sess, result.stdout)
+			}
+		} else if err = rejectPTY(sess, command); err == nil {
+			if command == "app" {
+				err = a.putNanosConfig(sess.Context(), req.args, sess)
+			} else {
+				var out string
+				out, err = a.changeNanosRelease(sess.Context(), actor, req.args, sess)
+				if err == nil {
+					_, _ = io.WriteString(sess, out)
+				}
+			}
+		}
+		code := 0
+		if err != nil {
+			code = 1
+			_, _ = io.WriteString(sess.Stderr(), err.Error()+"\n")
+		}
+		finalize(actor, true, reason, err)
+		_ = sess.Exit(code)
+		return
+	}
 	if command == "migration-disk" {
 		code, err := a.handleMigrationDisk(sess, actor, req.args)
 		if err != nil {
@@ -1008,7 +1081,7 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 		return func() {}
 	}
 	switch args[0] {
-	case "start", "stop", "restart", "disk", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "project-template":
+	case "start", "stop", "restart", "disk", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "project-template", "deploy", "rollback":
 	case "orb":
 		if len(args) < 2 || args[1] != "bootstrap" {
 			return func() {}
@@ -1521,6 +1594,9 @@ func (a *App) cmdInspect(ctx context.Context, actor model.Actor, args []string, 
 	fmt.Fprintf(&b, "kind: %s\n", inst.KindName())
 	if inst.GuestNetwork != "" {
 		fmt.Fprintf(&b, "guest-network: %s\n", inst.GuestNetwork)
+	}
+	if inst.NanosReadyPort != 0 {
+		fmt.Fprintf(&b, "nanos-ready-port: %d\n", inst.NanosReadyPort)
 	}
 	if migration.Phase != "" {
 		fmt.Fprintf(&b, "migration: %s\nmigration-target: %s\n", migration.Phase, migration.Target)
@@ -2755,6 +2831,13 @@ func helpResult() commandResult {
 		{
 			header: "INSTANCE COMMANDS",
 			entries: []helpEntry{
+				{nanosDeployUsage, "Deploy a static Linux amd64 executable and non-secret environment variables as a Nanos app (admin, direct backend)."},
+				{"rollback <app>", "Switch back to the previous healthy Nanos release (admin, direct backend)."},
+				{"app config put APP FILE < config", "Stage a non-secret file under /etc/app for the next Nanos deploy (admin, direct backend)."},
+				{"app config show APP", "Show active non-secret environment values and active/staged file names as JSON (admin, direct backend)."},
+				{"app list | app inspect APP", "List Nanos apps or show app state and the active release VM (admin, direct backend)."},
+				{"app start APP | app stop APP", "Start or stop the active Nanos release (admin, direct backend)."},
+				{"app resize APP " + nanosSizeFlags, "Change CPU, RAM or memory-pool membership for a stopped Nanos app (admin, direct backend)."},
 				{"new <name> [--image NAME] [--template ID] [--cpus N] [--ram SIZE] [--pool NAME] [--rootfs-size SIZE] [--integration NAME] [--guest-network tailnet|host|external-only]", "Create a new microvm instance (default image: arch)."},
 				{"list [--all]", "List VMs; --all includes Orb workloads."},
 				{"orb new <name> [options]", "Create an Orb workload using the new command options."},
@@ -3216,6 +3299,9 @@ func (a *App) cmdStart(ctx context.Context, actor model.Actor, args []string, ou
 	if err != nil {
 		return missingInstanceResult("start", args[1], err)
 	}
+	if current.NanosData != "" {
+		return cleanupError(fmt.Errorf("start this release with app start %s", current.NanosData))
+	}
 	if err := a.beginOrbOperation(ctx, actor, current, "start", args[2:]); err != nil {
 		return cleanupError(err)
 	}
@@ -3264,6 +3350,11 @@ func (a *App) cmdStop(ctx context.Context, actor model.Actor, args []string, out
 	}
 	if err := a.beginOrbOperation(ctx, actor, current, "stop", args[2:]); err != nil {
 		return cleanupError(err)
+	}
+	if current.Image == "nanos-release" && !saveState {
+		if err := a.store.ClearNanosRestore(ctx, current.ID); err != nil {
+			return cleanupError(err)
+		}
 	}
 
 	inst, err := a.provisioner.StopWithOptions(ctx, args[1], provision.StopOptions{SaveState: saveState})
@@ -3330,8 +3421,12 @@ func (a *App) cmdRestart(ctx context.Context, actor model.Actor, args []string, 
 		a.syncManagedGatewaysBestEffort()
 	}()
 
-	if _, err := a.lookupVisibleInstance(ctx, actor, args[1]); err != nil {
+	current, err := a.lookupVisibleInstance(ctx, actor, args[1])
+	if err != nil {
 		return missingInstanceResult("restart", args[1], err)
+	}
+	if current.NanosData != "" {
+		return cleanupError(fmt.Errorf("restart this release with app stop %s followed by app start %s", current.NanosData, current.NanosData))
 	}
 
 	if _, err := a.provisioner.Stop(ctx, args[1]); err != nil && !strings.Contains(err.Error(), "already stopped") {
@@ -3399,7 +3494,7 @@ func lifecycleReadyResult(action string, inst model.Instance) commandResult {
 }
 
 func (a *App) authorize(actor model.Actor, command string) (bool, string) {
-	if command == "snapshot" || command == "status" || command == "integration" || command == "pool" || command == "wazuh" {
+	if command == "snapshot" || command == "status" || command == "integration" || command == "pool" || command == "wazuh" || command == "deploy" || command == "rollback" || command == "app" {
 		if !a.isAdmin(actor) {
 			return false, fmt.Sprintf("%s is not in SRV_ADMIN_USERS", actor.UserLogin)
 		}
@@ -3437,7 +3532,7 @@ func (a *App) canAccessInstance(actor model.Actor, inst model.Instance) bool {
 	if a.isAdmin(actor) {
 		return true
 	}
-	return strings.EqualFold(inst.CreatedByUser, actor.UserLogin)
+	return inst.Image != "nanos-release" && strings.EqualFold(inst.CreatedByUser, actor.UserLogin)
 }
 
 func (a *App) visibleInstances(actor model.Actor, instances []model.Instance) []model.Instance {

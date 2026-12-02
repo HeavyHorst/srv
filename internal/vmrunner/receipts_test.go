@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -135,6 +136,44 @@ func TestManagedLostResponseAndRestart(t *testing.T) {
 		if strings.Contains(string(b), r.Bootstrap.TailscaleAuthKey) {
 			t.Fatal("bootstrap secret persisted")
 		}
+	}
+}
+
+func TestNanosVolumeFencesAnotherReleaseAfterRunnerRestart(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("Nanos requires x86_64")
+	}
+	ctx := context.Background()
+	s, _, _ := newRunnerShutdownTestServer(t)
+	first := receiptRequest(t)
+	first.Nanos, first.NanosData = true, "notes"
+	first.KernelPath = "/images/nanos.img"
+	first.Bootstrap = Bootstrap{GuestNetwork: "host"}
+	s.start = func(context.Context, StartRequest) (StartResponse, error) {
+		return StartResponse{}, errors.New("lost response after launch admission")
+	}
+	c := receiptHTTPClient(t, s.Handler())
+	if got, err := c.StartInstanceVM(ctx, first); err != nil || got.Outcome != StartUnknown {
+		t.Fatalf("uncertain first start: %+v, %v", got, err)
+	}
+	var started atomic.Int32
+	restarted := NewServerWithHandlers(nil, s.config, func(_ context.Context, req StartRequest) (StartResponse, error) {
+		started.Add(1)
+		receiptRuntime(t, s.config, req.Name)
+		return StartResponse{PID: os.Getpid()}, nil
+	}, nil)
+	c = receiptHTTPClient(t, restarted.Handler())
+	second := first
+	second.Name, second.InstanceID, second.RequestID = "next", "instance-2", "c3621cc1-da55-46d1-9b6f-688525bbb08b"
+	if got, err := c.StartInstanceVM(ctx, second); err != nil || got.Outcome != StartAbsent || !strings.Contains(got.Reason, "still held") || started.Load() != 0 {
+		t.Fatalf("second writer: %+v, %v, launches=%d", got, err, started.Load())
+	}
+	if err := s.writeReceipt(startReceipt{StartResultRequest: resultRequest(first), State: "closed"}); err != nil {
+		t.Fatal(err)
+	}
+	second.RequestID = "a1f0d4e3-6cee-4b79-9f0c-e74427465802"
+	if got, err := c.StartInstanceVM(ctx, second); err != nil || got.Outcome != StartRunning || started.Load() != 1 {
+		t.Fatalf("handoff after closing first writer: %+v, %v, launches=%d", got, err, started.Load())
 	}
 }
 

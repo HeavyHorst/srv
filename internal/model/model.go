@@ -86,6 +86,8 @@ type Instance struct {
 	DeletedAt       *time.Time
 	UpdatedAt       time.Time
 	GuestNetwork    string `json:",omitempty"`
+	NanosReadyPort  int    `json:",omitempty"`
+	NanosData       string `json:",omitempty"`
 }
 
 // GuestTailnet reports whether the guest enrolls in the tailnet. Only

@@ -59,6 +59,12 @@ func (p *Provisioner) placement(ctx context.Context, name string, opts CreateOpt
 		if err != nil {
 			return err
 		}
+		if importing && image.NanosReadyPort != 0 {
+			return fmt.Errorf("import is not supported for Nanos images")
+		}
+		if err := validateNanosCreate(image, opts); err != nil {
+			return err
+		}
 		paths := []string{image.Kernel}
 		if !importing {
 			paths = append(paths, image.RootFS)

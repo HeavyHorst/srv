@@ -144,6 +144,20 @@ manifest and recovery requirements. Changing the catalog alone does not change
 an existing writable rootfs. `inspect` and JSON responses expose `image`; older
 VM records are treated as `arch`.
 
+For an x86_64 Nanos unikernel, set `nanos_ready_port` to its TCP listening port
+(1–65535) and omit `initrd`. Use a Firecracker-compatible Nanos kernel and its
+matching OPS-built raw disk, and create the VM with `--guest-network host`.
+Omit `nanos_ready_port` (or set it to `0`) for Linux images. See the
+[Nanos HTTP example](../../images/nanos-http/README.md).
+
+To deploy binaries without registering individual app images, configure
+`SRV_NANOS_DEPLOY_PORT` (default `0`, disabled), `SRV_NANOS_DEPLOY_KERNEL`,
+`SRV_NANOS_DEPLOY_BUILDER` and `SRV_NANOS_DEPLOY_TAGS` (comma-separated).
+Each app has a persistent Tailnet proxy node that listens on the configured HTTP
+port. `TS_TAILNET` and `TS_CLIENT_SECRET` must authorize enrollment with those tags.
+Use an absolute path to a trusted kernel under `SRV_IMAGES_DIR` and an absolute
+path to the installed builder. See the [binary deploy setup](../../images/nanos-http/README.md#deploy-a-go-binary-over-ssh).
+
 Portable exports preserve the image name. To import a named image on another
 host, register that name with a compatible kernel/module build first; imports
 use the destination's boot paths. Older exports without an image name use Arch.

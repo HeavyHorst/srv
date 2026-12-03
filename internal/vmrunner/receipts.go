@@ -75,6 +75,8 @@ type startReceipt struct {
 	Ticks        uint64
 	ResumeConfig string `json:",omitempty"`
 	SaveState    bool   `json:",omitempty"`
+	// With SaveState: the save is best-effort and falls back to a plain stop.
+	RAMCache bool `json:",omitempty"`
 }
 
 func receiptKey(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
@@ -607,16 +609,27 @@ func (s *Server) receiptStop(ctx context.Context, req StopRequest) error {
 	if r == nil {
 		return errors.New("start receipt not found")
 	}
-	if req.SaveState && !r.SaveState {
+	// An explicit save also makes an interrupted cache stop strict.
+	if req.SaveState && (!r.SaveState || (r.RAMCache && r.State == "started")) {
 		if r.State != "started" || r.ResumeConfig == "" {
 			return errors.New("saving RAM requires a running VM started with RAM-state support")
 		}
 		if err := s.checkRAMStateLayout(r.Name); err != nil {
 			return err
 		}
-		r.SaveState = true
+		r.SaveState, r.RAMCache = true, false
 		if err := s.writeReceipt(*r); err != nil {
 			return err
+		}
+	}
+	if req.CacheState && !r.SaveState && r.State == "started" && r.ResumeConfig != "" && s.config.RAMCacheBytes > 0 {
+		if err := s.checkRAMStateLayout(r.Name); err != nil {
+			s.log.Warn("not caching RAM; stopping from disk only", "name", r.Name, "err", err)
+		} else {
+			r.SaveState, r.RAMCache = true, true
+			if err := s.writeReceipt(*r); err != nil {
+				return err
+			}
 		}
 	}
 	if err := s.stopReceiptLocked(ctx, *r); err != nil {
@@ -678,9 +691,18 @@ func (s *Server) stopReceiptLocked(ctx context.Context, r startReceipt) error {
 	// Signals target the stable pidfd, never a caller-supplied or reused PID.
 	grace := gracefulStopTimeout
 	if r.SaveState {
-		if err := s.saveRAMState(ctx, r); err != nil {
+		err := s.saveRAMState(ctx, r)
+		if err != nil && !r.RAMCache {
 			return err
 		}
+		if err != nil {
+			s.log.Warn("could not cache RAM; stopping from disk only", "name", r.Name, "err", err)
+			if err := s.abandonRAMCache(&r); err != nil {
+				return err
+			}
+		}
+	}
+	if r.SaveState {
 		grace = 0 // Never run guest shutdown after capturing RAM and disk state.
 	} else {
 		stopCtx, cancel := context.WithTimeout(context.Background(), gracefulStopRequestTimeout)

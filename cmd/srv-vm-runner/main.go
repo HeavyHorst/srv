@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"srv/internal/coldstore"
+	"srv/internal/format"
 	"srv/internal/vmrunner"
 )
 
@@ -35,6 +36,7 @@ func main() {
 		drainOnly         bool
 		cold              coldstore.Config
 		migrationStore    string
+		ramCacheSize      string
 	)
 
 	defaultDataDir := getenv("SRV_DATA_DIR", "/var/lib/srv")
@@ -57,6 +59,7 @@ func main() {
 	flag.StringVar(&cold.KnownHostsFile, "cold-storage-known-hosts", os.Getenv("SRV_COLD_STORAGE_KNOWN_HOSTS"), "root-owned pinned SSH known-hosts path")
 	flag.DurationVar(&cold.Timeout, "cold-storage-timeout", coldstore.DefaultTimeout, "maximum time for one cold-storage operation, including checksum verification")
 	flag.StringVar(&migrationStore, "migration-store", os.Getenv("SRV_MIGRATION_STORE"), "root-owned Btrfs directory for trusted-frontend native migration bases and staging; enables native migration")
+	flag.StringVar(&ramCacheSize, "ram-cache-size", os.Getenv("SRV_RAM_CACHE_SIZE"), "host limit for RAM saved by cache stops, such as 64G; empty or 0 saves none")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -76,6 +79,13 @@ func main() {
 		os.Exit(2)
 	}
 
+	var ramCacheBytes int64
+	if ramCacheSize != "" && ramCacheSize != "0" {
+		if ramCacheBytes, err = format.ParseSize(ramCacheSize, 1); err != nil {
+			logger.Error("invalid RAM cache size", "err", err)
+			os.Exit(2)
+		}
+	}
 	cfg := vmrunner.ServerConfig{
 		FirecrackerBinary: firecrackerBinary,
 		JailerBinary:      jailerBinary,
@@ -90,6 +100,7 @@ func main() {
 		CgroupRoot:        cgroupRoot,
 		ColdStorage:       cold,
 		MigrationStoreDir: migrationStore,
+		RAMCacheBytes:     ramCacheBytes,
 	}
 	if err := cfg.Validate(); err != nil {
 		logger.Error("invalid vm runner config", "err", err)

@@ -773,7 +773,9 @@ func (p *Provisioner) Stop(ctx context.Context, name string) (model.Instance, er
 	return p.StopWithOptions(ctx, name, StopOptions{})
 }
 
-type StopOptions struct{ SaveState bool }
+// SaveState must save RAM or fail. CacheState saves RAM only if the runner's
+// RAM cache admits it, and otherwise stops the instance normally.
+type StopOptions struct{ SaveState, CacheState bool }
 
 func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts StopOptions) (model.Instance, error) {
 	inst, err := p.store.GetInstance(ctx, name)
@@ -794,6 +796,9 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 		// start attempt's boot nonce.
 		return inst, fmt.Errorf("instance %q uses guest network %s; stop --save-state is not supported", name, inst.GuestNetwork)
 	}
+	if inst.GuestNetwork != model.GuestNetworkTailnet {
+		opts.CacheState = false
+	}
 
 	// Persist intent before calling the helper: a timed-out helper request may
 	// still be shutting the guest down. Readiness must not override that intent.
@@ -807,7 +812,7 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	if err := p.resolveRuntime(ctx, &inst); err != nil {
 		return inst, err
 	}
-	if err := p.stopFirecrackerWithState(ctx, inst, opts.SaveState); err != nil {
+	if err := p.stopFirecrackerWithState(ctx, inst, opts); err != nil {
 		return inst, err
 	}
 	if err := p.cleanupNetworking(inst); err != nil {
@@ -2253,24 +2258,24 @@ func deviceIdentifier(device tailscale.Device) string {
 }
 
 func (p *Provisioner) stopFirecracker(ctx context.Context, inst model.Instance) error {
-	return p.stopFirecrackerWithState(ctx, inst, false)
+	return p.stopFirecrackerWithState(ctx, inst, StopOptions{})
 }
 
-func (p *Provisioner) stopFirecrackerWithState(_ context.Context, inst model.Instance, saveState bool) error {
+func (p *Provisioner) stopFirecrackerWithState(_ context.Context, inst model.Instance, opts StopOptions) error {
 	if p.vmRunner == nil {
 		return errors.New("vm runner client is unavailable")
 	}
 	timeout := 20 * time.Second
-	if saveState {
+	if opts.SaveState || opts.CacheState {
 		timeout = 10 * time.Minute
 	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := p.vmRunner.StopInstanceVM(stopCtx, vmrunner.StopRequest{
 		InstanceID: inst.ID, RequestID: inst.StartRequestID, HostBootID: inst.StartBootID,
-		SaveState: saveState,
-		Name:      inst.Name,
-		PID:       inst.FirecrackerPID,
+		SaveState: opts.SaveState, CacheState: opts.CacheState,
+		Name: inst.Name,
+		PID:  inst.FirecrackerPID,
 	}); err != nil {
 		return fmt.Errorf("stop firecracker for %q: %w", inst.Name, err)
 	}

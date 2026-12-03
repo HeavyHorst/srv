@@ -42,8 +42,20 @@ import (
 var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
 func TestStopSaveStateCommand(t *testing.T) {
-	for _, save := range []bool{false, true} {
-		t.Run(strconv.FormatBool(save), func(t *testing.T) {
+	for _, tc := range []struct {
+		flag, cold  string
+		save, cache bool
+	}{
+		{},
+		{flag: "--save-state", save: true},
+		{flag: "--cache-state", cache: true},
+		// Cold storage takes the disk right after the stop, so RAM is not saved.
+		{flag: "--cache-state", cold: "true"},
+		{flag: "--save-state", cold: "true", save: true},
+	} {
+		t.Run(tc.flag+tc.cold, func(t *testing.T) {
+			save := tc.save
+			var logs bytes.Buffer
 			ctx := context.Background()
 			st := newServiceTestStore(t)
 			inst := serviceTestInstance("saved-orb", model.StateReady, time.Now().UTC())
@@ -71,12 +83,14 @@ func TestStopSaveStateCommand(t *testing.T) {
 					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 						t.Error(err)
 					}
-					if req.SaveState != save || req.InstanceID != inst.ID || (r.URL.Path == "/vm/stop-state-v1") != save {
+					if req.SaveState != save || req.CacheState != tc.cache || req.InstanceID != inst.ID || (r.URL.Path == "/vm/stop-state-v1") != save {
 						t.Errorf("wrong stop contract: %s %+v", r.URL.Path, req)
 					}
 					w.WriteHeader(http.StatusNoContent)
 				case "/network/cleanup-v2":
 					w.WriteHeader(http.StatusNoContent)
+				case "/vm/cold-disk-v1":
+					http.Error(w, "fixture has no cold store", 500)
 				default:
 					t.Errorf("unexpected operation: %s", r.URL.Path)
 					http.Error(w, "unexpected", 500)
@@ -86,14 +100,17 @@ func TestStopSaveStateCommand(t *testing.T) {
 			t.Cleanup(func() { _ = server.Close() })
 			cfg := loadServiceTestConfig(t, nil)
 			cfg.VMRunnerSocketPath, cfg.NetHelperSocketPath = socket, socket
-			app := &App{cfg: cfg, store: st, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			if tc.cold != "" {
+				cfg.ColdStorageHost, cfg.ColdStorageAfterStop = "storage.example", true
+			}
+			app := &App{cfg: cfg, store: st, log: slog.New(slog.NewTextHandler(&logs, nil))}
 			app.provisioner, err = provision.New(cfg, app.log, st)
 			if err != nil {
 				t.Fatal(err)
 			}
 			args := []string{"stop", inst.Name}
-			if save {
-				args = append(args, "--save-state")
+			if tc.flag != "" {
+				args = append(args, tc.flag)
 			}
 			result, err := app.dispatch(ctx, model.Actor{UserLogin: inst.CreatedByUser}, commandRequest{args: args})
 			if err != nil || result.exitCode != 0 {
@@ -102,6 +119,10 @@ func TestStopSaveStateCommand(t *testing.T) {
 			got, err := st.GetInstance(ctx, inst.Name)
 			if err != nil || got.State != model.StateStopped || got.FirecrackerPID != 0 {
 				t.Fatalf("stop state: %+v %v", got, err)
+			}
+			// The fixture has no cold store, so an attempted offload logs its failure.
+			if wantOffload := tc.cold != "" && !save; strings.Contains(logs.String(), "cold disk offload after stop failed") != wantOffload {
+				t.Fatalf("cold offload attempted = %v, want %v: %s", !wantOffload, wantOffload, logs.String())
 			}
 		})
 	}

@@ -395,6 +395,60 @@ func TestRAMCacheCountsEvictedSpaceAsFree(t *testing.T) {
 	}
 }
 
+// Writing guest RAM takes minutes. A second cache stop must not wait for it,
+// and must count the image being written against the host limit.
+func TestCacheStopDoesNotWaitForAnotherSave(t *testing.T) {
+	// Room for the RAM of one guest, or for one saved image and nothing else.
+	f := newRAMCacheFixture(t, miBBytes+fixtureImageBytes-1)
+	hold := filepath.Join(t.TempDir(), "hold")
+	if err := os.WriteFile(hold, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.vmEnv = []string{"SRV_RECEIPT_SNAPSHOT_HOLD=" + hold}
+	slow := f.boot("slow")
+	f.vmEnv = nil
+	fast := f.boot("fast")
+	slowDone, fastDone := make(chan error, 1), make(chan error, 1)
+	go func() { slowDone <- f.stop(slow, nil) }()
+	for deadline := time.Now().Add(10 * time.Second); f.read("slow", "vm-state") != "Paused"; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the first save never paused its VM")
+		}
+	}
+	go func() { fastDone <- f.stop(fast, nil) }()
+	select {
+	case err := <-fastDone:
+		if err != nil {
+			t.Fatal("best-effort stop failed:", err)
+		}
+	case err := <-slowDone:
+		t.Fatal("the held save finished:", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a cache stop waited for another VM's save")
+	}
+	// The cache holds one image, and that one is still being written.
+	f.mustBeDiskOnlyStop(fast)
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-slowDone; err != nil {
+		t.Fatal(err)
+	}
+	<-f.exited["slow"]
+	if f.cached("slow") == nil {
+		t.Fatal("the first save was not cached")
+	}
+	// Once written, the image is an ordinary entry that the next save evicts.
+	third := f.boot("third")
+	if err := f.stop(third, nil); err != nil {
+		t.Fatal(err)
+	}
+	<-f.exited["third"]
+	if f.cached("third") == nil || f.cached("slow") != nil {
+		t.Fatalf("cache after a third save: third=%v slow=%v", f.cached("third"), f.cached("slow"))
+	}
+}
+
 func TestCachedRAMNeverBlocksAStart(t *testing.T) {
 	for _, mode := range []string{"changed-disk", "changed-config"} {
 		t.Run(mode, func(t *testing.T) {

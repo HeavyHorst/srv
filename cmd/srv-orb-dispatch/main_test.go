@@ -92,7 +92,7 @@ type testServer struct {
 	RefuseCreate         bool
 	RejectStart          bool
 	LoseStop             bool
-	RejectSaveState      bool
+	RejectStop           bool
 	Stops                int
 	SaveStops            int
 	SavedState           bool
@@ -349,7 +349,7 @@ func fakeSSH() error {
 	case "inspect":
 		return emit(map[string]any{"instance": s.VM})
 	case "stop":
-		saveState := len(args) > 3 && args[3] == "--save-state"
+		saveState := len(args) > 3 && args[3] == "--cache-state"
 		if saveState {
 			args = append(args[:3:3], args[4:]...)
 			s.SaveStops++
@@ -358,12 +358,12 @@ func fakeSSH() error {
 		if err := finish("stop", 0); err != nil {
 			return err
 		}
-		if saveState && s.RejectSaveState {
+		if s.RejectStop {
 			s.Results[args[4]]["phase"], s.Results[args[4]]["exit_code"] = "failed", 1
 			if err := write(); err != nil {
 				return err
 			}
-			return fmt.Errorf("RAM snapshot failed")
+			return fmt.Errorf("stop failed")
 		}
 		if s.VM.State == "stopped" {
 			return fmt.Errorf("already stopped")
@@ -730,9 +730,10 @@ func TestDispatchLifecycle(t *testing.T) {
 	}
 }
 
-func TestDispatchPauseSaveState(t *testing.T) {
+// Saving RAM is the provider's choice. A project snapshot never saves it.
+func TestDispatchPauseKeepsRAMOnlyWhenProviderOptsIn(t *testing.T) {
 	for _, host := range []string{"", "b"} {
-		for _, policy := range []string{"ordinary", "snapshot"} {
+		for _, policy := range []string{"default", "ram-cache", "ram-cache-off", "snapshot"} {
 			t.Run(host+"/"+policy, func(t *testing.T) {
 				h := newHarness(t, host)
 				h.must("spawn", "first-token", "SRV_ORB_HOST="+host)
@@ -742,13 +743,18 @@ func TestDispatchPauseSaveState(t *testing.T) {
 				s.OtherDown = host != ""
 				h.write(s)
 				options := []string{"SRV_ORB_HOST=a"}
-				if policy == "snapshot" {
-					options = append(options, "ORB_SNAPSHOT_ID=prepared-project")
+				switch policy {
+				case "ram-cache":
+					options = append(options, "SRV_ORB_RAM_CACHE=true")
+				case "ram-cache-off":
+					options = append(options, "SRV_ORB_RAM_CACHE=false")
+				case "snapshot":
+					options = append(options, "SRV_ORB_RAM_CACHE=true", "ORB_SNAPSHOT_ID=prepared-project")
 				}
 				h.must("pause", "", options...)
 				h.must("pause", "", options...)
 				s = h.read()
-				wantSave := policy == "ordinary"
+				wantSave := policy == "ram-cache"
 				if s.Stops != 1 || s.SavedState != wantSave || (s.SaveStops == 1) != wantSave || s.VM.State != "stopped" {
 					t.Fatalf("wrong pause behavior: stops=%d saved=%t save-stops=%d state=%s", s.Stops, s.SavedState, s.SaveStops, s.VM.State)
 				}
@@ -775,10 +781,10 @@ func TestDispatchSaveStateLostReply(t *testing.T) {
 	s := h.read()
 	s.LoseStop = true
 	h.write(s)
-	if _, err := h.run("pause", ""); err == nil {
+	if _, err := h.run("pause", "", "SRV_ORB_RAM_CACHE=true"); err == nil {
 		t.Fatal("lost save-state stop reply was not reported")
 	}
-	h.must("pause", "")
+	h.must("pause", "", "SRV_ORB_RAM_CACHE=true")
 	s = h.read()
 	if s.Stops != 1 || s.SaveStops != 1 || !s.SavedState {
 		t.Fatal("retry changed or repeated the committed save-state stop")
@@ -789,23 +795,23 @@ func TestDispatchSaveStateLostReply(t *testing.T) {
 	}
 }
 
-func TestDispatchFailedSaveStateStaysFenced(t *testing.T) {
+func TestDispatchFailedStopStaysFenced(t *testing.T) {
 	h := newHarness(t, "")
 	h.must("spawn", "first-token")
 	s := h.read()
-	s.RejectSaveState = true
+	s.RejectStop = true
 	h.write(s)
 	for attempt := 0; attempt < 2; attempt++ {
 		if _, err := h.run("pause", ""); err == nil {
-			t.Fatal("failed save-state stop was accepted")
+			t.Fatal("failed stop was accepted")
 		}
 	}
 	if _, err := h.run("spawn", "fresh-token"); err == nil {
-		t.Fatal("failed save-state stop allowed a fresh bootstrap")
+		t.Fatal("failed stop allowed a fresh bootstrap")
 	}
 	s = h.read()
-	if s.Stops != 1 || s.SaveStops != 1 || s.SavedState || s.VM.State != "ready" || s.VM.Generation != 1 {
-		t.Fatal("save failure fell back to plain stop or lost its fence")
+	if s.Stops != 1 || s.VM.State != "ready" || s.VM.Generation != 1 {
+		t.Fatal("stop failure was retried as another stop or lost its fence")
 	}
 }
 
@@ -815,7 +821,7 @@ func TestDispatchSnapshotAfterSaveStatePause(t *testing.T) {
 	s := h.read()
 	s.Disk = "prepared disk"
 	h.write(s)
-	h.must("pause", "")
+	h.must("pause", "", "SRV_ORB_RAM_CACHE=true")
 	h.must("pause", "", "ORB_SNAPSHOT_ID=prepared-project")
 	s = h.read()
 	if s.Stops != 1 || !s.SavedState || s.Disk != "prepared disk" || len(s.Templates) != 1 {

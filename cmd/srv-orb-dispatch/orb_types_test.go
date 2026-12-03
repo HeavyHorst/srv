@@ -37,12 +37,12 @@ func TestDispatchOrbTypes(t *testing.T) {
 			// Mapping changes, removal, and an absent ORB_TYPE on pause must not
 			// affect saved-state pause or the resource shape of this incarnation.
 			writeOrbTypes(t, h, `{"selected":{"cpus":2,"memory_mib":4096}}`)
-			h.must("pause", "", "SRV_ORB_TYPES_FILE="+path)
+			h.must("pause", "", "SRV_ORB_TYPES_FILE="+path, "SRV_ORB_RAM_CACHE=true")
 			h.must("spawn", "second", "ORB_TYPE=selected", "SRV_ORB_TYPES_FILE="+path)
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)
 			}
-			h.must("pause", "", "SRV_ORB_TYPES_FILE="+path)
+			h.must("pause", "", "SRV_ORB_TYPES_FILE="+path, "SRV_ORB_RAM_CACHE=true")
 			h.must("spawn", "third", "ORB_TYPE=selected", "SRV_ORB_TYPES_FILE="+path)
 			s = h.read()
 			if s.Creates != 1 || s.VM.ID != id || s.CPUs != strconv.FormatInt(shape.CPUs, 10) || s.RAM != strconv.FormatInt(shape.MemoryMiB, 10) || s.SaveStops != 2 || s.Restores != 2 {

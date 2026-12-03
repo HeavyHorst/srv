@@ -12,7 +12,7 @@ but image boot and the Amp connection still need validation on a real srv host.
 | --- | --- |
 | First `spawn` | Create an Orb, wait for its host-only vsock agent, start `amp orb bootstrap` as `user`. |
 | Later `spawn` | Start the same stopped Orb, or reuse the running Orb; restart bootstrap with the fresh token. |
-| `pause` | Save RAM and stop the VM, retaining its disk. With `ORB_SNAPSHOT_ID`, stop without saving RAM and publish an immutable prepared disk template. |
+| `pause` | Shut the Orb down and keep its disk. With `SRV_ORB_RAM_CACHE=true`, also keep its RAM if the host's RAM cache has room. With `ORB_SNAPSHOT_ID`, never keep RAM, and publish an immutable prepared disk template. |
 | `delete` | Remove the native Orb; retain any legacy backups, shared snapshots, project templates and the exact cleanup receipt. |
 
 Orbs use the same Firecracker, capacity accounting and placement infrastructure
@@ -38,13 +38,59 @@ snapshots are unchanged.
 Common `inspect`, `start`, `stop`, `delete` and capacity commands still
 operate on both kinds. The same list separation applies through srv-front.
 
-Ordinary Amp pauses retain the disk and save RAM with `stop --save-state`.
-Wake uses the existing `start` command, which automatically
-restores srv's [single-use RAM state](../tasks/instance-lifecycle.md#save-ram-before-stopping).
-RAM resume requires an exact Firecracker snapshot-format match. A changed or
-missing format in the manifest causes a cold boot with the existing disk.
-A failed RAM save is reported and remains fenced by the lifecycle receipt.
-The dispatcher does not retry it as a disk-only stop. There is no automatic migration.
+By default, an Amp pause shuts the Orb down and keeps only its disk. Wake uses
+the existing `start` command and boots from that disk. There is no automatic
+migration.
+
+### Optional RAM cache for pauses
+
+A provider can ask srv to also keep the RAM of a paused Orb, so that a wake
+continues the running processes. This is off by default. Saved RAM is a cache:
+srv can drop it at any time, and the Orb then boots from its disk.
+
+To turn it on:
+
+1. Set a size limit on each host. Add `SRV_RAM_CACHE_SIZE=64G` (or
+   `--ram-cache-size`) to the runner's environment and restart the runner. The
+   default is `0`, which keeps no RAM.
+2. Set `SRV_ORB_RAM_CACHE=true` in `/etc/srv-orbs.env`. The dispatcher then
+   pauses with `stop --cache-state` instead of a plain `stop`.
+
+Both settings are required. Without a host limit, `--cache-state` is a plain stop.
+
+How the cache behaves:
+
+- **Host limit.** The saved RAM of all paused Orbs on a host stays within
+  `SRV_RAM_CACHE_SIZE`. Each image is as large as the Orb's configured RAM.
+- **Eviction.** When a new image does not fit, srv deletes the least recently
+  saved images first. An Orb that is busy at that moment is skipped.
+- **Fallback.** If there is still no room, or the save fails for any reason, the
+  pause is an ordinary shutdown that keeps the disk. The pause does not fail.
+- **Wake.** `start` resumes from RAM if the image is still there and still
+  matches the Orb, its disk and the installed Firecracker snapshot format.
+  Otherwise srv discards the image and boots from disk. No operator step and
+  no `--discard-state` is needed.
+- **Cold storage first.** A cold-disk offload, including the
+  `SRV_COLD_STORAGE_RETENTION` timer, discards the Orb's cached RAM and then
+  offloads the disk. With `SRV_COLD_STORAGE_AFTER_STOP=true`, a pause does not
+  save RAM at all, because the offload follows at once.
+- **The disk is complete on its own.** Before srv pauses the VM, the guest
+  agent flushes and freezes the Orb's filesystems. Every finished write is on
+  disk before RAM is saved. Losing the image can lose running processes, never
+  a file. The next `start` thaws the filesystems.
+
+The freeze needs a guest agent from this release. An Orb with an older agent
+rejects the request, and its pause is an ordinary shutdown. Rebuild the image to
+use the cache. Project-snapshot pauses and guests without RAM-resume support
+always shut down normally.
+
+An explicit `srv stop <name> --save-state` is different. It must save RAM or
+fail, and srv never evicts that image. See
+[Save RAM before stopping](../tasks/instance-lifecycle.md#save-ram-before-stopping).
+
+`test/firecracker_orb_ram_cache.py` checks the disk guarantee on real
+Firecracker: it writes a file, pauses, evicts the RAM, offloads the disk, wakes
+the Orb and reads the file back.
 
 Every wake refreshes Amp bootstrap with the fresh token. The guest stops the
 previous bootstrap and its descendants before starting the replacement. Prepared
@@ -70,8 +116,8 @@ Amp requests a snapshot by sending `pause` with `ORB_SNAPSHOT_ID`, then wakes th
 same orb again. srv stops the source, reflink-clones its disk, sanitizes the copy,
 and publishes it atomically in an owner-scoped template namespace. The source
 disk remains unchanged. Snapshot pauses use disk-only stop. If the source is
-already stopped with saved RAM, the
-snapshot request leaves that RAM state on the source. Templates never copy RAM.
+already stopped with cached RAM, the
+snapshot request leaves that RAM on the source. Templates never copy RAM.
 A later new orb gets a clone of this prepared template
 and fresh srv allocation, rather than a migration of the source VM. Templates
 retain their workload kind: an Orb cannot clone a normal VM template or vice versa.
@@ -235,7 +281,7 @@ For the Amp provider, set both `ORB_IMAGE=amp-orb-desktop` and
 `SRV_ORB_IMAGE=amp-orb-desktop`. srv-front already considers image availability
 when placing new VMs. This is provider configuration, not a new per-thread Amp
 image selector. Existing VMs keep their original rootfs; rebuild and create a
-new orb to pick up Desktop support. Ordinary pauses save RAM. RAM resume retains
+new orb to pick up Desktop support. With the optional RAM cache, RAM resume retains
 Desktop processes only if their owning service and workload launcher survive the
 fresh-token bootstrap cycle. Desktop continuity
 still needs authenticated Amp validation.

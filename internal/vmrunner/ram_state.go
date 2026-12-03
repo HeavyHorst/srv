@@ -198,6 +198,14 @@ func (s *Server) saveRAMState(ctx context.Context, r startReceipt) error {
 		if state.Attempt != r.StartResultRequest {
 			return errors.New("RAM state belongs to another attempt")
 		}
+		// A cache stop that crashed after publishing left an evictable image.
+		// A strict retry must not acknowledge it as one.
+		if state.Cache && !r.RAMCache {
+			state.Cache = false
+			if err := atomicColdJSON(filepath.Join(s.ramStateDir(r.Name), "state.json"), state, 0600); err != nil {
+				return err
+			}
+		}
 		// Retry a failed directory sync before acknowledging the saved image.
 		return syncDirectory(filepath.Dir(s.ramStateDir(r.Name)))
 	}

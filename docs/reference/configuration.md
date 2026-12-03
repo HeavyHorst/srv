@@ -74,6 +74,7 @@ Use either `TS_AUTHKEY` or `TS_CLIENT_ID`/`TS_CLIENT_SECRET` for the control-pla
 | `SRV_VM_RUNNER_SOCKET` | `/run/srv-vm-runner/vm-runner.sock` | Unix socket for the Firecracker VM runner |
 | `SRV_FIRECRACKER_BIN` | `/usr/bin/firecracker` | Path to the Firecracker binary |
 | `SRV_JAILER_BIN` | `/usr/bin/jailer` | Path to the jailer binary |
+| `SRV_RAM_CACHE_SIZE` | `0` (disabled) | Runner setting. Host limit for RAM kept by `stop --cache-state`, for example `64G`. The runner evicts the least recently saved images to stay within it. See [the RAM cache for pauses](../examples/amp-orbs.md#optional-ram-cache-for-pauses) |
 
 ## Optional cold storage
 

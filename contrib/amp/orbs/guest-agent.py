@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Narrow host-CID-only Orb bootstrap agent; no shell/exec RPC."""
+import errno
 import json
 import fcntl
 import os
@@ -15,6 +16,9 @@ MAX_MESSAGE = 65536
 RUNTIME = Path("/run/srv-orb")
 UNIT = Path("/run/systemd/system/srv-orb-bootstrap.service")
 UNIT_NAME = UNIT.name
+MOUNTS = Path("/proc/self/mounts")
+FIFREEZE = 0xC0045877
+FITHAW = 0xC0045878
 NO_PROXY_BASE = "localhost,127.0.0.1,::1,169.254.169.254,100.64.0.0/10,.ts.net"
 # Not ordered after network-online.target: the host only bootstraps after this
 # agent answers, and the agent starts after its --network step configured the
@@ -177,6 +181,52 @@ def apply_bootstrap(request):
         credential.unlink(missing_ok=True)
 
 
+def block_mounts():
+    # One mount point per block-backed filesystem, in mount order: root first.
+    seen, points = set(), []
+    for line in MOUNTS.read_text().splitlines():
+        source, point = line.split()[:2]
+        if not source.startswith("/dev/"):
+            continue
+        point = point.encode().decode("unicode_escape")
+        device = os.stat(point).st_dev
+        if device not in seen:
+            seen.add(device)
+            points.append(point)
+    return points
+
+
+def filesystem_ioctl(point, request, ignore):
+    fd = os.open(point, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.ioctl(fd, request)
+    except OSError as error:
+        if error.errno != ignore:
+            raise
+    finally:
+        os.close(fd)
+
+
+def freeze():
+    # The host saves RAM as a cache it may drop, then boots the disk alone.
+    # A frozen filesystem has every write on disk and a clean journal, and
+    # stays that way until thaw(). Root goes last so nothing blocks on it
+    # while the others freeze. EBUSY is an earlier freeze still in effect.
+    os.sync()
+    try:
+        for point in reversed(block_mounts()):
+            filesystem_ioctl(point, FIFREEZE, errno.EBUSY)
+    except BaseException:
+        thaw()
+        raise
+
+
+def thaw():
+    # EINVAL means the filesystem was not frozen.
+    for point in block_mounts():
+        filesystem_ioctl(point, FITHAW, errno.EINVAL)
+
+
 def handle(conn, peer_cid):
     if peer_cid != 2:
         return
@@ -199,12 +249,16 @@ def handle(conn, peer_cid):
             raise ValueError("invalid request")
         action = request.get("action")
         if action == "ping" and set(request) == {"action"}:
-            pass
+            # Every start pings, so a guest resumed from saved RAM thaws here.
+            thaw()
+        elif action == "freeze" and set(request) == {"action"}:
+            freeze()
         elif action == "bootstrap" and set(request) <= {"action", "token", "amp_url", "proxy", "generation", "proxy_bypass"}:
             # Validate before bootstrap(): an invalid destination must be
             # rejected like an unknown key, without consuming a generation.
             if not valid_proxy_bypass(request.get("proxy_bypass", "")):
                 raise ValueError("invalid proxy bypass")
+            thaw()
             bootstrap(request)
         else:
             raise ValueError("unsupported action")

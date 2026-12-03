@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -378,6 +379,55 @@ func TestExplicitSaveMakesAnInterruptedCacheStopStrict(t *testing.T) {
 	}
 	if got := f.requests("demo"); len(got) != 0 {
 		t.Fatalf("explicit save used the cache path: %v", got)
+	}
+}
+
+// The runner died after a cache stop published its image and before it
+// stopped the VM. An explicit save then keeps that image, and must own it.
+func TestExplicitSaveKeepsAnImageACrashedCacheStopPublished(t *testing.T) {
+	f := newRAMCacheFixture(t, miBBytes+35)
+	q := f.boot("demo")
+	r, err := f.s.readReceipt(resultRequest(q))
+	if err != nil || r == nil {
+		t.Fatal(r, err)
+	}
+	r.SaveState, r.RAMCache = true, true
+	if err := f.s.writeReceipt(*r); err != nil {
+		t.Fatal(err)
+	}
+	dir := f.s.ramStateDir("demo")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	disk, err := stampFile(filepath.Join(f.dir("demo"), "disk", "rootfs.img"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := ramState{Attempt: r.StartResultRequest, Config: r.ResumeConfig, Disk: disk, Cache: true, SavedAt: time.Now().UTC()}
+	for _, name := range []string{"memory", "vmstate"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("saved guest "+name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := atomicColdJSON(filepath.Join(dir, "state.json"), published, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.stop(q, func(s *StopRequest) { s.SaveState, s.CacheState = true, false }); err != nil {
+		t.Fatal(err)
+	}
+	<-f.exited["demo"]
+	state := f.cached("demo")
+	if state == nil || state.Cache {
+		t.Fatalf("explicit save acknowledged an evictable image: %+v", state)
+	}
+	// Another Orb's cache stop needs the whole cache and may not take it.
+	other := f.boot("other")
+	if err := f.stop(other, nil); err != nil {
+		t.Fatal(err)
+	}
+	<-f.exited["other"]
+	if f.cached("demo") == nil {
+		t.Fatal("a later cache stop evicted the explicit save")
 	}
 }
 

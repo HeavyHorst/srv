@@ -4,7 +4,9 @@ import errno
 import json
 import fcntl
 import os
+import re
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -181,30 +183,25 @@ def apply_bootstrap(request):
         credential.unlink(missing_ok=True)
 
 
-def block_mounts():
-    # One mount point per block-backed filesystem, in mount order: root first.
-    seen, points = set(), []
-    for line in MOUNTS.read_text().splitlines():
+def block_mount_points():
+    # Every mount point of a block-backed filesystem, in mount order: root
+    # first. The kernel escapes only space, tab, newline and backslash, as
+    # octal; every other byte of the path is literal.
+    points = []
+    for line in MOUNTS.read_bytes().splitlines():
         source, point = line.split()[:2]
-        if not source.startswith("/dev/"):
-            continue
-        point = point.encode().decode("unicode_escape")
-        device = os.stat(point).st_dev
-        if device not in seen:
-            seen.add(device)
-            points.append(point)
+        if source.startswith(b"/dev/"):
+            points.append(os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), point)))
     return points
 
 
-def filesystem_ioctl(point, request, ignore):
-    fd = os.open(point, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.ioctl(fd, request)
-    except OSError as error:
-        if error.errno != ignore:
-            raise
-    finally:
-        os.close(fd)
+def open_mount(point):
+    # A bind mount can be a single file. Never open anything else: opening a
+    # device node or a FIFO has effects of its own.
+    mode = os.stat(point).st_mode
+    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+        raise OSError(errno.ENOTSUP, "not a directory or regular file", point)
+    return os.open(point, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
 
 
 def freeze():
@@ -214,17 +211,46 @@ def freeze():
     # while the others freeze. EBUSY is an earlier freeze still in effect.
     os.sync()
     try:
-        for point in reversed(block_mounts()):
-            filesystem_ioctl(point, FIFREEZE, errno.EBUSY)
+        seen, points = set(), []
+        for point in block_mount_points():
+            device = os.stat(point).st_dev
+            if device not in seen:
+                seen.add(device)
+                points.append(point)
+        for point in reversed(points):
+            fd = open_mount(point)
+            try:
+                fcntl.ioctl(fd, FIFREEZE)
+            except OSError as error:
+                if error.errno != errno.EBUSY:
+                    raise
+            finally:
+                os.close(fd)
     except BaseException:
         thaw()
         raise
 
 
 def thaw():
-    # EINVAL means the filesystem was not frozen.
-    for point in block_mounts():
-        filesystem_ioctl(point, FITHAW, errno.EINVAL)
+    # Runs on every ping, so it must not fail on a mount that freeze() could
+    # never have frozen: one it cannot open, or a filesystem that is not
+    # frozen (EINVAL) or cannot freeze at all (EOPNOTSUPP). Any other error
+    # is a filesystem that stays frozen; report it after trying the rest.
+    failed = None
+    for point in block_mount_points():
+        try:
+            fd = open_mount(point)
+        except OSError:
+            continue
+        try:
+            fcntl.ioctl(fd, FITHAW)
+        except OSError as error:
+            if error.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+                failed = failed or error
+        finally:
+            os.close(fd)
+    if failed:
+        raise failed
 
 
 def handle(conn, peer_cid):

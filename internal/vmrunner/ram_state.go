@@ -17,6 +17,7 @@ import (
 
 	firecracker "github.com/firecracker-microvm/firecracker-go-sdk"
 	"golang.org/x/sys/unix"
+	"srv/internal/orbguest"
 	"srv/internal/storage"
 )
 
@@ -28,6 +29,10 @@ type ramState struct {
 	Disk            fileStamp
 	Binary          string
 	SnapshotVersion string
+	// A cache entry may be dropped at any time: its guest froze its disks
+	// before the save. Manifests without the field are never dropped.
+	Cache   bool `json:",omitempty"`
+	SavedAt time.Time
 }
 
 type fileStamp struct {
@@ -88,17 +93,23 @@ func (s *Server) readRAMState(name string) (*ramState, error) {
 	return &state, nil
 }
 
+// Rename first: a crash must never leave ram-state without its manifest.
+// Every discard and every start also removes what such a crash left behind.
 func (s *Server) discardRAMState(name string) error {
 	dir := s.ramStateDir(name)
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+	doomed := filepath.Join(filepath.Dir(dir), ".ram-state-discarded")
+	if err := storage.ValidatePath(dir); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(doomed); err != nil {
+		return err
+	}
+	if err := os.Rename(dir, doomed); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	if err := storage.ValidatePath(dir); err != nil {
-		return err
-	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := os.RemoveAll(doomed); err != nil {
 		return err
 	}
 	return syncDirectory(filepath.Dir(dir))
@@ -204,6 +215,14 @@ func (s *Server) saveRAMState(ctx context.Context, r startReceipt) error {
 	if err := s.doFirecrackerAPIRequest(ctx, socket, http.MethodGet, "/machine-config", nil, http.StatusOK, &cfg); err != nil {
 		return err
 	}
+	if r.RAMCache {
+		// Hold through the save: a concurrent save must count this image.
+		s.ramCacheMu.Lock()
+		defer s.ramCacheMu.Unlock()
+		if err := s.admitRAMCache(ctx, r.Name, cfg.MemoryMiB*miBBytes); err != nil {
+			return err
+		}
+	}
 	if err := os.RemoveAll(stage); err != nil {
 		return err
 	}
@@ -233,6 +252,16 @@ func (s *Server) saveRAMState(ctx context.Context, r startReceipt) error {
 	if err != nil {
 		return err
 	}
+	if r.RAMCache {
+		// Nothing may write between the freeze and the pause, so no file can
+		// exist only in the saved RAM.
+		freezeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := orbguest.Freeze(freezeCtx, filepath.Join(s.config.InstancesDir, r.Name, "orb.vsock"))
+		cancel()
+		if err != nil {
+			return fmt.Errorf("freeze guest filesystems: %w", err)
+		}
+	}
 	if err := s.doFirecrackerAPIRequest(ctx, socket, http.MethodPatch, "/vm", map[string]string{"state": "Paused"}, http.StatusNoContent, nil); err != nil {
 		return err
 	}
@@ -241,7 +270,7 @@ func (s *Server) saveRAMState(ctx context.Context, r startReceipt) error {
 	}, http.StatusNoContent, nil); err != nil {
 		return fmt.Errorf("VM remains paused; retry stop to finish saving RAM: %w", err)
 	}
-	state = &ramState{Attempt: r.StartResultRequest, Config: r.ResumeConfig, Binary: binary, SnapshotVersion: version}
+	state = &ramState{Attempt: r.StartResultRequest, Config: r.ResumeConfig, Binary: binary, SnapshotVersion: version, Cache: r.RAMCache, SavedAt: time.Now().UTC()}
 	state.Disk, err = stampFile(filepath.Join(s.config.InstancesDir, r.Name, "disk", "rootfs.img"))
 	if err != nil {
 		return err
@@ -271,44 +300,62 @@ func (s *Server) checkRAMState(ctx context.Context, req StartRequest) (*ramState
 		return nil, s.discardRAMState(req.Name)
 	}
 	state, err := s.readRAMState(req.Name)
+	if err == nil && state == nil {
+		err = s.discardRAMState(req.Name)
+	}
 	if err != nil || state == nil {
 		return state, err
 	}
+	discard, err := s.ramStateUnusable(ctx, req, state)
+	if err != nil && state.Cache {
+		discard, err = err.Error(), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if discard != "" {
+		s.log.Warn("discarding RAM snapshot; cold boot with existing disk", "name", req.Name, "reason", discard)
+		return nil, s.discardRAMState(req.Name)
+	}
+	return state, nil
+}
+
+// A reason means the image can never resume here and the disk boots alone.
+// An error refuses the start: the operator decides whether to discard.
+func (s *Server) ramStateUnusable(ctx context.Context, req StartRequest, state *ramState) (string, error) {
 	if state.Attempt.InstanceID != req.InstanceID || state.Config != resumeConfig(req) {
-		return nil, errors.New("RAM state does not match VM configuration; use start --discard-state")
+		return "", errors.New("RAM state does not match VM configuration; use start --discard-state")
 	}
 	r, err := s.readReceipt(state.Attempt)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if r == nil || r.State != "closed" || !r.SaveState {
-		return nil, errors.New("RAM state source has not finished stopping")
+		return "", errors.New("RAM state source has not finished stopping")
 	}
 	disk, err := stampFile(filepath.Join(s.config.InstancesDir, req.Name, "disk", "rootfs.img"))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if disk != state.Disk {
-		return nil, errors.New("disk changed since suspend; use start --discard-state")
+		return "", errors.New("disk changed since suspend; use start --discard-state")
 	}
 	if state.SnapshotVersion == "" {
-		s.log.Warn("discarding RAM snapshot; cold boot with existing disk", "name", req.Name, "reason", "snapshot manifest has no format version")
-		return nil, s.discardRAMState(req.Name)
+		return "snapshot manifest has no format version", nil
 	}
 	f, err := storage.OpenNoSymlinks(s.config.FirecrackerBinary, unix.O_RDONLY)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	defer f.Close()
 	version, err := ramSnapshotVersion(ctx, f)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if version != state.SnapshotVersion {
-		s.log.Warn("discarding RAM snapshot; cold boot with existing disk", "name", req.Name, "reason", "Firecracker snapshot format mismatch", "saved_format", state.SnapshotVersion, "installed_format", version)
-		return nil, s.discardRAMState(req.Name)
+		return fmt.Sprintf("Firecracker snapshot format mismatch: saved %s, installed %s", state.SnapshotVersion, version), nil
 	}
-	return state, nil
+	return "", nil
 }
 
 // Consume before any guest instruction can run. The accepted start receipt

@@ -1,0 +1,418 @@
+package vmrunner
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/google/uuid"
+)
+
+// Real runner RPC, receipts, locks and process stop. The VMM is the subprocess
+// fixture and the guest agent is a socket speaking the Orb vsock protocol.
+type ramCacheFixture struct {
+	t      *testing.T
+	s      *Server
+	c      *Client
+	mu     sync.Mutex
+	guests map[string][]string
+	// Guests named here answer freeze with ok:false, like an old image.
+	cannotFreeze map[string]bool
+	vmEnv        []string
+	exited       map[string]<-chan struct{}
+}
+
+func newRAMCacheFixture(t *testing.T, budget int64) *ramCacheFixture {
+	t.Helper()
+	s, _, _ := newRunnerShutdownTestServer(t)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := s.config
+	cfg.JailerUID, cfg.JailerGID, cfg.RAMCacheBytes, cfg.FirecrackerBinary = os.Getuid(), os.Getgid(), budget, binary
+	s = NewServer(nil, cfg)
+	f := &ramCacheFixture{t: t, s: s, guests: map[string][]string{}, cannotFreeze: map[string]bool{}, exited: map[string]<-chan struct{}{}}
+	s.start = func(_ context.Context, req StartRequest) (StartResponse, error) {
+		jail, err := resolveJailerRuntimePaths(s.config.JailerBaseDir, binary, req.Name)
+		if err != nil {
+			return StartResponse{}, err
+		}
+		if err := os.MkdirAll(jail.RootDir, 0700); err != nil {
+			return StartResponse{}, err
+		}
+		env := append([]string{"SRV_RECEIPT_RAM_STAGE=" + filepath.Join(jail.RootDir, "ram-save"),
+			"SRV_RECEIPT_PAUSE_MARKER=" + filepath.Join(f.dir(req.Name), "vm-state")}, f.vmEnv...)
+		pid, done := startReceiptSocketProcess(t, s.config, req.Name, env...)
+		f.exited[req.Name] = done
+		return StartResponse{PID: pid}, nil
+	}
+	f.c = receiptHTTPClient(t, s.Handler())
+	return f
+}
+
+func (f *ramCacheFixture) dir(name string) string {
+	return filepath.Join(f.s.config.InstancesDir, name)
+}
+
+func (f *ramCacheFixture) read(name, file string) string {
+	b, err := os.ReadFile(filepath.Join(f.dir(name), file))
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return string(b)
+}
+
+func (f *ramCacheFixture) requests(name string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.guests[name])
+}
+
+func (f *ramCacheFixture) serveGuest(name string) {
+	path := filepath.Join(f.dir(name), "orb.vsock")
+	_ = os.Remove(path)
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			r := bufio.NewReader(c)
+			_, _ = r.ReadString('\n')
+			fmt.Fprint(c, "OK 1\n")
+			line, _ := r.ReadString('\n')
+			var req struct{ Action string }
+			_ = json.Unmarshal([]byte(line), &req)
+			f.mu.Lock()
+			f.guests[name] = append(f.guests[name], req.Action)
+			ok := req.Action != "freeze" || !f.cannotFreeze[name]
+			f.mu.Unlock()
+			fmt.Fprintf(c, "{\"ok\":%t}\n", ok)
+			c.Close()
+		}
+	}()
+}
+
+func (f *ramCacheFixture) request(name string) StartRequest {
+	q := receiptRequest(f.t)
+	q.Name, q.InstanceID, q.RequestID = name, "instance-"+name, uuid.NewString()
+	return q
+}
+
+func (f *ramCacheFixture) boot(name string) StartRequest {
+	f.t.Helper()
+	q := f.request(name)
+	if err := os.MkdirAll(filepath.Join(f.dir(name), "disk"), 0700); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.dir(name), "disk", "rootfs.img"), []byte("original guest disk"), 0600); err != nil {
+		f.t.Fatal(err)
+	}
+	resp, err := f.c.StartInstanceVM(context.Background(), q)
+	if err != nil || resp.Outcome != StartRunning {
+		f.t.Fatalf("start %s: %+v %v", name, resp, err)
+	}
+	f.serveGuest(name)
+	return q
+}
+
+func (f *ramCacheFixture) stop(q StartRequest, mutate func(*StopRequest)) error {
+	stop := StopRequest{Name: q.Name, InstanceID: q.InstanceID, RequestID: q.RequestID, HostBootID: q.HostBootID, CacheState: true}
+	if mutate != nil {
+		mutate(&stop)
+	}
+	return f.c.StopInstanceVM(context.Background(), stop)
+}
+
+func (f *ramCacheFixture) cached(name string) *ramState {
+	f.t.Helper()
+	state, err := f.s.readRAMState(name)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return state
+}
+
+// A fallback is an ordinary completed stop: the guest ran again, shut down
+// and wrote its disk, and nothing of the save attempt remains.
+func (f *ramCacheFixture) mustBeDiskOnlyStop(q StartRequest) {
+	f.t.Helper()
+	<-f.exited[q.Name]
+	if state := f.cached(q.Name); state != nil {
+		f.t.Fatalf("fallback kept RAM: %+v", state)
+	}
+	jail, _ := resolveJailerRuntimePaths(f.s.config.JailerBaseDir, f.s.config.FirecrackerBinary, q.Name)
+	if _, err := os.Stat(filepath.Join(jail.RootDir, "ram-save")); !os.IsNotExist(err) {
+		f.t.Fatalf("fallback kept a partial image: %v", err)
+	}
+	if got := f.read(q.Name, "disk/rootfs.img"); got != "guest shutdown changed disk" {
+		f.t.Fatalf("guest did not shut down cleanly: disk %q", got)
+	}
+	r, err := f.s.readReceipt(resultRequest(q))
+	if err != nil || r == nil || r.State != "closed" || r.SaveState || r.RAMCache {
+		f.t.Fatalf("receipt after fallback: %+v %v", r, err)
+	}
+	// The next start boots the disk without --discard-state.
+	next := q
+	next.RequestID = uuid.NewString()
+	if resume, err := f.s.checkRAMState(context.Background(), next); resume != nil || err != nil {
+		f.t.Fatalf("start after fallback: %+v %v", resume, err)
+	}
+}
+
+func TestCacheStopSavesEvictableRAMOfAFrozenGuest(t *testing.T) {
+	f := newRAMCacheFixture(t, 64*miBBytes)
+	q := f.boot("demo")
+	if err := f.stop(q, nil); err != nil {
+		t.Fatal(err)
+	}
+	<-f.exited["demo"]
+	state := f.cached("demo")
+	if state == nil || !state.Cache || state.SavedAt.IsZero() {
+		t.Fatalf("cache entry: %+v", state)
+	}
+	if got := f.requests("demo"); !slices.Equal(got, []string{"freeze"}) {
+		t.Fatalf("guest requests %v: the disk must freeze once and stay frozen", got)
+	}
+	if got := f.read("demo", "vm-state"); got != "Paused" {
+		t.Fatalf("VM state %q", got)
+	}
+	if got := f.read("demo", "disk/rootfs.img"); got != "original guest disk" {
+		t.Fatalf("cache stop ran guest shutdown: %q", got)
+	}
+	next := q
+	next.RequestID = uuid.NewString()
+	if resume, err := f.s.checkRAMState(context.Background(), next); resume == nil || err != nil {
+		t.Fatalf("cached RAM does not resume: %+v %v", resume, err)
+	}
+}
+
+func TestCacheStopWithoutCacheIsAPlainStop(t *testing.T) {
+	f := newRAMCacheFixture(t, 0)
+	q := f.boot("demo")
+	if err := f.stop(q, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.mustBeDiskOnlyStop(q)
+	if got := f.requests("demo"); len(got) != 0 || f.read("demo", "vm-state") != "" {
+		t.Fatalf("disabled cache touched the guest: %v", got)
+	}
+}
+
+func TestStrictAndCacheStopAreExclusive(t *testing.T) {
+	f := newRAMCacheFixture(t, 64*miBBytes)
+	q := f.boot("demo")
+	if err := f.stop(q, func(s *StopRequest) { s.SaveState = true }); err == nil {
+		t.Fatal("ambiguous stop accepted")
+	}
+}
+
+func TestRAMCacheEvictsLeastRecentlySavedFirst(t *testing.T) {
+	// The fixture saves 35 bytes for a 1 MiB guest: room for two, not three.
+	f := newRAMCacheFixture(t, miBBytes+2*35)
+	requests := map[string]StartRequest{}
+	for _, name := range []string{"first", "second", "third"} {
+		requests[name] = f.boot(name)
+		if err := f.stop(requests[name], nil); err != nil {
+			t.Fatal(name, err)
+		}
+		<-f.exited[name]
+	}
+	if f.cached("first") != nil || f.cached("second") == nil || f.cached("third") == nil {
+		t.Fatalf("cache after third save: first=%v second=%v third=%v", f.cached("first"), f.cached("second"), f.cached("third"))
+	}
+	// The evicted guest boots from its untouched disk, with no operator step.
+	next := requests["first"]
+	next.RequestID = uuid.NewString()
+	if resume, err := f.s.checkRAMState(context.Background(), next); resume != nil || err != nil {
+		t.Fatalf("start after eviction: %+v %v", resume, err)
+	}
+	if got := f.read("first", "disk/rootfs.img"); got != "original guest disk" {
+		t.Fatalf("eviction changed the disk: %q", got)
+	}
+}
+
+// An eviction interrupted by a crash leaves a renamed, half-deleted image.
+// The next start removes it and boots from disk.
+func TestStartCleansUpAnInterruptedEviction(t *testing.T) {
+	f := newRAMCacheFixture(t, 64*miBBytes)
+	q := f.boot("demo")
+	if err := f.stop(q, nil); err != nil {
+		t.Fatal(err)
+	}
+	<-f.exited["demo"]
+	leftover := filepath.Join(f.dir("demo"), ".ram-state-discarded")
+	if err := os.Rename(f.s.ramStateDir("demo"), leftover); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(leftover, "state.json")); err != nil {
+		t.Fatal(err)
+	}
+	next := q
+	next.RequestID = uuid.NewString()
+	if resume, err := f.s.checkRAMState(context.Background(), next); resume != nil || err != nil {
+		t.Fatalf("start after interrupted eviction: %+v %v", resume, err)
+	}
+	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+		t.Fatalf("start kept the half-deleted image: %v", err)
+	}
+}
+
+func TestCacheStopFallsBackToDiskOnlyStop(t *testing.T) {
+	for _, mode := range []string{"no-room", "guest-too-large", "freeze-failure", "snapshot-failure"} {
+		t.Run(mode, func(t *testing.T) {
+			budget := int64(miBBytes + 35)
+			if mode == "guest-too-large" {
+				budget = miBBytes - 1
+			}
+			f := newRAMCacheFixture(t, budget)
+			wantGuest := []string{"freeze", "ping"}
+			switch mode {
+			case "no-room":
+				// The only older entry belongs to a VM that is busy right now.
+				other := f.boot("other")
+				if err := f.stop(other, nil); err != nil {
+					t.Fatal(err)
+				}
+				unlock, err := f.s.lockName("other")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unlock()
+				wantGuest = []string{"ping"}
+			case "guest-too-large":
+				wantGuest = []string{"ping"}
+			case "freeze-failure":
+				f.cannotFreeze["demo"] = true
+			case "snapshot-failure":
+				f.vmEnv = []string{"SRV_RECEIPT_SNAPSHOT_FAIL=1"}
+			}
+			q := f.boot("demo")
+			if err := f.stop(q, nil); err != nil {
+				t.Fatal("best-effort stop failed:", err)
+			}
+			f.mustBeDiskOnlyStop(q)
+			if got := f.requests("demo"); !slices.Equal(got, wantGuest) {
+				t.Fatalf("guest requests %v, want %v", got, wantGuest)
+			}
+			if got := f.read("demo", "vm-state"); got != "Resumed" {
+				t.Fatalf("VM state %q before shutdown", got)
+			}
+			if mode == "no-room" && f.cached("other") == nil {
+				t.Fatal("a busy entry was evicted")
+			}
+		})
+	}
+}
+
+func TestCachedRAMNeverBlocksAStart(t *testing.T) {
+	for _, mode := range []string{"changed-disk", "changed-config"} {
+		t.Run(mode, func(t *testing.T) {
+			for _, strict := range []bool{false, true} {
+				f := newRAMCacheFixture(t, 64*miBBytes)
+				q := f.boot("demo")
+				if err := f.stop(q, func(s *StopRequest) { s.SaveState, s.CacheState = strict, !strict }); err != nil {
+					t.Fatal(err)
+				}
+				<-f.exited["demo"]
+				next := q
+				next.RequestID = uuid.NewString()
+				if mode == "changed-config" {
+					next.MemoryMiB++
+				} else if err := os.WriteFile(filepath.Join(f.dir("demo"), "disk", "rootfs.img"), []byte("different disk"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				resume, err := f.s.checkRAMState(context.Background(), next)
+				if strict {
+					if err == nil || !strings.Contains(err.Error(), "--discard-state") || f.cached("demo") == nil {
+						t.Fatalf("explicit save was dropped silently: %v", err)
+					}
+					continue
+				}
+				if resume != nil || err != nil || f.cached("demo") != nil {
+					t.Fatalf("unusable cache entry: resume=%v err=%v", resume, err)
+				}
+			}
+		})
+	}
+}
+
+func TestExplicitSaveMakesAnInterruptedCacheStopStrict(t *testing.T) {
+	f := newRAMCacheFixture(t, 64*miBBytes)
+	f.cannotFreeze["demo"] = true
+	q := f.boot("demo")
+	// A cache stop recorded its intent, then the runner died before saving.
+	r, err := f.s.readReceipt(resultRequest(q))
+	if err != nil || r == nil {
+		t.Fatal(r, err)
+	}
+	r.SaveState, r.RAMCache = true, true
+	if err := f.s.writeReceipt(*r); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.stop(q, func(s *StopRequest) { s.SaveState, s.CacheState = true, false }); err != nil {
+		t.Fatal(err)
+	}
+	<-f.exited["demo"]
+	state := f.cached("demo")
+	if state == nil || state.Cache {
+		t.Fatalf("explicit save stored an evictable image: %+v", state)
+	}
+	if got := f.requests("demo"); len(got) != 0 {
+		t.Fatalf("explicit save used the cache path: %v", got)
+	}
+}
+
+func TestColdDiskDiscardsCachedRAMButKeepsExplicitSaves(t *testing.T) {
+	for _, cache := range []bool{true, false} {
+		f := newColdFixture(t)
+		want := f.contents()
+		attempt := resultRequest(receiptRequest(t))
+		attempt.InstanceID = f.q.InstanceID
+		dir := f.s.ramStateDir("demo")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := atomicColdJSON(filepath.Join(dir, "state.json"), ramState{Attempt: attempt, Config: "config", Cache: cache}, 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := f.call("offload")
+		if !cache {
+			if err == nil || !strings.Contains(err.Error(), "would invalidate saved RAM") {
+				t.Fatalf("offload dropped an explicit save: %v", err)
+			}
+			if _, err := os.Stat(dir); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal("cached RAM blocked cold storage:", err)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("offload kept cached RAM: %v", err)
+		}
+		f.must("hydrate", "hot")
+		if got := f.contents(); got != want {
+			t.Fatalf("restored %q want %q", got, want)
+		}
+	}
+}

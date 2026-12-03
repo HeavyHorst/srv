@@ -136,7 +136,10 @@ type StartResponse struct {
 }
 
 type StopRequest struct {
-	SaveState  bool   `json:"save_state,omitempty"`
+	SaveState bool `json:"save_state,omitempty"`
+	// CacheState saves RAM if the host's RAM cache has room. Otherwise, and
+	// on runners without a cache, the stop is an ordinary shutdown.
+	CacheState bool   `json:"cache_state,omitempty"`
 	InstanceID string `json:"instance_id"`
 	RequestID  string `json:"request_id"`
 	HostBootID string `json:"host_boot_id"`
@@ -312,6 +315,8 @@ type ServerConfig struct {
 	CgroupRoot        string
 	ColdStorage       coldstore.Config
 	MigrationStoreDir string
+	// RAMCacheBytes bounds the RAM images kept by cache stops. Zero keeps none.
+	RAMCacheBytes int64
 }
 
 type instanceRuntimePaths struct {
@@ -373,6 +378,7 @@ type Server struct {
 	firecrackerClients sync.Map
 	balloonMu          sync.Mutex
 	balloonPools       map[string]*balloonPool
+	ramCacheMu         sync.Mutex
 }
 
 func NewServer(logger *slog.Logger, cfg ServerConfig) *Server {
@@ -1511,6 +1517,7 @@ func (c ServerConfig) normalized() ServerConfig {
 		CgroupRoot:        strings.TrimSpace(c.CgroupRoot),
 		ColdStorage:       c.ColdStorage,
 		MigrationStoreDir: strings.TrimSpace(c.MigrationStoreDir),
+		RAMCacheBytes:     c.RAMCacheBytes,
 	}
 }
 
@@ -1543,6 +1550,9 @@ func (c ServerConfig) Validate() error {
 	}
 	if c.VMPIDsMax < 1 {
 		return fmt.Errorf("vm pids max %d is invalid", c.VMPIDsMax)
+	}
+	if c.RAMCacheBytes < 0 {
+		return fmt.Errorf("RAM cache size %d is invalid", c.RAMCacheBytes)
 	}
 	if c.CgroupRoot != "" && !filepath.IsAbs(c.CgroupRoot) {
 		return fmt.Errorf("cgroup root %q is not absolute", c.CgroupRoot)
@@ -1823,6 +1833,9 @@ func (r StopRequest) Validate() error {
 	}
 	if r.PID < 0 {
 		return fmt.Errorf("pid %d is invalid", r.PID)
+	}
+	if r.SaveState && r.CacheState {
+		return errors.New("save_state and cache_state are mutually exclusive")
 	}
 	return nil
 }

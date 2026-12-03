@@ -23,6 +23,8 @@ import (
 type config struct {
 	endpoint, directory, image, host, cpus, ram, pool, disk, ssh string
 	typesFile                                                    string
+	// Ask srv to keep RAM across an ordinary pause if its host cache has room.
+	ramCache bool
 }
 
 type job struct {
@@ -70,6 +72,7 @@ func main() {
 		image: envDefault("SRV_ORB_IMAGE", "amp-orb"), host: os.Getenv("SRV_ORB_HOST"),
 		cpus: envDefault("SRV_ORB_CPUS", "2"), ram: envDefault("SRV_ORB_RAM", "4G"), pool: os.Getenv("SRV_ORB_POOL"),
 		disk: envDefault("SRV_ORB_DISK", "20G"), ssh: "ssh", typesFile: os.Getenv("SRV_ORB_TYPES_FILE"),
+		ramCache: os.Getenv("SRV_ORB_RAM_CACHE") == "true",
 	}
 	j := job{operation: os.Getenv("ORB_OPERATION"), id: os.Getenv("ORB_ID"), image: os.Getenv("ORB_IMAGE"), token: os.Getenv("ORB_TOKEN"), ampURL: os.Getenv("AMP_URL"), snapshot: os.Getenv("ORB_SNAPSHOT_ID"), orbType: os.Getenv("ORB_TYPE")}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -535,8 +538,9 @@ func dispatch(ctx context.Context, c config, j job) error {
 	case "pause":
 		if v.State != "stopped" {
 			var options []string
-			if j.snapshot == "" {
-				options = append(options, "--save-state")
+			// A project snapshot publishes the disk, so its pause shuts down.
+			if c.ramCache && j.snapshot == "" {
+				options = append(options, "--cache-state")
 			}
 			if err = operate(ctx, c, path, &r, "stop", options...); err != nil {
 				return err

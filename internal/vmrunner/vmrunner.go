@@ -379,6 +379,7 @@ type Server struct {
 	balloonMu          sync.Mutex
 	balloonPools       map[string]*balloonPool
 	ramCacheMu         sync.Mutex
+	ramCacheSaving     map[string]int64 // admitted saves still being written, by VM name
 	diskFree           func(path string) (int64, error)
 }
 
@@ -390,7 +391,7 @@ func NewServerWithHandlers(logger *slog.Logger, cfg ServerConfig, start StartFun
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	s := &Server{log: logger, config: cfg.normalized()}
+	s := &Server{log: logger, config: cfg.normalized(), ramCacheSaving: map[string]int64{}}
 	if start != nil {
 		s.start = start
 	} else {

@@ -276,12 +276,11 @@ func (s *Server) saveRAMState(ctx context.Context, r startReceipt) error {
 		if err != nil {
 			return fmt.Errorf("freeze guest filesystems: %w", err)
 		}
-		// Hold through the save: a concurrent save must count this image.
-		s.ramCacheMu.Lock()
-		defer s.ramCacheMu.Unlock()
-		if err := s.admitRAMCache(ctx, need, stage); err != nil {
+		release, err := s.reserveRAMCache(ctx, r.Name, need, stage)
+		if err != nil {
 			return err
 		}
+		defer release()
 	} else if free, err := s.diskFree(stage); err != nil {
 		return err
 	} else if need+ramStateHeadroom > free {

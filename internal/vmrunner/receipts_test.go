@@ -297,6 +297,15 @@ func TestReceiptRuntimeProcess(t *testing.T) {
 					http.Error(w, "snapshot failed", 500)
 					return
 				}
+				// A large guest: the write lasts until the test removes the file.
+				if hold := os.Getenv("SRV_RECEIPT_SNAPSHOT_HOLD"); hold != "" {
+					for {
+						if _, err := os.Stat(hold); err != nil {
+							break
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}
 				for _, name := range []string{"memory", "vmstate"} {
 					if err := os.WriteFile(filepath.Join(stage, name), []byte("saved guest "+name), 0600); err != nil {
 						http.Error(w, err.Error(), 500)

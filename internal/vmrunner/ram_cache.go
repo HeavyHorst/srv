@@ -3,6 +3,7 @@ package vmrunner
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -42,27 +43,56 @@ func (s *Server) ramCacheEntries() ([]ramCacheEntry, error) {
 	return entries, nil
 }
 
-// Called with ramCacheMu and the lock of name held. Makes room for one more
-// image by dropping the least recently saved ones. A busy name is skipped,
-// never waited for: its holder may be waiting for ramCacheMu. dir is where the
-// image will be written.
+// Called with the lock of name held. Admits one more image of need bytes
+// and counts it against the cache until release, so that the image is written
+// without ramCacheMu: a save takes minutes, and a waiting stop has a deadline.
+func (s *Server) reserveRAMCache(ctx context.Context, name string, need int64, dir string) (release func(), err error) {
+	s.ramCacheMu.Lock()
+	defer s.ramCacheMu.Unlock()
+	if err := s.admitRAMCache(ctx, need, dir); err != nil {
+		return nil, err
+	}
+	s.ramCacheSaving[name] = need
+	return func() {
+		s.ramCacheMu.Lock()
+		defer s.ramCacheMu.Unlock()
+		delete(s.ramCacheSaving, name)
+	}, nil
+}
+
+// Called with ramCacheMu held. Makes room for one more image by dropping the
+// least recently saved ones. A busy name is skipped, never waited for: its
+// holder may be waiting for ramCacheMu. dir is where the image will be written.
 func (s *Server) admitRAMCache(ctx context.Context, need int64, dir string) error {
 	entries, err := s.ramCacheEntries()
 	if err != nil {
 		return err
 	}
-	used := int64(0)
-	for _, entry := range entries {
-		used += entry.bytes
-	}
-	// Refuse before evicting when even the evictions could not make the image
-	// fit on disk.
 	free, err := s.diskFree(dir)
 	if err != nil {
 		return err
 	}
-	kept := used
+	// A save in flight counts in full, here and on disk: how much of it is
+	// written is unknown. Once published it is an entry, still held by its VM.
+	saving := maps.Clone(s.ramCacheSaving)
+	used := int64(0)
+	evictable := entries[:0]
 	for _, entry := range entries {
+		used += entry.bytes
+		if _, held := saving[entry.name]; held {
+			delete(saving, entry.name)
+		} else {
+			evictable = append(evictable, entry)
+		}
+	}
+	for _, bytes := range saving {
+		used += bytes
+		free -= bytes
+	}
+	// Refuse before evicting when even the evictions could not make the image
+	// fit on disk.
+	kept := used
+	for _, entry := range evictable {
 		if kept+need <= s.config.RAMCacheBytes {
 			break
 		}
@@ -72,7 +102,7 @@ func (s *Server) admitRAMCache(ctx context.Context, need int64, dir string) erro
 	if need+ramStateHeadroom > free {
 		return errInsufficientRAMStateDisk
 	}
-	for _, entry := range entries {
+	for _, entry := range evictable {
 		if used+need <= s.config.RAMCacheBytes {
 			return nil
 		}

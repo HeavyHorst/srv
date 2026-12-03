@@ -50,11 +50,19 @@ srv can drop it at any time, and the Orb then boots from its disk.
 
 To turn it on:
 
-1. Set a size limit on each host. Add `SRV_RAM_CACHE_SIZE=64G` (or
+1. Upgrade `srv` and `srv-vm-runner` on every host to this release, and
+   restart them.
+2. Set a size limit on each host. Add `SRV_RAM_CACHE_SIZE=64G` (or
    `--ram-cache-size`) to the runner's environment and restart the runner. The
-   default is `0`, which keeps no RAM.
-2. Set `SRV_ORB_RAM_CACHE=true` in `/etc/srv-orbs.env`. The dispatcher then
-   pauses with `stop --cache-state` instead of a plain `stop`.
+   default is `0`, which keeps no RAM. A zero in any unit, such as `0G`, also
+   keeps none.
+3. Upgrade the dispatcher, then set `SRV_ORB_RAM_CACHE=true` in
+   `/etc/srv-orbs.env`. The dispatcher then pauses with `stop --cache-state`
+   instead of a plain `stop`.
+
+Keep this order. An older `srv` does not know `--cache-state` and rejects the
+command, so every pause fails until `srv` is upgraded or `SRV_ORB_RAM_CACHE` is
+removed.
 
 Both settings are required. Without a host limit, `--cache-state` is a plain stop.
 

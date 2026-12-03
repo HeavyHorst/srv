@@ -65,6 +65,23 @@ func BinarySize(sizeBytes int64) string {
 // ParseSize reads sizes such as 512M or 64GiB. A bare number is counted in
 // defaultUnit bytes.
 func ParseSize(value string, defaultUnit int64) (int64, error) {
+	size, err := parseSize(value, defaultUnit)
+	if err == nil && size == 0 {
+		return 0, errors.New("size must be positive")
+	}
+	return size, err
+}
+
+// ParseOptionalSize is ParseSize for a setting that zero turns off: the empty
+// string and a zero in any unit, such as 0 or 0G, are 0.
+func ParseOptionalSize(value string, defaultUnit int64) (int64, error) {
+	if strings.TrimSpace(value) == "" {
+		return 0, nil
+	}
+	return parseSize(value, defaultUnit)
+}
+
+func parseSize(value string, defaultUnit int64) (int64, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0, errors.New("size cannot be empty")
@@ -82,10 +99,6 @@ func ParseSize(value string, defaultUnit int64) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if number <= 0 {
-		return 0, errors.New("size must be positive")
-	}
-
 	multiplier, ok := map[string]int64{
 		"":    defaultUnit,
 		"b":   1,

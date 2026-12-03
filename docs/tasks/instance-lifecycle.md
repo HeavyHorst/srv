@@ -112,6 +112,24 @@ rejected before pausing or recording save intent. A repeated save request only
 succeeds while that attempt's saved image still exists; an already consumed image
 is not reported as a successful new save.
 
+### Keep RAM only if there is room
+
+```bash
+ssh srv stop <name> --cache-state
+```
+
+This is the best-effort form. It saves RAM only if the host's RAM cache
+(`SRV_RAM_CACHE_SIZE` on the runner) has room, after evicting the least recently
+saved images. Otherwise it is an ordinary stop, and the command still succeeds.
+srv can discard a cached image later, for example to offload the disk to cold
+storage. The instance then boots from its disk. The guest freezes its
+filesystems before the save, so the disk is complete without the RAM.
+
+Only Orbs can cache RAM, because the freeze uses the Orb guest agent. For other
+instances `--cache-state` is an ordinary stop. The Amp provider uses this form
+when `SRV_ORB_RAM_CACHE=true`; see
+[the RAM cache for pauses](../examples/amp-orbs.md#optional-ram-cache-for-pauses).
+
 ## Start
 
 ```bash

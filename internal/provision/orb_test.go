@@ -180,8 +180,11 @@ func TestOrbLifecycleSaveStateWithoutGuestTailscale(t *testing.T) {
 	if _, err := p.Create(ctx, "vm", actor, CreateOptions{Kind: model.KindVM}); err == nil || !strings.Contains(err.Error(), "requires TS_TAILNET") {
 		t.Fatalf("ordinary VM Tailscale prerequisites: %v", err)
 	}
-	if _, err := p.Stop(ctx, inst.Name); err != nil {
+	if _, err := p.StopWithOptions(ctx, inst.Name, StopOptions{CacheState: true}); err != nil {
 		t.Fatal(err)
+	}
+	if last := runner.stops[len(runner.stops)-1]; !last.CacheState || last.SaveState {
+		t.Fatalf("cache stop was not forwarded to the runner: %+v", last)
 	}
 	if err := p.CreateTemplate(ctx, inst.Name, "prepared-orb", actor); err != nil {
 		t.Fatal(err)

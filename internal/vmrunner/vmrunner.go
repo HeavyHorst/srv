@@ -379,6 +379,7 @@ type Server struct {
 	balloonMu          sync.Mutex
 	balloonPools       map[string]*balloonPool
 	ramCacheMu         sync.Mutex
+	diskFree           func(path string) (int64, error)
 }
 
 func NewServer(logger *slog.Logger, cfg ServerConfig) *Server {
@@ -401,6 +402,7 @@ func NewServerWithHandlers(logger *slog.Logger, cfg ServerConfig, start StartFun
 		s.stop = s.stopVM
 	}
 	s.metrics = s.readInstanceMetrics
+	s.diskFree = diskFree
 	s.deleteMemoryPool = s.deleteMemoryPoolCgroup
 	return s
 }

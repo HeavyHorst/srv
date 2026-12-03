@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -155,6 +156,18 @@ func ramBinaryDigest(f *os.File) (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
+const ramStateHeadroom = 256 * miBBytes
+
+var errInsufficientRAMStateDisk = errors.New("insufficient disk space for full RAM state plus 256 MiB headroom")
+
+func diskFree(path string) (int64, error) {
+	var space unix.Statfs_t
+	if err := unix.Statfs(path, &space); err != nil {
+		return 0, err
+	}
+	return int64(min(space.Bavail*uint64(space.Bsize), math.MaxInt64)), nil
+}
+
 var snapshotVersionOutput = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 
 // Execute the opened inode, not its installation path. ExtraFiles keeps it
@@ -223,13 +236,14 @@ func (s *Server) saveRAMState(ctx context.Context, r startReceipt) error {
 	if err := s.doFirecrackerAPIRequest(ctx, socket, http.MethodGet, "/machine-config", nil, http.StatusOK, &cfg); err != nil {
 		return err
 	}
-	if r.RAMCache {
-		// Hold through the save: a concurrent save must count this image.
-		s.ramCacheMu.Lock()
-		defer s.ramCacheMu.Unlock()
-		if err := s.admitRAMCache(ctx, r.Name, cfg.MemoryMiB*miBBytes); err != nil {
-			return err
-		}
+	need := cfg.MemoryMiB * miBBytes
+	if need <= 0 {
+		return errors.New("VMM reports no guest memory to save")
+	}
+	// Everything that can refuse a cache save runs before admission: admission
+	// deletes other VMs' images, and must not do so for a save that then fails.
+	if r.RAMCache && need > s.config.RAMCacheBytes {
+		return fmt.Errorf("guest RAM of %d bytes exceeds the %d byte RAM cache", need, s.config.RAMCacheBytes)
 	}
 	if err := os.RemoveAll(stage); err != nil {
 		return err
@@ -239,13 +253,6 @@ func (s *Server) saveRAMState(ctx context.Context, r startReceipt) error {
 	}
 	if err := os.Chown(stage, s.config.JailerUID, s.config.JailerGID); err != nil {
 		return err
-	}
-	var space unix.Statfs_t
-	if err := unix.Statfs(stage, &space); err != nil {
-		return err
-	}
-	if cfg.MemoryMiB <= 0 || uint64(cfg.MemoryMiB+256)*uint64(miBBytes) > space.Bavail*uint64(space.Bsize) {
-		return errors.New("insufficient disk space for full RAM state plus 256 MiB headroom")
 	}
 	runningBinary, err := os.Open(fmt.Sprintf("/proc/%d/exe", r.PID))
 	if err != nil {
@@ -269,6 +276,16 @@ func (s *Server) saveRAMState(ctx context.Context, r startReceipt) error {
 		if err != nil {
 			return fmt.Errorf("freeze guest filesystems: %w", err)
 		}
+		// Hold through the save: a concurrent save must count this image.
+		s.ramCacheMu.Lock()
+		defer s.ramCacheMu.Unlock()
+		if err := s.admitRAMCache(ctx, need, stage); err != nil {
+			return err
+		}
+	} else if free, err := s.diskFree(stage); err != nil {
+		return err
+	} else if need+ramStateHeadroom > free {
+		return errInsufficientRAMStateDisk
 	}
 	if err := s.doFirecrackerAPIRequest(ctx, socket, http.MethodPatch, "/vm", map[string]string{"state": "Paused"}, http.StatusNoContent, nil); err != nil {
 		return err

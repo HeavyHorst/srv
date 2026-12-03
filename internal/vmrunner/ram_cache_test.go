@@ -298,7 +298,6 @@ func TestCacheStopFallsBackToDiskOnlyStop(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer unlock()
-				wantGuest = []string{"ping"}
 			case "guest-too-large":
 				wantGuest = []string{"ping"}
 			case "freeze-failure":
@@ -321,6 +320,78 @@ func TestCacheStopFallsBackToDiskOnlyStop(t *testing.T) {
 				t.Fatal("a busy entry was evicted")
 			}
 		})
+	}
+}
+
+// What the fixture VMM writes as one image.
+const fixtureImageBytes = 37
+
+// Admission deletes other VMs' images, so a save that cannot succeed must be
+// refused before it.
+func TestFailedCacheStopEvictsNothing(t *testing.T) {
+	for _, mode := range []string{"old-guest-agent", "no-guest-agent", "snapshot-format-unknown", "disk-full"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newRAMCacheFixture(t, miBBytes+35)
+			other := f.boot("other")
+			if err := f.stop(other, nil); err != nil {
+				t.Fatal(err)
+			}
+			<-f.exited["other"]
+			if f.cached("other") == nil {
+				t.Fatal("no image to evict")
+			}
+			q := f.boot("demo")
+			switch mode {
+			case "old-guest-agent":
+				f.cannotFreeze["demo"] = true
+			case "no-guest-agent":
+				if err := os.Remove(filepath.Join(f.dir("demo"), "orb.vsock")); err != nil {
+					t.Fatal(err)
+				}
+			case "snapshot-format-unknown":
+				t.Setenv("SRV_RAM_QUERY_FAIL", "1")
+			case "disk-full":
+				// Evicting the other image would not free enough either.
+				f.s.diskFree = func(string) (int64, error) { return miBBytes + ramStateHeadroom - fixtureImageBytes - 1, nil }
+			}
+			if err := f.stop(q, nil); err != nil {
+				t.Fatal("best-effort stop failed:", err)
+			}
+			f.mustBeDiskOnlyStop(q)
+			if f.cached("other") == nil {
+				t.Fatal("a cache stop that saved nothing evicted another VM's RAM")
+			}
+		})
+	}
+}
+
+// Evicted images free the disk space their replacement needs.
+func TestRAMCacheCountsEvictedSpaceAsFree(t *testing.T) {
+	f := newRAMCacheFixture(t, miBBytes+35)
+	f.s.diskFree = func(string) (int64, error) { return miBBytes + ramStateHeadroom - fixtureImageBytes, nil }
+	other := f.boot("other")
+	if err := f.stop(other, nil); err == nil {
+		<-f.exited["other"]
+	} else {
+		t.Fatal(err)
+	}
+	if f.cached("other") != nil {
+		t.Fatal("an image was cached without disk headroom")
+	}
+	f.s.diskFree = func(string) (int64, error) { return 1 << 40, nil }
+	other = f.boot("other")
+	if err := f.stop(other, nil); err != nil {
+		t.Fatal(err)
+	}
+	<-f.exited["other"]
+	f.s.diskFree = func(string) (int64, error) { return miBBytes + ramStateHeadroom - fixtureImageBytes, nil }
+	q := f.boot("demo")
+	if err := f.stop(q, nil); err != nil {
+		t.Fatal(err)
+	}
+	<-f.exited["demo"]
+	if f.cached("demo") == nil || f.cached("other") != nil {
+		t.Fatalf("cache after eviction for space: demo=%v other=%v", f.cached("demo"), f.cached("other"))
 	}
 }
 

@@ -3,7 +3,6 @@ package vmrunner
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -45,11 +44,9 @@ func (s *Server) ramCacheEntries() ([]ramCacheEntry, error) {
 
 // Called with ramCacheMu and the lock of name held. Makes room for one more
 // image by dropping the least recently saved ones. A busy name is skipped,
-// never waited for: its holder may be waiting for ramCacheMu.
-func (s *Server) admitRAMCache(ctx context.Context, name string, need int64) error {
-	if need <= 0 || need > s.config.RAMCacheBytes {
-		return fmt.Errorf("guest RAM of %d bytes exceeds the %d byte RAM cache", need, s.config.RAMCacheBytes)
-	}
+// never waited for: its holder may be waiting for ramCacheMu. dir is where the
+// image will be written.
+func (s *Server) admitRAMCache(ctx context.Context, need int64, dir string) error {
 	entries, err := s.ramCacheEntries()
 	if err != nil {
 		return err
@@ -58,12 +55,26 @@ func (s *Server) admitRAMCache(ctx context.Context, name string, need int64) err
 	for _, entry := range entries {
 		used += entry.bytes
 	}
+	// Refuse before evicting when even the evictions could not make the image
+	// fit on disk.
+	free, err := s.diskFree(dir)
+	if err != nil {
+		return err
+	}
+	kept := used
+	for _, entry := range entries {
+		if kept+need <= s.config.RAMCacheBytes {
+			break
+		}
+		kept -= entry.bytes
+		free += entry.bytes
+	}
+	if need+ramStateHeadroom > free {
+		return errInsufficientRAMStateDisk
+	}
 	for _, entry := range entries {
 		if used+need <= s.config.RAMCacheBytes {
 			return nil
-		}
-		if entry.name == name {
-			continue
 		}
 		evicted, err := s.evictRAMCache(ctx, entry)
 		if err != nil {

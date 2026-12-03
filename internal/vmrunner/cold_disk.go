@@ -260,7 +260,15 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 			return result, err
 		}
 		if _, err := os.Lstat(s.ramStateDir(q.Name)); err == nil {
-			return result, errors.New("cold disk operation would invalidate saved RAM; resume or discard it first")
+			// Cold storage outranks the RAM cache: its disk boots alone.
+			state, _ := s.readRAMState(q.Name)
+			if state == nil || !state.Cache {
+				return result, errors.New("cold disk operation would invalidate saved RAM; resume or discard it first")
+			}
+			if err := s.discardRAMState(q.Name); err != nil {
+				return result, err
+			}
+			s.log.Info("discarded cached RAM for cold disk operation", "name", q.Name, "action", q.Action)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return result, err
 		}

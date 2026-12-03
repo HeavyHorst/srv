@@ -24,7 +24,12 @@ type Request struct {
 	Generation  int64  `json:"generation"`
 }
 
+// Ping also thaws filesystems that Freeze left frozen.
 func Ping(ctx context.Context, path string) error { return exchange(ctx, path, "ping", nil) }
+
+// Freeze flushes the guest's disks and blocks writes until the next request.
+// A disk frozen this way boots cleanly without the guest's RAM.
+func Freeze(ctx context.Context, path string) error { return exchange(ctx, path, "freeze", nil) }
 func Bootstrap(ctx context.Context, path string, req Request) error {
 	if req.Generation <= 0 {
 		return errors.New("positive bootstrap generation required")

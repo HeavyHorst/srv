@@ -24,7 +24,7 @@ class GuestTests(unittest.TestCase):
     def setUp(self):
         # A stand-in kernel: FIFREEZE and FITHAW act on this set, with the
         # real errno for a repeated freeze or a thaw of an unfrozen filesystem.
-        self.frozen, self.unfreezable, self.calls = [], set(), []
+        self.frozen, self.unfreezable, self.unthawable, self.calls = [], set(), set(), []
         mounts = tempfile.NamedTemporaryFile("w", delete=False)
         self.addCleanup(os.unlink, mounts.name)
         mounts.write("/dev/root / ext4 rw 0 0\nproc /proc proc rw 0 0\n"
@@ -40,6 +40,8 @@ class GuestTests(unittest.TestCase):
                     raise OSError(errno.EBUSY, "frozen")
                 self.frozen.append(point)
             elif request == guest.FITHAW:
+                if point in self.unthawable:
+                    raise OSError(errno.EIO, "no thaw")
                 if point not in self.frozen:
                     raise OSError(errno.EINVAL, "not frozen")
                 self.frozen.remove(point)
@@ -79,6 +81,51 @@ class GuestTests(unittest.TestCase):
         self.unfreezable.clear()
         self.assertEqual(self.exchange(b'{"action":"freeze","force":true}\n'), b'{"ok":false}\n')
         self.assertEqual(self.frozen, [])
+
+    def mount(self, *lines):
+        guest.MOUNTS.write_bytes(b"/dev/root / ext4 rw 0 0\n" + b"".join(line + b"\n" for line in lines))
+
+    def scratch(self):
+        # /dev/shm is a second filesystem, as in setUp.
+        path = tempfile.mkdtemp(dir="/dev/shm")
+        self.addCleanup(shutil.rmtree, path)
+        return path
+
+    def test_mount_points_decode_only_the_kernel_escapes(self):
+        # The kernel writes non-ASCII bytes as they are and escapes four
+        # characters in octal.
+        point = os.path.join(self.scratch(), "caf\u00e9 \\\ttab")
+        os.mkdir(point)
+        self.mount(b"/dev/vdb " + os.fsencode(point).replace(b"\\", b"\\134").replace(b" ", b"\\040").replace(b"\t", b"\\011") + b" ext4 rw 0 0")
+        self.assertEqual(self.exchange(b'{"action":"ping"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.exchange(b'{"action":"freeze"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.frozen, [point, "/"])
+        self.assertEqual(self.exchange(b'{"action":"ping"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.frozen, [])
+
+    def test_a_deleted_mount_point_fails_freeze_but_never_a_ping(self):
+        self.mount(b"/dev/vdb /dev/shm/removed\\040(deleted) ext4 rw 0 0")
+        self.assertEqual(self.exchange(b'{"action":"freeze"}\n'), b'{"ok":false}\n')
+        self.assertEqual(self.frozen, [])
+        # A ping still thaws every filesystem it can reach.
+        self.frozen[:] = ["/"]
+        self.assertEqual(self.exchange(b'{"action":"ping"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.frozen, [])
+
+    def test_a_file_bind_mount_freezes_and_thaws(self):
+        point = os.path.join(self.scratch(), "resolv.conf")
+        Path(point).write_text("nameserver 192.0.2.1\n")
+        self.mount(b"/dev/vdb " + os.fsencode(point) + b" ext4 rw 0 0")
+        self.assertEqual(self.exchange(b'{"action":"freeze"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.frozen, [point, "/"])
+        self.assertEqual(self.exchange(b'{"action":"ping"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.frozen, [])
+
+    def test_ping_reports_a_filesystem_that_stays_frozen(self):
+        self.frozen[:] = ["/dev/shm", "/"]
+        self.unthawable.add("/")
+        self.assertEqual(self.exchange(b'{"action":"ping"}\n'), b'{"ok":false}\n')
+        self.assertEqual(self.frozen, ["/"])
 
     def exchange(self, payload, cid=2):
         client, server = socket.socketpair()

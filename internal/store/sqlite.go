@@ -210,17 +210,18 @@ func (s *Store) FindInstance(ctx context.Context, name string) (model.Instance, 
 	return model.Instance{}, false, err
 }
 
-// WazuhInPlace reports whether an admin marked the instance's rootfs as
-// carrying an in-place installed Wazuh agent. The mark belongs to one
-// incarnation: a clean rebuild is a new instance ID and starts unmarked.
-func (s *Store) WazuhInPlace(ctx context.Context, instanceID string) (bool, error) {
+// WazuhOptIn reports whether an admin opted the instance in to Wazuh
+// enrollment. The opt-in belongs to one incarnation: a clean rebuild is a new
+// instance ID and starts opted out. It is stored in wazuh_in_place, the
+// column of the in-place mark it grew out of, so those marks stay opted in.
+func (s *Store) WazuhOptIn(ctx context.Context, instanceID string) (bool, error) {
 	var on bool
 	err := s.db.QueryRowContext(ctx, `SELECT wazuh_in_place FROM instances WHERE id = ? AND deleted_at IS NULL`, instanceID).Scan(&on)
 	return on, err
 }
 
-// SetWazuhInPlace sets or clears the in-place Wazuh agent mark.
-func (s *Store) SetWazuhInPlace(ctx context.Context, instanceID string, on bool) error {
+// SetWazuhOptIn sets or clears the Wazuh enrollment opt-in.
+func (s *Store) SetWazuhOptIn(ctx context.Context, instanceID string, on bool) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE instances SET wazuh_in_place = ? WHERE id = ? AND deleted_at IS NULL`, on, instanceID)
 	if err != nil {
 		return fmt.Errorf("set wazuh_in_place: %w", err)

@@ -1256,27 +1256,27 @@ func (a *App) cmdFSCK(ctx context.Context, actor model.Actor, args []string, out
 	return commandResult{stdout: fmt.Sprintf("checked: %s\nstate: %s\n", inst.Name, inst.State), exitCode: 0}, nil
 }
 
-// cmdWazuh sets the admin-only in-place Wazuh agent mark. Guests booting an
-// image whose manifest records the agent need no mark.
+// cmdWazuh sets the admin-only Wazuh enrollment opt-in. Every VM starts
+// opted out, whether or not its image ships the agent.
 func (a *App) cmdWazuh(ctx context.Context, actor model.Actor, args []string, outFormat outputFormat) (commandResult, error) {
-	if len(args) != 4 || args[1] != "in-place" || (args[3] != "on" && args[3] != "off") {
-		err := errors.New("usage: wazuh in-place <name> on|off")
+	if len(args) != 3 || (args[1] != "enable" && args[1] != "disable") {
+		err := errors.New("usage: wazuh enable|disable <name>")
 		return commandResult{stderr: err.Error() + "\n", exitCode: 2}, err
 	}
-	name, on := args[2], args[3] == "on"
+	name, on := args[2], args[1] == "enable"
 	unlock := a.lockInstance(name)
 	defer unlock()
 	if _, err := a.lookupVisibleInstance(ctx, actor, name); err != nil {
 		return missingInstanceResult("wazuh", name, err)
 	}
-	inst, err := a.provisioner.SetWazuhInPlace(ctx, name, on)
+	inst, err := a.provisioner.SetWazuhOptIn(ctx, name, on)
 	if err != nil {
 		return missingInstanceResult("wazuh", name, err)
 	}
 	if outFormat == outputFormatJSON {
-		return jsonResult(commandActionJSON{Action: "wazuh-in-place-" + args[3], Instance: instanceSummaryPayload(a.cfg, inst, false)})
+		return jsonResult(commandActionJSON{Action: "wazuh-" + args[1], Instance: instanceSummaryPayload(a.cfg, inst, false)})
 	}
-	return commandResult{stdout: fmt.Sprintf("wazuh-in-place: %s %s\n", inst.Name, args[3]), exitCode: 0}, nil
+	return commandResult{stdout: fmt.Sprintf("wazuh-%s: %s\n", args[1], inst.Name), exitCode: 0}, nil
 }
 
 func (a *App) cmdBackup(ctx context.Context, actor model.Actor, args []string, outFormat outputFormat) (commandResult, error) {
@@ -2815,7 +2815,8 @@ func helpResult() commandResult {
 				{"pool delete <name>", "Delete an empty memory pool."},
 				{"status", "Show host capacity and allocation summary."},
 				{"snapshot create", "Create a read-only btrfs data snapshot."},
-				{"wazuh in-place <name> on|off", "Mark a VM whose rootfs has the Wazuh agent installed in place, so srv enrolls it."},
+				{"wazuh enable <name>", "Opt a VM in to Wazuh enrollment; VMs are opted out by default."},
+				{"wazuh disable <name>", "Opt a VM out of Wazuh enrollment again."},
 			},
 		},
 	}
@@ -3879,8 +3880,8 @@ func ensureHostSigner(path string) (ssh.Signer, error) {
 	return ssh.ParsePrivateKey(pemBytes)
 }
 
-// enableWazuhMonitoring enrolls ready tailnet guests with the Wazuh manager
-// when SRV_WAZUH_API_URL is set (see wazuh.ConfigFromEnv). The controller
+// enableWazuhMonitoring enrolls opted-in ready tailnet guests with the Wazuh
+// manager when SRV_WAZUH_API_URL is set (see wazuh.ConfigFromEnv). The controller
 // reaches each guest over the tailnet with Tailscale SSH, so the tailnet
 // policy must let this node's tags SSH as root to guests without check mode.
 func (a *App) enableWazuhMonitoring(ctx context.Context) error {

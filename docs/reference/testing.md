@@ -32,15 +32,25 @@ go test ./internal/store -run '^TestLifecycleStateMachine$' -count=1
 ```
 
 Hegel generates up to 15 operations per case over a fresh SQLite store: create,
-admit fresh/same/changed requests, begin/finish start requests, begin/commit
-cleanup, reserve/fresh/existing/collision imports, create an import instance,
-finalize, and interrupt. An independent model tracks instance state, request
-binding/phase/exit, fence, cleanup receipt, and import receipt. Eligible IDs are
-sorted before drawing so replay and shrinking act on the same rows.
+admit fresh/same/changed requests, begin/finish starts and bound cache stops,
+begin/commit cleanup, reserve/fresh/existing/collision imports, create an import
+instance, finalize, and interrupt. An independent model tracks instance state,
+request binding/phase/exit, fence, cache-stop binding, cleanup receipt, and import
+receipt. A SQLite trigger injects binding-write failure during generated cache
+stops. Generation is derandomized, and eligible IDs are sorted for replay and
+shrinking.
 
-The model is sequential and store-level. It does not cover provision/service
-admission policy, migration, concurrency, or crash behavior. Set
-`HEGEL_STATISTICS=1` to print rule-event counts.
+The store model remains sequential. A separate service property test generates
+groups of `inspect`, `stop`, `delete`, and `migration prepare` commands and queues
+them behind a runner RPC barrier, then races two retries of the original stop.
+It checks the actual command handlers and SQLite, including absence of conflicting
+fences and exactly one successful retry. It does not enumerate all schedules.
+
+```bash
+go test ./internal/service -run '^TestConcurrentCacheStopLifecycle$' -count=1
+```
+
+Set `HEGEL_STATISTICS=1` to print rule-event counts.
 
 ## Provision policy matrix
 
@@ -69,6 +79,85 @@ skipped.
   restore retry after a partial replacement, and missing-rootfs start refusal.
 
 These cover process crashes, not power-loss durability or fsync ordering.
+
+### Bound Orb pause recovery
+
+| Fault boundary | Injection | Expected result |
+| --- | --- | --- |
+| SQLite admission, binding commit, terminal receipt | SIGKILL after each scripted step; trigger aborts the binding insert inside the transaction | Admission alone is cancelled; the binding and `executing` survive together; `done` does not reopen. |
+| Service before runner RPC | Trigger rejects `stopping`; run startup sweep, inspect a halted serial log, and try other stops | No plain or competing stop is sent; explicit recovery uses the same request and managed start. |
+| Delete while the bound stop still owns a live VM | Reject shutdown, then issue `delete` | No cleanup fence is committed; the original stop can still resume. |
+| Migration while the bound stop still owns a live VM | Reject shutdown, then prepare with no migration or with an aborted migration | No `preparing` record is committed, and the original stop can still resume. |
+| Runner shutdown rejected, then VM exits independently | Firecracker fixture rejects shutdown; the test kills the subprocess and reads the start receipt | The start receipt can close, but does not prove the stop. |
+| Shutdown acknowledged without exit | Firecracker fixture acknowledges the first shutdown but exits only on the next request | The first attempt times out without killing the VM; the same bound retry reissues shutdown. |
+| Runner confirms action, but cleanup fails | Fake cgroup fails removal; a fresh runner reloads the receipt | Original stop can finish on the same host boot. An unclosed receipt from a previous boot cannot prove exit. |
+| RAM capture or graceful shutdown succeeded, reply lost | Repeat the same bound request, then try a different stop ID | Only the original ID can obtain the completed stop's proof. |
+| Service after runner proof | Helper rejects network cleanup; triggers reject `stopped` or `done` writes | No premature terminal receipt; a retry can finish with the same proof. |
+| Immediate cold offload with cache opt-in | Run the service fault sequence with immediate offload enabled | The binding survives without RAM capture; offload begins only after `done`. |
+| Dispatcher after a lost reply with a restarted Orb | Backend fixture publishes the original terminal receipt and presents a running Orb on inspect | Plain pause completes the original request; snapshot pause reports a conflict. Neither stops the successor. |
+
+The Service tests run the actual command handler, provisioner, and SQLite with
+Unix-socket helper doubles. Runner tests use real receipts, pidfds, and a VMM
+subprocess fixture. They do not simulate power loss, all kernel I/O errors, or
+real Firecracker end to end.
+
+## QEMU integration tests
+
+```bash
+python3 test/qemu/run.py all --kernel /path/to/vmlinuz \
+    --modules /path/to/lib/modules/KERNEL_VERSION --busybox /path/to/busybox
+```
+
+Run `net` or `durability` instead of `all` for a single suite. The harness uses
+x86-64 QEMU with TCG, a matching Linux kernel and module tree, static BusyBox,
+Go, `kmod`, and Python 3. Durability also needs `mke2fs`; networking copies
+`ip`, `iptables-nft` (with Debian's amd64 xtables library layout), and `nft`
+into the initramfs with their libraries. Use `--logs DIR` to keep the guest
+console output. The host needs neither root nor KVM. QEMU has no external NIC.
+
+- **Durability:** Record the guest's block writes and flushes over NBD. For each
+  checkpoint, start a new guest with a disk rebuilt through the last flush.
+  Check the SQLite request and its binding across admission, execution, and
+  completion, and verify the runner's accepted and closed start receipts. A
+  deliberately unflushed raw write disappears in flush-only replay but survives
+  full replay.
+  In disposable source copies, `PRAGMA synchronous = OFF` failed at admission
+  (no new flush), and removing the runner's post-rename directory sync failed
+  when the accepted receipt was missing after reboot.
+- **Networking:** Run the real nethelper with Linux TAPs, network namespaces,
+  and iptables-nft. Exercise permitted and denied packet flow, NAT, and cleanup
+  isolation. Check that an orphan firewall rule blocks absence proof and that
+  retrying an old cleanup receipt preserves a reused TAP's policy.
+
+## Firecracker and Btrfs recovery
+
+Run on a disposable Linux host with root, systemd, `/dev/kvm`, Btrfs and
+loop-device support, `btrfs-progs`, and `iproute2`. Supply a compatible static
+Firecracker and jailer, and the prepared Orb kernel and rootfs from the
+[Orb setup guide](../examples/amp-orbs.md). Build all three srv binaries from the same
+checkout:
+
+```bash
+go build -o /tmp/srv-vm-runner ./cmd/srv-vm-runner
+go build -o /tmp/srv-cold-store ./cmd/srv-cold-store
+go test -c -o /tmp/srv-service.test ./internal/service
+sudo python3 test/firecracker_orb_ram_cache.py \
+    --runner /tmp/srv-vm-runner --cold-store /tmp/srv-cold-store \
+    --firecracker /path/to/firecracker --jailer /path/to/jailer \
+    --kernel /path/to/vmlinux --rootfs /path/to/rootfs.img \
+    --service-recovery /tmp/srv-service.test
+```
+
+The harness kills a process running the real service command handlers at two
+barriers: after `done` but before delivering the reply, and after the runner
+returns bound stop proof but before the service finishes the stop. A fresh
+process opens the same database, runs the startup receipt sweep, and either
+reads `done` without the runner or resumes the original `executing` request.
+Both cases then offload and hydrate the Btrfs disk, boot without cached RAM,
+and check the file written before the stop. Tailnet command delivery, network
+cleanup, and SSH transport to cold storage are fixtures; Firecracker, the
+guest agent, SQLite, and Btrfs send/receive are real. The test does not contact
+an installed srv.
 
 ## Fuzzing
 
@@ -117,10 +206,13 @@ gate; run them when changing those paths.
 
 ## Known limits
 
-- Process-crash tests do not model loss of kernel-cached writes or fsync ordering.
-- The nethelper tests use a recording runner; real iptables/tap behavior still
-  needs a disposable host.
-- The Hegel model is store-level and sequential.
-- `TestDeleteProofQuiescesGatewaysBeforeReceipt/late-dial` validates an implicit
-  HTTP response only on the pending CONNECT path; established tunnels must close
-  without any bytes.
+- QEMU durability covers a flush-prefix loss model on ext4. It does not cover
+  torn writes, other filesystems, or storage that violates flush guarantees.
+- QEMU networking uses iptables-nft and a disposable guest topology, not every
+  firewall backend or production network topology.
+- The service concurrency model covers contention around a bound cache stop,
+  not arbitrary goroutine schedules or every lifecycle command.
+
+`TestDeleteProofQuiescesGatewaysBeforeReceipt` requires both established tunnels
+and CONNECT requests still dialing at deletion to close without bytes. An
+ordinary dial failure without cancellation still returns HTTP 502.

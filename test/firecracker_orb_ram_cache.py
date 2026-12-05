@@ -14,23 +14,35 @@ Supply a prepared Orb rootfs image and its kernel (see amp-orbs.md). The image
 is copied, never edited. The file is written without fsync and the pause
 follows at once, so only the guest's freeze can put it on disk.
 """
-import argparse, json, os, shutil, socket, subprocess, tempfile, time, uuid
+import argparse, hashlib, json, os, select, shutil, socket, sqlite3, subprocess, tempfile, time, uuid
 import http.client
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 for name in ('runner', 'cold-store', 'firecracker', 'jailer', 'kernel', 'rootfs'):
     parser.add_argument('--' + name, required=True, type=Path)
+parser.add_argument('--scratch-root', type=Path, default=Path('/var/lib'),
+                    help='root-owned directory for the disposable filesystems (default: /var/lib)')
 parser.add_argument('--keep', action='store_true', help='leave the sandbox mounted for inspection')
 parser.add_argument('--control-without-freeze', action='store_true',
                     help='negative control: the guest acknowledges freeze without doing it; the probe must then FAIL at step 4')
+parser.add_argument('--service-recovery', type=Path, metavar='SERVICE_TEST_BINARY',
+                    help='run the two bound-stop crash cases instead; build with go test -c ./internal/service')
 args = parser.parse_args()
+if args.service_recovery and args.control_without_freeze:
+    parser.error('--service-recovery and --control-without-freeze are separate suites')
 assert os.geteuid() == 0 and Path('/proc/1/comm').read_text().strip() == 'systemd'
+if not Path('/dev/kvm').exists():
+    parser.error('real Firecracker requires /dev/kvm')
+if not shutil.which('mkfs.btrfs') or 'btrfs' not in Path('/proc/filesystems').read_text().split():
+    parser.error('requires btrfs-progs and a kernel with Btrfs loaded (modprobe btrfs)')
 repo = Path(__file__).resolve().parents[1]
 MEMORY_MIB = 512
 PORT = 5005
 # The cold store requires root-owned credential paths, so not a shared /tmp.
-base = Path(tempfile.mkdtemp(prefix='orb-ram-cache-e2e-', dir='/var/lib'))
+base = Path(tempfile.mkdtemp(prefix='orb-ram-cache-e2e-', dir=args.scratch_root.resolve()))
 base.chmod(0o711)
 unit = 'srv-orb-ram-cache-' + uuid.uuid4().hex[:8]
 data = base / 'hot/data'
@@ -117,9 +129,10 @@ class Orb:
 
     def start(self):
         self.request_id = str(uuid.uuid4())
-        api('/vm/start', dict(kind='orb', vcpu_count=1, memory_mib=MEMORY_MIB, request_id=self.request_id,
-                              kernel_args='console=ttyS0 reboot=k panic=1 root=/dev/vda rw TERM=dumb i8042.dumbkbd',
-                              bootstrap={'hostname': self.name}, **self.identity, **self.network))
+        _, result = api('/vm/start', dict(kind='orb', vcpu_count=1, memory_mib=MEMORY_MIB, request_id=self.request_id,
+                                         kernel_args='console=ttyS0 reboot=k panic=1 root=/dev/vda rw TERM=dumb i8042.dumbkbd',
+                                         bootstrap={'hostname': self.name}, **self.identity, **self.network))
+        self.pid = result['pid']
         # Every srv start pings. The ping also thaws a guest resumed from RAM.
         retry(lambda: self.agent({'action': 'ping'}), 'guest agent')
 
@@ -149,6 +162,110 @@ class Orb:
         status, body = api('/vm/cold-disk-v1', payload)
         assert not body.get('error'), body
         return body['phase']
+
+
+def service(*command, seed=None, barrier='', runner='runner.sock'):
+    network = base / 'network.sock'
+    network.unlink(missing_ok=True)  # The killed worker cannot unlink its socket.
+    request = dict(Data=str(data), Runner=str(base / runner), Network=str(network),
+                   Seed=seed, Args=command, Barrier=barrier)
+    env = {'PATH': os.defpath + ':/sbin:/usr/sbin', 'SRV_FIRECRACKER_RECOVERY_WORKER': '1'}
+    # Read only the barrier line; do not prefetch and hide a premature reply.
+    with subprocess.Popen([str(args.service_recovery.resolve()), '-test.run=^TestFirecrackerRecoveryWorker$'],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, env=env) as worker:
+        try:
+            worker.stdin.write(json.dumps(request).encode() + b'\n')
+            worker.stdin.flush()
+            if barrier:
+                # The real service budgets four minutes for the runner RPC.
+                assert select.select([worker.stdout], [], [], 270)[0], 'service did not reach ' + barrier
+                line = worker.stdout.readline()
+                assert json.loads(line) == {'barrier': barrier}, line
+                worker.kill()
+                stdout, _ = worker.communicate(timeout=10)
+                assert worker.returncode == -9 and not stdout, (worker.returncode, stdout)
+                return None
+            stdout, _ = worker.communicate(timeout=270)
+            assert worker.returncode == 0, stdout.decode(errors='replace')
+            return json.loads(stdout.splitlines()[0])
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait()
+
+
+def recover_service_stop(orb, barrier):
+    name, iid = orb.name, orb.identity['instance_id']
+    start, host_boot, pid = orb.request_id, orb.identity['host_boot_id'], orb.pid
+    directory = instances / name
+    rootfs = directory / 'disk/rootfs.img'
+    created = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+    seeded = service(seed=dict(
+        ID=iid, Name=name, Kind='orb', Image='amp-orb', State='ready', CreatedAt=created, UpdatedAt=created,
+        CreatedByUser='recovery@example.com', CreatedByNode='fixture', VCPUCount=1, MemoryMiB=MEMORY_MIB,
+        MemoryMode='fixed', RootFSPath=str(rootfs), RootFSSizeBytes=rootfs.stat().st_size,
+        KernelPath=str(base / 'kernel'), SerialLogPath=str(directory / 'serial.log'),
+        TapDevice=orb.network['tap_device'], GuestMAC=orb.network['guest_mac'], GuestAddr=orb.network['guest_addr'],
+        HostAddr=orb.network['gateway_addr'] + '/30', GatewayAddr=orb.network['gateway_addr'],
+        NetworkCIDR=orb.network['gateway_addr'].rsplit('.', 1)[0] + '.0/30',
+        FirecrackerPID=pid, StartRequestID=start, StartBootID=host_boot,
+    ))
+    stop = str(uuid.uuid4())
+    identity = [iid, created, seeded['backend'], 'amp-orb']
+    binding = ['--expect', stop, *identity]
+
+    def state(phase, instance, want_pid):
+        with closing(sqlite3.connect((data / 'state/app.db').as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT phase, exit_code FROM lifecycle_requests WHERE id=?', (stop,)).fetchone() == (phase, 0)
+            assert db.execute('SELECT start_request_id, host_boot_id FROM orb_cache_stops WHERE request_id=?', (stop,)).fetchone() == (start, host_boot)
+            assert db.execute('SELECT state, firecracker_pid, start_request_id, start_boot_id FROM instances WHERE id=?', (iid,)).fetchone() == (instance, want_pid, start, host_boot)
+
+    def receipt(phase, **options):
+        response = service('operation-result', stop, **options)
+        assert not response['error'], response
+        actual = json.loads(response['stdout'])
+        assert (actual['phase'], actual['exit_code'], actual['id'], actual['actor']) == (phase, 0, stop, 'recovery@example.com'), actual
+        assert json.loads(actual['arguments']) == ['stop', name, *identity], actual
+
+    token = 'before-' + barrier + '-' + uuid.uuid4().hex
+    guest_boot = orb.workload({'write': token})['boot']
+    service('stop', name, '--cache-state', *binding, barrier=barrier)
+    assert Path('/proc/sys/kernel/random/boot_id').read_text().strip() == host_boot
+    digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
+    journal = data / 'jailer/.start-receipts' / digest(name) / (digest(start) + '.json')
+    proof = json.loads(journal.read_text())
+    assert (proof['State'], proof['CacheStopID'], proof['CacheStopAccepted']) == ('closed', stop, True), proof
+    assert orb.cached()['Cache'], 'the real runner did not save RAM'
+
+    if barrier == 'after-done':
+        state('done', 'stopped', 0)
+        # Receipt resolution and replay refusal must not require runner access.
+        receipt('done', runner='absent.sock')
+        replay = service('stop', name, '--cache-state', *binding, runner='absent.sock')
+        assert 'operation already admitted' in replay['error'], replay
+    else:
+        state('executing', 'stopping', pid)
+        receipt('executing')  # New process ran the service startup sweep.
+        foreign = service('stop', name, '--cache-state', '--expect', str(uuid.uuid4()), *identity)
+        assert 'original cache stop' in foreign['error'], foreign
+        resumed = service('stop', name, '--resume-cache-stop', *binding)
+        assert not resumed['error'], resumed
+        receipt('done')
+        replay = service('stop', name, '--resume-cache-stop', *binding)
+        assert 'no matching executing stop' in replay['error'], replay
+    state('done', 'stopped', 0)
+
+    # Force disk-only recovery, not a read from the old guest's RAM.
+    disk = directory / 'disk'
+    original_uuid = subvolume_identity(disk)['uuid']
+    assert orb.cold('offload') == 'cold' and not rootfs.exists() and orb.cached() is None
+    assert orb.cold('hydrate') == 'hot'
+    assert subvolume_identity(disk)['uuid'] != original_uuid and rootfs.is_file()
+    orb.start()
+    orb.bootstrap()
+    after = orb.workload({})
+    assert after['text'] == token and after['boot'] != guest_boot, after
+    print('PASS:', barrier, 'recovered original stop and booted its Btrfs disk without RAM', flush=True)
 
 
 try:
@@ -232,6 +349,11 @@ try:
         orb.start()
         orb.bootstrap()
         assert orb.workload({})['text'] is None
+
+    if args.service_recovery:
+        recover_service_stop(a, 'after-done')
+        recover_service_stop(b, 'before-done')
+        raise SystemExit(0)
 
     token_a = 'written-just-before-pause-' + uuid.uuid4().hex
     boot_a = a.workload({'write': token_a})['boot']

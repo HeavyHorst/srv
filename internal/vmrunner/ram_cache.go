@@ -143,9 +143,9 @@ func (s *Server) abandonRAMCache(r *startReceipt) error {
 	if err != nil {
 		return err
 	}
-	if r.CacheStopPhase == "freezing" {
+	if r.CacheStopPhase == cacheStopFreezing {
 		// A retry must not accept the image after we might have resumed its VM.
-		r.CacheStopPhase = "thaw"
+		r.CacheStopPhase = cacheStopThaw
 		if err := s.writeReceipt(*r); err != nil {
 			return err
 		}
@@ -159,7 +159,7 @@ func (s *Server) abandonRAMCache(r *startReceipt) error {
 			return err
 		}
 	}
-	if r.CacheStopPhase == "thaw" {
+	if r.CacheStopPhase == cacheStopThaw {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		dir := filepath.Join(s.config.InstancesDir, r.Name)
@@ -180,6 +180,6 @@ func (s *Server) abandonRAMCache(r *startReceipt) error {
 	if err := os.RemoveAll(filepath.Join(jail.RootDir, "ram-save")); err != nil {
 		return err
 	}
-	r.SaveState, r.RAMCache, r.CacheStopPhase = false, false, "shutdown"
+	r.SaveState, r.RAMCache, r.CacheStopPhase = false, false, cacheStopShutdown
 	return s.writeReceipt(*r)
 }

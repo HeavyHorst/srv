@@ -93,6 +93,54 @@ func operate(ctx context.Context, c config, path string, r *record, operation st
 	return err
 }
 
+type recoveryDecision int
+
+const (
+	remainFenced recoveryDecision = iota
+	continueJob
+	finishJob
+	snapshotWithoutStop
+)
+
+// Recover the persisted intent before acting on the new job. Inventory is not
+// evidence of completion: only resolveOperation can release the request.
+func recoverPending(ctx context.Context, c config, path string, r *record, j job) (recoveryDecision, error) {
+	pending := r.Pending
+	if pending == "" {
+		if j.operation == "cancel" {
+			return remainFenced, errors.New("no pending operation")
+		}
+		return continueJob, nil
+	}
+	if j.operation == "cancel" {
+		if j.expected != r.RequestID {
+			return remainFenced, errors.New("pending request ID mismatch")
+		}
+		args := append([]string{"operation-cancel", r.RequestID, r.Name, pending}, identity(*r)...)
+		if _, err := control(ctx, c, *r, args...); err != nil {
+			return remainFenced, err
+		}
+	}
+	phase, err := resolveOperation(ctx, c, path, r, j.operation == "spawn" || j.operation == "pause")
+	if err != nil {
+		// Only bootstrap has a downstream generation fence; it may be superseded.
+		if r.Pending == "bootstrap" && (j.operation == "spawn" || j.operation == "delete") {
+			return continueJob, nil
+		}
+		return remainFenced, err
+	}
+	if j.operation == "pause" && pending == "stop" && phase == "done" {
+		if j.snapshot != "" {
+			return snapshotWithoutStop, nil
+		}
+		return finishJob, nil
+	}
+	if j.operation == "cancel" {
+		return finishJob, nil
+	}
+	return continueJob, nil
+}
+
 func resolveOperation(ctx context.Context, c config, path string, r *record, resumeStop bool) (string, error) {
 	data, err := control(ctx, c, *r, "operation-result", r.RequestID)
 	if err != nil {

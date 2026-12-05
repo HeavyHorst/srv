@@ -311,6 +311,70 @@ func TestColdDiskRoundtripAndNextGeneration(t *testing.T) {
 	}
 }
 
+func TestColdDiskOffloadRestart(t *testing.T) {
+	for _, point := range []string{"initial-journal", "put-without-reply", "disk-removed"} {
+		t.Run(point, func(t *testing.T) {
+			f := newColdFixture(t)
+			want := f.contents()
+			// Abort the HTTP handler, bypassing the ordinary error recovery path.
+			interrupted := make(chan struct{})
+			abort := func() error {
+				close(interrupted)
+				panic(http.ErrAbortHandler)
+			}
+			snapshot, remove := storage.SnapshotSubvolume, storage.DeleteSubvolume
+			switch point {
+			case "initial-journal":
+				storage.SnapshotSubvolume = func(context.Context, string, string, bool) error { return abort() }
+			case "put-without-reply":
+				f.putWait = func(context.Context) error { return abort() }
+			case "disk-removed":
+				storage.DeleteSubvolume = func(ctx context.Context, path string, id storage.SubvolumeIdentity) error {
+					if err := remove(ctx, path, id); err != nil {
+						return err
+					}
+					return abort()
+				}
+			}
+			if _, err := f.call("offload"); err == nil {
+				t.Fatal("interrupted offload acknowledged")
+			}
+			select {
+			case <-interrupted:
+			default:
+				t.Fatal("offload failed before reaching interruption point")
+			}
+			storage.SnapshotSubvolume, storage.DeleteSubvolume, f.putWait = snapshot, remove, nil
+			f.s = NewServer(nil, f.s.config)
+			f.c = receiptHTTPClient(t, f.s.Handler())
+			phase := "offloading"
+			if point == "disk-removed" {
+				phase = "evicting"
+				if _, err := os.Stat(f.disk); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected evicted disk, got %v", err)
+				}
+			} else {
+				if f.contents() != want {
+					t.Fatal("local copy changed without confirmed upload")
+				}
+				f.failGet = true // Local recovery must not require remote storage.
+			}
+			status, err := f.call("status")
+			if err != nil || status.Phase != phase || !status.JournalPresent || status.Remote != (point != "initial-journal") {
+				t.Fatalf("restart status: %+v, %v", status, err)
+			}
+			f.must("hydrate", "hot")
+			if f.contents() != want {
+				t.Fatal("recovered the wrong disk contents")
+			}
+			f.must("purge", "hot")
+			if len(f.objects) != 0 {
+				t.Fatal("remote generation leaked after recovery")
+			}
+		})
+	}
+}
+
 func TestColdDiskUploadFailureRetainsLocalAndTracksRemote(t *testing.T) {
 	f := newColdFixture(t)
 	want := f.contents()

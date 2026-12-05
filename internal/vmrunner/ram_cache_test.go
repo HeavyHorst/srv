@@ -66,6 +66,13 @@ func (f *ramCacheFixture) dir(name string) string {
 	return filepath.Join(f.s.config.InstancesDir, name)
 }
 
+// Replay through a fresh runner with only the original filesystem and VMM.
+func (f *ramCacheFixture) restartRunner() {
+	f.t.Helper()
+	f.s = NewServer(nil, f.s.config)
+	f.c = receiptHTTPClient(f.t, f.s.Handler())
+}
+
 func (f *ramCacheFixture) read(name, file string) string {
 	b, err := os.ReadFile(filepath.Join(f.dir(name), file))
 	if errors.Is(err, os.ErrNotExist) {
@@ -333,6 +340,70 @@ func TestCacheStopFallsBackToDiskOnlyStop(t *testing.T) {
 	}
 }
 
+func TestCacheStopRestartDuringCapture(t *testing.T) {
+	for _, point := range []string{"before-publication", "after-publication", "strict-thaw"} {
+		t.Run(point, func(t *testing.T) {
+			f := newRAMCacheFixture(t, 64*miBBytes)
+			q := f.boot("demo")
+			r, err := f.s.readReceipt(resultRequest(q))
+			if err != nil || r == nil {
+				t.Fatal(r, err)
+			}
+			r.SaveState, r.RAMCache = true, true
+			if point == "before-publication" {
+				r.CacheStopPhase = "freezing"
+				if err := f.s.writeReceipt(*r); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Publish the real fixture snapshot but leave the paused VMM alive.
+				if err := f.s.saveRAMState(context.Background(), r, stopFreezeAndCapture); err != nil {
+					t.Fatal(err)
+				}
+				if point == "strict-thaw" {
+					r.RAMCache, r.CacheStopPhase = false, "thaw"
+					if err := f.s.writeReceipt(*r); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			f.restartRunner()
+			err = f.stop(q, nil)
+			wantState := "closed"
+			if point == "strict-thaw" {
+				if err == nil {
+					t.Fatal("strict save fell back to disk-only stop")
+				}
+				wantState = "started"
+				select {
+				case <-f.exited[q.Name]:
+					t.Fatal("strict save rejection terminated its VMM")
+				default:
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			} else {
+				select {
+				case <-f.exited[q.Name]:
+				case <-time.After(5 * time.Second):
+					t.Fatal("successful stop left the original VMM running")
+				}
+			}
+			if got, err := f.s.readReceipt(resultRequest(q)); err != nil || got == nil || got.State != wantState {
+				t.Fatalf("expected original receipt %s after replay, got %+v, %v", wantState, got, err)
+			}
+			if point == "before-publication" {
+				f.mustBeDiskOnlyStop(q)
+				if got := f.requests(q.Name); !slices.Equal(got, []string{"ping"}) {
+					t.Fatalf("expected thaw confirmation without refreeze, got %v", got)
+				}
+			} else if f.cached(q.Name) == nil || f.read(q.Name, "vm-state") != "Paused" || f.read(q.Name, "disk/rootfs.img") != "original guest disk" || !slices.Equal(f.requests(q.Name), []string{"ping", "freeze"}) {
+				t.Fatal("replay discarded the published image or resumed its VM")
+			}
+		})
+	}
+}
+
 func TestCacheStopRetriesUnconfirmedThawBeforeShutdown(t *testing.T) {
 	f := newRAMCacheFixture(t, 64*miBBytes)
 	f.vmEnv = []string{"SRV_RECEIPT_SNAPSHOT_FAIL=1"}
@@ -352,6 +423,7 @@ func TestCacheStopRetriesUnconfirmedThawBeforeShutdown(t *testing.T) {
 	f.mu.Lock()
 	f.lostThaw = false
 	f.mu.Unlock()
+	f.restartRunner()
 	// A plain stop retry must recover the recorded fallback, not skip thaw.
 	if err := f.stop(q, func(req *StopRequest) { req.CacheState = false }); err != nil {
 		t.Fatal(err)
@@ -386,6 +458,7 @@ func TestCacheStopRetriesRejectedShutdownWithoutRefreezing(t *testing.T) {
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
+	f.restartRunner()
 	if err := f.stop(q, bound); err != nil {
 		t.Fatal(err)
 	}
@@ -402,12 +475,12 @@ func TestCacheStopRetriesRejectedShutdownWithoutRefreezing(t *testing.T) {
 }
 
 func TestBoundCacheStopRejectsIndependentExit(t *testing.T) {
-	f := newRAMCacheFixture(t, 0)
+	f := newRAMCacheFixture(t, 64*miBBytes)
 	marker := filepath.Join(t.TempDir(), "reject-shutdown")
 	if err := os.WriteFile(marker, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	f.vmEnv = []string{"SRV_RECEIPT_REJECT_SHUTDOWN_FILE=" + marker}
+	f.vmEnv = []string{"SRV_RECEIPT_SNAPSHOT_FAIL=1", "SRV_RECEIPT_REJECT_SHUTDOWN_FILE=" + marker}
 	q := f.boot("demo")
 	stopID := uuid.NewString()
 	bound := func(r *StopRequest) { r.CacheStopID = stopID }
@@ -429,12 +502,19 @@ func TestBoundCacheStopRejectsIndependentExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-f.exited[q.Name]
+	f.restartRunner()
+	if err := f.stop(q, bound); err == nil || !strings.Contains(err.Error(), "without proof") {
+		t.Fatalf("restart mistook independent exit for an accepted stop: %v", err)
+	}
 	start, err = f.c.ResolveInstanceStart(context.Background(), resultRequest(q))
 	if err != nil || start.Outcome != StartAbsent {
 		t.Fatalf("start receipt did not observe independent exit: %+v, %v", start, err)
 	}
 	if err := f.stop(q, bound); err == nil || !strings.Contains(err.Error(), "without proof") {
 		t.Fatalf("a closed start receipt proved the rejected stop: %v", err)
+	}
+	if got := f.requests(q.Name); !slices.Equal(got, []string{"ping", "freeze", "ping"}) {
+		t.Fatalf("guest actions after independent exit: %v", got)
 	}
 }
 
@@ -455,7 +535,7 @@ func TestBoundCacheStopRetriesAcknowledgedShutdownWithoutExit(t *testing.T) {
 	if err != nil || start.Outcome != StartRunning {
 		t.Fatalf("runner must not force-kill after the timeout: %+v, %v", start, err)
 	}
-	f.c = receiptHTTPClient(t, NewServer(nil, f.s.config).Handler())
+	f.restartRunner()
 	if err := f.stop(q, bound); err != nil {
 		t.Fatal("retry did not reissue shutdown to the live VM:", err)
 	}
@@ -465,7 +545,8 @@ func TestBoundCacheStopRetriesAcknowledgedShutdownWithoutExit(t *testing.T) {
 func TestBoundCacheStopRecoveryAfterAcceptedShutdown(t *testing.T) {
 	for _, reboot := range []bool{false, true} {
 		t.Run(fmt.Sprintf("host-reboot=%v", reboot), func(t *testing.T) {
-			f := newRAMCacheFixture(t, 0)
+			f := newRAMCacheFixture(t, 64*miBBytes)
+			f.vmEnv = []string{"SRV_RECEIPT_SNAPSHOT_FAIL=1"}
 			q := f.boot("demo")
 			stopID := uuid.NewString()
 			bound := func(r *StopRequest) { r.CacheStopID = stopID }
@@ -498,10 +579,13 @@ func TestBoundCacheStopRecoveryAfterAcceptedShutdown(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			f.c = receiptHTTPClient(t, NewServer(nil, f.s.config).Handler())
+			f.restartRunner()
 			err = f.stop(q, bound)
 			if reboot && (err == nil || !strings.Contains(err.Error(), "without proof")) || !reboot && err != nil {
 				t.Fatalf("recover stop with reboot=%v: %v", reboot, err)
+			}
+			if got := f.requests(q.Name); !slices.Equal(got, []string{"ping", "freeze", "ping"}) {
+				t.Fatalf("guest actions after accepted exit: %v", got)
 			}
 		})
 	}

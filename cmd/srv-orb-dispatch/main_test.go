@@ -897,8 +897,54 @@ func TestRetryPauseDoesNotStopRestartedOrb(t *testing.T) {
 			if s.VM.State != "stopped" || s.Stops != 1 {
 				t.Fatalf("original stop did not finish: %+v", s)
 			}
-			// A manual start keeps the Orb identity but changes its runtime.
-			s.VM.State, s.LoseStop = "ready", false
+			path := filepath.Join(h.dir, "state", s.VM.Name+".json")
+			readRecord := func() record {
+				t.Helper()
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var r record
+				if err := json.Unmarshal(data, &r); err != nil {
+					t.Fatal(err)
+				}
+				return r
+			}
+			r := readRecord()
+			proof := s.Results[r.RequestID]
+			if r.Pending != "stop" || proof["phase"] != "done" {
+				t.Fatal("lost reply must leave a pending stop with a committed receipt")
+			}
+			// Each dispatch is a fresh process. Start through fake SSH, without
+			// resolving or modifying the dispatcher's durable pending intent.
+			if out, err := h.ssh(append([]string{"start", r.Name, "--expect", "10000000-0000-4000-8000-000000000001"}, identity(r)...)...); err != nil {
+				t.Fatalf("external start: %v: %s", err, out)
+			}
+			s = h.read()
+			delete(s.Results, r.RequestID)
+			var options []string
+			if snapshot {
+				options = []string{"ORB_SNAPSHOT_ID=prepared-project"}
+			}
+			for _, receipt := range []string{"missing", "stale"} {
+				if receipt == "stale" {
+					proof["id"] = "20000000-0000-4000-8000-000000000002"
+					s.Results[r.RequestID] = proof
+				}
+				h.write(s)
+				if _, err := h.run("pause", "", options...); err == nil {
+					t.Fatalf("retry accepted %s receipt", receipt)
+				}
+				if after := readRecord(); after.Pending != "stop" || after.RequestID != r.RequestID {
+					t.Fatalf("%s receipt released or replaced pending stop", receipt)
+				}
+				s = h.read()
+				if s.Stops != 1 || s.VM.State != "ready" || len(s.Templates) != 0 {
+					t.Fatalf("retry mutated restarted orb with %s receipt", receipt)
+				}
+			}
+			proof["id"] = r.RequestID
+			s.Results[r.RequestID] = proof
 			h.write(s)
 			if snapshot {
 				out, err := h.run("pause", "", "ORB_SNAPSHOT_ID=prepared-project")
@@ -908,7 +954,10 @@ func TestRetryPauseDoesNotStopRestartedOrb(t *testing.T) {
 			} else {
 				h.must("pause", "")
 			}
-			if got := h.read(); got.Stops != 1 || got.VM.State != "ready" {
+			if after := readRecord(); after.Pending != "" || after.RequestID != "" {
+				t.Fatal("matching receipt did not release original stop")
+			}
+			if got := h.read(); got.Stops != 1 || got.VM.State != "ready" || len(got.Templates) != 0 {
 				t.Fatalf("retry stopped the successor: %+v", got)
 			}
 		})

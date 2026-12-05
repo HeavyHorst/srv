@@ -8,10 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -19,7 +16,8 @@ import (
 	"srv/internal/wazuh"
 )
 
-// WazuhMonitoring enrolls every ready tailnet guest with the Wazuh manager.
+// WazuhMonitoring enrolls ready tailnet guests with the Wazuh manager once an
+// admin opted them in; every guest starts opted out.
 // The asset is the guest name under AssetPrefix, which stays the same across
 // clean rebuilds, and the agent is named for the guest's hostname; the incarnation is the instance ID, sequenced by creation
 // time, so an ordinary boot reuses the agent and a rebuild replaces it.
@@ -58,8 +56,8 @@ func (p *Provisioner) SetWazuhMonitoring(ctx context.Context, m WazuhMonitoring)
 	p.monitoring = &monitoringWorker{WazuhMonitoring: m, ctx: ctx, active: map[string]bool{}}
 }
 
-// ResumeMonitoring queues every ready tailnet guest, so guests that kept
-// running across a control-plane restart are enrolled or re-delivered too.
+// ResumeMonitoring queues every ready tailnet guest, so opted-in guests that
+// kept running across a control-plane restart are enrolled or re-delivered too.
 func (p *Provisioner) ResumeMonitoring(ctx context.Context) error {
 	if p.monitoring == nil {
 		return nil
@@ -70,7 +68,7 @@ func (p *Provisioner) ResumeMonitoring(ctx context.Context) error {
 	}
 	for _, inst := range instances {
 		if monitorable(inst) {
-			// The attempt itself checks the image manifest or in-place mark.
+			// The attempt itself checks the opt-in.
 			p.requestMonitoring(inst.Name)
 		}
 	}
@@ -83,57 +81,31 @@ func monitorable(inst model.Instance) bool {
 	return inst.DeletedAt == nil && inst.State == model.StateReady && inst.GuestTailnet() && inst.TailnetNodeID != "" && inst.TailscaleIP != ""
 }
 
-// shipsWazuh reports whether the guest carries the agent: either its image
-// manifest records it, or an admin marked this incarnation as having the
-// agent installed in place (inPlace). Only the mark bypasses the manifest.
-func (p *Provisioner) shipsWazuh(ctx context.Context, inst model.Instance) (inPlace bool, ok bool, err error) {
-	if imageShipsWazuh(inst) {
-		return false, true, nil
-	}
-	inPlace, err = p.store.WazuhInPlace(ctx, inst.ID)
-	if err != nil {
-		return false, false, err
-	}
-	return inPlace, inPlace, nil
-}
-
-// AgentProber is implemented by guests that can confirm the in-place agent
-// and its srv enrollment units are installed before anything is registered.
+// AgentProber is implemented by guests that can confirm the agent and its
+// srv enrollment units are installed before anything is registered.
 type AgentProber interface {
 	ProbeAgent(ctx context.Context) error
 }
 
-// SetWazuhInPlace sets or clears an admin's mark that a VM's rootfs carries
-// an in-place installed agent, and requests enrollment when it is set.
-func (p *Provisioner) SetWazuhInPlace(ctx context.Context, name string, on bool) (model.Instance, error) {
+// SetWazuhOptIn opts a VM in to or out of Wazuh enrollment, and requests
+// enrollment when it is opted in. Opting out stops later enrollments; it
+// neither stops an agent that already reports nor retires its registration.
+func (p *Provisioner) SetWazuhOptIn(ctx context.Context, name string, on bool) (model.Instance, error) {
 	inst, err := p.store.GetInstance(ctx, name)
 	if err != nil {
 		return inst, err
 	}
 	if inst.KindName() != model.KindVM || !inst.GuestTailnet() {
-		return inst, errors.New("wazuh in-place applies only to tailnet VMs, not Orbs")
+		return inst, errors.New("wazuh enrollment applies only to tailnet VMs, not Orbs")
 	}
-	if err := p.store.SetWazuhInPlace(ctx, inst.ID, on); err != nil {
+	if err := p.store.SetWazuhOptIn(ctx, inst.ID, on); err != nil {
 		return inst, err
 	}
-	p.recordEvent(inst.ID, "wazuh", fmt.Sprintf("wazuh in-place agent mark set to %t", on), nil)
+	p.recordEvent(inst.ID, "wazuh", fmt.Sprintf("wazuh enrollment opt-in set to %t", on), nil)
 	if on && monitorable(inst) {
 		p.requestMonitoring(inst.Name)
 	}
 	return inst, nil
-}
-
-// imageShipsWazuh reports whether the guest booted an image whose build
-// manifest, beside its kernel, records the Wazuh agent. Guests from older
-// images, images built with SRV_WAZUH_AGENT=0 and Orbs are never contacted
-// or registered. A guest whose kernel moved out of its image directory (a
-// kernel upgrade) is no longer enrolled, which fails safe.
-func imageShipsWazuh(inst model.Instance) bool {
-	if inst.KernelPath == "" {
-		return false
-	}
-	manifest, err := os.ReadFile(filepath.Join(filepath.Dir(inst.KernelPath), "manifest.txt"))
-	return err == nil && strings.Contains("\n"+string(manifest), "\nwazuh_agent_version=")
 }
 
 // requestMonitoring starts enrolling a guest that just became ready. It
@@ -205,12 +177,12 @@ func (p *Provisioner) enrollGuest(w *monitoringWorker, name string) (model.Insta
 		// The next readiness requests enrollment again.
 		return inst, false, nil
 	}
-	inPlace, ships, err := p.shipsWazuh(ctx, inst)
+	optedIn, err := p.store.WazuhOptIn(ctx, inst.ID)
 	if err != nil {
 		return inst, true, err
 	}
-	if !ships {
-		// Guests from images without the agent are never contacted.
+	if !optedIn {
+		// Guests nobody opted in are never contacted.
 		return inst, false, nil
 	}
 	hostKey, err := p.guestSSHHostKey(ctx, inst)
@@ -222,16 +194,15 @@ func (p *Provisioner) enrollGuest(w *monitoringWorker, name string) (model.Insta
 		return inst, true, fmt.Errorf("connecting to guest: %w", err)
 	}
 	defer conn.Close()
-	if inPlace {
-		// The mark is an admin's claim; confirm it before registering, so a
-		// guest without the agent never gets a manager registration.
-		prober, ok := guest.(AgentProber)
-		if !ok {
-			return inst, false, errors.New("guest cannot confirm the in-place agent")
-		}
-		if err := prober.ProbeAgent(ctx); err != nil {
-			return inst, false, fmt.Errorf("in-place wazuh agent is not installed: %w", err)
-		}
+	// The opt-in says nothing about the rootfs: the agent comes with the
+	// image or an in-place install. Confirm it before registering, so a guest
+	// without the agent never gets a manager registration.
+	prober, ok := guest.(AgentProber)
+	if !ok {
+		return inst, false, errors.New("guest cannot confirm the wazuh agent")
+	}
+	if err := prober.ProbeAgent(ctx); err != nil {
+		return inst, false, fmt.Errorf("wazuh agent is not installed: %w", err)
 	}
 	// The guest accepts only an agent named for its hostname, the instance
 	// name. The prefix scopes the asset in the registration store.

@@ -205,7 +205,10 @@ type monitorHarness struct {
 	opened       []string
 	delivered    []string
 	probes       int
-	agentMissing bool // the guest lacks the in-place agent
+	agentMissing bool // the guest's rootfs lacks the agent
+	// optedOut leaves new incarnations as srv creates them; otherwise boot
+	// opts each one in, as an admin does with `wazuh enable`.
+	optedOut bool
 }
 
 func newMonitorHarness(t *testing.T) *monitorHarness {
@@ -216,13 +219,6 @@ func newMonitorHarness(t *testing.T) *monitorHarness {
 		return []tailscale.Device{{NodeID: "node-demo", Hostname: "demo", Addresses: []string{"100.64.0.10"}}}, nil
 	}
 	cfg := loadProvisionTestConfig(t, map[string]string{"SRV_GUEST_READY_TIMEOUT": "2s"})
-	// Guests boot an image whose manifest records the agent.
-	if err := os.MkdirAll(cfg.ImagesDir(), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cfg.ImagesDir(), "manifest.txt"), []byte("arch=x86_64\nwazuh_agent_version=4.14.9-1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	h := &monitorHarness{t: t, st: newProvisionTestStore(t, cfg), manager: &monitorManager{agents: map[string]wazuh.Agent{}}}
 
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
@@ -286,8 +282,15 @@ func (h *monitorHarness) boot(id string, created time.Time, attempt string) mode
 		if err := h.st.UpdateInstance(ctx, inst); err != nil {
 			h.t.Fatal(err)
 		}
-	} else if err := h.st.CreateInstance(ctx, inst); err != nil {
-		h.t.Fatal(err)
+	} else {
+		if err := h.st.CreateInstance(ctx, inst); err != nil {
+			h.t.Fatal(err)
+		}
+		if !h.optedOut {
+			if err := h.st.SetWazuhOptIn(ctx, inst.ID, true); err != nil {
+				h.t.Fatal(err)
+			}
+		}
 	}
 	got, err := h.p.ReconcileInstance(ctx, inst.Name)
 	if err != nil || got.State != model.StateReady {
@@ -479,56 +482,38 @@ func TestProvisioningMonitoringCoalescesRequests(t *testing.T) {
 	}
 }
 
-// Guests from images without the agent, such as every guest created before
-// the agent shipped, are neither registered nor contacted.
-func TestProvisioningMonitoringSkipsImagesWithoutAgent(t *testing.T) {
-	for _, manifest := range []string{"arch=x86_64\nwazuh_agent=disabled\n", ""} {
-		h := newMonitorHarness(t)
-		path := filepath.Join(h.p.cfg.ImagesDir(), "manifest.txt")
-		if manifest == "" {
-			os.Remove(path)
-		} else if err := os.WriteFile(path, []byte(manifest), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		inst := h.boot("demo-id-1", time.Now().UTC(), "attempt-1")
-		if err := h.p.ResumeMonitoring(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		h.settle()
-		agents, registers, _ := h.manager.snapshot()
-		if len(agents) != 0 || registers != 0 || len(h.opened) != 0 || len(h.events(inst.ID)) != 0 {
-			t.Fatalf("manifest %q: agents %v, registers %d, guest connections %v, events %v", manifest, agents, registers, h.opened, h.events(inst.ID))
-		}
-	}
-}
-
-// removeManifest makes the harness image one without the agent, like the
-// images existing guests booted before the agent shipped.
-func (h *monitorHarness) removeManifest() {
-	h.t.Helper()
-	if err := os.Remove(filepath.Join(h.p.cfg.ImagesDir(), "manifest.txt")); err != nil {
-		h.t.Fatal(err)
-	}
-}
-
-// An admin's in-place mark is the only way past the manifest gate: unmarked
-// guests are never contacted, marked ones enroll once the agent is confirmed.
-func TestProvisioningMonitoringInPlaceMark(t *testing.T) {
+// Every guest starts opted out: although its rootfs carries the agent, it is
+// neither registered nor contacted, at readiness or after a service restart.
+func TestProvisioningMonitoringOptedOutByDefault(t *testing.T) {
 	h := newMonitorHarness(t)
-	h.removeManifest()
+	h.optedOut = true
+	inst := h.boot("demo-id-1", time.Now().UTC(), "attempt-1")
+	if err := h.p.ResumeMonitoring(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.settle()
+	agents, registers, _ := h.manager.snapshot()
+	if len(agents) != 0 || registers != 0 || len(h.opened) != 0 || len(h.events(inst.ID)) != 0 {
+		t.Fatalf("agents %v, registers %d, guest connections %v, events %v", agents, registers, h.opened, h.events(inst.ID))
+	}
+}
+
+// An admin's opt-in is the only way to be enrolled, and it lasts for one
+// incarnation.
+func TestProvisioningMonitoringOptIn(t *testing.T) {
+	h := newMonitorHarness(t)
+	h.optedOut = true
 	inst := h.boot("demo-id-1", time.Now().UTC(), "attempt-1")
 	h.settle()
-	if agents, registers, _ := h.manager.snapshot(); len(agents) != 0 || registers != 0 || len(h.opened) != 0 {
-		t.Fatalf("unmarked guest enrolled: agents %v, registers %d, opened %v", agents, registers, h.opened)
-	}
 
-	if _, err := h.p.SetWazuhInPlace(context.Background(), "demo", true); err != nil {
+	// Opting in a ready guest enrolls it at once, after confirming the agent.
+	if _, err := h.p.SetWazuhOptIn(context.Background(), "demo", true); err != nil {
 		t.Fatal(err)
 	}
 	h.settle()
 	agents, registers, _ := h.manager.snapshot()
 	if len(agents) != 1 || registers != 1 || h.probes != 1 {
-		t.Fatalf("marked guest: agents %v, registers %d, probes %d", agents, registers, h.probes)
+		t.Fatalf("opted-in guest: agents %v, registers %d, probes %d", agents, registers, h.probes)
 	}
 	for _, a := range agents {
 		if a.Name != "demo" || a.Status != "active" {
@@ -539,62 +524,60 @@ func TestProvisioningMonitoringInPlaceMark(t *testing.T) {
 		t.Fatalf("events %v", ev)
 	}
 
-	// Clearing the mark stops enrollment on the next readiness.
-	if _, err := h.p.SetWazuhInPlace(context.Background(), "demo", false); err != nil {
+	// The opt-in survives a reboot of the incarnation.
+	h.boot("demo-id-1", inst.CreatedAt, "attempt-2")
+	h.settle()
+	if len(h.delivered) != 2 {
+		t.Fatalf("reboot delivered %d identities, want 2", len(h.delivered))
+	}
+
+	// Opting out stops enrollment on the next readiness.
+	if _, err := h.p.SetWazuhOptIn(context.Background(), "demo", false); err != nil {
 		t.Fatal(err)
 	}
 	opened := len(h.opened)
-	h.boot("demo-id-1", inst.CreatedAt, "attempt-2")
+	h.boot("demo-id-1", inst.CreatedAt, "attempt-3")
 	h.settle()
 	if len(h.opened) != opened {
-		t.Fatalf("cleared mark still contacted the guest: %v", h.opened)
+		t.Fatalf("opted-out guest still contacted: %v", h.opened)
 	}
 
-	// A clean rebuild is a new incarnation and starts unmarked.
+	// A clean rebuild is a new incarnation and starts opted out.
+	if _, err := h.p.SetWazuhOptIn(context.Background(), "demo", true); err != nil {
+		t.Fatal(err)
+	}
+	h.settle()
 	if err := h.st.DeleteInstance(context.Background(), "demo"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.p.SetWazuhInPlace(context.Background(), "demo", true); err == nil {
-		t.Fatal("mark set on a deleted instance")
+	if _, err := h.p.SetWazuhOptIn(context.Background(), "demo", true); err == nil {
+		t.Fatal("deleted instance opted in")
 	}
-	rebuilt := h.boot("demo-id-2", inst.CreatedAt.Add(time.Minute), "attempt-3")
-	if on, err := h.st.WazuhInPlace(context.Background(), rebuilt.ID); err != nil || on {
-		t.Fatalf("rebuilt incarnation mark %t, %v", on, err)
+	opened = len(h.opened)
+	rebuilt := h.boot("demo-id-2", inst.CreatedAt.Add(time.Minute), "attempt-4")
+	h.settle()
+	if on, err := h.st.WazuhOptIn(context.Background(), rebuilt.ID); err != nil || on || len(h.opened) != opened {
+		t.Fatalf("rebuilt incarnation opt-in %t, %v, guest connections %v", on, err, h.opened)
 	}
 }
 
-// A marked guest whose rootfs lacks the agent is never registered.
-func TestProvisioningMonitoringInPlaceMissingAgent(t *testing.T) {
+// An opted-in guest whose rootfs lacks the agent, such as one from an older
+// image, is never registered.
+func TestProvisioningMonitoringMissingAgent(t *testing.T) {
 	h := newMonitorHarness(t)
-	h.removeManifest()
 	h.agentMissing = true
 	inst := h.boot("demo-id-1", time.Now().UTC(), "attempt-1")
-	h.settle()
-	if _, err := h.p.SetWazuhInPlace(context.Background(), "demo", true); err != nil {
-		t.Fatal(err)
-	}
 	h.settle()
 	agents, registers, _ := h.manager.snapshot()
 	if len(agents) != 0 || registers != 0 || h.probes != 1 || len(h.delivered) != 0 {
 		t.Fatalf("agents %v, registers %d, probes %d, delivered %d", agents, registers, h.probes, len(h.delivered))
 	}
-	if ev := h.events(inst.ID); len(ev) == 0 || ev[0] != "monitoring not enrolled" {
+	if ev := h.events(inst.ID); len(ev) != 1 || ev[0] != "monitoring not enrolled" {
 		t.Fatalf("events %v", ev)
 	}
 }
 
-// Manifest images enroll without a mark and without the in-place probe.
-func TestProvisioningMonitoringManifestNeedsNoMark(t *testing.T) {
-	h := newMonitorHarness(t)
-	h.agentMissing = true // the probe must not run
-	h.boot("demo-id-1", time.Now().UTC(), "attempt-1")
-	h.settle()
-	if agents, registers, _ := h.manager.snapshot(); len(agents) != 1 || registers != 1 || h.probes != 0 {
-		t.Fatalf("agents %v, registers %d, probes %d", agents, registers, h.probes)
-	}
-}
-
-// Orbs can be neither marked nor enrolled.
+// Orbs can be neither opted in nor enrolled.
 func TestProvisioningMonitoringExcludesOrbs(t *testing.T) {
 	h := newMonitorHarness(t)
 	orb := provisionTestInstance(h.p.cfg, "orb-1", model.StateReady, time.Now().UTC())
@@ -603,10 +586,10 @@ func TestProvisioningMonitoringExcludesOrbs(t *testing.T) {
 	if err := h.st.CreateInstance(context.Background(), orb); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.p.SetWazuhInPlace(context.Background(), "orb-1", true); err == nil {
-		t.Fatal("orb accepted the in-place mark")
+	if _, err := h.p.SetWazuhOptIn(context.Background(), "orb-1", true); err == nil {
+		t.Fatal("orb accepted the opt-in")
 	}
-	if err := h.st.SetWazuhInPlace(context.Background(), orb.ID, true); err != nil {
+	if err := h.st.SetWazuhOptIn(context.Background(), orb.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.p.ResumeMonitoring(context.Background()); err != nil {

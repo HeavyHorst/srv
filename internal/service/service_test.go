@@ -2228,6 +2228,45 @@ func TestCmdFSCKDeniesOtherUsers(t *testing.T) {
 	}
 }
 
+func TestCmdWazuhOptsVMInAndOut(t *testing.T) {
+	ctx := context.Background()
+	st := newServiceTestStore(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config.Config{Hostname: "srv", AdminUsers: []string{"ops@example.com"}}
+	prov, err := provision.New(cfg, logger, st)
+	if err != nil {
+		t.Fatalf("provision.New(): %v", err)
+	}
+	app := &App{cfg: cfg, log: logger, store: st, provisioner: prov}
+	admin := model.Actor{UserLogin: "ops@example.com"}
+
+	inst := serviceTestInstance("alpha", model.StateStopped, time.Date(2026, time.March, 29, 12, 0, 0, 0, time.UTC))
+	if err := st.CreateInstance(ctx, inst); err != nil {
+		t.Fatalf("CreateInstance: %v", err)
+	}
+	if on, err := st.WazuhOptIn(ctx, inst.ID); err != nil || on {
+		t.Fatalf("new instance opt-in = %t, %v, want opted out", on, err)
+	}
+
+	for _, step := range []struct {
+		verb string
+		want bool
+	}{{"enable", true}, {"disable", false}} {
+		result, err := app.dispatch(ctx, admin, commandRequest{args: []string{"wazuh", step.verb, inst.Name}})
+		if err != nil || result.exitCode != 0 || result.stdout != "wazuh-"+step.verb+": alpha\n" {
+			t.Fatalf("dispatch(wazuh %s) = %#v, %v", step.verb, result, err)
+		}
+		if on, err := st.WazuhOptIn(ctx, inst.ID); err != nil || on != step.want {
+			t.Fatalf("after wazuh %s: opt-in = %t, %v", step.verb, on, err)
+		}
+	}
+
+	result, err := app.dispatch(ctx, admin, commandRequest{args: []string{"wazuh", "enable"}})
+	if err == nil || result.exitCode != 2 || !strings.Contains(result.stderr, "usage: wazuh enable|disable <name>") {
+		t.Fatalf("dispatch(wazuh enable) = %#v, %v, want usage error", result, err)
+	}
+}
+
 func TestCmdLogsReturnsRecentOutput(t *testing.T) {
 	ctx := context.Background()
 	st := newServiceTestStore(t)

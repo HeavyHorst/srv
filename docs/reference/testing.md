@@ -108,13 +108,21 @@ python3 test/qemu/run.py all --kernel /path/to/vmlinuz \
     --modules /path/to/lib/modules/KERNEL_VERSION --busybox /path/to/busybox
 ```
 
-Run `net` or `durability` instead of `all` for a single suite. The harness uses
-x86-64 QEMU with TCG, a matching Linux kernel and module tree, static BusyBox,
+Run `net`, `durability`, or `btrfs` instead of `all` for a single suite.
+The harness uses x86-64 QEMU with TCG, a matching Linux kernel and module tree, static BusyBox,
 Go, `kmod`, and Python 3. Durability also needs `mke2fs`; networking copies
 `ip`, `iptables-nft` (with Debian's amd64 xtables library layout), and `nft`
-into the initramfs with their libraries. Use `--logs DIR` to keep the guest
-console output. The host needs neither root nor KVM. QEMU has no external NIC.
+into the initramfs with their libraries. The Btrfs suite needs `zstd`, GNU `cp`,
+a guest kernel with Btrfs support, and `btrfs-progs` 6.10.1 or newer (or a
+backport of the [reverse-receive fix](operations.md)). The harness copies
+`btrfs` from `PATH`. Use `--logs DIR` to keep the guest console output. The host
+needs neither root nor KVM. QEMU has no external NIC.
 
+- **Btrfs:** Mount two disposable virtio disks in the guest. Run the cold-store
+  send/receive tests with and without zstd, including incremental restore and
+  checksum rejection. Run the migration preflight against a store on the source
+  filesystem and a store on the other disk; only the first may pass. This suite
+  uses the guest kernel's Btrfs implementation and does not launch Firecracker.
 - **Durability:** Record the guest's block writes and flushes over NBD. For each
   checkpoint, start a new guest with a disk rebuilt through the last flush.
   Check the SQLite request and its binding across admission, execution, and

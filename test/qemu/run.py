@@ -56,6 +56,16 @@ done
 if [ "$mode" = net ]; then
     for module in @NET_MODULES@; do /sbin/modprobe "$module"; done
     /guest net
+elif [ "$mode" = btrfs ]; then
+    chmod 0755 /  # Cold-store checks every storage ancestor, including initramfs root.
+    for module in virtio_pci virtio_blk btrfs; do /sbin/modprobe "$module"; done
+    mkdir /source /remote
+    mount -t btrfs /dev/vda /source
+    mount -t btrfs /dev/vdb /remote
+    export COLDSTORE_TEST_SOURCE=/source COLDSTORE_TEST_REMOTE=/remote
+    /coldstore.test -test.v -test.run '^TestBtrfsTwoFilesystems$'
+    /vmrunner.test -test.v -test.run '^TestNativeMigrationFilesystemIntegration$'
+    echo SRV-PASS btrfs
 else
     for module in @DISK_MODULES@; do /sbin/modprobe "$module"; done
     # Prevent periodic writeback/journal commits from rescuing missing syncs.
@@ -108,7 +118,10 @@ def initramfs(args, base):
     copy(args.busybox, root / 'bin/busybox')
     mode_net = args.mode in ('net', 'all')
     mode_disk = args.mode in ('durability', 'all')
+    mode_btrfs = args.mode in ('btrfs', 'all')
     binaries = {'modprobe': tool('modprobe')}
+    if mode_btrfs:
+        binaries.update({name: tool(name) for name in ('btrfs', 'zstd', 'cp')})
     if mode_net:
         binaries.update(ip=tool('ip'), nft=args.nft or tool('nft'),
                         **{'xtables-nft-multi': tool('xtables-nft-multi')})
@@ -127,7 +140,10 @@ def initramfs(args, base):
     target = root / 'lib/modules' / version
     for metadata in ('modules.builtin', 'modules.builtin.modinfo', 'modules.order'):
         copy(modules / metadata, target / metadata)
-    for name in (NET_MODULES if mode_net else ()) + (DISK_MODULES if mode_disk else ()):
+    drivers = (NET_MODULES if mode_net else ()) + (DISK_MODULES if mode_disk else ())
+    if mode_btrfs:
+        drivers += ('virtio_pci', 'virtio_blk', 'btrfs')
+    for name in dict.fromkeys(drivers):
         p = command('modprobe', '-d', modules.parents[2], '-S', version,
                     '--show-depends', name, text=True, stdout=subprocess.PIPE)
         for line in p.stdout.splitlines():
@@ -138,8 +154,11 @@ def initramfs(args, base):
     init = INIT.replace('@NET_MODULES@', ' '.join(NET_MODULES)).replace('@DISK_MODULES@', ' '.join(DISK_MODULES))
     (root / 'init').write_text(init)
     (root / 'init').chmod(0o755)
-    command('go', 'build', '-tags', 'srv_qemu_guest', '-o', root / 'guest', './test/qemu',
-            cwd=REPO, env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'})
+    env = {**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'}
+    command('go', 'build', '-tags', 'srv_qemu_guest', '-o', root / 'guest', './test/qemu', cwd=REPO, env=env)
+    if mode_btrfs:
+        for pkg in ('coldstore', 'vmrunner'):
+            command('go', 'test', '-c', '-o', root / f'{pkg}.test', f'./internal/{pkg}', cwd=REPO, env=env)
     archive = base / 'initramfs.gz'
     with gzip.open(archive, 'wb', compresslevel=3) as stream:
         for ino, path in enumerate(sorted(root.rglob('*')), 1):
@@ -200,7 +219,7 @@ class Console:
 
 
 @contextmanager
-def guest(args, archive, log, mode, *, disk=None, nbd=None, cut=None, boot=None):
+def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=None, boot=None):
     cmdline = f'console=ttyS0 quiet panic=1 srv.mode={mode}'
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
@@ -211,6 +230,8 @@ def guest(args, archive, log, mode, *, disk=None, nbd=None, cut=None, boot=None)
     if disk or nbd:
         source = str(disk) if disk else f'nbd:unix:{nbd}'
         cmd += ['-drive', f'if=virtio,format=raw,cache=writeback,file={source}']
+    if remote:
+        cmd += ['-drive', f'if=virtio,format=raw,file={remote}']
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
         console = None
         try:
@@ -278,9 +299,23 @@ def durability(args, archive, base):
             console.until(f'SRV-PASS recover {want} {boot}')
 
 
+def btrfs(args, archive, base):
+    source, remote = base / 'source.raw', base / 'remote.raw'
+    for path in (source, remote):
+        with path.open('xb') as f:
+            f.truncate(256 << 20)
+        command('mkfs.btrfs', '-q', path)
+    with guest(args, archive, base / 'btrfs.log', 'btrfs', disk=source, remote=remote) as console:
+        # Go can report a parent PASS even if its subtests skipped.
+        for name in ('TestBtrfsTwoFilesystems/compression=', 'TestBtrfsTwoFilesystems/compression=zstd',
+                     'TestNativeMigrationFilesystemIntegration'):
+            console.until(f'--- PASS: {name} (')
+        console.until('SRV-PASS btrfs')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('net', 'durability', 'all'))
+    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'all'))
     parser.add_argument('--kernel', required=True, type=Path)
     parser.add_argument('--modules', required=True, type=Path, help='matching /lib/modules/<release> directory')
     parser.add_argument('--busybox', required=True, type=Path, help='static x86-64 BusyBox')
@@ -295,6 +330,8 @@ def main():
     tool('qemu-system-x86_64')
     if args.mode in ('durability', 'all'):
         tool('mke2fs')
+    if args.mode in ('btrfs', 'all'):
+        tool('mkfs.btrfs')
 
     with tempfile.TemporaryDirectory(prefix='srv-qemu-', dir='/tmp') as tmp:
         base = Path(tmp)
@@ -305,6 +342,8 @@ def main():
                     console.until('SRV-PASS net')
             if args.mode in ('durability', 'all'):
                 durability(args, archive, base)
+            if args.mode in ('btrfs', 'all'):
+                btrfs(args, archive, base)
         finally:
             if args.logs:
                 args.logs.mkdir(parents=True, exist_ok=True)

@@ -196,7 +196,7 @@ func ramSnapshotVersion(ctx context.Context, binary *os.File) (string, error) {
 
 // Called while holding the lifecycle lock and a verified pidfd. Persist the
 // complete image before killing the paused VM; retries never resume the source.
-func (s *Server) saveRAMState(ctx context.Context, r *startReceipt) error {
+func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopAction) error {
 	// Keep the lifecycle lock across HTTP disconnects while the VMM writes RAM.
 	timeout := 10 * time.Minute
 	if r.RAMCache {
@@ -227,7 +227,7 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt) error {
 		// Retry a failed directory sync before acknowledging the saved image.
 		return syncDirectory(filepath.Dir(s.ramStateDir(r.Name)))
 	}
-	if r.RAMCache && r.CacheStopPhase == "freezing" {
+	if action == stopRecoverCapture {
 		return errors.New("interrupted cache save may have left the guest frozen")
 	}
 	jail, err := resolveJailerRuntimePaths(s.config.JailerBaseDir, s.config.FirecrackerBinary, r.Name)
@@ -275,7 +275,7 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt) error {
 	if err != nil {
 		return err
 	}
-	if r.RAMCache {
+	if action == stopFreezeAndCapture {
 		// Nothing may write between the freeze and the pause, so no file can
 		// exist only in the saved RAM.
 		guest := filepath.Join(s.config.InstancesDir, r.Name, "orb.vsock")
@@ -286,7 +286,7 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt) error {
 		if err := orbguest.Ping(freezeCtx, guest); err != nil {
 			return fmt.Errorf("contact guest before freeze: %w", err)
 		}
-		r.CacheStopPhase = "freezing"
+		r.CacheStopPhase = cacheStopFreezing
 		if err := s.writeReceipt(*r); err != nil {
 			return err
 		}

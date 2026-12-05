@@ -400,35 +400,9 @@ func dispatch(ctx context.Context, c config, j job) error {
 		}
 		r.Phase = "deleted"
 	}
-	completedPauseStop := false
-	if r.Pending != "" {
-		pending := r.Pending
-		if j.operation == "cancel" {
-			if j.expected != r.RequestID {
-				return errors.New("pending request ID mismatch")
-			}
-			args := append([]string{"operation-cancel", r.RequestID, r.Name, r.Pending}, identity(r)...)
-			if _, err := control(ctx, c, r, args...); err != nil {
-				return err
-			}
-		}
-		phase, err := resolveOperation(ctx, c, path, &r, j.operation == "spawn" || j.operation == "pause")
-		if err != nil {
-			// Only bootstrap has a downstream generation fence. A fresh spawn
-			// may supersede it; start/stop never infer completion from state.
-			if r.Pending != "bootstrap" || (j.operation != "spawn" && j.operation != "delete") {
-				return err
-			}
-		}
-		if j.operation == "cancel" {
-			return nil
-		}
-		completedPauseStop = j.operation == "pause" && pending == "stop" && phase == "done"
-		if completedPauseStop && j.snapshot == "" {
-			return nil // This invocation finished the original pause, not a new one.
-		}
-	} else if j.operation == "cancel" {
-		return errors.New("no pending operation")
+	recovery, err := recoverPending(ctx, c, path, &r, j)
+	if err != nil || recovery == finishJob {
+		return err
 	}
 	if v != nil && r.Phase == "new" {
 		return errors.New("VM already exists without a dispatch record; refusing to adopt it")
@@ -544,7 +518,7 @@ func dispatch(ctx context.Context, c config, j job) error {
 	switch j.operation {
 	case "pause":
 		if v.State != "stopped" {
-			if completedPauseStop {
+			if recovery == snapshotWithoutStop {
 				return errors.New("orb restarted after the original pause; refusing to stop it for a snapshot")
 			}
 			var options []string

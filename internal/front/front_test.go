@@ -149,6 +149,24 @@ func TestMigrationCompletionOrdering(t *testing.T) {
 	}
 }
 
+func TestMigrationLostCommitReplies(t *testing.T) {
+	for _, point := range []string{"import", "complete"} {
+		t.Run(point, func(t *testing.T) {
+			backend := newMigrationBackend(t, nil, "lost-"+point)
+			_, _, err := run(router(backend.run), "migrate", "a/vm", "--to", "b")
+			if err == nil || !strings.Contains(err.Error(), "recover manually") {
+				t.Fatalf("expected manual recovery, got %v", err)
+			}
+			if !backend.imported[backend.tokens["vm"]] || backend.count("b/import") != 1 || backend.completed["vm"] != (point == "complete") {
+				t.Fatalf("unexpected committed state after lost %s reply: %v", point, backend.events)
+			}
+			if backend.count("a/prepare") != 1 || backend.count("a/complete") != backend.count("b/receipt") || backend.count("a/complete") > 1 || backend.count("a/cleanup")+backend.count("a/start")+backend.count("b/start") != 0 {
+				t.Fatalf("migration continued or retried after lost %s reply: %v", point, backend.events)
+			}
+		})
+	}
+}
+
 // The fake retains shared bases across Router calls, but every disk and import
 // is scoped to the newly prepared token. Stream producers and consumers run
 // concurrently, so only the event log is shared between their goroutines.
@@ -273,6 +291,9 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 				return errors.New("source completion before verified target receipt")
 			}
 			b.completed[name] = true
+			if b.failure == "lost-complete" {
+				return io.ErrUnexpectedEOF
+			}
 			_, err := io.WriteString(out, `{}`)
 			return err
 		}
@@ -330,6 +351,9 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 				return errors.New("metadata imported before disk transfer")
 			}
 			b.imported[token] = true
+			if b.failure == "lost-import" {
+				return io.ErrUnexpectedEOF
+			}
 			return nil
 		case "cleanup":
 			if !b.completed[q.Name] {

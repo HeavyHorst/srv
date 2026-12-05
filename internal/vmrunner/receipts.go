@@ -77,6 +77,13 @@ type startReceipt struct {
 	SaveState    bool   `json:",omitempty"`
 	// With SaveState: the save is best-effort and falls back to a plain stop.
 	RAMCache bool `json:",omitempty"`
+	// CacheStopPhase records the point after which a guest might be frozen,
+	// and keeps retries on the fallback path once a save has been abandoned.
+	CacheStopPhase string `json:",omitempty"`
+	// Proof requires this stop ID, an acknowledged stop action, and closure
+	// after verifying exit on the original host boot.
+	CacheStopID       string `json:",omitempty"`
+	CacheStopAccepted bool   `json:",omitempty"`
 }
 
 func receiptKey(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
@@ -394,6 +401,13 @@ func (s *Server) finishDeadReceiptLocked(r *startReceipt) (StartResponse, error)
 	if err := s.cleanupVMRuntime(r.Name); err != nil {
 		return StartResponse{}, err
 	}
+	if r.CacheStopAccepted {
+		boot, err := hostBootID()
+		if err != nil {
+			return StartResponse{}, err
+		}
+		r.CacheStopAccepted = boot == r.HostBootID
+	}
 	r.State = "closed"
 	if err := s.writeReceipt(*r); err != nil {
 		return StartResponse{}, err
@@ -609,7 +623,27 @@ func (s *Server) receiptStop(ctx context.Context, req StopRequest) error {
 	if r == nil {
 		return errors.New("start receipt not found")
 	}
+	if r.State != "closed" && r.CacheStopID != "" && r.CacheStopID != req.CacheStopID {
+		return errors.New("another cache stop owns this runtime")
+	}
+	if req.CacheStopID != "" {
+		if r.State == "closed" {
+			if r.CacheStopID == req.CacheStopID && r.CacheStopAccepted {
+				return nil
+			}
+			return errors.New("runtime closed without proof of this cache stop")
+		}
+		if r.CacheStopID == "" {
+			r.CacheStopID = req.CacheStopID
+			if err := s.writeReceipt(*r); err != nil {
+				return err
+			}
+		}
+	}
 	// An explicit save also makes an interrupted cache stop strict.
+	if req.SaveState && (r.CacheStopPhase == "thaw" || r.CacheStopPhase == "shutdown") {
+		return errors.New("RAM cache fallback is already in progress; retry the disk-only stop")
+	}
 	if req.SaveState && (!r.SaveState || (r.RAMCache && r.State == "started")) {
 		if r.State != "started" || r.ResumeConfig == "" {
 			return errors.New("saving RAM requires a running VM started with RAM-state support")
@@ -622,7 +656,7 @@ func (s *Server) receiptStop(ctx context.Context, req StopRequest) error {
 			return err
 		}
 	}
-	if req.CacheState && !r.SaveState && r.State == "started" && r.ResumeConfig != "" && s.config.RAMCacheBytes > 0 {
+	if req.CacheState && !r.CacheStopAccepted && !r.SaveState && r.CacheStopPhase == "" && r.State == "started" && r.ResumeConfig != "" && s.config.RAMCacheBytes > 0 {
 		if err := s.checkRAMStateLayout(r.Name); err != nil {
 			s.log.Warn("not caching RAM; stopping from disk only", "name", r.Name, "err", err)
 		} else {
@@ -634,6 +668,15 @@ func (s *Server) receiptStop(ctx context.Context, req StopRequest) error {
 	}
 	if err := s.stopReceiptLocked(ctx, *r); err != nil {
 		return err
+	}
+	if req.CacheStopID != "" {
+		proof, err := s.readReceipt(q)
+		if err != nil {
+			return err
+		}
+		if proof == nil || proof.State != "closed" || proof.CacheStopID != req.CacheStopID || !proof.CacheStopAccepted {
+			return errors.New("runtime closed without proof of this cache stop")
+		}
 	}
 	if req.SaveState {
 		state, err := s.readRAMState(r.Name)
@@ -690,8 +733,11 @@ func (s *Server) stopReceiptLocked(ctx context.Context, r startReceipt) error {
 	}
 	// Signals target the stable pidfd, never a caller-supplied or reused PID.
 	grace := gracefulStopTimeout
-	if r.SaveState {
-		err := s.saveRAMState(ctx, r)
+	if r.SaveState && !r.CacheStopAccepted {
+		err := errors.New("retrying RAM cache fallback")
+		if r.CacheStopPhase != "thaw" {
+			err = s.saveRAMState(ctx, &r)
+		}
 		if err != nil && !r.RAMCache {
 			return err
 		}
@@ -702,19 +748,36 @@ func (s *Server) stopReceiptLocked(ctx context.Context, r startReceipt) error {
 			}
 		}
 	}
-	if r.SaveState {
+	if r.SaveState && !r.CacheStopAccepted {
 		grace = 0 // Never run guest shutdown after capturing RAM and disk state.
-	} else {
+	} else if !r.SaveState {
+		// An API acknowledgement is not guest exit. If the same runtime
+		// survived the wait, retry its shutdown without escalating to SIGKILL.
 		stopCtx, cancel := context.WithTimeout(context.Background(), gracefulStopRequestTimeout)
-		_ = requestGuestShutdown(stopCtx, filepath.Join(s.config.InstancesDir, r.Name, "firecracker.sock"))
+		err := requestGuestShutdown(stopCtx, filepath.Join(s.config.InstancesDir, r.Name, "firecracker.sock"))
 		cancel()
+		if err != nil && (r.CacheStopID != "" || r.CacheStopPhase == "shutdown") {
+			return fmt.Errorf("request shutdown after RAM cache fallback: %w", err)
+		}
+		if r.CacheStopID != "" && !r.CacheStopAccepted {
+			r.CacheStopAccepted = true
+			if err := s.writeReceipt(r); err != nil {
+				return err
+			}
+		}
 	}
 	if err := waitPidfd(fd, grace); err != nil {
-		if !errors.Is(err, errProcessExitTimeout) {
+		if !errors.Is(err, errProcessExitTimeout) || r.CacheStopPhase == "shutdown" || (r.CacheStopID != "" && (!r.SaveState || r.CacheStopAccepted)) {
 			return err
 		}
-		if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+		if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && (r.CacheStopID != "" || !errors.Is(err, unix.ESRCH)) {
 			return err
+		}
+		if r.CacheStopID != "" {
+			r.CacheStopAccepted = true
+			if err := s.writeReceipt(r); err != nil {
+				return err
+			}
 		}
 		if err := waitPidfd(fd, postKillWaitTimeout); err != nil {
 			return err
@@ -730,6 +793,7 @@ func (s *Server) stopReceiptLocked(ctx context.Context, r startReceipt) error {
 		return err
 	}
 	r.State = "closed"
+	r.CacheStopPhase = ""
 	return s.writeReceipt(r)
 }
 

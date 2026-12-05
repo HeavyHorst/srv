@@ -74,6 +74,8 @@ type testServer struct {
 	Creates              int
 	CreateAttempts       int
 	LateStop             bool
+	InterruptedCacheStop bool
+	CanResumeCacheStop   bool
 	LoseBootstrap        bool
 	VM                   *testVM
 	Disk                 string
@@ -349,6 +351,16 @@ func fakeSSH() error {
 	case "inspect":
 		return emit(map[string]any{"instance": s.VM})
 	case "stop":
+		if len(args) == 10 && args[3] == "--resume-cache-stop" {
+			r := s.Results[args[5]]
+			binding, _ := json.Marshal(append([]string{"stop", args[2]}, args[6:]...))
+			if !s.CanResumeCacheStop || args[4] != "--expect" || r["command"] != "stop" || r["phase"] != "executing" || r["arguments"] != string(binding) {
+				return fmt.Errorf("original cache stop cannot resume")
+			}
+			s.VM.State = "stopped"
+			r["phase"] = "done"
+			return write()
+		}
 		saveState := len(args) > 3 && args[3] == "--cache-state"
 		if saveState {
 			args = append(args[:3:3], args[4:]...)
@@ -357,6 +369,13 @@ func fakeSSH() error {
 		s.Stops++
 		if err := finish("stop", 0); err != nil {
 			return err
+		}
+		if saveState && s.InterruptedCacheStop {
+			s.Results[args[4]]["phase"] = "executing"
+			if err := write(); err != nil {
+				return err
+			}
+			return fmt.Errorf("runner could not complete cache stop")
 		}
 		if s.RejectStop {
 			s.Results[args[4]]["phase"], s.Results[args[4]]["exit_code"] = "failed", 1
@@ -812,6 +831,87 @@ func TestDispatchFailedStopStaysFenced(t *testing.T) {
 	s = h.read()
 	if s.Stops != 1 || s.VM.State != "ready" || s.VM.Generation != 1 {
 		t.Fatal("stop failure was retried as another stop or lost its fence")
+	}
+}
+
+func TestDispatchFailedCachePauseRequiresOriginalTerminalReceipt(t *testing.T) {
+	h := newHarness(t, "")
+	h.must("spawn", "first-token")
+	s := h.read()
+	originalID, originalName := s.VM.ID, s.VM.Name
+	s.InterruptedCacheStop = true
+	h.write(s)
+	if _, err := h.run("pause", "", "SRV_ORB_RAM_CACHE=true"); err == nil {
+		t.Fatal("cache stop failure was not reported")
+	}
+	s = h.read()
+	var requestID string
+	for id, receipt := range s.Results {
+		if receipt["command"] == "stop" {
+			requestID = id
+		}
+	}
+	if requestID == "" || s.SaveStops != 1 {
+		t.Fatal("missing original bound cache stop")
+	}
+	// Model the VM stopping before the service can prove how it stopped.
+	s.VM.State = "stopped"
+	receipt := s.Results[requestID]
+	h.write(s)
+	if _, err := h.run("spawn", "premature"); err == nil {
+		t.Fatal("observed stopped VM cleared the pending stop")
+	}
+	// A receipt for the wrong operation binding must not release the fence.
+	binding := receipt["arguments"]
+	receipt["phase"], receipt["arguments"] = "done", "[]"
+	h.write(s)
+	if _, err := h.run("spawn", "wrong-binding"); err == nil {
+		t.Fatal("unbound terminal receipt cleared the pending stop")
+	}
+	if got := h.read(); got.Stops != 1 || got.VM.Generation != 1 || got.VM.State != "stopped" {
+		t.Fatalf("dispatcher replayed the stop or woke without proof: %+v", got)
+	}
+	// The backend can now finish the same executing request. Require the
+	// dispatcher to send that request, then read its terminal receipt.
+	receipt["phase"], receipt["arguments"] = "executing", binding
+	s.CanResumeCacheStop = true
+	h.write(s)
+	h.must("spawn", "after-terminal")
+	if got := h.read(); got.Results[requestID]["phase"] != "done" || got.Stops != 1 || got.Creates != 1 || got.VM.ID != originalID || got.VM.Name != originalName || got.VM.State != "ready" || got.VM.Generation != 2 || !strings.Contains(got.Environment, "after-terminal") {
+		t.Fatalf("terminal receipt did not wake the original Orb: %+v", got)
+	}
+}
+
+func TestRetryPauseDoesNotStopRestartedOrb(t *testing.T) {
+	for _, snapshot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("snapshot=%v", snapshot), func(t *testing.T) {
+			h := newHarness(t, "")
+			h.must("spawn", "first-token")
+			s := h.read()
+			s.LoseStop = true
+			h.write(s)
+			if _, err := h.run("pause", ""); err == nil {
+				t.Fatal("expected lost stop reply")
+			}
+			s = h.read()
+			if s.VM.State != "stopped" || s.Stops != 1 {
+				t.Fatalf("original stop did not finish: %+v", s)
+			}
+			// A manual start keeps the Orb identity but changes its runtime.
+			s.VM.State, s.LoseStop = "ready", false
+			h.write(s)
+			if snapshot {
+				out, err := h.run("pause", "", "ORB_SNAPSHOT_ID=prepared-project")
+				if err == nil || !strings.Contains(out, "orb restarted after the original pause") {
+					t.Fatalf("snapshot retry should reject the restarted Orb: %s (%v)", out, err)
+				}
+			} else {
+				h.must("pause", "")
+			}
+			if got := h.read(); got.Stops != 1 || got.VM.State != "ready" {
+				t.Fatalf("retry stopped the successor: %+v", got)
+			}
+		})
 	}
 }
 

@@ -196,9 +196,14 @@ func ramSnapshotVersion(ctx context.Context, binary *os.File) (string, error) {
 
 // Called while holding the lifecycle lock and a verified pidfd. Persist the
 // complete image before killing the paused VM; retries never resume the source.
-func (s *Server) saveRAMState(ctx context.Context, r startReceipt) error {
+func (s *Server) saveRAMState(ctx context.Context, r *startReceipt) error {
 	// Keep the lifecycle lock across HTTP disconnects while the VMM writes RAM.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+	timeout := 10 * time.Minute
+	if r.RAMCache {
+		// Leave time to resume, thaw and shut down before the caller times out.
+		timeout = 3 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	if r.ResumeConfig == "" {
 		return errors.New("VM predates RAM-state support; cold-start it before suspending")
@@ -221,6 +226,9 @@ func (s *Server) saveRAMState(ctx context.Context, r startReceipt) error {
 		}
 		// Retry a failed directory sync before acknowledging the saved image.
 		return syncDirectory(filepath.Dir(s.ramStateDir(r.Name)))
+	}
+	if r.RAMCache && r.CacheStopPhase == "freezing" {
+		return errors.New("interrupted cache save may have left the guest frozen")
 	}
 	jail, err := resolveJailerRuntimePaths(s.config.JailerBaseDir, s.config.FirecrackerBinary, r.Name)
 	if err != nil {
@@ -270,10 +278,19 @@ func (s *Server) saveRAMState(ctx context.Context, r startReceipt) error {
 	if r.RAMCache {
 		// Nothing may write between the freeze and the pause, so no file can
 		// exist only in the saved RAM.
+		guest := filepath.Join(s.config.InstancesDir, r.Name, "orb.vsock")
 		freezeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err := orbguest.Freeze(freezeCtx, filepath.Join(s.config.InstancesDir, r.Name, "orb.vsock"))
-		cancel()
-		if err != nil {
+		defer cancel()
+		// A missing guest agent is safe to skip; after dispatching Freeze,
+		// even a lost reply must be treated as a possibly frozen guest.
+		if err := orbguest.Ping(freezeCtx, guest); err != nil {
+			return fmt.Errorf("contact guest before freeze: %w", err)
+		}
+		r.CacheStopPhase = "freezing"
+		if err := s.writeReceipt(*r); err != nil {
+			return err
+		}
+		if err := orbguest.Freeze(freezeCtx, guest); err != nil {
 			return fmt.Errorf("freeze guest filesystems: %w", err)
 		}
 		release, err := s.reserveRAMCache(ctx, r.Name, need, stage)

@@ -133,13 +133,28 @@ func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, 
 	if err != nil {
 		return r, err
 	}
+	pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID)
+	if err != nil {
+		return r, err
+	}
+	if pending {
+		// Decide before fencing: a live cache stop needs its original command
+		// to be able to resume. Absence permits deletion, not pause completion.
+		result, err := p.startResult(ctx, inst)
+		if err != nil {
+			return r, err
+		}
+		if result.Outcome != vmrunner.StartAbsent {
+			return r, errors.New("resume the original cache stop before deleting this runtime")
+		}
+	}
 	if err := p.store.BeginCleanup(ctx, requestID, actor, inst); err != nil {
 		return r, err
 	}
 	if err := closeGateways(ctx, inst); err != nil {
 		return r, err
 	}
-	if inst.StartRequestID != "" {
+	if !pending && inst.StartRequestID != "" {
 		// Resolve a persisted but never-submitted start into a closed attempt.
 		// Unlike ordinary reconciliation, do not run unfenced network cleanup.
 		result, err := p.startResult(ctx, inst)
@@ -150,8 +165,10 @@ func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, 
 			return r, fmt.Errorf("runtime outcome remains uncertain: %s", result.Reason)
 		}
 	}
-	if err := p.stopFirecracker(ctx, inst); err != nil {
-		return r, err
+	if !pending {
+		if err := p.stopFirecracker(ctx, inst); err != nil {
+			return r, err
+		}
 	}
 	// This removes remote generations without hydration, and fences delayed
 	// starts/offloads even when there is no local rootfs or start receipt.

@@ -28,6 +28,7 @@ type ramCacheFixture struct {
 	guests map[string][]string
 	// Guests named here answer freeze with ok:false, like an old image.
 	cannotFreeze map[string]bool
+	lostThaw     bool
 	vmEnv        []string
 	exited       map[string]<-chan struct{}
 }
@@ -105,8 +106,11 @@ func (f *ramCacheFixture) serveGuest(name string) {
 			f.mu.Lock()
 			f.guests[name] = append(f.guests[name], req.Action)
 			ok := req.Action != "freeze" || !f.cannotFreeze[name]
+			lost := f.lostThaw && req.Action == "ping" && slices.Contains(f.guests[name], "freeze")
 			f.mu.Unlock()
-			fmt.Fprintf(c, "{\"ok\":%t}\n", ok)
+			if !lost {
+				fmt.Fprintf(c, "{\"ok\":%t}\n", ok)
+			}
 			c.Close()
 		}
 	}()
@@ -182,15 +186,20 @@ func (f *ramCacheFixture) mustBeDiskOnlyStop(q StartRequest) {
 func TestCacheStopSavesEvictableRAMOfAFrozenGuest(t *testing.T) {
 	f := newRAMCacheFixture(t, 64*miBBytes)
 	q := f.boot("demo")
-	if err := f.stop(q, nil); err != nil {
+	stopID := uuid.NewString()
+	bound := func(r *StopRequest) { r.CacheStopID = stopID }
+	if err := f.stop(q, bound); err != nil {
 		t.Fatal(err)
+	}
+	if err := f.stop(q, bound); err != nil {
+		t.Fatal("RAM capture did not prove the original stop:", err)
 	}
 	<-f.exited["demo"]
 	state := f.cached("demo")
 	if state == nil || !state.Cache || state.SavedAt.IsZero() {
 		t.Fatalf("cache entry: %+v", state)
 	}
-	if got := f.requests("demo"); !slices.Equal(got, []string{"freeze"}) {
+	if got := f.requests("demo"); !slices.Equal(got, []string{"ping", "freeze"}) {
 		t.Fatalf("guest requests %v: the disk must freeze once and stay frozen", got)
 	}
 	if got := f.read("demo", "vm-state"); got != "Paused" {
@@ -285,7 +294,8 @@ func TestCacheStopFallsBackToDiskOnlyStop(t *testing.T) {
 				budget = miBBytes - 1
 			}
 			f := newRAMCacheFixture(t, budget)
-			wantGuest := []string{"freeze", "ping"}
+			wantGuest := []string{"ping", "freeze", "ping"}
+			wantState := "Resumed"
 			switch mode {
 			case "no-room":
 				// The only older entry belongs to a VM that is busy right now.
@@ -299,7 +309,7 @@ func TestCacheStopFallsBackToDiskOnlyStop(t *testing.T) {
 				}
 				defer unlock()
 			case "guest-too-large":
-				wantGuest = []string{"ping"}
+				wantGuest, wantState = nil, ""
 			case "freeze-failure":
 				f.cannotFreeze["demo"] = true
 			case "snapshot-failure":
@@ -313,11 +323,185 @@ func TestCacheStopFallsBackToDiskOnlyStop(t *testing.T) {
 			if got := f.requests("demo"); !slices.Equal(got, wantGuest) {
 				t.Fatalf("guest requests %v, want %v", got, wantGuest)
 			}
-			if got := f.read("demo", "vm-state"); got != "Resumed" {
+			if got := f.read("demo", "vm-state"); got != wantState {
 				t.Fatalf("VM state %q before shutdown", got)
 			}
 			if mode == "no-room" && f.cached("other") == nil {
 				t.Fatal("a busy entry was evicted")
+			}
+		})
+	}
+}
+
+func TestCacheStopRetriesUnconfirmedThawBeforeShutdown(t *testing.T) {
+	f := newRAMCacheFixture(t, 64*miBBytes)
+	f.vmEnv = []string{"SRV_RECEIPT_SNAPSHOT_FAIL=1"}
+	f.lostThaw = true
+	q := f.boot("demo")
+	if err := f.stop(q, nil); err == nil || !strings.Contains(err.Error(), "thaw") {
+		t.Fatalf("stop with lost thaw reply: %v", err)
+	}
+	if got := f.read(q.Name, "disk/rootfs.img"); got != "original guest disk" {
+		t.Fatalf("shutdown ran before thaw was confirmed: %q", got)
+	}
+	select {
+	case <-f.exited[q.Name]:
+		t.Fatal("guest exited before thaw was confirmed")
+	default:
+	}
+	f.mu.Lock()
+	f.lostThaw = false
+	f.mu.Unlock()
+	// A plain stop retry must recover the recorded fallback, not skip thaw.
+	if err := f.stop(q, func(req *StopRequest) { req.CacheState = false }); err != nil {
+		t.Fatal(err)
+	}
+	f.mustBeDiskOnlyStop(q)
+	if requests := f.requests(q.Name); !slices.Equal(requests, []string{"ping", "freeze", "ping", "ping"}) {
+		t.Fatalf("retry did not confirm thaw without re-freezing: %v", requests)
+	}
+}
+
+func TestCacheStopRetriesRejectedShutdownWithoutRefreezing(t *testing.T) {
+	f := newRAMCacheFixture(t, 64*miBBytes)
+	marker := filepath.Join(t.TempDir(), "reject-shutdown")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.vmEnv = []string{"SRV_RECEIPT_SNAPSHOT_FAIL=1", "SRV_RECEIPT_REJECT_SHUTDOWN_FILE=" + marker}
+	q := f.boot("demo")
+	stopID := uuid.NewString()
+	bound := func(r *StopRequest) { r.CacheStopID = stopID }
+	if err := f.stop(q, bound); err == nil || !strings.Contains(err.Error(), "shutdown rejected") {
+		t.Fatalf("stop with rejected shutdown: %v", err)
+	}
+	select {
+	case <-f.exited[q.Name]:
+		t.Fatal("runner killed the guest after shutdown was rejected")
+	default:
+	}
+	if got := f.read(q.Name, "disk/rootfs.img"); got != "original guest disk" {
+		t.Fatalf("rejected shutdown changed the disk: %q", got)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.stop(q, bound); err != nil {
+		t.Fatal(err)
+	}
+	f.mustBeDiskOnlyStop(q)
+	if err := f.stop(q, bound); err != nil {
+		t.Fatal("lost reply could not recover the original stop:", err)
+	}
+	if err := f.stop(q, func(r *StopRequest) { r.CacheStopID = uuid.NewString() }); err == nil {
+		t.Fatal("one stop proved a different stop against the same start")
+	}
+	if got := f.requests(q.Name); !slices.Equal(got, []string{"ping", "freeze", "ping"}) {
+		t.Fatalf("shutdown retry repeated freeze or thaw: %v", got)
+	}
+}
+
+func TestBoundCacheStopRejectsIndependentExit(t *testing.T) {
+	f := newRAMCacheFixture(t, 0)
+	marker := filepath.Join(t.TempDir(), "reject-shutdown")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.vmEnv = []string{"SRV_RECEIPT_REJECT_SHUTDOWN_FILE=" + marker}
+	q := f.boot("demo")
+	stopID := uuid.NewString()
+	bound := func(r *StopRequest) { r.CacheStopID = stopID }
+	if err := f.stop(q, bound); err == nil || !strings.Contains(err.Error(), "shutdown rejected") {
+		t.Fatalf("rejected disk-only shutdown: %v", err)
+	}
+	if err := f.stop(q, func(r *StopRequest) { r.CacheState = false }); err == nil || !strings.Contains(err.Error(), "owns this runtime") {
+		t.Fatalf("unbound stop bypassed the original stop: %v", err)
+	}
+	start, err := f.c.ResolveInstanceStart(context.Background(), resultRequest(q))
+	if err != nil || start.Outcome != StartRunning || start.PID <= 0 {
+		t.Fatalf("guest did not survive rejected shutdown: %+v, %v", start, err)
+	}
+	process, err := os.FindProcess(start.PID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-f.exited[q.Name]
+	start, err = f.c.ResolveInstanceStart(context.Background(), resultRequest(q))
+	if err != nil || start.Outcome != StartAbsent {
+		t.Fatalf("start receipt did not observe independent exit: %+v, %v", start, err)
+	}
+	if err := f.stop(q, bound); err == nil || !strings.Contains(err.Error(), "without proof") {
+		t.Fatalf("a closed start receipt proved the rejected stop: %v", err)
+	}
+}
+
+func TestBoundCacheStopRetriesAcknowledgedShutdownWithoutExit(t *testing.T) {
+	f := newRAMCacheFixture(t, 0)
+	marker := filepath.Join(t.TempDir(), "ack-without-exit")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.vmEnv = []string{"SRV_RECEIPT_ACK_WITHOUT_EXIT_FILE=" + marker}
+	q := f.boot("demo")
+	stopID := uuid.NewString()
+	bound := func(r *StopRequest) { r.CacheStopID = stopID }
+	if err := f.stop(q, bound); err == nil || !strings.Contains(err.Error(), errProcessExitTimeout.Error()) {
+		t.Fatalf("acknowledgement without exit must time out: %v", err)
+	}
+	start, err := f.c.ResolveInstanceStart(context.Background(), resultRequest(q))
+	if err != nil || start.Outcome != StartRunning {
+		t.Fatalf("runner must not force-kill after the timeout: %+v, %v", start, err)
+	}
+	f.c = receiptHTTPClient(t, NewServer(nil, f.s.config).Handler())
+	if err := f.stop(q, bound); err != nil {
+		t.Fatal("retry did not reissue shutdown to the live VM:", err)
+	}
+	f.mustBeDiskOnlyStop(q)
+}
+
+func TestBoundCacheStopRecoveryAfterAcceptedShutdown(t *testing.T) {
+	for _, reboot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("host-reboot=%v", reboot), func(t *testing.T) {
+			f := newRAMCacheFixture(t, 0)
+			q := f.boot("demo")
+			stopID := uuid.NewString()
+			bound := func(r *StopRequest) { r.CacheStopID = stopID }
+			root, err := f.s.delegatedCgroupRoot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			serviceCgroup := cgroupPathOnHost(root)
+			cgroup := filepath.Join(firecrackerVMRootCgroupName, q.Name)
+			// An empty fake cgroup has a real cgroup.procs file, so unlinking
+			// the directory fails after the shutdown action and PID exit.
+			writeRunningVMCgroup(t, serviceCgroup, cgroup)
+			if err := f.stop(q, bound); err == nil || !strings.Contains(err.Error(), "cleanup firecracker cgroup") {
+				t.Fatalf("expected failure after guest exit: %v", err)
+			}
+			<-f.exited[q.Name]
+			if err := os.RemoveAll(filepath.Join(serviceCgroup, cgroup)); err != nil {
+				t.Fatal(err)
+			}
+			if reboot {
+				// Emulate a runner loading the same open receipt on a different
+				// host boot, where PID absence does not prove the earlier exit.
+				r, err := f.s.readReceipt(resultRequest(q))
+				if err != nil || r == nil {
+					t.Fatalf("read original stop receipt: %+v %v", r, err)
+				}
+				q.HostBootID = uuid.NewString()
+				r.HostBootID = q.HostBootID
+				if err := f.s.writeReceipt(*r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.c = receiptHTTPClient(t, NewServer(nil, f.s.config).Handler())
+			err = f.stop(q, bound)
+			if reboot && (err == nil || !strings.Contains(err.Error(), "without proof")) || !reboot && err != nil {
+				t.Fatalf("recover stop with reboot=%v: %v", reboot, err)
 			}
 		})
 	}

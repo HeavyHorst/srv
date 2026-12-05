@@ -3216,7 +3216,7 @@ func (a *App) cmdStart(ctx context.Context, actor model.Actor, args []string, ou
 	if err != nil {
 		return missingInstanceResult("start", args[1], err)
 	}
-	if err := a.beginOrbOperation(ctx, actor, current, "start", args[2:]); err != nil {
+	if err := a.beginOrbOperation(ctx, actor, current, "start", args[2:], false); err != nil {
 		return cleanupError(err)
 	}
 
@@ -3245,14 +3245,11 @@ func (a *App) cmdStart(ctx context.Context, actor model.Actor, args []string, ou
 func (a *App) cmdStop(ctx context.Context, actor model.Actor, args []string, outFormat outputFormat) (commandResult, error) {
 	saveState := len(args) > 2 && args[2] == "--save-state"
 	cacheState := len(args) > 2 && args[2] == "--cache-state"
-	if saveState || cacheState {
+	resume := len(args) > 2 && args[2] == "--resume-cache-stop"
+	if saveState || cacheState || resume {
 		args = append(args[:2:2], args[3:]...)
 	}
 	offload := !saveState && a.cfg.ColdStorageAfterStop && a.cfg.ColdStorageHost != ""
-	if offload {
-		// Cold storage wins: never save an image the offload would discard.
-		cacheState = false
-	}
 	if len(args) != 2 && len(args) != 8 {
 		err := errors.New("usage: stop <name> [--save-state | --cache-state]")
 		return commandResult{stderr: err.Error() + "\n", exitCode: 2}, err
@@ -3268,18 +3265,44 @@ func (a *App) cmdStop(ctx context.Context, actor model.Actor, args []string, out
 	if err != nil {
 		return missingInstanceResult("stop", args[1], err)
 	}
-	if err := a.beginOrbOperation(ctx, actor, current, "stop", args[2:]); err != nil {
-		return cleanupError(err)
+	var stopID string
+	if resume {
+		if err := a.checkCacheStopResume(ctx, actor, current, args[2:]); err != nil {
+			return cleanupError(err)
+		}
+		cacheState = true
+		stopID = args[3]
+	} else {
+		pending, err := a.store.HasExecutingOrbCacheStop(ctx, current.Name, current.StartRequestID, current.StartBootID)
+		if err != nil {
+			return cleanupError(err)
+		}
+		if pending {
+			return cleanupError(errors.New("resume the original cache stop before issuing another stop"))
+		}
+		bindCacheStop := cacheState && len(args) == 8 && current.StartRequestID != "" && current.StartBootID != "" && current.State != model.StateStopped
+		if err := a.beginOrbOperation(ctx, actor, current, "stop", args[2:], bindCacheStop); err != nil {
+			return cleanupError(err)
+		}
+		if bindCacheStop {
+			stopID = args[3]
+		}
 	}
 
-	inst, err := a.provisioner.StopWithOptions(ctx, args[1], provision.StopOptions{SaveState: saveState, CacheState: cacheState})
+	// Cold offload suppresses RAM capture, not the original request binding.
+	inst, err := a.provisioner.StopWithOptions(ctx, args[1], provision.StopOptions{SaveState: saveState, CacheState: cacheState && !offload, CacheStopID: stopID})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = fmt.Errorf("instance %q does not exist", args[1])
 		}
 		return commandResult{stderr: fmt.Sprintf("stop %s: %v\n", args[1], err), exitCode: 1}, err
 	}
-	if err := a.finishOrbOperation(ctx, actor, args[2:]); err != nil {
+	// The stop is already persisted. A disconnected dispatcher still needs
+	// the terminal receipt to resolve its pending pause on the next request.
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	err = a.finishOrbOperation(finishCtx, actor, args[2:])
+	cancel()
+	if err != nil {
 		return cleanupError(err)
 	}
 	if offload {

@@ -136,6 +136,14 @@ func (p *Provisioner) PrepareMigration(ctx context.Context, name, target, token 
 		if err := p.migrationFence(ctx, name); err != nil {
 			return m, err
 		}
+		pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID)
+		if err != nil {
+			return m, err
+		}
+		if pending {
+			// A migration fence would prevent the original stop from resuming.
+			return m, errors.New("resume the original cache stop before preparing migration")
+		}
 		bindings, err := p.store.ListInstanceIntegrations(ctx, inst.ID)
 		if err != nil {
 			return m, err

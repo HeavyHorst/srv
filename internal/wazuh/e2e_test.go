@@ -59,6 +59,58 @@ func reply(w http.ResponseWriter, status int, body any) {
 	json.NewEncoder(w).Encode(body)
 }
 
+func TestRegisterRefreshesExpiredTokenOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		rejectRefresh bool
+	}{{"refreshed", false}, {"still unauthorized", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var auths, attempts, registered int
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/security/user/authenticate":
+					auths++
+					reply(w, 200, map[string]any{"data": map[string]string{"token": fmt.Sprintf("token-%d", auths)}})
+				case "/agents":
+					attempts++
+					var body map[string]string
+					if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 2 || body["name"] != "vm-17" || body["ip"] != "any" {
+						t.Errorf("unexpected registration: %s %+v", r.Method, body)
+					}
+					if attempts > 2 {
+						http.Error(w, "too many retries", http.StatusBadRequest)
+						return
+					}
+					if r.Header.Get("Authorization") != fmt.Sprintf("Bearer token-%d", attempts) {
+						t.Error("registration did not use the current token")
+					}
+					if attempts == 1 || tc.rejectRefresh {
+						reply(w, 401, map[string]any{"error": 6000})
+						return
+					}
+					registered++
+					reply(w, 200, map[string]any{"data": map[string]string{"id": "017"}})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			m := HTTPManager{BaseURL: srv.URL, Client: srv.Client()}
+			id, err := m.Register(context.Background(), "vm-17")
+			srv.Close()
+			if auths != 2 || attempts != 2 {
+				t.Fatalf("authentications=%d registration attempts=%d", auths, attempts)
+			}
+			if tc.rejectRefresh {
+				if err == nil || id != "" || registered != 0 {
+					t.Fatalf("rejected registration: id=%q registered=%d err=%v", id, registered, err)
+				}
+			} else if err != nil || id != "017" || registered != 1 {
+				t.Fatalf("refreshed registration: id=%q registered=%d err=%v", id, registered, err)
+			}
+		})
+	}
+}
+
 func items(affected []any, missing []string) map[string]any {
 	failed := []any{}
 	for range missing {

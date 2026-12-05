@@ -18,6 +18,54 @@ import (
 	"srv/internal/model"
 )
 
+func TestAmpConnectGatewayDialCancellation(t *testing.T) {
+	for _, mode := range []string{"late-connection", "canceled-error", "ordinary-error"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			upstream, peer := net.Pipe()
+			defer upstream.Close()
+			defer peer.Close()
+			manager := newAmpConnectGatewayManager(config.Config{}, nil)
+			manager.dial = func(context.Context, string, string) (net.Conn, error) {
+				if mode != "ordinary-error" {
+					cancel()
+				}
+				if mode == "late-connection" {
+					return upstream, nil
+				}
+				return nil, errors.New("dial failed")
+			}
+			// Supply the real socket but no asynchronous closer. Closing it
+			// is the handler's responsibility when it observes cancellation.
+			s := httptest.NewUnstartedServer(manager.newHandler(providerGatewaySpec{name: "vm", guestIP: "127.0.0.1"}))
+			s.Config.BaseContext = func(net.Listener) context.Context { return ctx }
+			s.Config.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+				return context.WithValue(ctx, gatewayConnectionKey{}, conn)
+			}
+			s.Start()
+			defer s.Close()
+			guest := connectGateway(t, s.Listener.Addr().String(), "example.com:443", false)
+			defer guest.Close()
+			if mode != "ordinary-error" {
+				assertGatewayClosed(t, guest)
+				if mode == "late-connection" {
+					assertGatewayClosed(t, peer)
+				}
+				return
+			}
+			response, err := http.ReadResponse(bufio.NewReader(guest), &http.Request{Method: http.MethodConnect})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if response.StatusCode != http.StatusBadGateway {
+				t.Fatalf("ordinary dial failure returned %s", response.Status)
+			}
+		})
+	}
+}
+
 func TestAmpConnectGatewayRejectsInvalidRequests(t *testing.T) {
 	manager := &ampConnectGatewayManager{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	handler := manager.newHandler(providerGatewaySpec{name: "vm", guestIP: "172.28.0.2"})

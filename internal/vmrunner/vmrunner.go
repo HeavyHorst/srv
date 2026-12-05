@@ -139,12 +139,13 @@ type StopRequest struct {
 	SaveState bool `json:"save_state,omitempty"`
 	// CacheState saves RAM if the host's RAM cache has room. Otherwise, and
 	// on runners without a cache, the stop is an ordinary shutdown.
-	CacheState bool   `json:"cache_state,omitempty"`
-	InstanceID string `json:"instance_id"`
-	RequestID  string `json:"request_id"`
-	HostBootID string `json:"host_boot_id"`
-	Name       string `json:"name"`
-	PID        int    `json:"pid"`
+	CacheState  bool   `json:"cache_state,omitempty"`
+	CacheStopID string `json:"cache_stop_id,omitempty"`
+	InstanceID  string `json:"instance_id"`
+	RequestID   string `json:"request_id"`
+	HostBootID  string `json:"host_boot_id"`
+	Name        string `json:"name"`
+	PID         int    `json:"pid"`
 }
 
 type MetricsRequest struct {
@@ -228,6 +229,9 @@ func (c *Client) StartInstanceVM(ctx context.Context, req StartRequest) (StartRe
 func (c *Client) StopInstanceVM(ctx context.Context, req StopRequest) error {
 	if err := req.Validate(); err != nil {
 		return err
+	}
+	if req.CacheStopID != "" {
+		return c.post(ctx, "/vm/cache-stop-v1", req, nil)
 	}
 	if req.SaveState {
 		return c.post(ctx, "/vm/stop-state-v1", req, nil)
@@ -417,6 +421,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/start-result", s.handleStartResult)
 	mux.HandleFunc("/vm/stop", s.handleStop)
 	mux.HandleFunc("/vm/stop-state-v1", s.handleStop)
+	mux.HandleFunc("/vm/cache-stop-v1", s.handleStop)
 	mux.HandleFunc("/vm/cleanup-proof-v1", s.handleCleanupProof)
 	mux.HandleFunc("/vm/cleanup-proof-v2", s.handleCleanupProof)
 	mux.HandleFunc("/vm/storage-idle-v1", s.handleStorageIdle)
@@ -849,6 +854,10 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := req.Validate(); err != nil {
 		respondError(w, http.StatusBadRequest, err)
+		return
+	}
+	if (r.URL.Path == "/vm/cache-stop-v1") != (req.CacheStopID != "") {
+		respondError(w, http.StatusBadRequest, errors.New("cache stop ID and endpoint must match"))
 		return
 	}
 	if err := s.receiptStop(r.Context(), req); err != nil {
@@ -1304,6 +1313,9 @@ func (s *Server) shutdownRunningVM(ctx context.Context, vm runningVM) error {
 		return err
 	}
 	if active != nil {
+		if active.CacheStopID != "" {
+			return errors.New("managed cache stop already owns this runtime")
+		}
 		return s.stopReceiptLocked(ctx, *active)
 	}
 	// Enumeration predates the lock: never use its PIDs or cgroup path.
@@ -1839,6 +1851,9 @@ func (r StopRequest) Validate() error {
 	}
 	if r.SaveState && r.CacheState {
 		return errors.New("save_state and cache_state are mutually exclusive")
+	}
+	if r.CacheStopID != "" && (!canonicalColdUUID(r.CacheStopID) || r.RequestID == "" || r.SaveState) {
+		return errors.New("cache stop requires a stop UUID and a managed start, and cannot request a strict save")
 	}
 	return nil
 }

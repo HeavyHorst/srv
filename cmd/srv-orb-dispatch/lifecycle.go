@@ -89,38 +89,49 @@ func operate(ctx context.Context, c config, path string, r *record, operation st
 	if _, err := control(ctx, c, *r, args...); err != nil {
 		return err
 	}
-	return resolveOperation(ctx, c, path, r)
+	_, err := resolveOperation(ctx, c, path, r, false)
+	return err
 }
 
-func resolveOperation(ctx context.Context, c config, path string, r *record) error {
+func resolveOperation(ctx context.Context, c config, path string, r *record, resumeStop bool) (string, error) {
 	data, err := control(ctx, c, *r, "operation-result", r.RequestID)
 	if err != nil {
-		return fmt.Errorf("pending %s remains fenced: %w", r.Pending, err)
+		return "", fmt.Errorf("pending %s remains fenced: %w", r.Pending, err)
 	}
 	var result store.LifecycleRequest
 	if err := json.Unmarshal(data, &result); err != nil {
-		return err
+		return "", err
 	}
 	binding := append([]string{r.Pending, r.Name}, identity(*r)...)
 	if r.Pending == "bootstrap" {
 		if r.BootstrapGeneration == nil {
-			return errors.New("bootstrap counter missing")
+			return "", errors.New("bootstrap counter missing")
 		}
 		binding = append(binding, strconv.FormatInt(*r.BootstrapGeneration, 10))
 	}
 	expected, _ := json.Marshal(binding)
+	if result.ID != r.RequestID || result.Name != r.Name || result.Command != r.Pending || result.Arguments != string(expected) {
+		return "", errors.New("operation receipt does not match the pending request")
+	}
+	if resumeStop && r.Pending == "stop" && result.Phase == "executing" {
+		args := append([]string{"stop", r.Name, "--resume-cache-stop", "--expect", r.RequestID}, identity(*r)...)
+		if _, err := control(ctx, c, *r, args...); err != nil {
+			return "", fmt.Errorf("pending stop remains fenced: %w", err)
+		}
+		return resolveOperation(ctx, c, path, r, false)
+	}
 	terminal := (result.Phase == "done" || result.Phase == "cancelled") && result.ExitCode == 0
 	// A proven start rejection releases only this attempt, never replays its
 	// ID. Generic failures and interrupted execution remain uncertain.
 	terminal = terminal || r.Pending == "start" && result.Phase == "rejected" && result.ExitCode != 0
-	if result.ID != r.RequestID || result.Name != r.Name || result.Command != r.Pending || result.Arguments != string(expected) || !terminal {
-		return errors.New("no bound terminal operation receipt; observation alone cannot clear pending execution")
+	if !terminal {
+		return "", errors.New("no bound terminal operation receipt; observation alone cannot clear pending execution")
 	}
 	if r.Pending == "bootstrap" {
 		r.BootstrapFloor = *r.BootstrapGeneration
 	}
 	r.Pending, r.RequestID = "", ""
-	return save(path, r)
+	return result.Phase, save(path, r)
 }
 
 func finishDelete(ctx context.Context, c config, path string, r *record) error {

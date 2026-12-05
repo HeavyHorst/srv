@@ -64,6 +64,14 @@ jobs:
           python3 test/qemu/run.py btrfs --kernel "$kernel" \
             --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox
 
+      - name: Test srv-front over SSH with two srv backends
+        env:
+          GOFLAGS: -buildvcs=false
+        run: |
+          kernel=$(readlink -e /vmlinuz)
+          python3 test/qemu/run.py front --kernel "$kernel" \
+            --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox
+
   race:
     runs-on: ubuntu-latest
     steps:

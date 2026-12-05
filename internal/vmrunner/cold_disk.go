@@ -629,15 +629,32 @@ func (s *Server) recoverLocalCold(ctx context.Context, q ColdRequest, r *coldDis
 
 func (s *Server) hydrateCold(ctx context.Context, q ColdRequest, r *coldDiskRecord) error {
 	disk := filepath.Join(s.config.InstancesDir, q.Name, "disk")
-	if _, err := os.Lstat(disk); err == nil {
-		if r.Phase == "cold" {
-			return errors.New("unexpected disk alongside cold generation")
-		}
-		return s.recoverLocalCold(ctx, q, r)
-	} else if !errors.Is(err, os.ErrNotExist) {
+	_, err := os.Lstat(disk)
+	local := err == nil
+	if !local && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if r.Phase == "hot" || r.Phase == "offloading" || !r.Remote {
+	switch r.Phase {
+	case "hot", "offloading":
+		// A retained or unacknowledged upload cannot replace the local disk.
+		if !local {
+			return errors.New("authoritative local disk is missing; refusing stale remote fallback")
+		}
+		return s.recoverLocalCold(ctx, q, r)
+	case "evicting", "restoring":
+		// Eviction may not have removed the disk yet; restore may already
+		// have published its candidate. Verify its identity before using it.
+		if local {
+			return s.recoverLocalCold(ctx, q, r)
+		}
+	case "cold":
+		if local {
+			return errors.New("unexpected disk alongside cold generation")
+		}
+	default:
+		return fmt.Errorf("cannot hydrate cold disk in phase %q", r.Phase)
+	}
+	if !r.Remote {
 		return errors.New("authoritative local disk is missing; refusing stale remote fallback")
 	}
 	remote, err := s.coldRemote(r)

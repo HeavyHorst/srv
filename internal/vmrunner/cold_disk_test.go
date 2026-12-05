@@ -312,7 +312,7 @@ func TestColdDiskRoundtripAndNextGeneration(t *testing.T) {
 }
 
 func TestColdDiskOffloadRestart(t *testing.T) {
-	for _, point := range []string{"initial-journal", "put-without-reply", "disk-removed"} {
+	for _, point := range []string{"initial-journal", "put-without-reply", "before-disk-removal", "disk-removed"} {
 		t.Run(point, func(t *testing.T) {
 			f := newColdFixture(t)
 			want := f.contents()
@@ -328,6 +328,8 @@ func TestColdDiskOffloadRestart(t *testing.T) {
 				storage.SnapshotSubvolume = func(context.Context, string, string, bool) error { return abort() }
 			case "put-without-reply":
 				f.putWait = func(context.Context) error { return abort() }
+			case "before-disk-removal":
+				storage.DeleteSubvolume = func(context.Context, string, storage.SubvolumeIdentity) error { return abort() }
 			case "disk-removed":
 				storage.DeleteSubvolume = func(ctx context.Context, path string, id storage.SubvolumeIdentity) error {
 					if err := remove(ctx, path, id); err != nil {
@@ -348,14 +350,16 @@ func TestColdDiskOffloadRestart(t *testing.T) {
 			f.s = NewServer(nil, f.s.config)
 			f.c = receiptHTTPClient(t, f.s.Handler())
 			phase := "offloading"
-			if point == "disk-removed" {
+			if point == "before-disk-removal" || point == "disk-removed" {
 				phase = "evicting"
+			}
+			if point == "disk-removed" {
 				if _, err := os.Stat(f.disk); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("expected evicted disk, got %v", err)
 				}
 			} else {
 				if f.contents() != want {
-					t.Fatal("local copy changed without confirmed upload")
+					t.Fatal("local copy changed before eviction")
 				}
 				f.failGet = true // Local recovery must not require remote storage.
 			}

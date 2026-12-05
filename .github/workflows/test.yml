@@ -57,6 +57,8 @@ jobs:
           cache: true
 
       - name: Test send and receive on separate Btrfs filesystems
+        env:
+          GOFLAGS: -buildvcs=false
         run: |
           kernel=$(readlink -e /vmlinuz)
           python3 test/qemu/run.py btrfs --kernel "$kernel" \

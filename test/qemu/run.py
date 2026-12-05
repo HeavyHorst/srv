@@ -56,6 +56,19 @@ done
 if [ "$mode" = net ]; then
     for module in @NET_MODULES@; do /sbin/modprobe "$module"; done
     /guest net
+elif [ "$mode" = front ]; then
+    for module in virtio_pci virtio_blk btrfs; do /sbin/modprobe "$module"; done
+    mount -t btrfs /dev/vda /disk
+    btrfs subvolume create /disk/a
+    btrfs subvolume create /disk/b
+    ip link set lo up
+    # tsnet pauses control connections on a loopback-only machine.
+    /sbin/modprobe dummy numdummies=1
+    ip addr add 192.0.2.1/24 dev dummy0
+    ip link set dummy0 up
+    export HOME=/tmp TS_NO_LOGS_NO_SUPPORT=true
+    /front.test -test.v -test.timeout=150s
+    echo SRV-PASS front
 elif [ "$mode" = btrfs ]; then
     chmod 0755 /  # Cold-store checks every storage ancestor, including initramfs root.
     for module in virtio_pci virtio_blk btrfs; do /sbin/modprobe "$module"; done
@@ -109,17 +122,20 @@ def libraries(src, root):
             copy(path, root / dest)
 
 
-def initramfs(args, base):
+def initramfs(args, base, mode):
     root = base / 'initroot'
     for directory in ('bin', 'sbin', 'dev', 'proc', 'sys', 'run', 'etc', 'disk', 'tmp'):
         (root / directory).mkdir(parents=True)
     (root / 'etc/passwd').write_text('root:x:0:0:root:/:/bin/sh\n')
     (root / 'etc/group').write_text('root:x:0:\n')
     copy(args.busybox, root / 'bin/busybox')
-    mode_net = args.mode in ('net', 'all')
-    mode_disk = args.mode in ('durability', 'all')
-    mode_btrfs = args.mode in ('btrfs', 'all')
+    mode_net = mode in ('net', 'all')
+    mode_disk = mode in ('durability', 'all')
+    mode_btrfs = mode in ('btrfs', 'all')
+    mode_front = mode == 'front'
     binaries = {'modprobe': tool('modprobe')}
+    if mode_front:
+        binaries['btrfs'] = tool('btrfs')
     if mode_btrfs:
         binaries.update({name: tool(name) for name in ('btrfs', 'zstd', 'cp')})
     if mode_net:
@@ -141,8 +157,10 @@ def initramfs(args, base):
     for metadata in ('modules.builtin', 'modules.builtin.modinfo', 'modules.order'):
         copy(modules / metadata, target / metadata)
     drivers = (NET_MODULES if mode_net else ()) + (DISK_MODULES if mode_disk else ())
-    if mode_btrfs:
+    if mode_btrfs or mode_front:
         drivers += ('virtio_pci', 'virtio_blk', 'btrfs')
+    if mode_front:
+        drivers += ('dummy',)
     for name in dict.fromkeys(drivers):
         p = command('modprobe', '-d', modules.parents[2], '-S', version,
                     '--show-depends', name, text=True, stdout=subprocess.PIPE)
@@ -155,7 +173,11 @@ def initramfs(args, base):
     (root / 'init').write_text(init)
     (root / 'init').chmod(0o755)
     env = {**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'}
-    command('go', 'build', '-tags', 'srv_qemu_guest', '-o', root / 'guest', './test/qemu', cwd=REPO, env=env)
+    if mode_net or mode_disk:
+        command('go', 'build', '-tags', 'srv_qemu_guest', '-o', root / 'guest', './test/qemu', cwd=REPO, env=env)
+    if mode_front:
+        command('go', 'build', '-o', str(root) + '/', './cmd/srv', './cmd/srv-front', cwd=REPO, env=env)
+        command('go', 'test', '-c', '-tags', 'srv_qemu_front', '-o', root / 'front.test', './test/qemu', cwd=REPO, env=env)
     if mode_btrfs:
         for pkg in ('coldstore', 'vmrunner'):
             command('go', 'test', '-c', '-o', root / f'{pkg}.test', f'./internal/{pkg}', cwd=REPO, env=env)
@@ -223,7 +245,7 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     cmdline = f'console=ttyS0 quiet panic=1 srv.mode={mode}'
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
-    cmd = ['qemu-system-x86_64', '-accel', 'tcg', '-m', '384M', '-smp', '2',
+    cmd = ['qemu-system-x86_64', '-accel', 'tcg', '-m', '1536M' if mode == 'front' else '384M', '-smp', '2',
            '-nic', 'none', '-nodefaults', '-display', 'none', '-monitor', 'none',
            '-serial', 'stdio', '-no-reboot', '-kernel', str(args.kernel),
            '-initrd', str(archive), '-append', cmdline]
@@ -315,7 +337,7 @@ def btrfs(args, archive, base):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'all'))
+    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'all'))
     parser.add_argument('--kernel', required=True, type=Path)
     parser.add_argument('--modules', required=True, type=Path, help='matching /lib/modules/<release> directory')
     parser.add_argument('--busybox', required=True, type=Path, help='static x86-64 BusyBox')
@@ -330,13 +352,24 @@ def main():
     tool('qemu-system-x86_64')
     if args.mode in ('durability', 'all'):
         tool('mke2fs')
-    if args.mode in ('btrfs', 'all'):
+    if args.mode in ('btrfs', 'front', 'all'):
         tool('mkfs.btrfs')
 
     with tempfile.TemporaryDirectory(prefix='srv-qemu-', dir='/tmp') as tmp:
         base = Path(tmp)
         try:
-            archive = initramfs(args, base)
+            if args.mode in ('front', 'all'):
+                # Keep the daemons out of the smaller guests booted repeatedly by durability.
+                archive = initramfs(args, base / 'front', 'front')
+                disk = base / 'front.raw'
+                with disk.open('xb') as f:
+                    f.truncate(256 << 20)
+                command('mkfs.btrfs', '-q', disk)
+                with guest(args, archive, base / 'front.log', 'front', disk=disk) as console:
+                    console.until('--- PASS: TestFrontBackends (')
+                    console.until('SRV-PASS front')
+            if args.mode != 'front':
+                archive = initramfs(args, base, args.mode)
             if args.mode in ('net', 'all'):
                 with guest(args, archive, base / 'net.log', 'net') as console:
                     console.until('SRV-PASS net')

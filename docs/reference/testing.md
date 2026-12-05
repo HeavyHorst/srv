@@ -108,7 +108,7 @@ python3 test/qemu/run.py all --kernel /path/to/vmlinuz \
     --modules /path/to/lib/modules/KERNEL_VERSION --busybox /path/to/busybox
 ```
 
-Run `net`, `durability`, or `btrfs` instead of `all` for a single suite.
+Run `net`, `durability`, `btrfs`, or `front` instead of `all` for a single suite.
 The harness uses x86-64 QEMU with TCG, a matching Linux kernel and module tree, static BusyBox,
 Go, `kmod`, and Python 3. Durability also needs `mke2fs`; networking copies
 `ip`, `iptables-nft` (with Debian's amd64 xtables library layout), and `nft`
@@ -118,6 +118,11 @@ backport of the [reverse-receive fix](operations.md)). The harness copies
 `btrfs` from `PATH`. Use `--logs DIR` to keep the guest console output. The host
 needs neither root nor KVM. QEMU has no external NIC.
 
+- **Frontend:** Run `srv-front` and two `srv` processes in one guest, with
+  separate Btrfs subvolumes and pinned SSH host keys. A client on a local test
+  tailnet runs `node list` over SSH. Both backends must return their own hostnames;
+  `--host b` must return only the second. Only the client's tailnet login has
+  admin access. No external tailnet credentials or nested Firecracker VMs are used.
 - **Btrfs:** Mount two disposable virtio disks in the guest. Run the cold-store
   send/receive tests with and without zstd, including incremental restore and
   checksum rejection. Run the migration preflight against a store on the source

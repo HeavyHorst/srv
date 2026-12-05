@@ -564,6 +564,14 @@ func testServiceResumesBoundCacheStop(t *testing.T, offload bool) {
 	if err := command("--resume-cache-stop", binding); err == nil || stops.Load() != 1 {
 		t.Fatal("recovery touched a different start attempt", err, stops.Load())
 	}
+	newer = current
+	newer.StartBootID = uuid.NewString()
+	if err := st.UpdateInstance(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := command("--resume-cache-stop", binding); err == nil || stops.Load() != 1 {
+		t.Fatal("recovery touched a different host boot", err, stops.Load())
+	}
 	if err := st.UpdateInstance(ctx, current); err != nil {
 		t.Fatal(err)
 	}

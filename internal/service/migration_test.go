@@ -121,6 +121,45 @@ func TestMigrationFenceSurvivesReopenAndRejectsRestart(t *testing.T) {
 	}
 }
 
+func TestAdminMigrationAbortRequiresConfirmation(t *testing.T) {
+	ctx := context.Background()
+	st := newServiceTestStore(t)
+	cfg := loadServiceTestConfig(t, nil)
+	admin := model.Actor{UserLogin: "ops@example.com"}
+	cfg.AdminUsers = []string{admin.UserLogin}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	p, err := provision.New(cfg, logger, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{cfg: cfg, store: st, log: logger, provisioner: p}
+	inst := serviceTestInstance("source", model.StateStopped, time.Now().UTC())
+	if err := st.CreateInstance(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	m := model.Migration{InstanceID: inst.ID, Token: "transfer", Target: "target", Phase: "prepared"}
+	if err := st.PutMigration(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"", "--confirm", "--confirm-destination-destroyed"} {
+		args := []string{"migration", "abort", inst.Name, m.Token}
+		if flag != "" {
+			args = append(args, flag)
+		}
+		_, err := a.cmdMigration(ctx, admin, args, outputFormatJSON)
+		confirmed := flag == "--confirm-destination-destroyed"
+		if (err == nil) != confirmed {
+			t.Fatalf("abort %q: %v", flag, err)
+		}
+		if confirmed {
+			m.Phase = "aborted"
+		}
+		if got, err := st.GetMigration(ctx, inst.ID); err != nil || got != m {
+			t.Fatalf("journal after abort %q: %+v, %v; want %+v", flag, got, err, m)
+		}
+	}
+}
+
 func TestIncompleteImportCannotStartAfterReopen(t *testing.T) {
 	ctx := context.Background()
 	cfg := loadServiceTestConfig(t, nil)

@@ -97,6 +97,18 @@ func TestForwardedCommandsPreserveUserIsolation(t *testing.T) {
 	// even when that user otherwise passes the backend allowlist.
 	who.Node.Tags = nil
 	who.UserProfile = &tailcfg.UserProfile{LoginName: "alice@example.com"}
+	ownerSession := newServiceTestSession(ctx, "", false, []string{"wazuh", "enable", "alice"})
+	app.handleSession(ownerSession)
+	if ownerSession.exitCode == 0 || strings.TrimSpace(ownerSession.stderr.String()) != "not authorized: alice@example.com is not in SRV_ADMIN_USERS" {
+		t.Fatalf("owner enabling Wazuh: exit=%d stderr=%s", ownerSession.exitCode, ownerSession.stderr.String())
+	}
+	inst, err := st.GetInstance(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enabled, err := st.WazuhOptIn(ctx, inst.ID); err != nil || enabled {
+		t.Fatalf("denied enable changed opt-in: enabled=%v err=%v", enabled, err)
+	}
 	sess := newServiceTestSession(ctx, "", false, []string{"migration-disk", "import"})
 	app.handleSession(sess)
 	if sess.exitCode == 0 || !strings.Contains(sess.stderr.String(), "authenticated trusted frontend") {

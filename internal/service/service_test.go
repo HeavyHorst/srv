@@ -333,6 +333,18 @@ func TestAuthorize(t *testing.T) {
 	}
 }
 
+func TestAdminCommandRoles(t *testing.T) {
+	app := &App{cfg: config.Config{AllowedUsers: []string{"owner", "ops"}, AdminUsers: []string{"ops", "other-admin"}}}
+	for _, command := range []string{"pool", "integration", "wazuh"} {
+		for _, login := range []string{"outsider", "owner", "other-admin", "ops"} {
+			allowed, reason := app.authorize(model.Actor{UserLogin: login}, command)
+			if allowed != (login == "ops") {
+				t.Errorf("%s as %s: allowed=%v (%s)", command, login, allowed, reason)
+			}
+		}
+	}
+}
+
 func TestCmdListFormatsVisibleInstances(t *testing.T) {
 	ctx := context.Background()
 	st := newServiceTestStore(t)

@@ -97,6 +97,41 @@ func (p *Provisioner) migrationOnlyFence(ctx context.Context, name string) error
 	return nil
 }
 
+// migrationTransition decides commands against an existing source journal.
+// Returning the current phase is a replay, except preparing resumes the work.
+func migrationTransition(phase, command string) (string, error) {
+	switch phase {
+	case "preparing", "prepared":
+		switch command {
+		case "prepare":
+			return phase, nil
+		case "recover":
+			return "aborted", nil
+		case "complete":
+			if phase == "prepared" {
+				return "completed", nil
+			}
+		}
+	case "completed":
+		switch command {
+		case "prepare", "complete":
+			return phase, nil
+		case "recover":
+			return "", errors.New("completed migration cannot be aborted; delete the source instead")
+		}
+	case "aborted":
+		switch command {
+		case "prepare":
+			return "preparing", nil // New attempt; caller requires a fresh token.
+		case "recover":
+			return phase, nil
+		}
+	default:
+		return "", fmt.Errorf("unknown migration phase %q", phase)
+	}
+	return "", fmt.Errorf("cannot %s migration in phase %q", command, phase)
+}
+
 // PrepareMigration requires the caller's instance lock. Admission serializes the
 // durable fence with runtime admission; a failed/cancelled stop leaves it fenced.
 func (p *Provisioner) PrepareMigration(ctx context.Context, name, target, token string, options ...ImportOptions) (model.Migration, error) {
@@ -120,19 +155,24 @@ func (p *Provisioner) PrepareMigration(ctx context.Context, name, target, token 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return m, err
 	}
-	if err == nil && m.Phase == "aborted" {
-		if m.Token == token {
-			return m, fmt.Errorf("recovered migration requires a fresh token")
+	newAttempt := errors.Is(err, sql.ErrNoRows)
+	if !newAttempt {
+		next, err := migrationTransition(m.Phase, "prepare")
+		if err != nil {
+			return m, err
 		}
-		err = sql.ErrNoRows
+		newAttempt = next != m.Phase
+		if newAttempt {
+			if m.Token == token {
+				return m, errors.New("recovered migration requires a fresh token")
+			}
+		} else if m.Token != token || m.Target != target || m.MemoryPoolName != opts.MemoryPoolName || m.FixedMemory != opts.FixedMemory {
+			return m, errors.New("migration already exists with different token, target or recovery outcome")
+		} else if next != "preparing" {
+			return m, nil
+		}
 	}
-	if err == nil && (m.Token != token || m.Target != target || m.MemoryPoolName != opts.MemoryPoolName || m.FixedMemory != opts.FixedMemory) {
-		return m, fmt.Errorf("migration already exists with different token, target or recovery outcome")
-	}
-	if err == nil && (m.Phase == "prepared" || m.Phase == "completed") {
-		return m, nil
-	}
-	if errors.Is(err, sql.ErrNoRows) {
+	if newAttempt {
 		if err := p.migrationFence(ctx, name); err != nil {
 			return m, err
 		}
@@ -192,16 +232,14 @@ func (p *Provisioner) FinishMigration(ctx context.Context, name, token string, r
 	if m.Token != token {
 		return m, fmt.Errorf("migration token mismatch")
 	}
+	command := "complete"
 	if recoverSource {
-		if m.Phase == "completed" {
-			return m, fmt.Errorf("completed migration cannot be aborted; delete the source instead")
-		}
-		m.Phase = "aborted"
-	} else {
-		if m.Phase != "prepared" && m.Phase != "completed" {
-			return m, fmt.Errorf("migration is not prepared")
-		}
-		m.Phase = "completed"
+		command = "recover"
 	}
+	next, err := migrationTransition(m.Phase, command)
+	if err != nil || next == m.Phase {
+		return m, err
+	}
+	m.Phase = next
 	return m, p.store.PutMigration(ctx, m)
 }

@@ -19,6 +19,36 @@ import (
 	"tailscale.com/client/tailscale/v2"
 )
 
+func TestUnknownMigrationPhaseRetainsSourceFence(t *testing.T) {
+	ctx := context.Background()
+	cfg := loadProvisionTestConfig(t, nil)
+	st := newProvisionTestStore(t, cfg)
+	p := &Provisioner{cfg: cfg, store: st}
+	inst := provisionTestInstance(cfg, "source", model.StateReady, time.Now().UTC())
+	if err := st.CreateInstance(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	m := model.Migration{InstanceID: inst.ID, Target: "target", Token: "token", Phase: "future-phase"}
+	if err := st.PutMigration(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	_, prepareErr := p.PrepareMigration(ctx, inst.Name, m.Target, m.Token)
+	_, completeErr := p.FinishMigration(ctx, inst.Name, m.Token, false)
+	_, recoverErr := p.FinishMigration(ctx, inst.Name, m.Token, true)
+	if prepareErr == nil || completeErr == nil || recoverErr == nil {
+		t.Fatalf("unknown phase accepted: prepare=%v complete=%v recover=%v", prepareErr, completeErr, recoverErr)
+	}
+	if got, err := p.MigrationStatus(ctx, inst.Name); err != nil || got != m {
+		t.Fatalf("migration journal changed: %+v, %v", got, err)
+	}
+	if err := p.migrationOnlyFence(ctx, inst.Name); err == nil || !strings.Contains(err.Error(), m.Phase) {
+		t.Fatalf("expected source to remain fenced by phase %q, got %v", m.Phase, err)
+	}
+	if got, err := st.GetInstance(ctx, inst.Name); err != nil || got.State != model.StateReady {
+		t.Fatalf("source no longer ready: state=%q, %v", got.State, err)
+	}
+}
+
 func TestCompletedMigrationDeletePreservesSharedTailnetIdentity(t *testing.T) {
 	ctx := context.Background()
 	cfg := loadProvisionTestConfig(t, nil)

@@ -41,6 +41,43 @@ func TestLifecycleRequestRecoveryAndBinding(t *testing.T) {
 	}
 }
 
+func TestBeginOrbCacheStopCommitsBindingAndPhaseTogether(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	for _, id := range []string{"failed", "committed"} {
+		r := LifecycleRequest{ID: id, Actor: "alice", Command: "stop", Name: "vm", Arguments: `["stop","vm"]`}
+		if ok, err := s.AdmitLifecycleRequest(ctx, r); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	// Fail the binding write after the phase update, as an interrupted
+	// transaction would. The startup sweep must see only the admission.
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER refuse_binding BEFORE INSERT ON orb_cache_stops
+		WHEN NEW.request_id='failed' BEGIN SELECT RAISE(ABORT, 'binding unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BeginOrbCacheStop(ctx, "failed", "alice", "start", "boot"); err == nil {
+		t.Fatal("binding failure was accepted")
+	}
+	if err := s.BeginOrbCacheStop(ctx, "committed", "alice", "start", "boot"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InterruptLifecycleRequests(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"failed": "cancelled", "committed": "executing"} {
+		if got, err := s.GetLifecycleRequest(ctx, id, "alice"); err != nil || got.Phase != want {
+			t.Fatalf("%s: got %+v, %v; want %s", id, got, err, want)
+		}
+	}
+	if _, _, err := s.OrbCacheStopAttempt(ctx, "failed"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("failed binding survived rollback: %v", err)
+	}
+	if start, boot, err := s.OrbCacheStopAttempt(ctx, "committed"); err != nil || start != "start" || boot != "boot" {
+		t.Fatalf("committed binding: %q %q %v", start, boot, err)
+	}
+}
+
 func TestLifecycleRequestSurvivesReopenWithBoundCleanupResume(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "state.db")

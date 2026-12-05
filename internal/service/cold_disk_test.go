@@ -15,8 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"srv/internal/model"
 	"srv/internal/provision"
+	"srv/internal/storage"
 	"srv/internal/vmrunner"
 )
 
@@ -80,6 +83,117 @@ func TestColdRetentionEligibility(t *testing.T) {
 				t.Fatalf("runner failure changed instance: %+v, %v", stored, err)
 			}
 		})
+	}
+}
+
+func TestColdRetentionOffloadsAfterBoundCachePause(t *testing.T) {
+	ctx := context.Background()
+	cfg := loadServiceTestConfig(t, nil)
+	cfg.ColdStorageHost, cfg.ColdStorageRetention = "storage.example", 48*time.Hour
+	inst := serviceTestInstance("retained-orb", model.StateReady, time.Now().UTC().Add(-time.Hour))
+	inst.ID, inst.Kind, inst.Image = uuid.NewString(), model.KindOrb, "amp-orb"
+	disk := filepath.Join(cfg.InstancesDir(), inst.Name, "disk")
+	inst.RootFSPath = filepath.Join(disk, "rootfs.img")
+	if err := os.MkdirAll(disk, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(inst.RootFSPath, []byte("fixture disk"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wantDisk := storage.SubvolumeIdentity{UUID: uuid.NewString(), ID: "256"}
+	inspect := storage.InspectSubvolume
+	t.Cleanup(func() { storage.InspectSubvolume = inspect })
+	storage.InspectSubvolume = func(_ context.Context, path string) (storage.SubvolumeIdentity, error) {
+		if path != disk {
+			t.Errorf("inspected %s, want %s", path, disk)
+		}
+		return wantDisk, nil
+	}
+	dir, err := os.MkdirTemp("", "srv-retention-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	cfg.VMRunnerSocketPath = filepath.Join(dir, "runner.sock")
+	cfg.NetHelperSocketPath, cfg.OutboundInterface = cfg.VMRunnerSocketPath, "fixture0"
+	ln, err := net.Listen("unix", cfg.VMRunnerSocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stops, offloads := make(chan vmrunner.StopRequest, 2), make(chan vmrunner.ColdRequest, 2)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vm/stop":
+			var q vmrunner.StopRequest
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+				t.Error(err)
+			}
+			stops <- q
+			w.WriteHeader(http.StatusNoContent)
+		case "/network/cleanup-v2":
+			io.WriteString(w, "{}")
+		case "/vm/cold-disk-v1":
+			var q vmrunner.ColdRequest
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+				t.Error(err)
+			}
+			if q.Action == "offload" {
+				offloads <- q
+			}
+			phase := "hot"
+			if len(offloads) != 0 {
+				phase = "cold"
+			}
+			_ = json.NewEncoder(w).Encode(vmrunner.ColdStatus{Phase: phase})
+		default:
+			t.Errorf("unexpected runner request %s", r.URL.Path)
+			http.Error(w, "unexpected runner request", http.StatusBadRequest)
+		}
+	})}
+	go server.Serve(ln)
+	t.Cleanup(func() { _ = server.Close() })
+	st := newServiceTestStore(t)
+	if err := st.CreateInstance(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{cfg: cfg, store: st, backendID: "backend-one", log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	a.provisioner, err = provision.New(cfg, a.log, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, actor := uuid.NewString(), model.Actor{UserLogin: inst.CreatedByUser}
+	args := []string{"stop", inst.Name, "--cache-state", "--expect", id, inst.ID, inst.CreatedAt.Format(time.RFC3339Nano), a.backendID, inst.Image}
+	if _, err := a.cmdStop(ctx, actor, args, outputFormatJSON); err != nil {
+		t.Fatal(err)
+	}
+	if len(stops) != 1 {
+		t.Fatalf("got %d runner stops, want one", len(stops))
+	}
+	if q := <-stops; !q.CacheState || q.SaveState || q.InstanceID != inst.ID {
+		t.Fatalf("unexpected stop: %+v", q)
+	}
+	if receipt, err := st.GetLifecycleRequest(ctx, id, actor.UserLogin); err != nil || receipt.Phase != "done" {
+		t.Fatalf("bound stop receipt: %+v, %v", receipt, err)
+	}
+	since, err := st.StoppedSince(ctx, inst.ID)
+	if err != nil || since.IsZero() {
+		t.Fatalf("missing stop time: %v, %v", since, err)
+	}
+	due := since.Add(cfg.ColdStorageRetention)
+	a.offloadExpiredDisks(ctx, due.Add(-time.Nanosecond))
+	if len(offloads) != 0 {
+		t.Fatal("disk offloaded before retention expired")
+	}
+	a.offloadExpiredDisks(ctx, due)
+	if len(offloads) != 1 {
+		t.Fatalf("got %d offloads at the deadline, want one", len(offloads))
+	}
+	a.offloadExpiredDisks(ctx, due.Add(time.Minute))
+	if len(offloads) != 1 {
+		t.Fatalf("got %d offloads, want one", len(offloads))
+	}
+	if q := <-offloads; q.Name != inst.Name || q.InstanceID != inst.ID || q.ExpectedDisk != wantDisk {
+		t.Fatalf("offload used the wrong disk identity: %+v", q)
 	}
 }
 

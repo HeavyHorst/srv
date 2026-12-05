@@ -136,12 +136,16 @@ type StartResponse struct {
 }
 
 type StopRequest struct {
-	SaveState  bool   `json:"save_state,omitempty"`
-	InstanceID string `json:"instance_id"`
-	RequestID  string `json:"request_id"`
-	HostBootID string `json:"host_boot_id"`
-	Name       string `json:"name"`
-	PID        int    `json:"pid"`
+	SaveState bool `json:"save_state,omitempty"`
+	// CacheState saves RAM if the host's RAM cache has room. Otherwise, and
+	// on runners without a cache, the stop is an ordinary shutdown.
+	CacheState  bool   `json:"cache_state,omitempty"`
+	CacheStopID string `json:"cache_stop_id,omitempty"`
+	InstanceID  string `json:"instance_id"`
+	RequestID   string `json:"request_id"`
+	HostBootID  string `json:"host_boot_id"`
+	Name        string `json:"name"`
+	PID         int    `json:"pid"`
 }
 
 type MetricsRequest struct {
@@ -225,6 +229,9 @@ func (c *Client) StartInstanceVM(ctx context.Context, req StartRequest) (StartRe
 func (c *Client) StopInstanceVM(ctx context.Context, req StopRequest) error {
 	if err := req.Validate(); err != nil {
 		return err
+	}
+	if req.CacheStopID != "" {
+		return c.post(ctx, "/vm/cache-stop-v1", req, nil)
 	}
 	if req.SaveState {
 		return c.post(ctx, "/vm/stop-state-v1", req, nil)
@@ -312,6 +319,8 @@ type ServerConfig struct {
 	CgroupRoot        string
 	ColdStorage       coldstore.Config
 	MigrationStoreDir string
+	// RAMCacheBytes bounds the RAM images kept by cache stops. Zero keeps none.
+	RAMCacheBytes int64
 }
 
 type instanceRuntimePaths struct {
@@ -373,6 +382,9 @@ type Server struct {
 	firecrackerClients sync.Map
 	balloonMu          sync.Mutex
 	balloonPools       map[string]*balloonPool
+	ramCacheMu         sync.Mutex
+	ramCacheSaving     map[string]int64 // admitted saves still being written, by VM name
+	diskFree           func(path string) (int64, error)
 }
 
 func NewServer(logger *slog.Logger, cfg ServerConfig) *Server {
@@ -383,7 +395,7 @@ func NewServerWithHandlers(logger *slog.Logger, cfg ServerConfig, start StartFun
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	s := &Server{log: logger, config: cfg.normalized()}
+	s := &Server{log: logger, config: cfg.normalized(), ramCacheSaving: map[string]int64{}}
 	if start != nil {
 		s.start = start
 	} else {
@@ -395,6 +407,7 @@ func NewServerWithHandlers(logger *slog.Logger, cfg ServerConfig, start StartFun
 		s.stop = s.stopVM
 	}
 	s.metrics = s.readInstanceMetrics
+	s.diskFree = diskFree
 	s.deleteMemoryPool = s.deleteMemoryPoolCgroup
 	return s
 }
@@ -408,6 +421,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/start-result", s.handleStartResult)
 	mux.HandleFunc("/vm/stop", s.handleStop)
 	mux.HandleFunc("/vm/stop-state-v1", s.handleStop)
+	mux.HandleFunc("/vm/cache-stop-v1", s.handleStop)
 	mux.HandleFunc("/vm/cleanup-proof-v1", s.handleCleanupProof)
 	mux.HandleFunc("/vm/cleanup-proof-v2", s.handleCleanupProof)
 	mux.HandleFunc("/vm/storage-idle-v1", s.handleStorageIdle)
@@ -840,6 +854,10 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := req.Validate(); err != nil {
 		respondError(w, http.StatusBadRequest, err)
+		return
+	}
+	if (r.URL.Path == "/vm/cache-stop-v1") != (req.CacheStopID != "") {
+		respondError(w, http.StatusBadRequest, errors.New("cache stop ID and endpoint must match"))
 		return
 	}
 	if err := s.receiptStop(r.Context(), req); err != nil {
@@ -1295,6 +1313,9 @@ func (s *Server) shutdownRunningVM(ctx context.Context, vm runningVM) error {
 		return err
 	}
 	if active != nil {
+		if active.CacheStopID != "" {
+			return errors.New("managed cache stop already owns this runtime")
+		}
 		return s.stopReceiptLocked(ctx, *active)
 	}
 	// Enumeration predates the lock: never use its PIDs or cgroup path.
@@ -1511,6 +1532,7 @@ func (c ServerConfig) normalized() ServerConfig {
 		CgroupRoot:        strings.TrimSpace(c.CgroupRoot),
 		ColdStorage:       c.ColdStorage,
 		MigrationStoreDir: strings.TrimSpace(c.MigrationStoreDir),
+		RAMCacheBytes:     c.RAMCacheBytes,
 	}
 }
 
@@ -1543,6 +1565,9 @@ func (c ServerConfig) Validate() error {
 	}
 	if c.VMPIDsMax < 1 {
 		return fmt.Errorf("vm pids max %d is invalid", c.VMPIDsMax)
+	}
+	if c.RAMCacheBytes < 0 {
+		return fmt.Errorf("RAM cache size %d is invalid", c.RAMCacheBytes)
 	}
 	if c.CgroupRoot != "" && !filepath.IsAbs(c.CgroupRoot) {
 		return fmt.Errorf("cgroup root %q is not absolute", c.CgroupRoot)
@@ -1823,6 +1848,12 @@ func (r StopRequest) Validate() error {
 	}
 	if r.PID < 0 {
 		return fmt.Errorf("pid %d is invalid", r.PID)
+	}
+	if r.SaveState && r.CacheState {
+		return errors.New("save_state and cache_state are mutually exclusive")
+	}
+	if r.CacheStopID != "" && (!canonicalColdUUID(r.CacheStopID) || r.RequestID == "" || r.SaveState) {
+		return errors.New("cache stop requires a stop UUID and a managed start, and cannot request a strict save")
 	}
 	return nil
 }

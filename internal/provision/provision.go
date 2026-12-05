@@ -636,6 +636,9 @@ func (p *Provisioner) restoreInstance(ctx context.Context, inst model.Instance) 
 		// Even a preparing transfer must not resurrect a previous runtime.
 		return err
 	}
+	if pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID); err != nil || pending {
+		return err
+	}
 	shouldAutoStart := shouldAutoStartAfterStartup(inst)
 	if err := p.resolveRuntime(ctx, &inst); err != nil {
 		return err
@@ -695,6 +698,11 @@ func (p *Provisioner) ReconcileInstance(ctx context.Context, name string) (model
 	if inst.State == model.StateDeleting {
 		return p.Delete(ctx, name)
 	}
+	// Only the original bound request may resume a cache stop. A plain stop
+	// here could force-kill before the cache RPC even reached the runner.
+	if pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID); err != nil || pending {
+		return inst, err
+	}
 	inst, err = p.ReconcileInstanceRuntime(ctx, name)
 	if err != nil {
 		return inst, err
@@ -728,6 +736,9 @@ func (p *Provisioner) ReconcileInstancesRuntime(ctx context.Context) error {
 
 func (p *Provisioner) reconcileRuntime(ctx context.Context, inst model.Instance) (bool, error) {
 	if err := p.store.CheckCleanupFence(ctx, inst.ID); err != nil {
+		return false, err
+	}
+	if pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID); err != nil || pending {
 		return false, err
 	}
 	if inst.StartRequestID != "" {
@@ -773,7 +784,13 @@ func (p *Provisioner) Stop(ctx context.Context, name string) (model.Instance, er
 	return p.StopWithOptions(ctx, name, StopOptions{})
 }
 
-type StopOptions struct{ SaveState bool }
+// SaveState must save RAM or fail. CacheState saves RAM only if the runner's
+// RAM cache admits it, and otherwise stops the instance normally.
+type StopOptions struct {
+	SaveState, CacheState bool
+	// CacheStopID binds the stop to this exact managed start attempt.
+	CacheStopID string
+}
 
 func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts StopOptions) (model.Instance, error) {
 	inst, err := p.store.GetInstance(ctx, name)
@@ -786,13 +803,30 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	if inst.State == model.StateDeleted {
 		return inst, fmt.Errorf("instance %q is already deleted", name)
 	}
+	if opts.CacheStopID == "" {
+		pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID)
+		if err != nil {
+			return inst, err
+		}
+		if pending {
+			return inst, errors.New("resume the original cache stop before issuing another stop")
+		}
+	}
 	if inst.State == model.StateStopped && inst.FirecrackerPID == 0 {
+		if opts.CacheStopID != "" {
+			// The instance write may have preceded the lifecycle receipt write.
+			// Still require runner proof of this stop, not just a stopped VM.
+			return inst, p.stopFirecrackerWithState(ctx, inst, opts)
+		}
 		return inst, fmt.Errorf("instance %q is already stopped", name)
 	}
 	if opts.SaveState && inst.GuestNetwork != model.GuestNetworkTailnet {
 		// A RAM resume skips the guest bootstrap, so it can never report this
 		// start attempt's boot nonce.
 		return inst, fmt.Errorf("instance %q uses guest network %s; stop --save-state is not supported", name, inst.GuestNetwork)
+	}
+	if inst.GuestNetwork != model.GuestNetworkTailnet {
+		opts.CacheState = false
 	}
 
 	// Persist intent before calling the helper: a timed-out helper request may
@@ -807,7 +841,7 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	if err := p.resolveRuntime(ctx, &inst); err != nil {
 		return inst, err
 	}
-	if err := p.stopFirecrackerWithState(ctx, inst, opts.SaveState); err != nil {
+	if err := p.stopFirecrackerWithState(ctx, inst, opts); err != nil {
 		return inst, err
 	}
 	if err := p.cleanupNetworking(inst); err != nil {
@@ -2253,24 +2287,28 @@ func deviceIdentifier(device tailscale.Device) string {
 }
 
 func (p *Provisioner) stopFirecracker(ctx context.Context, inst model.Instance) error {
-	return p.stopFirecrackerWithState(ctx, inst, false)
+	return p.stopFirecrackerWithState(ctx, inst, StopOptions{})
 }
 
-func (p *Provisioner) stopFirecrackerWithState(_ context.Context, inst model.Instance, saveState bool) error {
+func (p *Provisioner) stopFirecrackerWithState(_ context.Context, inst model.Instance, opts StopOptions) error {
 	if p.vmRunner == nil {
 		return errors.New("vm runner client is unavailable")
 	}
 	timeout := 20 * time.Second
-	if saveState {
+	if opts.SaveState {
 		timeout = 10 * time.Minute
+	} else if opts.CacheState {
+		// The runner budgets three minutes for the snapshot. Leave room for
+		// fallback without using up the dispatcher's 270-second SSH deadline.
+		timeout = 4 * time.Minute
 	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := p.vmRunner.StopInstanceVM(stopCtx, vmrunner.StopRequest{
 		InstanceID: inst.ID, RequestID: inst.StartRequestID, HostBootID: inst.StartBootID,
-		SaveState: saveState,
-		Name:      inst.Name,
-		PID:       inst.FirecrackerPID,
+		SaveState: opts.SaveState, CacheState: opts.CacheState, CacheStopID: opts.CacheStopID,
+		Name: inst.Name,
+		PID:  inst.FirecrackerPID,
 	}); err != nil {
 		return fmt.Errorf("stop firecracker for %q: %w", inst.Name, err)
 	}

@@ -2,7 +2,6 @@ package service
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -14,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,6 +25,7 @@ import (
 	"srv/internal/provision"
 	"srv/internal/storage"
 	"srv/internal/store"
+	"srv/internal/vmrunner"
 )
 
 func TestLegacyOrbInspectDoesNotAdoptBootstrapCounter(t *testing.T) {
@@ -275,9 +276,11 @@ func TestBoundStartRejectionCanUseNewRequest(t *testing.T) {
 }
 
 func TestOrbCancellationAdmissionOrders(t *testing.T) {
-	for _, order := range []string{"cancel-first", "execute-first", "race"} {
+	for _, order := range []string{"cancel-first", "execute-first", "race", "disconnect-during-cache-stop"} {
 		t.Run(order, func(t *testing.T) {
 			ctx := context.Background()
+			stopCtx, disconnect := context.WithCancel(ctx)
+			defer disconnect()
 			st := newServiceTestStore(t)
 			i := serviceTestInstance("owned", model.StateReady, time.Now().UTC())
 			i.ID, i.Kind, i.Image = uuid.NewString(), model.KindOrb, "amp-orb"
@@ -294,7 +297,12 @@ func TestOrbCancellationAdmissionOrders(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "{}") })}
+			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if order == "disconnect-during-cache-stop" && r.URL.Path == "/vm/stop" {
+					disconnect()
+				}
+				io.WriteString(w, "{}")
+			})}
 			go server.Serve(listener)
 			defer server.Close()
 			cfg := loadServiceTestConfig(t, nil)
@@ -308,7 +316,12 @@ func TestOrbCancellationAdmissionOrders(t *testing.T) {
 			id := uuid.NewString()
 			identity := []string{i.ID, i.CreatedAt.Format(time.RFC3339Nano), a.backendID, i.Image}
 			stop := func() error {
-				_, err := a.cmdStop(ctx, actor, append([]string{"stop", i.Name, "--expect", id}, identity...), outputFormatJSON)
+				args := []string{"stop", i.Name}
+				if order == "disconnect-during-cache-stop" {
+					args = append(args, "--cache-state")
+				}
+				args = append(args, "--expect", id)
+				_, err := a.cmdStop(stopCtx, actor, append(args, identity...), outputFormatJSON)
 				return err
 			}
 			cancel := func() error {
@@ -326,6 +339,11 @@ func TestOrbCancellationAdmissionOrders(t *testing.T) {
 				stopErr = stop()
 				if err := cancel(); err != nil {
 					t.Fatal(err)
+				}
+			case "disconnect-during-cache-stop":
+				stopErr = stop()
+				if stopCtx.Err() != context.Canceled {
+					t.Fatal("stop did not reach the runner and disconnect")
 				}
 			case "race":
 				unlock := a.lockInstance(i.Name)
@@ -360,6 +378,231 @@ func TestOrbCancellationAdmissionOrders(t *testing.T) {
 				t.Fatal("stored result unreadable", err)
 			}
 		})
+	}
+}
+
+func TestServiceResumesBoundCacheStop(t *testing.T) {
+	t.Run("ram-cache", func(t *testing.T) { testServiceResumesBoundCacheStop(t, false) })
+	t.Run("immediate-cold-offload", func(t *testing.T) { testServiceResumesBoundCacheStop(t, true) })
+}
+
+func testServiceResumesBoundCacheStop(t *testing.T, offload bool) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	sqlFault := func(stmt string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	i := serviceTestInstance("retry-orb", model.StateReady, time.Now().UTC())
+	i.ID, i.Kind, i.Image = uuid.NewString(), model.KindOrb, "amp-orb"
+	i.StartRequestID, i.StartBootID, i.FirecrackerPID = uuid.NewString(), uuid.NewString(), os.Getpid()
+	i.SerialLogPath = filepath.Join(t.TempDir(), "serial.log")
+	if err := os.WriteFile(i.SerialLogPath, []byte("reboot: Power off not available: System halted instead\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateInstance(ctx, i); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp("", "srv-stop-resume-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "runner.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, actor := uuid.NewString(), model.Actor{UserLogin: i.CreatedByUser}
+	var stops, networkCleanups, offloads atomic.Int32
+	var absent atomic.Bool
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vm/start-result":
+			result := vmrunner.StartResponse{Outcome: vmrunner.StartRunning, PID: os.Getpid()}
+			if absent.Load() {
+				result = vmrunner.StartResponse{Outcome: vmrunner.StartAbsent}
+			}
+			_ = json.NewEncoder(w).Encode(result)
+		case "/vm/cache-stop-v1":
+			var req vmrunner.StopRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.CacheStopID != id || req.InstanceID != i.ID || req.RequestID != i.StartRequestID || req.HostBootID != i.StartBootID || req.CacheState == offload || req.SaveState {
+				t.Errorf("unexpected runner stop: %+v, %v", req, err)
+			}
+			switch stops.Add(1) {
+			case 1:
+				http.Error(w, "shutdown rejected", http.StatusInternalServerError)
+				return
+			case 2:
+				http.Error(w, "runtime closed without proof", http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case "/network/cleanup-v2":
+			if networkCleanups.Add(1) == 2 {
+				http.Error(w, "cleanup unavailable", http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case "/vm/cold-disk-v1":
+			var req vmrunner.ColdRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !offload || req.InstanceID != i.ID {
+				t.Errorf("unexpected cold disk request: %+v, %v", req, err)
+			}
+			phase := "offloading" // Runner already owns the disk identity.
+			if req.Action == "offload" {
+				if receipt, err := st.GetLifecycleRequest(ctx, id, actor.UserLogin); err != nil || receipt.Phase != "done" {
+					t.Errorf("offload before durable stop completion: %+v, %v", receipt, err)
+				}
+				offloads.Add(1)
+				phase = "cold"
+			}
+			_ = json.NewEncoder(w).Encode(vmrunner.ColdStatus{Phase: phase})
+		default:
+			t.Errorf("unexpected endpoint: %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})}
+	go server.Serve(ln)
+	t.Cleanup(func() { _ = server.Close() })
+	cfg := loadServiceTestConfig(t, nil)
+	cfg.VMRunnerSocketPath, cfg.NetHelperSocketPath, cfg.OutboundInterface = socket, socket, "fixture0"
+	if offload {
+		cfg.ColdStorageHost, cfg.ColdStorageAfterStop = "storage.example", true
+	}
+	a := &App{store: st, cfg: cfg, backendID: "backend-one", log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	a.provisioner, err = provision.New(cfg, a.log, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.provisioner.SetCleanup(a.backendID, a.closeInstanceGateways)
+	binding := []string{"--expect", id, i.ID, i.CreatedAt.Format(time.RFC3339Nano), a.backendID, i.Image}
+	command := func(flag string, binding []string) error {
+		_, err := a.dispatch(ctx, actor, commandRequest{args: append([]string{"stop", i.Name, flag}, binding...), format: outputFormatJSON})
+		return err
+	}
+	phase := func(want string) {
+		t.Helper()
+		result, err := a.dispatch(ctx, actor, commandRequest{args: []string{"operation-result", id}})
+		var receipt store.LifecycleRequest
+		if err != nil || json.Unmarshal([]byte(result.stdout), &receipt) != nil || receipt.Phase != want || receipt.ID != id || receipt.Arguments != orbOperationRequest(actor, "stop", i.Name, id, binding[2:]).Arguments {
+			t.Fatalf("want %s for original stop, got %s (%v)", want, result.stdout, err)
+		}
+	}
+	sqlFault(`CREATE TRIGGER fail_stopping BEFORE UPDATE ON instances
+		WHEN NEW.state='stopping' BEGIN SELECT RAISE(ABORT, 'cannot persist stop intent'); END`)
+	if err := command("--cache-state", binding); err == nil || stops.Load() != 0 {
+		t.Fatal("runner called before stop intent was durable", err, stops.Load())
+	}
+	sqlFault(`DROP TRIGGER fail_stopping`)
+	// Run the service's startup receipt sweep before trying to recover.
+	if err := st.InterruptLifecycleRequests(ctx); err != nil {
+		t.Fatal(err)
+	}
+	phase("executing")
+	if _, err := a.dispatch(ctx, actor, commandRequest{args: []string{"inspect", i.Name}, format: outputFormatJSON}); err != nil {
+		t.Fatal("inspect tried to reconcile a bound cache stop", err)
+	}
+	if _, err := a.provisioner.Stop(ctx, i.Name); err == nil || !strings.Contains(err.Error(), "original cache stop") {
+		t.Fatal("unbound provisioner stop did not respect the binding", err)
+	}
+	other := append([]string(nil), binding...)
+	other[1] = uuid.NewString()
+	if err := command("--cache-state", other); err == nil || !strings.Contains(err.Error(), "original cache stop") {
+		t.Fatal("another stop could claim the same runtime before the runner saw the original", err)
+	}
+	a.reconcileInstances(ctx)
+	if err := command("--resume-cache-stop", binding); err == nil || stops.Load() != 1 {
+		t.Fatal("runner rejection was not preserved", err, stops.Load())
+	}
+	current, err := st.GetInstance(ctx, i.Name)
+	if err != nil || current.State != model.StateStopping {
+		t.Fatalf("stop intent not persisted: %s, %v", current.State, err)
+	}
+	if _, err := a.dispatch(ctx, actor, commandRequest{args: []string{"delete", i.Name}}); err == nil || !strings.Contains(err.Error(), "original cache stop") {
+		t.Fatal("delete did not reject the live cache stop before fencing", err)
+	}
+	if err := st.CheckCleanupFence(ctx, i.ID); err != nil {
+		t.Fatal("refused delete fenced the original stop", err)
+	}
+	_, err = a.cmdMigration(ctx, actor, []string{"migration", "prepare", i.Name, "target", "migration-token"}, outputFormatJSON)
+	if err == nil {
+		t.Fatal("migration took ownership of a pending cache stop")
+	}
+	if migration, err := st.GetMigration(ctx, i.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("refused migration fenced the original stop: %+v, %v", migration, err)
+	}
+	aborted := model.Migration{InstanceID: i.ID, Token: "old-token", Target: "old-target", Phase: "aborted"}
+	if err := st.PutMigration(ctx, aborted); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.cmdMigration(ctx, actor, []string{"migration", "prepare", i.Name, "target", "fresh-token"}, outputFormatJSON); err == nil {
+		t.Fatal("migration replaced an aborted intent while the cache stop was pending")
+	}
+	if migration, err := st.GetMigration(ctx, i.ID); err != nil || migration != aborted {
+		t.Fatalf("refused prepare changed the aborted migration: %+v, %v", migration, err)
+	}
+	a.reconcileInstances(ctx)
+	phase("executing")
+	newer := current
+	newer.StartRequestID = uuid.NewString()
+	if err := st.UpdateInstance(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := command("--resume-cache-stop", binding); err == nil || stops.Load() != 1 {
+		t.Fatal("recovery touched a different start attempt", err, stops.Load())
+	}
+	if err := st.UpdateInstance(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+	absent.Store(true)
+	if err := command("--resume-cache-stop", binding); err == nil || stops.Load() != 2 {
+		t.Fatal("observed absence substituted for stop proof", err, stops.Load())
+	}
+	phase("executing")
+	if err := command("--resume-cache-stop", binding); err == nil || stops.Load() != 3 || networkCleanups.Load() != 2 {
+		t.Fatal("post-stop network cleanup failure was not reported", err, stops.Load(), networkCleanups.Load())
+	}
+	phase("executing")
+	sqlFault(`CREATE TRIGGER fail_stopped BEFORE UPDATE ON instances
+		WHEN NEW.state='stopped' BEGIN SELECT RAISE(ABORT, 'cannot persist stopped instance'); END`)
+	if err := command("--resume-cache-stop", binding); err == nil || stops.Load() != 4 {
+		t.Fatal("failure to persist the stopped instance was not reported", err, stops.Load())
+	}
+	phase("executing")
+	sqlFault(`DROP TRIGGER fail_stopped`)
+	sqlFault(`CREATE TRIGGER fail_done BEFORE UPDATE ON lifecycle_requests
+		WHEN NEW.phase='done' BEGIN SELECT RAISE(ABORT, 'cannot persist stop receipt'); END`)
+	if err := command("--resume-cache-stop", binding); err == nil || stops.Load() != 5 {
+		t.Fatal("failure to persist the final receipt was not reported", err, stops.Load())
+	}
+	phase("executing")
+	stopped, err := st.GetInstance(ctx, i.Name)
+	if err != nil || stopped.State != model.StateStopped || stopped.StartRequestID != i.StartRequestID || stopped.FirecrackerPID != 0 {
+		t.Fatalf("original instance not stopped: %+v, %v", stopped, err)
+	}
+	sqlFault(`DROP TRIGGER fail_done`)
+	if err := command("--resume-cache-stop", binding); err != nil {
+		t.Fatal(err)
+	}
+	phase("done")
+	if err := command("--resume-cache-stop", binding); err == nil || stops.Load() != 6 {
+		t.Fatal("completed stop replayed", err, stops.Load())
+	}
+	if got := offloads.Load(); (offload && got != 1) || (!offload && got != 0) {
+		t.Fatalf("unexpected offload count under policy %t: %d", offload, got)
 	}
 }
 
@@ -537,6 +780,16 @@ func TestDeleteProofQuiescesGatewaysBeforeReceipt(t *testing.T) {
 			manager := newAmpConnectGatewayManager(config.Config{AmpConnectGatewayPort: 0}, nil)
 			defer manager.Close()
 			peers := make(chan net.Conn, 3)
+			takePeer := func() net.Conn {
+				t.Helper()
+				select {
+				case peer := <-peers:
+					return peer
+				case <-time.After(5 * time.Second):
+					t.Fatal("CONNECT did not reach the dialer")
+					return nil
+				}
+			}
 			dialStarted, dialCancelled, releaseDial := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			var releaseOnce sync.Once
 			release := func() { releaseOnce.Do(func() { close(releaseDial) }) }
@@ -580,11 +833,11 @@ func TestDeleteProofQuiescesGatewaysBeforeReceipt(t *testing.T) {
 			addr := manager.listeners[i.Name].ln.Addr().String()
 			target := connectGateway(t, addr, "active.example:443", true)
 			defer target.Close()
-			targetPeer := <-peers
+			targetPeer := takePeer()
 			defer targetPeer.Close()
 			neighbor := connectGateway(t, manager.listeners["neighbor"].ln.Addr().String(), "active.example:443", true)
 			defer neighbor.Close()
-			neighborPeer := <-peers
+			neighborPeer := takePeer()
 			defer neighborPeer.Close()
 			assertGatewayTraffic(t, target, targetPeer)
 			if scenario == "backups" {
@@ -597,9 +850,13 @@ func TestDeleteProofQuiescesGatewaysBeforeReceipt(t *testing.T) {
 			if late {
 				lateGuest = connectGateway(t, addr, "late.example:443", false)
 				defer lateGuest.Close()
-				latePeer = <-peers
+				latePeer = takePeer()
 				defer latePeer.Close()
-				<-dialStarted
+				select {
+				case <-dialStarted:
+				case <-time.After(5 * time.Second):
+					t.Fatal("pending CONNECT did not reach the late-dial barrier")
+				}
 			}
 			id := uuid.NewString()
 			actor := model.Actor{UserLogin: i.CreatedByUser}
@@ -692,7 +949,7 @@ func TestDeleteProofQuiescesGatewaysBeforeReceipt(t *testing.T) {
 				t.Fatal("deleted/fenced gateway reopened")
 			}
 			if late {
-				assertPendingGatewayClosed(t, lateGuest)
+				assertGatewayClosed(t, lateGuest)
 				assertGatewayClosed(t, latePeer)
 			}
 			assertGatewayTraffic(t, neighbor, neighborPeer)
@@ -810,32 +1067,6 @@ func assertGatewayClosed(t *testing.T, conn net.Conn) {
 	t.Helper()
 	if data := readGatewayUntilClose(t, conn); len(data) != 0 {
 		t.Fatalf("gateway still forwards data: %q", data)
-	}
-}
-
-// A CONNECT cancelled during dial can receive one implicit HTTP response before
-// the socket closes. Only that pending path may consume a response; an
-// established tunnel must close without any bytes.
-func assertPendingGatewayClosed(t *testing.T, conn net.Conn) {
-	t.Helper()
-	data := readGatewayUntilClose(t, conn)
-	if len(data) == 0 {
-		return
-	}
-	end := bytes.Index(data, []byte("\r\n\r\n"))
-	if end < 0 {
-		t.Fatalf("pending gateway wrote non-HTTP bytes: %q", data)
-	}
-	if trailing := data[end+4:]; len(trailing) != 0 {
-		t.Fatalf("pending gateway wrote bytes after its response: %q", trailing)
-	}
-	response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(data[:end+4])), &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		t.Fatalf("pending gateway wrote an invalid HTTP response: %v (%q)", err, data)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.ContentLength > 0 || len(response.TransferEncoding) != 0 {
-		t.Fatalf("pending gateway response = %s content-length %d transfer %v", response.Status, response.ContentLength, response.TransferEncoding)
 	}
 }
 

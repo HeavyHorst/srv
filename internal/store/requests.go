@@ -24,6 +24,37 @@ func (s *Store) GetLifecycleRequest(ctx context.Context, id, actor string) (Life
 	return r, err
 }
 
+func (s *Store) BeginOrbCacheStop(ctx context.Context, id, actor, startID, bootID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE lifecycle_requests SET phase='executing' WHERE id=? AND actor=? AND command='stop' AND phase='admitted'`, id, actor)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("stop request not admitted: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO orb_cache_stops(request_id, start_request_id, host_boot_id) VALUES(?,?,?)`, id, startID, bootID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) OrbCacheStopAttempt(ctx context.Context, id string) (startID, bootID string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT start_request_id, host_boot_id FROM orb_cache_stops WHERE request_id=?`, id).Scan(&startID, &bootID)
+	return
+}
+
+func (s *Store) HasExecutingOrbCacheStop(ctx context.Context, name, startID, bootID string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM orb_cache_stops b JOIN lifecycle_requests r ON r.id=b.request_id
+		WHERE r.name=? AND b.start_request_id=? AND b.host_boot_id=? AND r.phase='executing')`, name, startID, bootID).Scan(&exists)
+	return exists, err
+}
+
 // AdmitLifecycleRequest never executes a duplicate, even if its first execution
 // failed. Existing request IDs cannot be rebound to another operation.
 func (s *Store) AdmitLifecycleRequest(ctx context.Context, r LifecycleRequest) (bool, error) {
@@ -77,9 +108,11 @@ func (s *Store) RejectLifecycleStart(ctx context.Context, id, actor string) erro
 }
 
 // Called once by the exclusive service owner before accepting commands, not by
-// Store.Open (which is also used by offline tools). Interrupted is uncertain.
+// Store.Open (which is also used by offline tools). Bound cache stops remain
+// executing because their durable VM attempt permits an explicit retry.
 func (s *Store) InterruptLifecycleRequests(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE lifecycle_requests SET phase=CASE WHEN phase='admitted' THEN 'cancelled' ELSE 'interrupted' END WHERE phase IN ('admitted','executing')`)
+	_, err := s.db.ExecContext(ctx, `UPDATE lifecycle_requests SET phase=CASE WHEN phase='admitted' THEN 'cancelled' ELSE 'interrupted' END
+		WHERE phase='admitted' OR (phase='executing' AND NOT EXISTS (SELECT 1 FROM orb_cache_stops WHERE request_id=lifecycle_requests.id))`)
 	return err
 }
 

@@ -22,7 +22,7 @@ Use `--json` with the non-streaming instance and backup commands when you need m
 | `inspect <name>` | Show VM details and status |
 | `logs <name>` | View serial or firecracker logs |
 | `start <name> [--discard-state]` | Resume saved RAM if present; optionally discard it and cold boot |
-| `stop <name> [--save-state]` | Graceful shutdown, or explicitly save RAM and stop |
+| `stop <name> [--save-state \| --cache-state]` | Graceful shutdown, save RAM and stop, or keep RAM only if the host cache has room |
 | `restart <name>` | Restart VM |
 | `fsck <name>` | Force-check and repair stopped VM rootfs |
 | `delete <name>` | Remove VM |

@@ -3,6 +3,7 @@ package vmrunner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"os"
@@ -136,29 +137,49 @@ func (s *Server) evictRAMCache(ctx context.Context, entry ramCacheEntry) (bool, 
 	return true, s.discardRAMState(entry.name)
 }
 
-// Turns a failed cache save back into an ordinary stop of a running guest.
-// Every step is safe to repeat, and a paused guest already has frozen disks.
+// Recover a possibly frozen guest before allowing a graceful disk-only stop.
 func (s *Server) abandonRAMCache(r *startReceipt) error {
 	jail, err := resolveJailerRuntimePaths(s.config.JailerBaseDir, s.config.FirecrackerBinary, r.Name)
 	if err != nil {
 		return err
 	}
-	if err := os.RemoveAll(filepath.Join(jail.RootDir, "ram-save")); err != nil {
+	if r.CacheStopPhase == "freezing" {
+		// A retry must not accept the image after we might have resumed its VM.
+		r.CacheStopPhase = "thaw"
+		if err := s.writeReceipt(*r); err != nil {
+			return err
+		}
+	}
+	state, err := s.readRAMState(r.Name)
+	if err != nil {
 		return err
 	}
-	if state, _ := s.readRAMState(r.Name); state != nil && state.Attempt == r.StartResultRequest {
+	if state != nil && state.Attempt == r.StartResultRequest {
 		if err := s.discardRAMState(r.Name); err != nil {
 			return err
 		}
 	}
-	r.SaveState, r.RAMCache = false, false
-	if err := s.writeReceipt(*r); err != nil {
+	if r.CacheStopPhase == "thaw" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		dir := filepath.Join(s.config.InstancesDir, r.Name)
+		socket := filepath.Join(dir, "firecracker.sock")
+		if err := s.doFirecrackerAPIRequest(ctx, socket, http.MethodPatch, "/vm", map[string]string{"state": "Resumed"}, http.StatusNoContent, nil); err != nil {
+			// Freeze or pause may have failed before pausing the guest, or a
+			// previous resume may have succeeded without a reply.
+			var info struct{ State string }
+			if checkErr := s.doFirecrackerAPIRequest(ctx, socket, http.MethodGet, "/", nil, http.StatusOK, &info); checkErr != nil || info.State != "Running" {
+				return fmt.Errorf("confirm VM resumed after RAM cache failure: %w", errors.Join(err, checkErr))
+			}
+		}
+		if err := orbguest.Ping(ctx, filepath.Join(dir, "orb.vsock")); err != nil {
+			return fmt.Errorf("confirm guest filesystems thawed after RAM cache failure: %w", err)
+		}
+	}
+	// Remove unpublished output only after Firecracker has finished with it.
+	if err := os.RemoveAll(filepath.Join(jail.RootDir, "ram-save")); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	dir := filepath.Join(s.config.InstancesDir, r.Name)
-	_ = s.doFirecrackerAPIRequest(ctx, filepath.Join(dir, "firecracker.sock"), http.MethodPatch, "/vm", map[string]string{"state": "Resumed"}, http.StatusNoContent, nil)
-	_ = orbguest.Ping(ctx, filepath.Join(dir, "orb.vsock"))
-	return nil
+	r.SaveState, r.RAMCache, r.CacheStopPhase = false, false, "shutdown"
+	return s.writeReceipt(*r)
 }

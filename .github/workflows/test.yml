@@ -37,6 +37,31 @@ jobs:
       - name: Report coverage
         run: go tool cover -func=coverage.out | tail -1
 
+  btrfs:
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    timeout-minutes: 20
+    steps:
+      - name: Install QEMU and guest kernel
+        run: |
+          echo 'deb http://deb.debian.org/debian bookworm-backports main' > /etc/apt/sources.list.d/backports.list
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git python3 qemu-system-x86 busybox-static kmod \
+            linux-image-amd64 btrfs-progs/bookworm-backports zstd
+
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test send and receive on separate Btrfs filesystems
+        run: |
+          kernel=$(readlink -e /vmlinuz)
+          python3 test/qemu/run.py btrfs --kernel "$kernel" \
+            --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox
+
   race:
     runs-on: ubuntu-latest
     steps:

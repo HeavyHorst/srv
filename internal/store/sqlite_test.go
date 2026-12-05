@@ -525,6 +525,16 @@ func TestOpenMigratesExistingInstancesTable(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("seed legacy schema: %v", err)
 	}
+	if _, err := db.Exec(`
+		INSERT INTO instances (id, name, state, created_at, updated_at, created_by_user, created_by_node,
+			rootfs_path, kernel_path, initrd_path, socket_path, log_path, serial_log_path,
+			tap_device, guest_mac, network_cidr, host_addr, guest_addr, gateway_addr)
+		VALUES ('vm-17', 'legacy', 'stopped', '2024-01-01T00:00:00Z', '2024-01-02T00:00:00Z', 'alice', 'node-a',
+			'/disk', '/kernel', '/initrd', '/socket', '/log', '/serial', 'tap0', '', '', '', '', '');
+		INSERT INTO instance_events (instance_id, created_at, type, message)
+		VALUES ('vm-17', '2024-01-02T00:00:00Z', 'stop', 'operator stopped VM');`); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("close legacy db: %v", err)
 	}
@@ -533,37 +543,30 @@ func TestOpenMigratesExistingInstancesTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(%q): %v", path, err)
 	}
-	t.Cleanup(func() {
-		if err := s.Close(); err != nil {
-			t.Fatalf("Close(): %v", err)
-		}
-	})
-
-	rows, err := s.db.Query(`PRAGMA table_info(instances)`)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
 	if err != nil {
-		t.Fatalf("PRAGMA table_info(instances): %v", err)
+		t.Fatal(err)
 	}
-	defer rows.Close()
-
-	columns := map[string]bool{}
-	for rows.Next() {
-		var (
-			cid      int
-			name     string
-			declType string
-			notNull  int
-			defaultV sql.NullString
-			pk       int
-		)
-		if err := rows.Scan(&cid, &name, &declType, &notNull, &defaultV, &pk); err != nil {
-			t.Fatalf("scan table_info row: %v", err)
-		}
-		columns[name] = true
+	defer s.Close()
+	ctx := context.Background()
+	inst, err := s.GetInstance(ctx, "legacy")
+	if err != nil || inst.ID != "vm-17" || inst.CreatedByUser != "alice" || inst.CreatedByNode != "node-a" || inst.State != model.StateStopped || inst.RootFSPath != "/disk" {
+		t.Fatalf("migrated instance: %+v, %v", inst, err)
 	}
-	for _, want := range []string{"vcpu_count", "memory_mib", "memory_mode", "memory_pool_id", "rootfs_size_bytes", "image"} {
-		if !columns[want] {
-			t.Fatalf("missing migrated column %q in %#v", want, columns)
-		}
+	if inst.Kind != model.KindVM || inst.MemoryMode != "fixed" || inst.MemoryPoolID != "" || inst.MemoryMiB != 0 || inst.VCPUCount != 0 || inst.RootFSSizeBytes != 0 {
+		t.Fatalf("unexpected legacy defaults: %+v", inst)
+	}
+	// Pool membership queries use the stored ID, not GetInstance's normalized view.
+	var mode, pool string
+	if err := s.db.QueryRow(`SELECT memory_mode, memory_pool_id FROM instances WHERE id = ?`, inst.ID).Scan(&mode, &pool); err != nil || mode != "fixed" || pool != "" {
+		t.Fatalf("stored memory defaults: mode=%q pool=%q err=%v", mode, pool, err)
+	}
+	events, err := s.ListEvents(ctx, inst.ID, 10)
+	if err != nil || len(events) != 1 || events[0].Type != "stop" || events[0].Message != "operator stopped VM" {
+		t.Fatalf("migrated events: %+v, %v", events, err)
 	}
 }
 

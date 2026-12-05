@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import json
 import http.server
@@ -20,6 +21,112 @@ spec.loader.exec_module(guest)
 
 
 class GuestTests(unittest.TestCase):
+    def setUp(self):
+        # A stand-in kernel: FIFREEZE and FITHAW act on this set, with the
+        # real errno for a repeated freeze or a thaw of an unfrozen filesystem.
+        self.frozen, self.unfreezable, self.unthawable, self.calls = [], set(), set(), []
+        mounts = tempfile.NamedTemporaryFile("w", delete=False)
+        self.addCleanup(os.unlink, mounts.name)
+        mounts.write("/dev/root / ext4 rw 0 0\nproc /proc proc rw 0 0\n"
+                     "/dev/vdb /dev/shm ext4 rw 0 0\n/dev/root / ext4 rw 0 0\n")
+        mounts.close()
+
+        def ioctl(fd, request):
+            point = os.readlink(f"/proc/self/fd/{fd}")
+            if request == guest.FIFREEZE:
+                if point in self.unfreezable:
+                    raise OSError(errno.EOPNOTSUPP, "no freeze")
+                if point in self.frozen:
+                    raise OSError(errno.EBUSY, "frozen")
+                self.frozen.append(point)
+            elif request == guest.FITHAW:
+                if point in self.unthawable:
+                    raise OSError(errno.EIO, "no thaw")
+                if point not in self.frozen:
+                    raise OSError(errno.EINVAL, "not frozen")
+                self.frozen.remove(point)
+            else:
+                raise AssertionError(request)
+
+        for patcher in [patch.object(guest, "MOUNTS", Path(mounts.name)),
+                        patch.object(guest.fcntl, "ioctl", ioctl),
+                        patch.object(guest.os, "sync", lambda: self.calls.append(list(self.frozen)))]:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_freeze_holds_every_disk_until_the_next_request(self):
+        self.assertEqual(self.exchange(b'{"action":"freeze"}\n'), b'{"ok":true}\n')
+        # Synced while still writable; root frozen after the other disk.
+        self.assertEqual(self.calls, [[]])
+        self.assertEqual(self.frozen, ["/dev/shm", "/"])
+        # A retried stop freezes again.
+        self.assertEqual(self.exchange(b'{"action":"freeze"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.frozen, ["/dev/shm", "/"])
+        for _ in range(2):  # The second ping finds nothing frozen.
+            self.assertEqual(self.exchange(b'{"action":"ping"}\n'), b'{"ok":true}\n')
+            self.assertEqual(self.frozen, [])
+
+    def test_bootstrap_thaws_before_it_writes(self):
+        self.frozen[:] = ["/"]
+        seen = []
+        with patch.object(guest, "bootstrap", lambda request: seen.append(list(self.frozen))):
+            result = self.exchange(b'{"action":"bootstrap","token":"t","generation":1}\n')
+        self.assertEqual(json.loads(result), {"ok": True, "generation": 1})
+        self.assertEqual(seen, [[]])
+
+    def test_failed_or_malformed_freeze_leaves_nothing_frozen(self):
+        self.unfreezable.add("/")
+        self.assertEqual(self.exchange(b'{"action":"freeze"}\n'), b'{"ok":false}\n')
+        self.assertEqual(self.frozen, [])
+        self.unfreezable.clear()
+        self.assertEqual(self.exchange(b'{"action":"freeze","force":true}\n'), b'{"ok":false}\n')
+        self.assertEqual(self.frozen, [])
+
+    def mount(self, *lines):
+        guest.MOUNTS.write_bytes(b"/dev/root / ext4 rw 0 0\n" + b"".join(line + b"\n" for line in lines))
+
+    def scratch(self):
+        # /dev/shm is a second filesystem, as in setUp.
+        path = tempfile.mkdtemp(dir="/dev/shm")
+        self.addCleanup(shutil.rmtree, path)
+        return path
+
+    def test_mount_points_decode_only_the_kernel_escapes(self):
+        # The kernel writes non-ASCII bytes as they are and escapes four
+        # characters in octal.
+        point = os.path.join(self.scratch(), "caf\u00e9 \\\ttab")
+        os.mkdir(point)
+        self.mount(b"/dev/vdb " + os.fsencode(point).replace(b"\\", b"\\134").replace(b" ", b"\\040").replace(b"\t", b"\\011") + b" ext4 rw 0 0")
+        self.assertEqual(self.exchange(b'{"action":"ping"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.exchange(b'{"action":"freeze"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.frozen, [point, "/"])
+        self.assertEqual(self.exchange(b'{"action":"ping"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.frozen, [])
+
+    def test_a_deleted_mount_point_fails_freeze_but_never_a_ping(self):
+        self.mount(b"/dev/vdb /dev/shm/removed\\040(deleted) ext4 rw 0 0")
+        self.assertEqual(self.exchange(b'{"action":"freeze"}\n'), b'{"ok":false}\n')
+        self.assertEqual(self.frozen, [])
+        # A ping still thaws every filesystem it can reach.
+        self.frozen[:] = ["/"]
+        self.assertEqual(self.exchange(b'{"action":"ping"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.frozen, [])
+
+    def test_a_file_bind_mount_freezes_and_thaws(self):
+        point = os.path.join(self.scratch(), "resolv.conf")
+        Path(point).write_text("nameserver 192.0.2.1\n")
+        self.mount(b"/dev/vdb " + os.fsencode(point) + b" ext4 rw 0 0")
+        self.assertEqual(self.exchange(b'{"action":"freeze"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.frozen, [point, "/"])
+        self.assertEqual(self.exchange(b'{"action":"ping"}\n'), b'{"ok":true}\n')
+        self.assertEqual(self.frozen, [])
+
+    def test_ping_reports_a_filesystem_that_stays_frozen(self):
+        self.frozen[:] = ["/dev/shm", "/"]
+        self.unthawable.add("/")
+        self.assertEqual(self.exchange(b'{"action":"ping"}\n'), b'{"ok":false}\n')
+        self.assertEqual(self.frozen, ["/"])
+
     def exchange(self, payload, cid=2):
         client, server = socket.socketpair()
         def run():
@@ -80,6 +187,8 @@ class GuestTests(unittest.TestCase):
                 self.assertNotIn("fresh-secret", unit.read_text())
                 self.assertIn("User=user", unit.read_text())
                 self.assertIn("KillMode=control-group", unit.read_text())
+                self.assertIn("Slice=amp-control.slice", unit.read_text())
+                self.assertIn("Environment=AMP_ORB_WORKLOAD_SLICE=amp-workload.slice", unit.read_text())
                 self.assertIn("EnvironmentFile=-/etc/amp-orb.env", unit.read_text())
                 self.assertTrue(calls)
 

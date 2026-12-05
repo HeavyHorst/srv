@@ -35,6 +35,7 @@ type lifecycleModelRequest struct {
 	arguments string
 	phase     string
 	exitCode  int
+	cacheBoot string
 }
 
 type lifecycleModelImport struct {
@@ -98,7 +99,7 @@ func (m *lifecycleMachine) RuleAdmit(tc hegel.TestCase) {
 	if !ok {
 		return
 	}
-	command := []string{"start", "delete-proof"}[hegel.Draw(tc, hegel.Integers(0, 1))]
+	command := []string{"start", "delete-proof", "stop"}[hegel.Draw(tc, hegel.Integers(0, 2))]
 	m.nextRequest++
 	id := fmt.Sprintf("req-%d", m.nextRequest)
 	request := LifecycleRequest{ID: id, Actor: "owner", Command: command, Name: name, Arguments: "bound"}
@@ -167,13 +168,42 @@ func (m *lifecycleMachine) RuleBeginRequest(tc hegel.TestCase) {
 	}
 }
 
+func (m *lifecycleMachine) RuleBeginCacheStop(tc hegel.TestCase) {
+	stops := make(map[string]*lifecycleModelRequest)
+	for id, request := range m.requests {
+		if request.command == "stop" {
+			stops[id] = request
+		}
+	}
+	id, ok := drawKey(tc, stops)
+	if !ok {
+		return
+	}
+	r := stops[id]
+	boot := []string{"boot-a", "boot-b", "fail-binding"}[hegel.Draw(tc, hegel.Integers(0, 2))]
+	err := m.store.BeginOrbCacheStop(context.Background(), id, r.actor, "start-"+id, boot)
+	if r.phase != "admitted" || boot == "fail-binding" {
+		tc.Event("begin-cache-stop-rejected/" + r.phase + "/" + boot)
+		if err == nil {
+			tc.Errorf("cache stop %s began in phase %s with boot %s", id, r.phase, boot)
+		}
+		return
+	}
+	if err != nil {
+		tc.Errorf("begin cache stop %s: %v", id, err)
+		return
+	}
+	tc.Event("begin-cache-stop-succeeded")
+	r.phase, r.cacheBoot = "executing", boot
+}
+
 func (m *lifecycleMachine) RuleFinishRequest(tc hegel.TestCase) {
 	id, ok := drawKey(tc, m.requests)
 	if !ok {
 		return
 	}
 	expected := m.requests[id]
-	if expected.command != "start" {
+	if expected.command != "start" && expected.command != "stop" {
 		return
 	}
 	exitCode := []int{0, 1}[hegel.Draw(tc, hegel.Integers(0, 1))]
@@ -421,7 +451,9 @@ func (m *lifecycleMachine) RuleInterrupt(tc hegel.TestCase) {
 		case "admitted":
 			request.phase = "cancelled"
 		case "executing":
-			request.phase = "interrupted"
+			if request.cacheBoot == "" {
+				request.phase = "interrupted"
+			}
 		}
 	}
 }
@@ -471,6 +503,19 @@ func (m *lifecycleMachine) InvariantRequests(tc hegel.TestCase) {
 			request.Name != expected.name || request.Arguments != expected.arguments {
 			tc.Errorf("request %s = %+v, want %+v", id, request, expected)
 			return
+		}
+		if expected.command == "stop" {
+			start, boot, err := m.store.OrbCacheStopAttempt(ctx, id)
+			if expected.cacheBoot == "" && !errors.Is(err, sql.ErrNoRows) ||
+				expected.cacheBoot != "" && (err != nil || start != "start-"+id || boot != expected.cacheBoot) {
+				tc.Errorf("cache stop %s binding = (%q, %q, %v), want boot %q", id, start, boot, err, expected.cacheBoot)
+			}
+			for _, boot := range []string{"boot-a", "boot-b"} {
+				pending, err := m.store.HasExecutingOrbCacheStop(ctx, request.Name, "start-"+id, boot)
+				if want := expected.phase == "executing" && expected.cacheBoot == boot; err != nil || pending != want {
+					tc.Errorf("cache stop %s pending on %s = %v (%v), want %v", id, boot, pending, err, want)
+				}
+			}
 		}
 		switch request.Phase {
 		case "done":
@@ -650,6 +695,23 @@ func (m *lifecycleMachine) seed(tc hegel.TestCase) {
 	}
 	m.seedAdmitted(tc, "alpha", "req-seed")
 	m.seedAdmitted(tc, "beta", "req-seed-beta")
+	for _, id := range []string{"req-stop-admitted", "req-stop-running"} {
+		r := LifecycleRequest{ID: id, Actor: "owner", Command: "stop", Name: "alpha", Arguments: "bound"}
+		ctx := context.Background()
+		if ok, err := m.store.AdmitLifecycleRequest(ctx, r); !ok || err != nil {
+			tc.Errorf("seed cache stop %s: %v %v", id, ok, err)
+			return
+		}
+		stop := &lifecycleModelRequest{id: id, actor: r.Actor, command: r.Command, name: r.Name, arguments: r.Arguments, phase: "admitted"}
+		if id == "req-stop-running" {
+			if err := m.store.BeginOrbCacheStop(ctx, id, r.Actor, "start-"+id, "boot-a"); err != nil {
+				tc.Errorf("seed executing cache stop: %v", err)
+				return
+			}
+			stop.phase, stop.cacheBoot = "executing", "boot-a"
+		}
+		m.requests[id] = stop
+	}
 
 	importName := "import-seed"
 	importInst := testInstance(importName, model.StateProvisioning, lifecycleCreatedAt)
@@ -703,6 +765,10 @@ func TestLifecycleStateMachine(t *testing.T) {
 			ht.Fatal(err)
 		}
 		defer st.Close()
+		if _, err := st.db.ExecContext(context.Background(), `CREATE TRIGGER inject_cache_binding_failure BEFORE INSERT ON orb_cache_stops
+			WHEN NEW.host_boot_id='fail-binding' BEGIN SELECT RAISE(ABORT, 'binding unavailable'); END`); err != nil {
+			ht.Fatal(err)
+		}
 		machine := newLifecycleMachine(st)
 		machine.seed(ht)
 		hegel.RunStateful(
@@ -717,5 +783,5 @@ func TestLifecycleStateMachine(t *testing.T) {
 				"InvariantTerminalRequests",
 			),
 		)
-	}, hegel.WithTestCases(40))
+	}, hegel.WithTestCases(40), hegel.WithDerandomize(true))
 }

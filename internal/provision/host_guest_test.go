@@ -130,8 +130,12 @@ func TestHostGuestLifecycleWithoutGuestTailscale(t *testing.T) {
 	if still, err := p.store.GetInstance(ctx, "guest"); err != nil || still.State != model.StateReady || !runner.running {
 		t.Fatalf("refused save-state changed the guest: %+v, %v", still, err)
 	}
-	if _, err := p.Stop(ctx, "guest"); err != nil {
+	// A cache stop is best-effort: here it is an ordinary stop, not an error.
+	if _, err := p.StopWithOptions(ctx, "guest", StopOptions{CacheState: true}); err != nil {
 		t.Fatal(err)
+	}
+	if last := runner.stops[len(runner.stops)-1]; last.CacheState || last.SaveState {
+		t.Fatalf("host guest asked the runner to keep RAM: %+v", last)
 	}
 	ramState := filepath.Join(cfg.InstancesDir(), "guest", "ram-state")
 	if err := os.Mkdir(ramState, 0o700); err != nil {

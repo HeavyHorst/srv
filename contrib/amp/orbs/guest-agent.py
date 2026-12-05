@@ -1,9 +1,12 @@
 #!/usr/bin/python3
 """Narrow host-CID-only Orb bootstrap agent; no shell/exec RPC."""
+import errno
 import json
 import fcntl
 import os
+import re
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -15,6 +18,9 @@ MAX_MESSAGE = 65536
 RUNTIME = Path("/run/srv-orb")
 UNIT = Path("/run/systemd/system/srv-orb-bootstrap.service")
 UNIT_NAME = UNIT.name
+MOUNTS = Path("/proc/self/mounts")
+FIFREEZE = 0xC0045877
+FITHAW = 0xC0045878
 NO_PROXY_BASE = "localhost,127.0.0.1,::1,169.254.169.254,100.64.0.0/10,.ts.net"
 # Not ordered after network-online.target: the host only bootstraps after this
 # agent answers, and the agent starts after its --network step configured the
@@ -26,8 +32,10 @@ Description=Amp orb bootstrap
 Type=exec
 User=user
 Group=user
+Slice=amp-control.slice
 WorkingDirectory=/home/user
 Environment=HOME=/home/user USER=user
+Environment=AMP_ORB_WORKLOAD_SLICE=amp-workload.slice
 EnvironmentFile=-/etc/amp-orb.env
 EnvironmentFile=/run/srv-orb/bootstrap.env
 ExecStart=/usr/local/bin/amp orb bootstrap
@@ -175,6 +183,76 @@ def apply_bootstrap(request):
         credential.unlink(missing_ok=True)
 
 
+def block_mount_points():
+    # Every mount point of a block-backed filesystem, in mount order: root
+    # first. The kernel escapes only space, tab, newline and backslash, as
+    # octal; every other byte of the path is literal.
+    points = []
+    for line in MOUNTS.read_bytes().splitlines():
+        source, point = line.split()[:2]
+        if source.startswith(b"/dev/"):
+            points.append(os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), point)))
+    return points
+
+
+def open_mount(point):
+    # A bind mount can be a single file. Never open anything else: opening a
+    # device node or a FIFO has effects of its own.
+    mode = os.stat(point).st_mode
+    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+        raise OSError(errno.ENOTSUP, "not a directory or regular file", point)
+    return os.open(point, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+
+
+def freeze():
+    # The host saves RAM as a cache it may drop, then boots the disk alone.
+    # A frozen filesystem has every write on disk and a clean journal, and
+    # stays that way until thaw(). Root goes last so nothing blocks on it
+    # while the others freeze. EBUSY is an earlier freeze still in effect.
+    os.sync()
+    try:
+        seen, points = set(), []
+        for point in block_mount_points():
+            device = os.stat(point).st_dev
+            if device not in seen:
+                seen.add(device)
+                points.append(point)
+        for point in reversed(points):
+            fd = open_mount(point)
+            try:
+                fcntl.ioctl(fd, FIFREEZE)
+            except OSError as error:
+                if error.errno != errno.EBUSY:
+                    raise
+            finally:
+                os.close(fd)
+    except BaseException:
+        thaw()
+        raise
+
+
+def thaw():
+    # Runs on every ping, so it must not fail on a mount that freeze() could
+    # never have frozen: one it cannot open, or a filesystem that is not
+    # frozen (EINVAL) or cannot freeze at all (EOPNOTSUPP). Any other error
+    # is a filesystem that stays frozen; report it after trying the rest.
+    failed = None
+    for point in block_mount_points():
+        try:
+            fd = open_mount(point)
+        except OSError:
+            continue
+        try:
+            fcntl.ioctl(fd, FITHAW)
+        except OSError as error:
+            if error.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+                failed = failed or error
+        finally:
+            os.close(fd)
+    if failed:
+        raise failed
+
+
 def handle(conn, peer_cid):
     if peer_cid != 2:
         return
@@ -197,12 +275,16 @@ def handle(conn, peer_cid):
             raise ValueError("invalid request")
         action = request.get("action")
         if action == "ping" and set(request) == {"action"}:
-            pass
+            # Every start pings, so a guest resumed from saved RAM thaws here.
+            thaw()
+        elif action == "freeze" and set(request) == {"action"}:
+            freeze()
         elif action == "bootstrap" and set(request) <= {"action", "token", "amp_url", "proxy", "generation", "proxy_bypass"}:
             # Validate before bootstrap(): an invalid destination must be
             # rejected like an unknown key, without consuming a generation.
             if not valid_proxy_bypass(request.get("proxy_bypass", "")):
                 raise ValueError("invalid proxy bypass")
+            thaw()
             bootstrap(request)
         else:
             raise ValueError("unsupported action")

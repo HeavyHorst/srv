@@ -32,7 +32,7 @@ func serve(t *testing.T, fn func(net.Conn)) string {
 }
 
 func TestProtocol(t *testing.T) {
-	for _, action := range []string{"ping", "bootstrap"} {
+	for _, action := range []string{"ping", "freeze", "bootstrap"} {
 		t.Run(action, func(t *testing.T) {
 			requests := make(chan map[string]any, 1)
 			path := serve(t, func(c net.Conn) {
@@ -52,9 +52,12 @@ func TestProtocol(t *testing.T) {
 				fmt.Fprint(c, "{\"ok\":true,\"generation\":7}\n")
 			})
 			var err error
-			if action == "ping" {
+			switch action {
+			case "ping":
 				err = Ping(context.Background(), path)
-			} else {
+			case "freeze":
+				err = Freeze(context.Background(), path)
+			default:
 				err = Bootstrap(context.Background(), path, Request{Token: "fresh-secret", AMPURL: "https://ampcode.com", Proxy: "http://proxy", Generation: 7})
 			}
 			if err != nil {
@@ -67,8 +70,8 @@ func TestProtocol(t *testing.T) {
 			if action == "bootstrap" && req["token"] != "fresh-secret" {
 				t.Fatal("missing token")
 			}
-			if action == "ping" && len(req) != 1 {
-				t.Fatal("ping includes credentials")
+			if action != "bootstrap" && len(req) != 1 {
+				t.Fatal(action + " includes credentials")
 			}
 		})
 	}

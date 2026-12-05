@@ -192,6 +192,18 @@ func (m *ampConnectGatewayManager) newHandler(spec providerGatewaySpec) http.Han
 			return
 		}
 		upstream, err := m.dial(r.Context(), "tcp", net.JoinHostPort(host, "443"))
+		if r.Context().Err() != nil {
+			// A dial may finish after listener cancellation. Close explicitly:
+			// returning with no response could emit a default HTTP 200 before
+			// the asynchronous connection closer runs.
+			if upstream != nil {
+				_ = upstream.Close()
+			}
+			if guest, ok := r.Context().Value(gatewayConnectionKey{}).(net.Conn); ok {
+				_ = guest.Close()
+			}
+			return
+		}
 		if err != nil {
 			m.log.Error("dial Amp CONNECT target", "instance", spec.name, "err", err)
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
@@ -200,9 +212,6 @@ func (m *ampConnectGatewayManager) newHandler(spec providerGatewaySpec) http.Han
 		defer upstream.Close()
 		stop := context.AfterFunc(r.Context(), func() { _ = upstream.Close() })
 		defer stop()
-		if r.Context().Err() != nil {
-			return // A dial may finish after listener cancellation.
-		}
 		hijacker, ok := w.(http.Hijacker)
 		if !ok {
 			upstream.Close()

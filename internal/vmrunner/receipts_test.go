@@ -284,12 +284,28 @@ func TestReceiptRuntimeProcess(t *testing.T) {
 				return
 			case "/vm":
 				if marker := os.Getenv("SRV_RECEIPT_PAUSE_MARKER"); marker != "" {
-					if err := os.WriteFile(marker, []byte("paused"), 0600); err != nil {
+					var body struct{ State string }
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					if err := os.WriteFile(marker, []byte(body.State), 0600); err != nil {
 						http.Error(w, err.Error(), 500)
 						return
 					}
 				}
 			case "/snapshot/create":
+				if os.Getenv("SRV_RECEIPT_SNAPSHOT_FAIL") != "" {
+					_ = os.WriteFile(filepath.Join(stage, "memory"), []byte("partial"), 0600)
+					http.Error(w, "snapshot failed", 500)
+					return
+				}
+				// A large guest: the write lasts until the test removes the file.
+				if hold := os.Getenv("SRV_RECEIPT_SNAPSHOT_HOLD"); hold != "" {
+					for {
+						if _, err := os.Stat(hold); err != nil {
+							break
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}
 				for _, name := range []string{"memory", "vmstate"} {
 					if err := os.WriteFile(filepath.Join(stage, name), []byte("saved guest "+name), 0600); err != nil {
 						http.Error(w, err.Error(), 500)
@@ -297,6 +313,18 @@ func TestReceiptRuntimeProcess(t *testing.T) {
 					}
 				}
 			case "/actions":
+				if marker := os.Getenv("SRV_RECEIPT_ACK_WITHOUT_EXIT_FILE"); marker != "" && os.Remove(marker) == nil {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				if marker := os.Getenv("SRV_RECEIPT_REJECT_SHUTDOWN_FILE"); marker != "" {
+					if _, err := os.Stat(marker); err == nil {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						_ = json.NewEncoder(w).Encode(map[string]string{"fault_message": "shutdown rejected"})
+						return
+					}
+				}
 				// Observable corruption if suspend accidentally runs guest shutdown.
 				_ = os.WriteFile(filepath.Join(filepath.Dir(path), "disk", "rootfs.img"), []byte("guest shutdown changed disk"), 0600)
 			}

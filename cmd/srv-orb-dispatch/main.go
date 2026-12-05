@@ -22,11 +22,15 @@ import (
 
 type config struct {
 	endpoint, directory, image, host, cpus, ram, pool, disk, ssh string
+	typesFile                                                    string
+	// Ask srv to keep RAM across an ordinary pause if its host cache has room.
+	ramCache bool
 }
 
 type job struct {
 	operation, id, image, token, ampURL, snapshot string
 	expected                                      string
+	orbType                                       string
 }
 
 // A creating record is written BEFORE sending new. An uncertain create is never
@@ -67,9 +71,10 @@ func main() {
 		endpoint: envDefault("SRV_ORB_ENDPOINT", "srv"), directory: os.Getenv("SRV_ORB_STATE_DIR"),
 		image: envDefault("SRV_ORB_IMAGE", "amp-orb"), host: os.Getenv("SRV_ORB_HOST"),
 		cpus: envDefault("SRV_ORB_CPUS", "2"), ram: envDefault("SRV_ORB_RAM", "4G"), pool: os.Getenv("SRV_ORB_POOL"),
-		disk: envDefault("SRV_ORB_DISK", "20G"), ssh: "ssh",
+		disk: envDefault("SRV_ORB_DISK", "20G"), ssh: "ssh", typesFile: os.Getenv("SRV_ORB_TYPES_FILE"),
+		ramCache: os.Getenv("SRV_ORB_RAM_CACHE") == "true",
 	}
-	j := job{operation: os.Getenv("ORB_OPERATION"), id: os.Getenv("ORB_ID"), image: os.Getenv("ORB_IMAGE"), token: os.Getenv("ORB_TOKEN"), ampURL: os.Getenv("AMP_URL"), snapshot: os.Getenv("ORB_SNAPSHOT_ID")}
+	j := job{operation: os.Getenv("ORB_OPERATION"), id: os.Getenv("ORB_ID"), image: os.Getenv("ORB_IMAGE"), token: os.Getenv("ORB_TOKEN"), ampURL: os.Getenv("AMP_URL"), snapshot: os.Getenv("ORB_SNAPSHOT_ID"), orbType: os.Getenv("ORB_TYPE")}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 270*time.Second)
@@ -395,7 +400,9 @@ func dispatch(ctx context.Context, c config, j job) error {
 		}
 		r.Phase = "deleted"
 	}
+	completedPauseStop := false
 	if r.Pending != "" {
+		pending := r.Pending
 		if j.operation == "cancel" {
 			if j.expected != r.RequestID {
 				return errors.New("pending request ID mismatch")
@@ -405,7 +412,8 @@ func dispatch(ctx context.Context, c config, j job) error {
 				return err
 			}
 		}
-		if err := resolveOperation(ctx, c, path, &r); err != nil {
+		phase, err := resolveOperation(ctx, c, path, &r, j.operation == "spawn" || j.operation == "pause")
+		if err != nil {
 			// Only bootstrap has a downstream generation fence. A fresh spawn
 			// may supersede it; start/stop never infer completion from state.
 			if r.Pending != "bootstrap" || (j.operation != "spawn" && j.operation != "delete") {
@@ -414,6 +422,10 @@ func dispatch(ctx context.Context, c config, j job) error {
 		}
 		if j.operation == "cancel" {
 			return nil
+		}
+		completedPauseStop = j.operation == "pause" && pending == "stop" && phase == "done"
+		if completedPauseStop && j.snapshot == "" {
+			return nil // This invocation finished the original pause, not a new one.
 		}
 	} else if j.operation == "cancel" {
 		return errors.New("no pending operation")
@@ -440,7 +452,11 @@ func dispatch(ctx context.Context, c config, j job) error {
 			}
 			return nil
 		}
-		args := []string{"orb", "new", r.Name, "--image", c.image, "--cpus", c.cpus, "--ram", c.ram, "--rootfs-size", c.disk}
+		cpus, ram, err := allocationResources(c, j.orbType)
+		if err != nil {
+			return err
+		}
+		args := []string{"orb", "new", r.Name, "--image", c.image, "--cpus", cpus, "--ram", ram, "--rootfs-size", c.disk}
 		if c.pool != "" {
 			args = append(args, "--pool", c.pool)
 		}
@@ -458,7 +474,7 @@ func dispatch(ctx context.Context, c config, j job) error {
 		if err := save(path, r); err != nil {
 			return err
 		}
-		_, err := control(ctx, c, r, args...)
+		_, err = control(ctx, c, r, args...)
 		if err != nil {
 			// Only srv's explicit admission refusal proves nothing was
 			// allocated; every other failure, including a lost reply, stays fenced.
@@ -528,7 +544,15 @@ func dispatch(ctx context.Context, c config, j job) error {
 	switch j.operation {
 	case "pause":
 		if v.State != "stopped" {
-			if err = operate(ctx, c, path, &r, "stop"); err != nil {
+			if completedPauseStop {
+				return errors.New("orb restarted after the original pause; refusing to stop it for a snapshot")
+			}
+			var options []string
+			// A project snapshot publishes the disk, so its pause shuts down.
+			if c.ramCache && j.snapshot == "" {
+				options = append(options, "--cache-state")
+			}
+			if err = operate(ctx, c, path, &r, "stop", options...); err != nil {
 				return err
 			}
 		}
@@ -593,7 +617,8 @@ func dispatch(ctx context.Context, c config, j job) error {
 			if _, err := ssh(ctx, c, c.endpoint, strings.Join(args, " "), strings.NewReader(string(data))); err != nil {
 				return errors.New("orb bootstrap failed; inspect the backend and guest bootstrap service")
 			}
-			return resolveOperation(ctx, c, path, &r)
+			_, err = resolveOperation(ctx, c, path, &r, false)
+			return err
 		case "provisioning", "awaiting-guest":
 		default:
 			return fmt.Errorf("VM is %q; inspect and repair it before retrying spawn", v.State)

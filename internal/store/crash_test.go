@@ -36,6 +36,7 @@ type crashExpectation struct {
 	fenced        bool
 	receipt       bool
 	importPhase   string
+	cacheBound    bool
 }
 
 type crashPlan struct {
@@ -110,9 +111,17 @@ func crashPlanFor(script string, s *Store) (*crashPlan, error) {
 				{instanceState: model.StateStopped, importPhase: "imported"},
 			},
 		}, nil
-	case "lifecycle":
+	case "lifecycle", "cache-stop":
 		inst := testInstance("crash-lifecycle", model.StateReady, time.Date(2026, 10, 22, 1, 2, 3, 4, time.UTC))
 		request := LifecycleRequest{ID: "crash-lifecycle-request", Actor: "owner", Command: "start", Name: inst.Name, Arguments: "[]"}
+		begin := s.BeginLifecycleRequest
+		phase, cache := "interrupted", script == "cache-stop"
+		if cache {
+			request.Command, phase = "stop", "executing"
+			begin = func(ctx context.Context, id, actor string) error {
+				return s.BeginOrbCacheStop(ctx, id, actor, "test-start", "test-boot")
+			}
+		}
 		return &crashPlan{
 			steps: []crashStep{
 				func(ctx context.Context) error { return s.CreateInstance(ctx, inst) },
@@ -126,7 +135,7 @@ func crashPlanFor(script string, s *Store) (*crashPlan, error) {
 					}
 					return nil
 				},
-				func(ctx context.Context) error { return s.BeginLifecycleRequest(ctx, request.ID, request.Actor) },
+				func(ctx context.Context) error { return begin(ctx, request.ID, request.Actor) },
 				func(ctx context.Context) error {
 					ok, err := s.FinishLifecycleRequest(ctx, request.ID, request.Actor, 0)
 					if err != nil {
@@ -149,8 +158,8 @@ func crashPlanFor(script string, s *Store) (*crashPlan, error) {
 				{},
 				{instanceState: model.StateReady},
 				{instanceState: model.StateReady, requestPhase: "cancelled"},
-				{instanceState: model.StateReady, requestPhase: "interrupted"},
-				{instanceState: model.StateReady, requestPhase: "done"},
+				{instanceState: model.StateReady, requestPhase: phase, cacheBound: cache},
+				{instanceState: model.StateReady, requestPhase: "done", cacheBound: cache},
 			},
 		}, nil
 	default:
@@ -205,7 +214,7 @@ func killSelf(t *testing.T) {
 }
 
 func TestCrashConsistency(t *testing.T) {
-	for _, script := range []string{"cleanup", "import", "lifecycle"} {
+	for _, script := range []string{"cleanup", "import", "lifecycle", "cache-stop"} {
 		t.Run(script, func(t *testing.T) {
 			probe, err := Open(filepath.Join(t.TempDir(), "probe.db"))
 			if err != nil {
@@ -343,6 +352,13 @@ func verifyCrashInvariants(t *testing.T, dbPath string, plan *crashPlan, complet
 			t.Errorf("cleanup receipt = %v, want %v", receipt, want.receipt)
 		}
 	}
+	if plan.command == "stop" {
+		start, boot, err := s.OrbCacheStopAttempt(ctx, plan.requestID)
+		if want.cacheBound && (err != nil || start != "test-start" || boot != "test-boot") ||
+			!want.cacheBound && !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("cache stop binding = (%q, %q, %v), want present: %v", start, boot, err, want.cacheBound)
+		}
+	}
 
 	importReceipt, err := s.GetImportReceipt(ctx, plan.instanceID)
 	if want.importPhase == "" {
@@ -397,6 +413,11 @@ func verifyCrashCrossRows(t *testing.T, ctx context.Context, s *Store) {
 		case "failed":
 			if r.ExitCode == 0 {
 				t.Errorf("request %s failed with exit code 0", r.ID)
+			}
+		case "executing":
+			start, boot, err := s.OrbCacheStopAttempt(ctx, r.ID)
+			if r.Command != "stop" || err != nil || start == "" || boot == "" {
+				t.Errorf("request %s remained executing without a cache stop binding: %q %q %v", r.ID, start, boot, err)
 			}
 		case "cancelled", "interrupted":
 		default:

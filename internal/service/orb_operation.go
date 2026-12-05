@@ -59,7 +59,7 @@ func orbOperationRequest(actor model.Actor, operation, name, id string, identity
 	return store.LifecycleRequest{ID: id, Actor: actor.UserLogin, Command: operation, Name: name, Arguments: string(args)}
 }
 
-func (a *App) beginOrbOperation(ctx context.Context, actor model.Actor, inst model.Instance, operation string, args []string) error {
+func (a *App) beginOrbOperation(ctx context.Context, actor model.Actor, inst model.Instance, operation string, args []string, bindCacheStop bool) error {
 	if len(args) == 0 {
 		return nil
 	}
@@ -80,6 +80,9 @@ func (a *App) beginOrbOperation(ctx context.Context, actor model.Actor, inst mod
 	if !admitted {
 		return errors.New("operation already admitted; query operation-result, never replay")
 	}
+	if bindCacheStop {
+		return a.store.BeginOrbCacheStop(ctx, r.ID, r.Actor, inst.StartRequestID, inst.StartBootID)
+	}
 	return a.store.BeginLifecycleRequest(ctx, r.ID, r.Actor)
 }
 
@@ -93,6 +96,33 @@ func (a *App) finishOrbOperation(ctx context.Context, actor model.Actor, args []
 	}
 	if !ok {
 		return errors.New("operation no longer executing")
+	}
+	return nil
+}
+
+// Resume only an executing cache stop for the same actor, Orb and managed
+// start attempt. A human may have restarted the Orb since the failed stop.
+func (a *App) checkCacheStopResume(ctx context.Context, actor model.Actor, inst model.Instance, args []string) error {
+	if len(args) != 6 || args[0] != "--expect" {
+		return errors.New("cache stop recovery requires the original --expect binding")
+	}
+	if err := a.checkOrbIdentity(ctx, inst, args[2:]); err != nil {
+		return err
+	}
+	want := orbOperationRequest(actor, "stop", inst.Name, args[1], args[2:])
+	r, err := a.store.GetLifecycleRequest(ctx, want.ID, want.Actor)
+	if err != nil {
+		return err
+	}
+	if r.Phase != "executing" || r.Command != want.Command || r.Name != want.Name || r.Arguments != want.Arguments {
+		return errors.New("no matching executing stop to resume")
+	}
+	startID, bootID, err := a.store.OrbCacheStopAttempt(ctx, r.ID)
+	if err != nil {
+		return fmt.Errorf("original cache stop attempt unavailable: %w", err)
+	}
+	if startID != inst.StartRequestID || bootID != inst.StartBootID {
+		return errors.New("cache stop belongs to a different VM start attempt")
 	}
 	return nil
 }

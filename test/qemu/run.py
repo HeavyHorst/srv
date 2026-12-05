@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Opt-in, rootless x86-64 QEMU tests. No host TAP, disk mounts, or KVM.
+
+Supply a Linux kernel with devtmpfs, initramfs, namespaces and the requested
+drivers (tested with Debian 12's amd64 kernel and its matching modules).
+Prepare the module tree with depmod if using an extracted kernel package.
+Use a static BusyBox; network mode additionally uses host ip, iptables-nft,
+xtables extensions and nft, copied with their libraries, not run on the host.
+
+Example: python3 test/qemu/run.py all --kernel /boot/vmlinuz-$(uname -r) \
+    --modules /lib/modules/$(uname -r) --busybox /bin/busybox
+"""
+
+import argparse
+from contextlib import contextmanager
+import gzip
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+from block_replay import BlockReplay
+
+REPO = Path(__file__).resolve().parents[2]
+FS_SIZE = 64 << 20
+CUTS = ('baseline', 'admitted', 'executing', 'done', 'accepted', 'receipt', 'volatile')
+CONSOLE_TIMEOUT = 180
+INIT = '''#!/bin/busybox sh
+set -eu
+# Keep ELF library lookup independent of the host's ld.so.cache.
+export PATH=/sbin:/bin LD_LIBRARY_PATH=/lib
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/ttyS0 >/dev/ttyS0 2>&1
+trap 'echo SRV-FAIL; poweroff -f' EXIT
+stty -echo
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mode= stop= original=
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        srv.mode=*) mode=${arg#*=} ;;
+        srv.cut=*) stop=${arg#*=} ;;
+        srv.boot=*) original=${arg#*=} ;;
+    esac
+done
+if [ "$mode" = net ]; then
+    for module in @NET_MODULES@; do /sbin/modprobe "$module"; done
+    /guest net
+else
+    for module in @DISK_MODULES@; do /sbin/modprobe "$module"; done
+    # Prevent periodic writeback/journal commits from rescuing missing syncs.
+    echo 0 >/proc/sys/vm/dirty_writeback_centisecs
+    mount -t ext4 -o commit=600 /dev/vda /disk
+    if [ "$mode" = record ]; then /guest record; else /guest recover "$stop" "$original"; fi
+fi
+trap - EXIT
+poweroff -f
+'''
+NET_MODULES = ('tun', 'veth', 'nf_tables', 'nft_compat', 'nft_chain_nat',
+               'nft_masq', 'xt_MASQUERADE', 'xt_conntrack', 'xt_state', 'xt_tcpudp')
+DISK_MODULES = ('virtio_pci', 'virtio_blk', 'ext4')
+
+
+def tool(name):
+    path = shutil.which(name)
+    if not path:
+        raise RuntimeError(f'required host tool not found: {name}')
+    return Path(path)
+
+
+def command(*args, **kwargs):
+    return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
+
+
+def copy(src, dest):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dest)
+
+
+def libraries(src, root):
+    p = command('ldd', src, text=True, capture_output=True)
+    for line in p.stdout.splitlines():
+        if 'not found' in line:
+            raise RuntimeError(f'{src}: {line.strip()}')
+        m = re.match(r'\s*(?:(\S+) => )?(/\S+)', line)
+        if m:
+            name, path = m.groups()
+            dest = 'lib/' + name if name else path.lstrip('/')
+            copy(path, root / dest)
+
+
+def initramfs(args, base):
+    root = base / 'initroot'
+    for directory in ('bin', 'sbin', 'dev', 'proc', 'sys', 'run', 'etc', 'disk', 'tmp'):
+        (root / directory).mkdir(parents=True)
+    (root / 'etc/passwd').write_text('root:x:0:0:root:/:/bin/sh\n')
+    (root / 'etc/group').write_text('root:x:0:\n')
+    copy(args.busybox, root / 'bin/busybox')
+    mode_net = args.mode in ('net', 'all')
+    mode_disk = args.mode in ('durability', 'all')
+    binaries = {'modprobe': tool('modprobe')}
+    if mode_net:
+        binaries.update(ip=tool('ip'), nft=args.nft or tool('nft'),
+                        **{'xtables-nft-multi': tool('xtables-nft-multi')})
+        for name in ('iptables', 'ip6tables', 'iptables-save', 'ip6tables-save'):
+            (root / 'sbin' / name).symlink_to('xtables-nft-multi')
+        extensions = Path('/usr/lib/x86_64-linux-gnu/xtables')
+        if not extensions.is_dir():
+            raise RuntimeError(f'missing Debian-style xtables extensions: {extensions}')
+        for extension in extensions.glob('*.so'):
+            copy(extension, root / extension.relative_to('/'))
+    for name, binary in binaries.items():
+        copy(binary, root / 'sbin' / name)
+        libraries(binary, root)
+    modules = args.modules.absolute()
+    version = modules.name
+    target = root / 'lib/modules' / version
+    for metadata in ('modules.builtin', 'modules.builtin.modinfo', 'modules.order'):
+        copy(modules / metadata, target / metadata)
+    for name in (NET_MODULES if mode_net else ()) + (DISK_MODULES if mode_disk else ()):
+        p = command('modprobe', '-d', modules.parents[2], '-S', version,
+                    '--show-depends', name, text=True, stdout=subprocess.PIPE)
+        for line in p.stdout.splitlines():
+            if line.startswith('insmod '):
+                path = Path(line.split()[1]).resolve()
+                copy(path, target / path.relative_to(modules.resolve()))
+    command('depmod', '-b', root, version)
+    init = INIT.replace('@NET_MODULES@', ' '.join(NET_MODULES)).replace('@DISK_MODULES@', ' '.join(DISK_MODULES))
+    (root / 'init').write_text(init)
+    (root / 'init').chmod(0o755)
+    command('go', 'build', '-tags', 'srv_qemu_guest', '-o', root / 'guest', './test/qemu',
+            cwd=REPO, env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'})
+    archive = base / 'initramfs.gz'
+    with gzip.open(archive, 'wb', compresslevel=3) as stream:
+        for ino, path in enumerate(sorted(root.rglob('*')), 1):
+            mode = path.lstat().st_mode
+            data = (os.readlink(path).encode() if stat.S_ISLNK(mode) else
+                    path.read_bytes() if stat.S_ISREG(mode) else b'')
+            newc(stream, ino, path.relative_to(root).as_posix(), mode, data)
+        newc(stream, 0, 'TRAILER!!!', 0, b'')
+    return archive
+
+
+def newc(stream, ino, name, mode, data):
+    name = name.encode() + b'\0'
+    fields = (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name), 0)
+    stream.write(b'070701' + ''.join(f'{field:08x}' for field in fields).encode())
+    stream.write(name + bytes(-(110 + len(name)) % 4))
+    stream.write(data + bytes(-len(data) % 4))
+
+
+class Console:
+    def __init__(self, proc, log):
+        self.proc = proc
+        self.lines = queue.Queue()
+        self.worker = threading.Thread(target=self.read, args=(log,), daemon=True)
+        self.worker.start()
+
+    def read(self, log):
+        with log.open('wb') as f:
+            for line in self.proc.stdout:
+                f.write(line)
+                f.flush()
+                self.lines.put(line.decode(errors='replace').strip())
+        self.lines.put(None)
+
+    def until(self, marker):
+        deadline = time.monotonic() + CONSOLE_TIMEOUT
+        tail = []
+        while time.monotonic() < deadline:
+            try:
+                line = self.lines.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            tail = (tail + [line])[-20:]
+            if line.startswith(marker):
+                print(line, flush=True)
+                return line
+            if line.startswith('SRV-FAIL'):
+                break
+            if line.startswith('net:'):
+                print(line, flush=True)
+        raise RuntimeError(f'guest did not reach {marker!r}:\n' + '\n'.join(tail))
+
+    def advance(self):
+        self.proc.stdin.write(b'continue\n')
+        self.proc.stdin.flush()
+
+
+@contextmanager
+def guest(args, archive, log, mode, *, disk=None, nbd=None, cut=None, boot=None):
+    cmdline = f'console=ttyS0 quiet panic=1 srv.mode={mode}'
+    if cut:
+        cmdline += f' srv.cut={cut} srv.boot={boot}'
+    cmd = ['qemu-system-x86_64', '-accel', 'tcg', '-m', '384M', '-smp', '2',
+           '-nic', 'none', '-nodefaults', '-display', 'none', '-monitor', 'none',
+           '-serial', 'stdio', '-no-reboot', '-kernel', str(args.kernel),
+           '-initrd', str(archive), '-append', cmdline]
+    if disk or nbd:
+        source = str(disk) if disk else f'nbd:unix:{nbd}'
+        cmd += ['-drive', f'if=virtio,format=raw,cache=writeback,file={source}']
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
+        console = None
+        try:
+            console = Console(p, log)
+            yield console
+            if mode != 'record' and p.wait(timeout=15) != 0:
+                raise RuntimeError(f'QEMU exited with {p.returncode}')
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            if console is not None:
+                console.worker.join()
+
+
+def durability(args, archive, base):
+    image = base / 'base.raw'
+    with image.open('wb') as f:
+        f.truncate(FS_SIZE)
+    command('mke2fs', '-q', '-F', '-t', 'ext4', '-b', 4096,
+            '-E', 'lazy_itable_init=0,lazy_journal_init=0,nodiscard', image)
+    with image.open('r+b') as f:
+        f.truncate(FS_SIZE + (1 << 20))
+    nbd = base / 'nbd.sock'
+    replay = BlockReplay(nbd, image.read_bytes())
+    with replay, guest(args, archive, base / 'record.log', 'record', nbd=nbd) as console:
+        marks = {}
+        for cut in CUTS:
+            line = console.until(f'SRV-CUT {cut} ')
+            marks[cut] = len(replay.events)
+            if cut != 'volatile':
+                console.advance()
+        boot = line.split()[2]
+
+    # The recording VM never reboots and cannot flush on shutdown. Each new
+    # boot sees an independent reconstructed image, not its predecessor's disk.
+    recovered = base / 'recovered.raw'
+    receipt_flush = 0
+    for cut in CUTS:
+        events = replay.events[:marks[cut]]
+        last_flush = replay.materialize(recovered, events)
+        print(f'{cut}: {sum(e is not None for e in events)} writes, '
+              f'{events.count(None)} flushes, {len(events) - last_flush} discarded writes', flush=True)
+        if cut != 'volatile':
+            if last_flush <= receipt_flush:
+                raise RuntimeError(f'no new block flush for {cut}')
+            receipt_flush = last_flush
+        else:
+            if last_flush != receipt_flush:
+                raise RuntimeError('the volatile-control write was unexpectedly flushed')
+            with recovered.open('rb') as f:
+                f.seek(FS_SIZE)
+                if f.read(4096) != bytes(4096):
+                    raise RuntimeError('volatile marker survived the crash replay')
+            full = base / 'all-writes.raw'
+            replay.materialize(full, events, flushed_only=False)
+            with full.open('rb') as f:
+                f.seek(FS_SIZE)
+                if f.read(4096) != (b'srv-volatile-marker' * 256)[:4096]:
+                    raise RuntimeError('negative control did not reach the virtual disk')
+            print('volatile control: full replay contains marker; flush-only replay loses it', flush=True)
+        want = 'receipt' if cut == 'volatile' else cut
+        with guest(args, archive, base / f'recover-{cut}.log', 'recover', disk=recovered,
+                   cut=want, boot=boot) as console:
+            console.until(f'SRV-PASS recover {want} {boot}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('mode', choices=('net', 'durability', 'all'))
+    parser.add_argument('--kernel', required=True, type=Path)
+    parser.add_argument('--modules', required=True, type=Path, help='matching /lib/modules/<release> directory')
+    parser.add_argument('--busybox', required=True, type=Path, help='static x86-64 BusyBox')
+    parser.add_argument('--nft', type=Path, help='use this nft binary instead of PATH lookup')
+    parser.add_argument('--logs', type=Path, help='copy serial logs to this directory (also on failure)')
+    args = parser.parse_args()
+    for flag, path in (('--kernel', args.kernel), ('--busybox', args.busybox), ('--nft', args.nft)):
+        if path is not None and not (path.is_file() and os.access(path, os.R_OK)):
+            parser.error(f'{flag} is not a readable file: {path}')
+    if not args.modules.is_dir():
+        parser.error(f'--modules is not a directory: {args.modules}')
+    tool('qemu-system-x86_64')
+    if args.mode in ('durability', 'all'):
+        tool('mke2fs')
+
+    with tempfile.TemporaryDirectory(prefix='srv-qemu-', dir='/tmp') as tmp:
+        base = Path(tmp)
+        try:
+            archive = initramfs(args, base)
+            if args.mode in ('net', 'all'):
+                with guest(args, archive, base / 'net.log', 'net') as console:
+                    console.until('SRV-PASS net')
+            if args.mode in ('durability', 'all'):
+                durability(args, archive, base)
+        finally:
+            if args.logs:
+                args.logs.mkdir(parents=True, exist_ok=True)
+                for path in base.glob('*.log'):
+                    copy(path, args.logs / path.name)
+
+
+if __name__ == '__main__':
+    def terminate(signum, _frame):
+        # Unwind context managers (QEMU, its NBD worker and temp files) before
+        # returning the conventional shell status. Also preserve serial logs.
+        signal.signal(signum, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    main()

@@ -52,7 +52,7 @@ credentials are JSON on stdin, never command arguments; it does not accept `--js
 | Command | Description |
 |---------|-------------|
 | `start <name> [--discard-state]` | Resume saved RAM automatically; optionally discard it and cold boot. Also rechecks readiness in `awaiting-tailnet` / `awaiting-guest`. Guests without Tailscale never resume saved RAM and refuse `stop --save-state` |
-| `stop <name> [--save-state]` | Graceful shutdown by default; optionally save RAM and device state for one resume |
+| `stop <name> [--save-state \| --cache-state]` | Graceful shutdown by default. `--save-state` must save RAM and device state for one resume, or fail. `--cache-state` saves them only if the host RAM cache has room; srv may discard that image later and boot from disk |
 | `restart <name>` | Stop and start a VM |
 | `fsck <name>` | Force-check and repair the rootfs of a stopped VM |
 | `delete <name>` | Delete an instance's runtime, network, and local/cold disk allocation |

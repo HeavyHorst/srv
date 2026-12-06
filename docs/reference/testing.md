@@ -118,6 +118,43 @@ backport of the [reverse-receive fix](operations.md)). The harness copies
 `btrfs` from `PATH`. Use `--logs DIR` to keep the guest console output. The host
 needs neither root nor KVM. QEMU has no external NIC.
 
+- **DRBD (separate `drbd` mode, not part of `all`):** Use the same command with
+  a module tree containing DRBD 9 and its TCP transport. The `drbd` CI job builds
+  the pinned driver for the guest kernel. The host also needs `drbd-utils`,
+  `mkfs.btrfs`, and `sqlite3`. No DRBD resource or module runs on the host.
+  Two QEMU guests replicate over a private socket link using Protocol C,
+  Single-Primary and `quorum off`, as in the [failover runbook](../tasks/drbd-failover.md).
+  The harness records SQLite commits over serial and kills the primary QEMU
+  process. With synchronised disks, B must recover every acknowledged value and
+  commit a new one while A is offline. A then boots from its original disk as
+  an unmounted Secondary. After resync, B unmounts and demotes. A takes over,
+  reads the complete journal (including B's write), and commits another value.
+  A forensic guest without a network link checks the full journal on a copy of A's disk.
+  Four more runs cover replacement and failure cases:
+  - **Replacement after losing A's disk:** B stays Primary while a fresh A joins
+    with an empty disk as an unmounted `SyncTarget`. B receives the token before
+    A boots and commits it on observing `SyncSource`. B checks its role in the
+    resync before and after the ACK; its DRBD event stream through demotion must
+    show one uninterrupted resync. After full resync and a
+    planned handoff, A must read that commit and accept another. An isolated
+    guest checks all five acknowledged values on a copy of the replacement disk.
+  - **Link loss without a crash:** B observes a DRBD disconnect event and remains
+    unmounted. A acknowledges a solo write, stays Primary and reconnects. Only
+    after resync and planned demotion of A does B take over. Its isolated disk
+    must contain the solo write as well as a subsequent write on B.
+  - **Link loss followed by a crash:** after A acknowledges a solo write, the
+    harness kills A and boots it from its original disk with no replication NIC.
+    Both nodes must stay disconnected, Secondary and unmounted. Separate offline
+    inspections must find the solo write on A and only the earlier commits on B.
+  - **Missing evidence:** the fixture stops its `drbdsetup events2` observer
+    while the disks are current, then kills A. B stays passive even though its
+    disk still reports `UpToDate` and a later offline inspection finds all rows.
+
+  These are storage tests. The disconnect notification comes from a test
+  observer; the harness plays the manual operator. They do not certify a
+  monitoring deployment, automatic promotion policy, physical power loss,
+  fencing hardware, or Firecracker guest recovery. For the service-level checks,
+  see the [disposable two-host pilot](../tasks/drbd-pilot-test.md).
 - **Frontend:** Run `srv-front` and two `srv` processes in one guest, with
   separate Btrfs subvolumes and pinned SSH host keys. A client on a local test
   tailnet runs `node list` over SSH. Both backends must return their own hostnames;

@@ -72,6 +72,38 @@ jobs:
           python3 test/qemu/run.py front --kernel "$kernel" \
             --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox
 
+  drbd:
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare DRBD 9 for the guest kernel (never load it on the runner)
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl python3 qemu-system-x86 busybox-static kmod linux-image-amd64 \
+            linux-headers-amd64 build-essential coccinelle patch drbd-utils btrfs-progs sqlite3
+          release=$(basename "$(readlink -e /vmlinuz)" | sed 's/^vmlinuz-//')
+          cd /tmp
+          curl --fail --silent --show-error --location --output drbd.tar.gz https://pkg.linbit.com/downloads/drbd/9/drbd-9.2.16.tar.gz
+          echo 'd9f7fd5ed4a5527246e72eaaad16064e042265d127cf2c0a68a47de88b45f19c  drbd.tar.gz' | sha256sum -c -
+          tar xzf drbd.tar.gz
+          make -C drbd-9.2.16 -j2 module SPAAS=false KDIR=/lib/modules/$release/build
+          build=drbd-9.2.16/drbd/build-$release
+          install -D -t /lib/modules/$release/updates "$build/drbd.ko" "$build/drbd_transport_tcp.ko" "$build/drbd-kernel-compat/handshake/handshake.ko"
+          depmod "$release"
+      - name: Test connected and disconnected primary loss
+        run: |
+          kernel=$(readlink -e /vmlinuz)
+          python3 test/qemu/run.py drbd --kernel "$kernel" \
+            --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs drbd-logs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: drbd-serial-logs
+          path: drbd-logs/
+
   race:
     runs-on: ubuntu-latest
     steps:

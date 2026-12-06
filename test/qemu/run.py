@@ -12,7 +12,7 @@ Example: python3 test/qemu/run.py all --kernel /boot/vmlinuz-$(uname -r) \
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import gzip
 import os
 from pathlib import Path
@@ -53,7 +53,9 @@ for arg in $(cat /proc/cmdline); do
         srv.boot=*) original=${arg#*=} ;;
     esac
 done
-if [ "$mode" = net ]; then
+if [ "${mode#drbd-}" != "$mode" ]; then
+    /bin/sh /drbd-guest.sh "${mode#drbd-}"
+elif [ "$mode" = net ]; then
     for module in @NET_MODULES@; do /sbin/modprobe "$module"; done
     /guest net
 elif [ "$mode" = front ]; then
@@ -134,6 +136,9 @@ def initramfs(args, base, mode):
     mode_btrfs = mode in ('btrfs', 'all')
     mode_front = mode == 'front'
     binaries = {'modprobe': tool('modprobe')}
+    if mode == 'drbd':
+        copy(REPO / 'test/qemu/drbd-guest.sh', root / 'drbd-guest.sh')
+        binaries.update({name: tool(name) for name in ('drbdadm', 'drbdmeta', 'drbdsetup', 'mkfs.btrfs', 'sqlite3')})
     if mode_front:
         binaries['btrfs'] = tool('btrfs')
     if mode_btrfs:
@@ -157,8 +162,10 @@ def initramfs(args, base, mode):
     for metadata in ('modules.builtin', 'modules.builtin.modinfo', 'modules.order'):
         copy(modules / metadata, target / metadata)
     drivers = (NET_MODULES if mode_net else ()) + (DISK_MODULES if mode_disk else ())
-    if mode_btrfs or mode_front:
+    if mode_btrfs or mode_front or mode == 'drbd':
         drivers += ('virtio_pci', 'virtio_blk', 'btrfs')
+    if mode == 'drbd':
+        drivers += ('virtio_net', 'drbd_transport_tcp', 'crc32c_generic')
     if mode_front:
         drivers += ('dummy',)
     for name in dict.fromkeys(drivers):
@@ -241,7 +248,7 @@ class Console:
 
 
 @contextmanager
-def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=None, boot=None):
+def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=None, boot=None, link=None):
     cmdline = f'console=ttyS0 quiet panic=1 srv.mode={mode}'
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
@@ -254,12 +261,17 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
         cmd += ['-drive', f'if=virtio,format=raw,cache=writeback,file={source}']
     if remote:
         cmd += ['-drive', f'if=virtio,format=raw,file={remote}']
+    if link:
+        server = mode == 'drbd-b'
+        mac = '02:00:00:00:00:' + ('02' if server else '01')
+        cmd += ['-netdev', f'stream,id=replica,server={"on" if server else "off"},addr.type=unix,addr.path={link}',
+                '-device', f'virtio-net-pci,netdev=replica,mac={mac}']
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
         console = None
         try:
             console = Console(p, log)
             yield console
-            if mode != 'record' and p.wait(timeout=15) != 0:
+            if mode not in ('record', 'drbd-a') and p.wait(timeout=15) != 0:
                 raise RuntimeError(f'QEMU exited with {p.returncode}')
         finally:
             if p.poll() is None:
@@ -335,9 +347,132 @@ def btrfs(args, archive, base):
         console.until('SRV-PASS btrfs')
 
 
+def drbd(args, archive, base, case):
+    # The host records only replies received after COMMIT, outside either disk.
+    def send(console, value):
+        console.proc.stdin.write((value + '\n').encode())
+        console.proc.stdin.flush()
+
+    disks = [base / f'{case}-{node}.raw' for node in 'ab']
+    for disk in disks:
+        with disk.open('xb') as f:
+            f.truncate(192 << 20)
+    journal = []
+    def commit(console):
+        token = os.urandom(12).hex()
+        send(console, token)
+        console.until(f'SRV-ACK {token}')
+        journal.append(token)
+
+    def check(console, expected):
+        if console.until('SRV-ROWS ') != 'SRV-ROWS ' + ','.join(expected):
+            raise RuntimeError(f'{case}: replica differs from expected commits {expected}')
+
+    link = base / f'{case}.sock'
+    with ExitStack() as stack:
+        b = stack.enter_context(guest(args, archive, base / f'{case}-b.log', 'drbd-b', disk=disks[1], link=link))
+        b.until('SRV-LINK b')
+        a = stack.enter_context(guest(args, archive, base / f'{case}-a.log', 'drbd-a', disk=disks[0], link=link))
+        a.until('SRV-READY a')
+        b.until('SRV-READY b')
+        commit(a)
+        commit(a)
+        if case in ('disconnected', 'reconnect'):
+            send(b, 'observe')
+            b.until('SRV-ARMED b')
+            send(a, 'partition')
+            a.until('SRV-DISCONNECTED')
+            b.until('SRV-ALARM replication lost, standby passive')
+            commit(a)
+        else:
+            send(a, 'verify-sync')
+            a.until('SRV-SYNCHRONIZED')
+        if case == 'gap':
+            send(b, 'lose-monitor')
+            b.until('SRV-GAP observer ended after synchronized snapshot')
+        if case != 'reconnect':
+            a.proc.kill()
+            if a.proc.wait(timeout=10) != -signal.SIGKILL:
+                raise RuntimeError('primary did not die by SIGKILL')
+
+        if case == 'reconnect':
+            send(b, 'heal')
+            send(a, 'reconnect')
+            check(a, journal)
+            a.until('SRV-REJOINED')
+            b.until('SRV-RESYNC b secondary and synchronized')
+            send(a, 'demote')
+            a.until('SRV-DEMOTED a')
+            send(b, 'planned')
+            check(b, journal)
+            commit(b)
+            check(b, journal)
+            b.until('SRV-PASS takeover')
+            send(a, 'finish')
+            if a.proc.wait(timeout=15) != 0:
+                raise RuntimeError('planned shutdown of A failed')
+        elif case in ('connected', 'replacement'):
+            send(b, 'promote')
+            check(b, journal)
+            commit(b)
+            check(b, journal)
+            b.until('SRV-PASS takeover')
+            node = 'return-a'
+            boot_log = 'return-a.log'
+            if case == 'replacement':
+                node = 'replacement-a'
+                boot_log = 'replacement-new-a.log'
+                size = disks[0].stat().st_size
+                disks[0].unlink()  # The lost primary cannot supply any data.
+                disks[0] = base / 'replacement-new.raw'
+                with disks[0].open('xb') as f:
+                    f.truncate(size)
+                token = os.urandom(12).hex()
+                send(b, 'rebuild')
+                send(b, token)
+                b.until('SRV-ARMED replacement write')
+            with guest(args, archive, base / boot_log, f'drbd-{node}', disk=disks[0], link=link) as returning:
+                if case == 'replacement':
+                    returning.until('SRV-REBUILD a SyncTarget')
+                    b.until(f'SRV-ACK {token}')
+                    journal.append(token)
+                returning.until('SRV-READY synchronized standby a')
+                send(b, 'demote')
+                if case == 'replacement':
+                    b.until('SRV-REBUILD uninterrupted through ACK')
+                b.until('SRV-DEMOTED b')
+                send(returning, 'promote')
+                check(returning, journal)
+                commit(returning)
+                check(returning, journal)
+                returning.until('SRV-PASS failback')
+            send(b, 'finish')
+        elif case == 'disconnected':
+            # Block replication outside A before it boots from its divergent disk.
+            with guest(args, archive, base / 'isolated-a.log', 'drbd-isolated-a', disk=disks[0]) as isolated:
+                isolated.until('SRV-ISOLATED a secondary and unmounted')
+                send(b, 'hold')
+                b.until('SRV-PASS standby stayed secondary and unmounted')
+                send(isolated, 'finish')
+        else:  # Monitoring stopped before the crash. No evidence to authorize takeover.
+            send(b, 'hold')
+            b.until('SRV-PASS standby stayed secondary and unmounted')
+
+    # No peer can supply reads to this disposable copy of the original disk.
+    image = base / 'forensic.raw'
+    if case == 'disconnected':
+        copy(disks[0], image)
+        with guest(args, archive, base / 'disconnected-forensic-a.log', 'drbd-inspect', disk=image) as console:
+            check(console, journal)
+    copy(disks[0] if case in ('connected', 'replacement') else disks[1], image)
+    with guest(args, archive, base / f'{case}-forensic.log', 'drbd-inspect', disk=image) as console:
+        check(console, journal[:-1] if case == 'disconnected' else journal)
+    print(f'SRV-PASS {case}: isolated disk matches external journal expectation', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'all'))
+    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'all'))
     parser.add_argument('--kernel', required=True, type=Path)
     parser.add_argument('--modules', required=True, type=Path, help='matching /lib/modules/<release> directory')
     parser.add_argument('--busybox', required=True, type=Path, help='static x86-64 BusyBox')
@@ -358,6 +493,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix='srv-qemu-', dir='/tmp') as tmp:
         base = Path(tmp)
         try:
+            if args.mode == 'drbd':
+                archive = initramfs(args, base, 'drbd')
+                for case in ('replacement', 'connected', 'reconnect', 'disconnected', 'gap'):
+                    drbd(args, archive, base, case)
+                return
             if args.mode in ('front', 'all'):
                 # Keep the daemons out of the smaller guests booted repeatedly by durability.
                 archive = initramfs(args, base / 'front', 'front')

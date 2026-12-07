@@ -86,6 +86,11 @@ How the cache behaves:
   agent flushes and freezes the Orb's filesystems. Every finished write is on
   disk before RAM is saved. Losing the image can lose running processes, never
   a file. The next `start` thaws the filesystems.
+- **Clock.** A resumed guest continues at the wall-clock time of its pause.
+  `start` sets it to the host's time before the Orb is ready, so running
+  processes see the clock jump forward. An Orb with an older guest agent still
+  starts, but its clock stays behind and srv logs a warning. Rebuild the image
+  and create a new Orb to get the fix.
 
 The freeze needs a guest agent from this release. An Orb with an older agent
 rejects the request, and its pause is an ordinary shutdown. Rebuild the image to

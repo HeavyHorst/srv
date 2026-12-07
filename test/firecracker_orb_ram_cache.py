@@ -41,6 +41,7 @@ if not shutil.which('mkfs.btrfs') or 'btrfs' not in Path('/proc/filesystems').re
 repo = Path(__file__).resolve().parents[1]
 MEMORY_MIB = 512
 PORT = 5005
+PAUSE_SECONDS = 20
 # The cold store requires root-owned credential paths, so not a shared /tmp.
 base = Path(tempfile.mkdtemp(prefix='orb-ram-cache-e2e-', dir=args.scratch_root.resolve()))
 base.chmod(0o711)
@@ -52,7 +53,7 @@ taps = {name: 'orc' + uuid.uuid4().hex[:8] for name in names}
 print('Disposable test artifacts:', base, flush=True)
 
 GUEST_SERVER = r'''#!/usr/bin/python3
-import json, socket
+import json, socket, time
 from pathlib import Path
 proof = Path('/home/user/proof.txt')
 boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -67,7 +68,7 @@ while True:
             # No fsync: the data reaches the disk only through the freeze.
             proof.write_text(request['write'])
         text = proof.read_text() if proof.exists() else None
-        conn.sendall(json.dumps({'text': text, 'boot': boot}).encode() + b'\n')
+        conn.sendall(json.dumps({'text': text, 'boot': boot, 'clock': time.time()}).encode() + b'\n')
 ''' % PORT
 
 
@@ -133,8 +134,10 @@ class Orb:
                                          kernel_args='console=ttyS0 reboot=k panic=1 root=/dev/vda rw TERM=dumb i8042.dumbkbd',
                                          bootstrap={'hostname': self.name}, **self.identity, **self.network))
         self.pid = result['pid']
-        # Every srv start pings. The ping also thaws a guest resumed from RAM.
+        # Every srv start pings, then sets the clock. The ping also thaws a
+        # guest resumed from RAM.
         retry(lambda: self.agent({'action': 'ping'}), 'guest agent')
+        self.agent({'action': 'clock', 'unix_ns': time.time_ns()})
 
     def agent(self, payload):
         reply = guest(self.name, 4050, payload)
@@ -396,11 +399,14 @@ try:
     boot = a.workload({'write': token})['boot']
     a.cache_stop()
     assert a.cached()
+    time.sleep(PAUSE_SECONDS)
     a.start()
     after = a.workload({})
-    assert after == {'text': token, 'boot': boot}, after
+    lag = time.time() - after['clock']
+    assert (after['text'], after['boot']) == (token, boot), after
+    assert abs(lag) < 1, 'guest clock is %.1fs behind the host after a %ds pause' % (lag, PAUSE_SECONDS)
     assert a.workload({'write': 'thawed'})['text'] == 'thawed', 'resumed guest is still frozen'
-    print('STEP 6: with room in the cache the Orb resumed from RAM (same boot ID) and thawed', flush=True)
+    print('STEP 6: with room in the cache the Orb resumed from RAM (same boot ID), thawed and has the host\'s time', flush=True)
     print('PASS: a paused Orb\'s disk is complete without its cached RAM', flush=True)
 finally:
     if args.keep:

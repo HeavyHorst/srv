@@ -25,25 +25,32 @@ type Request struct {
 }
 
 // Ping also thaws filesystems that Freeze left frozen.
-func Ping(ctx context.Context, path string) error { return exchange(ctx, path, "ping", nil) }
+func Ping(ctx context.Context, path string) error { return exchange(ctx, path, "ping", nil, 0) }
 
 // Freeze flushes the guest's disks and blocks writes until the next request.
 // A disk frozen this way boots cleanly without the guest's RAM.
-func Freeze(ctx context.Context, path string) error { return exchange(ctx, path, "freeze", nil) }
+func Freeze(ctx context.Context, path string) error { return exchange(ctx, path, "freeze", nil, 0) }
+
+// Clock sets the guest's wall clock to the host's. A guest resumed from saved
+// RAM continues at the time of its pause. Older guest agents reject the action.
+func Clock(ctx context.Context, path string) error {
+	return exchange(ctx, path, "clock", nil, time.Now().UnixNano())
+}
 func Bootstrap(ctx context.Context, path string, req Request) error {
 	if req.Generation <= 0 {
 		return errors.New("positive bootstrap generation required")
 	}
-	return exchange(ctx, path, "bootstrap", &req)
+	return exchange(ctx, path, "bootstrap", &req, 0)
 }
 
-func exchange(ctx context.Context, path, action string, req *Request) error {
+func exchange(ctx context.Context, path, action string, req *Request, unixNS int64) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	data, err := json.Marshal(struct {
 		Action string `json:"action"`
+		UnixNS int64  `json:"unix_ns,omitempty"`
 		*Request
-	}{action, req})
+	}{action, unixNS, req})
 	if err != nil || len(data)+1 > MaxMessage {
 		return errors.New("invalid orb request")
 	}

@@ -279,6 +279,10 @@ def handle(conn, peer_cid):
             thaw()
         elif action == "freeze" and set(request) == {"action"}:
             freeze()
+        elif action == "clock" and set(request) == {"action", "unix_ns"}:
+            if type(request["unix_ns"]) is not int or request["unix_ns"] <= 0:
+                raise ValueError("invalid host clock")
+            time.clock_settime_ns(time.CLOCK_REALTIME, request["unix_ns"])
         elif action == "bootstrap" and set(request) <= {"action", "token", "amp_url", "proxy", "generation", "proxy_bypass"}:
             # Validate before bootstrap(): an invalid destination must be
             # rejected like an unknown key, without consuming a generation.

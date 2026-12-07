@@ -94,6 +94,12 @@ func (p *Provisioner) waitForOrb(ctx context.Context, inst model.Instance) (mode
 		err = orbguest.Ping(probe, filepath.Join(dir, "orb.vsock"))
 		cancelProbe()
 		if err == nil {
+			// Orbs with an older guest agent reject this; they must still start.
+			clock, cancelClock := context.WithTimeout(ctx, 2*time.Second)
+			if err := orbguest.Clock(clock, filepath.Join(dir, "orb.vsock")); err != nil {
+				p.log.Warn("orb clock not set; it lags by the paused time after a RAM resume", "name", inst.Name, "err", err)
+			}
+			cancelClock()
 			current, runtimeErr := p.instanceRuntimeIdentity(ctx, inst)
 			if runtimeErr != nil || current != runtime {
 				return inst, errors.Join(errors.New("orb runtime changed during readiness check"), runtimeErr)

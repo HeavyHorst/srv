@@ -173,8 +173,9 @@ a failed restore and quarantine; srv does not lock the host's package manager.
 
 Matching formats do not guarantee host-kernel/KVM compatibility. Host upgrades can
 still prevent restore. Existing network connections may break, and vsock
-connections are reset; applications must reconnect. The guest needs clock
-synchronization after a long pause.
+connections are reset; applications must reconnect. srv sets the
+clock of a resumed Orb. An ordinary VM needs its own clock synchronization after a
+long pause.
 
 The saved files disappear on resume. Firecracker still holds a private memory
 mapping of the unlinked RAM file, so its disk blocks remain allocated until that

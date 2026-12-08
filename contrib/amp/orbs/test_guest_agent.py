@@ -82,6 +82,19 @@ class GuestTests(unittest.TestCase):
         self.assertEqual(self.exchange(b'{"action":"freeze","force":true}\n'), b'{"ok":false}\n')
         self.assertEqual(self.frozen, [])
 
+    def test_clock_sets_wall_time_only_from_a_valid_host_request(self):
+        now = 1800000000123456789
+        with patch.object(guest.time, "clock_settime_ns") as settime:
+            for value in (0, -1, True, 1.5, "1", None):
+                with self.subTest(value=value):
+                    self.assertEqual(self.exchange(json.dumps({"action": "clock", "unix_ns": value}).encode() + b"\n"), b'{"ok":false}\n')
+            self.assertEqual(self.exchange(b'{"action":"clock"}\n'), b'{"ok":false}\n')
+            request = json.dumps({"action": "clock", "unix_ns": now}).encode() + b"\n"
+            self.assertEqual(self.exchange(request, 3), b"")
+            settime.assert_not_called()
+            self.assertEqual(self.exchange(request), b'{"ok":true}\n')
+            settime.assert_called_once_with(guest.time.CLOCK_REALTIME, now)
+
     def mount(self, *lines):
         guest.MOUNTS.write_bytes(b"/dev/root / ext4 rw 0 0\n" + b"".join(line + b"\n" for line in lines))
 

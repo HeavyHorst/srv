@@ -89,7 +89,9 @@ func TestOrbLifecycleSaveStateWithoutGuestTailscale(t *testing.T) {
 	}
 	// Create starts synchronously; provide its endpoint after the directory exists.
 	ready := make(chan error, 1)
-	var pings atomic.Int32
+	var pings, clocks atomic.Int32
+	var oldAgent atomic.Bool
+	oldAgent.Store(true)
 	serverCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -123,10 +125,21 @@ func TestOrbLifecycleSaveStateWithoutGuestTailscale(t *testing.T) {
 			line, _ := reader.ReadString('\n')
 			if line == "CONNECT 4050\n" {
 				fmt.Fprintln(conn, "OK 4050")
-				var request map[string]string
-				if json.NewDecoder(reader).Decode(&request) == nil && request["action"] == "ping" {
-					pings.Add(1)
-					fmt.Fprintln(conn, `{"ok":true}`)
+				var request struct{ Action string }
+				if json.NewDecoder(reader).Decode(&request) == nil {
+					switch {
+					case request.Action == "ping":
+						pings.Add(1)
+						fmt.Fprintln(conn, `{"ok":true}`)
+					case request.Action == "clock" && !oldAgent.Load():
+						clocks.Add(1)
+						// Stall past GuestReadyTimeout. The successful ping must
+						// still let the resumed Orb become ready.
+						conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+						_, _ = reader.ReadByte()
+					default:
+						fmt.Fprintln(conn, `{"ok":false}`)
+					}
 				}
 			}
 			conn.Close()
@@ -141,8 +154,9 @@ func TestOrbLifecycleSaveStateWithoutGuestTailscale(t *testing.T) {
 		t.Fatal(err)
 	}
 	if inst.State != model.StateReady || inst.Kind != model.KindOrb || inst.TailscaleIP != "" || inst.TailnetNodeID != "" {
-		t.Fatalf("unexpected orb: %+v", inst)
+		t.Fatalf("an agent without the clock action must still become ready: %+v", inst)
 	}
+	oldAgent.Store(false)
 	before, err := os.ReadFile(inst.RootFSPath)
 	if err != nil {
 		t.Fatal(err)
@@ -164,6 +178,9 @@ func TestOrbLifecycleSaveStateWithoutGuestTailscale(t *testing.T) {
 	}
 	if pings.Load() != 2 {
 		t.Fatalf("create and RAM resume must each probe the Orb channel; got %d pings", pings.Load())
+	}
+	if clocks.Load() != 1 {
+		t.Fatalf("RAM resume must attempt clock sync; got %d requests", clocks.Load())
 	}
 	if _, err := bootReport(inst.SerialLogPath, inst.StartRequestID); err == nil {
 		t.Fatal("fixture unexpectedly provided a boot report for RAM resume")

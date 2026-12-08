@@ -32,7 +32,7 @@ func serve(t *testing.T, fn func(net.Conn)) string {
 }
 
 func TestProtocol(t *testing.T) {
-	for _, action := range []string{"ping", "freeze", "bootstrap"} {
+	for _, action := range []string{"ping", "freeze", "clock", "bootstrap"} {
 		t.Run(action, func(t *testing.T) {
 			requests := make(chan map[string]any, 1)
 			path := serve(t, func(c net.Conn) {
@@ -57,6 +57,8 @@ func TestProtocol(t *testing.T) {
 				err = Ping(context.Background(), path)
 			case "freeze":
 				err = Freeze(context.Background(), path)
+			case "clock":
+				err = Clock(context.Background(), path)
 			default:
 				err = Bootstrap(context.Background(), path, Request{Token: "fresh-secret", AMPURL: "https://ampcode.com", Proxy: "http://proxy", Generation: 7})
 			}
@@ -70,8 +72,16 @@ func TestProtocol(t *testing.T) {
 			if action == "bootstrap" && req["token"] != "fresh-secret" {
 				t.Fatal("missing token")
 			}
-			if action != "bootstrap" && len(req) != 1 {
-				t.Fatal(action + " includes credentials")
+			fields := 1
+			if action == "clock" {
+				fields = 2
+				ns, _ := req["unix_ns"].(float64)
+				if skew := time.Since(time.Unix(0, int64(ns))); skew.Abs() > time.Minute {
+					t.Fatalf("clock request is %s off the host's time", skew)
+				}
+			}
+			if action != "bootstrap" && len(req) != fields {
+				t.Fatalf("%s has unexpected fields: %v", action, req)
 			}
 		})
 	}

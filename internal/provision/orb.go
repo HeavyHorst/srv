@@ -79,9 +79,9 @@ func (p *Provisioner) recordBootReportFailure(inst model.Instance, err error) (m
 
 // Readiness is the host-only bootstrap channel, never optional project networking.
 func (p *Provisioner) waitForOrb(ctx context.Context, inst model.Instance) (model.Instance, error) {
-	ctx, cancel := context.WithTimeout(ctx, p.cfg.GuestReadyTimeout)
+	ready, cancel := context.WithTimeout(ctx, p.cfg.GuestReadyTimeout)
 	defer cancel()
-	runtime, err := p.instanceRuntimeIdentity(ctx, inst)
+	runtime, err := p.instanceRuntimeIdentity(ready, inst)
 	if err != nil {
 		return inst, err
 	}
@@ -90,7 +90,7 @@ func (p *Provisioner) waitForOrb(ctx context.Context, inst model.Instance) (mode
 		return inst, err
 	}
 	for {
-		probe, cancelProbe := context.WithTimeout(ctx, 2*time.Second)
+		probe, cancelProbe := context.WithTimeout(ready, 2*time.Second)
 		err = orbguest.Ping(probe, filepath.Join(dir, "orb.vsock"))
 		cancelProbe()
 		if err == nil {
@@ -100,22 +100,24 @@ func (p *Provisioner) waitForOrb(ctx context.Context, inst model.Instance) (mode
 				p.log.Warn("orb clock not set; it lags by the paused time after a RAM resume", "name", inst.Name, "err", err)
 			}
 			cancelClock()
-			current, runtimeErr := p.instanceRuntimeIdentity(ctx, inst)
+			finish, cancelFinish := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelFinish()
+			current, runtimeErr := p.instanceRuntimeIdentity(finish, inst)
 			if runtimeErr != nil || current != runtime {
 				return inst, errors.Join(errors.New("orb runtime changed during readiness check"), runtimeErr)
 			}
 			updated := inst
 			updated.State, updated.LastError = model.StateReady, ""
 			updated.UpdatedAt = time.Now().UTC()
-			if err := p.store.UpdateInstanceRuntime(ctx, inst, updated); err != nil {
+			if err := p.store.UpdateInstanceRuntime(finish, inst, updated); err != nil {
 				return inst, err
 			}
 			p.recordEvent(inst.ID, "orb", "orb bootstrap channel ready", nil)
 			return updated, nil
 		}
 		select {
-		case <-ctx.Done():
-			return inst, errors.Join(errors.New("orb bootstrap channel unavailable"), ctx.Err(), err)
+		case <-ready.Done():
+			return inst, errors.Join(errors.New("orb bootstrap channel unavailable"), ready.Err(), err)
 		case <-time.After(time.Second):
 		}
 	}

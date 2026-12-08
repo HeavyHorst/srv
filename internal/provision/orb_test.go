@@ -133,7 +133,10 @@ func TestOrbLifecycleSaveStateWithoutGuestTailscale(t *testing.T) {
 						fmt.Fprintln(conn, `{"ok":true}`)
 					case request.Action == "clock" && !oldAgent.Load():
 						clocks.Add(1)
-						fmt.Fprintln(conn, `{"ok":true}`)
+						// Stall past GuestReadyTimeout. The successful ping must
+						// still let the resumed Orb become ready.
+						conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+						_, _ = reader.ReadByte()
 					default:
 						fmt.Fprintln(conn, `{"ok":false}`)
 					}
@@ -177,7 +180,7 @@ func TestOrbLifecycleSaveStateWithoutGuestTailscale(t *testing.T) {
 		t.Fatalf("create and RAM resume must each probe the Orb channel; got %d pings", pings.Load())
 	}
 	if clocks.Load() != 1 {
-		t.Fatalf("RAM resume must set the Orb's clock before it is ready; got %d", clocks.Load())
+		t.Fatalf("RAM resume must attempt clock sync; got %d requests", clocks.Load())
 	}
 	if _, err := bootReport(inst.SerialLogPath, inst.StartRequestID); err == nil {
 		t.Fatal("fixture unexpectedly provided a boot report for RAM resume")

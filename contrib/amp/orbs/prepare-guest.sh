@@ -31,8 +31,9 @@ node -e 'if (Number(process.versions.node.split(".")[0]) < 18) process.exit(1)'
 
 # Copy only the Desktop bundle, not the upstream image's users or credentials.
 # linux/amd64 manifest sha256:df8960d9dc5bf49e065af7de3e05928a1e9a4be3a60e42ef9e519c47df574abe
-# Layer 18 is COPY /opt/amp-wayland in the official Amp image. Pin its digest so
-# upstream tag changes cannot silently replace executable build inputs.
+# Pin the digest of the image's COPY /opt/amp-wayland layer so upstream tag
+# changes cannot silently replace executable build inputs. bump-amp-pins.py
+# finds that layer by its build step and updates both digests.
 desktop_sha=d715df8263b45206b11ae9a77882fe540a0fb135feeeb01656e947bd293ed9a8
 work=$(mktemp -d /tmp/amp-prepare.XXXXXX)
 trap 'rm -rf "$work"' EXIT

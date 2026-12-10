@@ -331,7 +331,11 @@ func TestReceiptRuntimeProcess(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 		if r.URL.Path == "/actions" {
-			go func() { time.Sleep(20 * time.Millisecond); os.Exit(0) }()
+			delay := 20 * time.Millisecond
+			if d, err := time.ParseDuration(os.Getenv("SRV_RECEIPT_SHUTDOWN_EXIT_DELAY")); err == nil {
+				delay = d
+			}
+			go func() { time.Sleep(delay); os.Exit(0) }()
 		}
 	})}
 	_ = srv.Serve(l)

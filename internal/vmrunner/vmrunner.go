@@ -84,6 +84,12 @@ var (
 	waitForProcessExit = waitForProcessExitByPolling
 	forceStopProcess   = func(pid int) error { return stopProcessWithGrace(pid, forcedStopTimeout) }
 	killProcessNow     = func(pid int) error { return stopProcessWithGrace(pid, 0) }
+
+	// Orb guests take about 17 seconds to shut down. The runner never kills a
+	// guest that accepted shutdown after a RAM cache fallback, so it must wait
+	// for the exit. With the 3-minute capture, 15-second thaw and 2-second
+	// shutdown request budgets, this still fits srv's 4-minute deadline.
+	acceptedShutdownExitTimeout = 40 * time.Second
 )
 
 var errProcessExitTimeout = errors.New("process did not exit before timeout")

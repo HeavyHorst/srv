@@ -525,6 +525,9 @@ func TestBoundCacheStopRetriesAcknowledgedShutdownWithoutExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.vmEnv = []string{"SRV_RECEIPT_ACK_WITHOUT_EXIT_FILE=" + marker}
+	oldExitTimeout := acceptedShutdownExitTimeout
+	acceptedShutdownExitTimeout = gracefulStopTimeout / 10
+	t.Cleanup(func() { acceptedShutdownExitTimeout = oldExitTimeout })
 	q := f.boot("demo")
 	stopID := uuid.NewString()
 	bound := func(r *StopRequest) { r.CacheStopID = stopID }
@@ -538,6 +541,18 @@ func TestBoundCacheStopRetriesAcknowledgedShutdownWithoutExit(t *testing.T) {
 	f.restartRunner()
 	if err := f.stop(q, bound); err != nil {
 		t.Fatal("retry did not reissue shutdown to the live VM:", err)
+	}
+	f.mustBeDiskOnlyStop(q)
+}
+
+func TestBoundCacheStopWaitsForSlowGuestShutdown(t *testing.T) {
+	f := newRAMCacheFixture(t, 64*miBBytes)
+	exitDelay := gracefulStopTimeout + 2*time.Second
+	f.vmEnv = []string{"SRV_RECEIPT_SNAPSHOT_FAIL=1", "SRV_RECEIPT_SHUTDOWN_EXIT_DELAY=" + exitDelay.String()}
+	q := f.boot("demo")
+	stopID := uuid.NewString()
+	if err := f.stop(q, func(r *StopRequest) { r.CacheStopID = stopID }); err != nil {
+		t.Fatalf("guest exiting %s after an accepted shutdown left the stop unfinished: %v", exitDelay, err)
 	}
 	f.mustBeDiskOnlyStop(q)
 }

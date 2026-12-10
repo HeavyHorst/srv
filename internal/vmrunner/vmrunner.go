@@ -87,9 +87,9 @@ var (
 
 	// Orb guests take about 17 seconds to shut down. The runner never kills a
 	// guest that accepted shutdown after a RAM cache fallback, so it must wait
-	// for the exit. This fits in the time the 3-minute capture budget leaves
-	// before srv's 4-minute cache-stop deadline.
-	acceptedShutdownExitTimeout = 45 * time.Second
+	// for the exit. With the 3-minute capture, 15-second thaw and 2-second
+	// shutdown request budgets, this still fits srv's 4-minute deadline.
+	acceptedShutdownExitTimeout = 40 * time.Second
 )
 
 var errProcessExitTimeout = errors.New("process did not exit before timeout")

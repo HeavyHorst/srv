@@ -700,8 +700,11 @@ func (p *Provisioner) ReconcileInstance(ctx context.Context, name string) (model
 	}
 	// Only the original bound request may resume a cache stop. A plain stop
 	// here could force-kill before the cache RPC even reached the runner.
-	if pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID); err != nil || pending {
-		return inst, err
+	if stop, pending, err := p.store.ExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID); err != nil || pending {
+		if err != nil {
+			return inst, err
+		}
+		return p.finishExitedCacheStop(ctx, inst, stop)
 	}
 	inst, err = p.ReconcileInstanceRuntime(ctx, name)
 	if err != nil {
@@ -716,6 +719,27 @@ func (p *Provisioner) ReconcileInstance(ctx context.Context, name string) (model
 		return p.waitForHostOnlyReadiness(ctx, inst)
 	}
 	return inst, err
+}
+
+// A cache stop fails if its guest outlives the runner's wait, and only the
+// original request may finish it. Once the runner reports the VM absent, finish
+// that request here, so the Orb releases its memory reservation without
+// waiting for the provider to touch this Orb again.
+func (p *Provisioner) finishExitedCacheStop(ctx context.Context, inst model.Instance, stop store.LifecycleRequest) (model.Instance, error) {
+	result, err := p.startResult(ctx, inst)
+	if err != nil || result.Outcome != vmrunner.StartAbsent {
+		return inst, err
+	}
+	inst, err = p.StopWithOptions(ctx, inst.Name, StopOptions{CacheState: true, CacheStopID: stop.ID})
+	if err != nil {
+		return inst, err
+	}
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if ok, err := p.store.FinishLifecycleRequest(finishCtx, stop.ID, stop.Actor, 0); err != nil || !ok {
+		return inst, errors.Join(errors.New("finish interrupted cache stop receipt"), err)
+	}
+	return inst, nil
 }
 
 func (p *Provisioner) ReconcileInstancesRuntime(ctx context.Context) error {

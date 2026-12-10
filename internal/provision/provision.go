@@ -730,7 +730,14 @@ func (p *Provisioner) finishExitedCacheStop(ctx context.Context, inst model.Inst
 	if err != nil || result.Outcome != vmrunner.StartAbsent {
 		return inst, err
 	}
-	inst, err = p.StopWithOptions(ctx, inst.Name, StopOptions{CacheState: true, CacheStopID: stop.ID})
+	opts := StopOptions{CacheState: true, CacheStopID: stop.ID}
+	// Ask the runner for proof before StopWithOptions records a new stop
+	// attempt. An unprovable stop, as after a host reboot, then adds no
+	// instance write or event on every pass.
+	if err := p.stopFirecrackerWithState(ctx, inst, opts); err != nil {
+		return inst, err
+	}
+	inst, err = p.StopWithOptions(ctx, inst.Name, opts)
 	if err != nil {
 		return inst, err
 	}

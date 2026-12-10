@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -49,10 +51,19 @@ func (s *Store) OrbCacheStopAttempt(ctx context.Context, id string) (startID, bo
 }
 
 func (s *Store) HasExecutingOrbCacheStop(ctx context.Context, name, startID, bootID string) (bool, error) {
-	var exists bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM orb_cache_stops b JOIN lifecycle_requests r ON r.id=b.request_id
-		WHERE r.name=? AND b.start_request_id=? AND b.host_boot_id=? AND r.phase='executing')`, name, startID, bootID).Scan(&exists)
-	return exists, err
+	_, ok, err := s.ExecutingOrbCacheStop(ctx, name, startID, bootID)
+	return ok, err
+}
+
+func (s *Store) ExecutingOrbCacheStop(ctx context.Context, name, startID, bootID string) (LifecycleRequest, bool, error) {
+	var r LifecycleRequest
+	err := s.db.QueryRowContext(ctx, `SELECT r.id, r.actor, r.command, r.name, r.arguments, r.phase, r.exit_code
+		FROM orb_cache_stops b JOIN lifecycle_requests r ON r.id=b.request_id
+		WHERE r.name=? AND b.start_request_id=? AND b.host_boot_id=? AND r.phase='executing'`, name, startID, bootID).Scan(&r.ID, &r.Actor, &r.Command, &r.Name, &r.Arguments, &r.Phase, &r.ExitCode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return LifecycleRequest{}, false, nil
+	}
+	return r, err == nil, err
 }
 
 // AdmitLifecycleRequest never executes a duplicate, even if its first execution

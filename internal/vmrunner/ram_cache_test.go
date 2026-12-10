@@ -525,6 +525,9 @@ func TestBoundCacheStopRetriesAcknowledgedShutdownWithoutExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.vmEnv = []string{"SRV_RECEIPT_ACK_WITHOUT_EXIT_FILE=" + marker}
+	oldExitTimeout := acceptedShutdownExitTimeout
+	acceptedShutdownExitTimeout = gracefulStopTimeout / 10
+	t.Cleanup(func() { acceptedShutdownExitTimeout = oldExitTimeout })
 	q := f.boot("demo")
 	stopID := uuid.NewString()
 	bound := func(r *StopRequest) { r.CacheStopID = stopID }

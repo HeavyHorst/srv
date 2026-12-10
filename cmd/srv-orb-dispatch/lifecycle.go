@@ -164,6 +164,10 @@ func resolveOperation(ctx context.Context, c config, path string, r *record, res
 	if resumeStop && r.Pending == "stop" && result.Phase == "executing" {
 		args := append([]string{"stop", r.Name, "--resume-cache-stop", "--expect", r.RequestID}, identity(*r)...)
 		if _, err := control(ctx, c, *r, args...); err != nil {
+			// srv's reconciliation may have finished this stop since the read.
+			if phase, readErr := resolveOperation(ctx, c, path, r, false); readErr == nil {
+				return phase, nil
+			}
 			return "", fmt.Errorf("pending stop remains fenced: %w", err)
 		}
 		return resolveOperation(ctx, c, path, r, false)

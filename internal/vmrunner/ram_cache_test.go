@@ -542,6 +542,18 @@ func TestBoundCacheStopRetriesAcknowledgedShutdownWithoutExit(t *testing.T) {
 	f.mustBeDiskOnlyStop(q)
 }
 
+func TestBoundCacheStopWaitsForSlowGuestShutdown(t *testing.T) {
+	f := newRAMCacheFixture(t, 64*miBBytes)
+	exitDelay := gracefulStopTimeout + 2*time.Second
+	f.vmEnv = []string{"SRV_RECEIPT_SNAPSHOT_FAIL=1", "SRV_RECEIPT_SHUTDOWN_EXIT_DELAY=" + exitDelay.String()}
+	q := f.boot("demo")
+	stopID := uuid.NewString()
+	if err := f.stop(q, func(r *StopRequest) { r.CacheStopID = stopID }); err != nil {
+		t.Fatalf("guest exiting %s after an accepted shutdown left the stop unfinished: %v", exitDelay, err)
+	}
+	f.mustBeDiskOnlyStop(q)
+}
+
 func TestBoundCacheStopRecoveryAfterAcceptedShutdown(t *testing.T) {
 	for _, reboot := range []bool{false, true} {
 		t.Run(fmt.Sprintf("host-reboot=%v", reboot), func(t *testing.T) {

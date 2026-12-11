@@ -111,13 +111,17 @@ func (p *Provisioner) cloneInstanceDisk(ctx context.Context, source, dest string
 	} else if err != nil {
 		return err
 	}
-	if _, err := storage.ValidateDiskSubvolume(ctx, disk); err != nil {
+	id, err := storage.ValidateDiskSubvolume(ctx, disk)
+	if err != nil {
 		return err
 	}
 	if err := storage.RequireReadonly(ctx, disk); err != nil {
 		return err
 	}
 	if err := storage.SnapshotSubvolume(ctx, disk, filepath.Dir(dest), false); err != nil {
+		return err
+	}
+	if err := storage.WriteImageBase(filepath.Dir(dest), storage.ImageBase{Digest: digest, UUID: id.UUID}); err != nil {
 		return err
 	}
 	return os.Chmod(dest, 0o660)

@@ -411,6 +411,10 @@ func TestCreateUsesOwnerTemplateWithFreshInstanceIdentity(t *testing.T) {
 	actor := model.Actor{UserLogin: inst.CreatedByUser}
 	templateTestBootFiles(t, inst)
 	templateTestImage(t, inst.RootFSPath, map[string]string{"etc/machine-id": "old", "home/user/project/prepared": "prepared"})
+	base := storage.ImageBase{Digest: strings.Repeat("a", 64), UUID: "01234567-89ab-cdef-0123-456789abcdef"}
+	if err := storage.WriteImageBase(filepath.Dir(inst.RootFSPath), base); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.CreateInstance(ctx, inst); err != nil {
 		t.Fatal(err)
 	}
@@ -441,6 +445,9 @@ func TestCreateUsesOwnerTemplateWithFreshInstanceIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	disk := filepath.Join(dir, "disk", "rootfs.img")
+	if got, err := storage.ReadImageBase(filepath.Dir(disk)); err != nil || got != base {
+		t.Fatalf("published template lost base provenance: %+v %v", got, err)
+	}
 	snapshotDisk := storage.SnapshotSubvolume
 	t.Cleanup(func() { storage.SnapshotSubvolume = snapshotDisk })
 	stop := errors.New("stop test after observing clone, before network and boot")
@@ -456,6 +463,9 @@ func TestCreateUsesOwnerTemplateWithFreshInstanceIdentity(t *testing.T) {
 			return err
 		}
 		if dest == filepath.Join(cfg.InstancesDir(), "fresh", "disk") {
+			if got, err := storage.ReadImageBase(dest); err != nil || got != base {
+				t.Fatalf("template clone lost base provenance: %+v %v", got, err)
+			}
 			fresh, err := st.GetInstance(ctx, "fresh")
 			if err != nil {
 				t.Fatal(err)

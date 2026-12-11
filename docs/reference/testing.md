@@ -9,11 +9,17 @@ changed boundary.
 ```bash
 go test ./...
 go vet ./...
-gofmt -l cmd internal
+gofmt -l cmd internal test/lifecycle
 ```
 
 The default suite covers the store, provision, service, vmrunner, nethelper,
 config, front, and CLI packages. It needs no root, no KVM, and no network.
+
+CI instruments `./internal/...` across all test binaries. The job summary
+shows statement coverage by package. Pull requests compare against the base
+commit on the same runner and list newly skipped tests separately. If the base
+checkout or test run fails, CI warns and reports current coverage alone. A coverage
+drop or a new skip calls for review; neither imposes a percentage gate.
 
 ## Race
 
@@ -41,16 +47,40 @@ stops. Generation is derandomized, and eligible IDs are sorted for replay and
 shrinking.
 
 The store model remains sequential. A separate service property test generates
-groups of `inspect`, `stop`, `delete`, and `migration prepare` commands and queues
-them behind a runner RPC barrier, then races two retries of the original stop.
+groups of `inspect`, `stop`, `delete`, `migration prepare` and resume commands
+with a foreign request ID. It queues them behind a runner RPC barrier, then
+queues duplicate retries behind the original retry.
 It checks the actual command handlers and SQLite, including absence of conflicting
 fences and exactly one successful retry. It does not enumerate all schedules.
+
+Other tests queue a start behind cleanup, migration preparation, or cold
+offload. They check that the start sees the new fence or disk state. The
+provisioner tests also try to import a name during deletion and delete a pool
+while the runner is resizing it.
 
 ```bash
 go test ./internal/service -run '^TestConcurrentCacheStopLifecycle$' -count=1
 ```
 
-Set `HEGEL_STATISTICS=1` to print rule-event counts.
+Use `HEGEL_STATISTICS=1` and `go test -v` to see the percentage of cases that
+exercised each event. The fast profile runs 40 store cases and 20 service
+cases with up to four contenders and four duplicate retries.
+
+The Nightly Go tests workflow uses its run ID as the seed. Both models run
+500 cases, with up to 50 store steps or ten contenders and ten duplicate
+retries. The job fails if either model does not pass and warns about missing
+critical events. Its `lifecycle-replay`
+artifact records the seed, event frequencies and Hegel's minimized example
+on failure. To repeat the inputs, use the same revision and seed:
+
+```bash
+SRV_LIFECYCLE_SEED=20261211 go test -v -count=1 -timeout=55m \
+  ./internal/store ./internal/service \
+  -run '^(TestLifecycleStateMachine|TestConcurrentCacheStopLifecycle)$'
+```
+
+The seed controls generated inputs, not goroutine scheduling. The workflow
+also accepts a seed when started manually.
 
 ## Provision policy matrix
 
@@ -69,7 +99,11 @@ skipped.
 ## Process-crash matrices
 
 - `internal/store`: SIGKILL at every scripted lifecycle boundary, reopen, and
-  exact durable-prefix checks.
+  exact durable-prefix checks. Bootstrap admission must persist the generation
+  and request together. Pool growth reserves memory before the runner call;
+  shrink releases it only when the matching request finishes. A provisioner
+  test cancels the database write after runner success, reopens the store,
+  and retries the original shrink.
 - `internal/vmrunner`: SIGKILL while holding the name lock, SIGKILL after the
   accepted receipt is durable, receipt-scan recovery, and a started receipt whose
   runtime cannot be verified.
@@ -102,6 +136,12 @@ subprocess fixture. They do not simulate power loss, all kernel I/O errors, or
 real Firecracker end to end.
 
 ## QEMU integration tests
+
+CI runs `net` and `durability` on pushes to `main`, on pull requests changing
+Go code, dependencies, the QEMU harness or its workflow, and daily at 02:17 UTC.
+Failed jobs upload the guest serial logs. The Btrfs job runs the coldstore
+tests as root in its Debian container, then runs `TestBtrfsTwoFilesystems`
+inside QEMU so only the guest needs to mount disks.
 
 ```bash
 python3 test/qemu/run.py all --kernel /path/to/vmlinuz \
@@ -229,6 +269,10 @@ Targets:
 A returned error is a normal result only when the target's contract expects one;
 a panic, hang, or violated contract fails. The committed seeds run in the normal
 `go test` tier. CI runs a 20-second campaign for nine high-value targets.
+The nightly workflow discovers every fuzz target in the six packages above,
+checks that all 14 required targets are present, and runs each for two minutes.
+On failure, download the package's `fuzz-*`
+artifact and restore its contents under that package's `testdata/fuzz/`.
 
 ## Mutation audit
 
@@ -239,11 +283,12 @@ python3 test/mutation_audit.py
 The audit copies the worktree, verifies the unmodified focused tests pass, then
 disables one durable guard at a time. Each mutant must fail with a focused test
 assertion; a surviving mutant, missing anchor, build/setup failure, or timeout
-fails the audit. It covers cleanup fence deletion, deleting-state commit, request
-rebinding, begin-phase gating, reserve collision, finalize receipt publication,
-the migration import-fence policy guard, and the dispatcher rule that only
-srv's explicit create refusal (exit status 3) releases a `creating` fence. The original worktree is not
-modified.
+fails the audit. Store checks cover pool resize request IDs, cache-stop commands,
+cleanup fences and TAP identity, deleting-state commits, request rebinding,
+begin-phase gating, import collisions, and the phase and publication of import
+receipts. The audit also checks migration and deletion policy and verifies that
+only srv's explicit create refusal (exit status 3) releases a `creating` fence
+in the dispatcher. The original worktree is not modified.
 
 ## Benchmarks
 

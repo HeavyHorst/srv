@@ -19,6 +19,38 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTANTS = [
     {
+        "name": "pool-resize-request",
+        "file": "internal/store/sqlite.go",
+        "old": "DELETE FROM memory_pool_resizes WHERE pool_id = ? AND request_id = ?",
+        "new": "DELETE FROM memory_pool_resizes WHERE pool_id = ? AND ? IS NOT NULL",
+        "package": "./internal/store",
+        "run": "TestFinishMemoryPoolResizeRejectsStaleRequest",
+    },
+    {
+        "name": "cache-stop-command",
+        "file": "internal/store/requests.go",
+        "old": "AND command='stop' AND phase='admitted'",
+        "new": "AND phase='admitted'",
+        "package": "./internal/store",
+        "run": "TestBeginOrbCacheStopRejectsWrongBinding",
+    },
+    {
+        "name": "cleanup-tap-identity",
+        "file": "internal/store/cleanup.go",
+        "old": "AND tap_device=? AND network_cidr=?",
+        "new": "AND ? IS NOT NULL AND network_cidr=?",
+        "package": "./internal/store",
+        "run": "TestCleanupRejectsChangedIdentityAndPartialProof",
+    },
+    {
+        "name": "finalize-importing-only",
+        "file": "internal/store/migration.go",
+        "old": "WHERE instance_id = ? AND phase = 'importing'",
+        "new": "WHERE instance_id = ?",
+        "package": "./internal/store",
+        "run": "TestFinalizeImportRejectsAlreadyImportedReceipt",
+    },
+    {
         "name": "cleanup-fence-delete",
         "file": "internal/store/cleanup.go",
         "old": "DELETE FROM cleanup_fences WHERE instance_id=? AND request_id=?",

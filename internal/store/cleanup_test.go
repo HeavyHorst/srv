@@ -116,7 +116,8 @@ func TestCleanupAtomicCommitAndReopen(t *testing.T) {
 }
 
 func TestCleanupRejectsChangedIdentityAndPartialProof(t *testing.T) {
-	for _, change := range []string{"uuid", "created-at", "kind", "key", "request", "version", "gateways", "backup", "interrupted"} {
+	for _, change := range []string{"uuid", "created-at", "kind", "key", "request", "version", "gateways", "backup", "interrupted",
+		"tap", "cidr", "rootfs", "image", "creator", "node", "tailnet", "actor", "name"} {
 		t.Run(change, func(t *testing.T) {
 			s := newTestStore(t)
 			ctx := context.Background()
@@ -124,7 +125,33 @@ func TestCleanupRejectsChangedIdentityAndPartialProof(t *testing.T) {
 			if err := s.BeginCleanup(ctx, r.RequestID, r.Actor, i); err != nil {
 				t.Fatal(err)
 			}
+			before, err := s.GetInstance(ctx, i.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
 			switch change {
+			case "tap":
+				r.TapDevice = "tap-other"
+			case "cidr":
+				r.NetworkCIDR = "172.28.1.0/30"
+			case "rootfs":
+				r.RootFSPath = "/tmp/other/rootfs.img"
+			case "image":
+				r.Image = "other"
+			case "creator":
+				r.CreatedByUser = "other@example.com"
+			case "node":
+				r.CreatedByNode = "other-node"
+			case "tailnet":
+				// Keep the proof valid and simulate a late identity update.
+				before.TailnetNodeID = "other-id"
+				if err := s.UpdateInstance(ctx, before); err != nil {
+					t.Fatal(err)
+				}
+			case "actor":
+				r.Actor = "other"
+			case "name":
+				r.Name = "other"
 			case "uuid":
 				r.InstanceID = "recreated-id"
 			case "created-at":
@@ -148,11 +175,17 @@ func TestCleanupRejectsChangedIdentityAndPartialProof(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			owner, err := s.CleanupRequest(ctx, i.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := s.CommitCleanup(ctx, r); err == nil {
 				t.Fatal("invalid proof committed")
 			}
-			got, err := s.GetInstance(ctx, i.Name)
-			if err != nil || got.State != model.StateDeleting {
+			if got, err := s.CleanupRequest(ctx, i.ID); err != nil || got != owner {
+				t.Fatalf("changed cleanup fence or request: %+v, %v", got, err)
+			}
+			if got, err := s.GetInstance(ctx, i.Name); err != nil || !reflect.DeepEqual(got, before) {
 				t.Fatal(got, err)
 			}
 			if _, err := s.CleanupReceipt(ctx, "request-one", "owner"); !errors.Is(err, sql.ErrNoRows) {

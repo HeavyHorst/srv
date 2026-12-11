@@ -1,0 +1,95 @@
+name: Nightly Go tests
+
+on:
+  schedule:
+    - cron: '43 1 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Lifecycle seed (defaults to this run ID)
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      SRV_LIFECYCLE_SEED: ${{ inputs.seed || github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Exercise both lifecycle models
+        shell: bash
+        run: |
+          go test -v -count=1 -timeout=55m ./internal/store ./internal/service \
+            -run '^(TestLifecycleStateMachine|TestConcurrentCacheStopLifecycle)$' | tee lifecycle.log
+          for model in TestLifecycleStateMachine TestConcurrentCacheStopLifecycle; do
+            grep -q "^--- PASS: $model (" lifecycle.log || {
+              echo "::error::$model did not run to completion"
+              exit 1
+            }
+          done
+      - name: Report event frequencies
+        run: |
+          grep -E 'Statistics |% of test cases|SRV_LIFECYCLE_SEED=' lifecycle.log >> "$GITHUB_STEP_SUMMARY"
+          for event in begin-request-succeeded begin-cache-stop-succeeded commit-succeeded finalize-succeeded interrupt reserve-collision contender/foreign-resume; do
+            if ! grep -Fq "* $event:" lifecycle.log; then
+              echo "::warning::No lifecycle cases exercised $event"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lifecycle-replay
+          path: lifecycle.log
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: config
+            required: FuzzParseProviderBaseURL FuzzParseGuestUserAuthTags FuzzValidateMachineShape
+          - package: nethelper
+            required: FuzzSetupHandler
+          - package: provision
+            required: FuzzPortableManifestValidate FuzzReadPortableManifest
+          - package: service
+            required: FuzzIntegrationGatewayPath FuzzParseImportOptions FuzzParseCommandRequest FuzzParseSize
+          - package: storage
+            required: FuzzParseMountInfoLine FuzzUnescapeMountInfoValue
+          - package: vmrunner
+            required: FuzzStartResultValidate FuzzValidateStartResponse
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Fuzz every target in ${{ matrix.package }}
+        shell: bash
+        run: |
+          pkg=./internal/${{ matrix.package }}
+          targets=$(go test -list '^Fuzz' "$pkg" | grep '^Fuzz')
+          for required in ${{ matrix.required }}; do
+            grep -Fxq "$required" <<< "$targets" || {
+              echo "::error::Missing $pkg/$required"
+              exit 1
+            }
+          done
+          status=0
+          for target in $targets; do
+            go test -run='^$' -fuzz="^${target}$" -fuzztime=2m "$pkg" || status=1
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-${{ matrix.package }}
+          path: internal/${{ matrix.package }}/testdata/fuzz/

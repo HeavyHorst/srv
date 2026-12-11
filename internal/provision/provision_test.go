@@ -1923,6 +1923,123 @@ func (r delayedPoolRunner) ResizeMemoryPool(ctx context.Context, req vmrunner.Re
 	return r.resize(ctx, req)
 }
 
+func TestPendingPoolResizeFencesConcurrentDelete(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg := loadProvisionTestConfig(t, nil)
+	st := newProvisionTestStore(t, cfg)
+	started := make(chan vmrunner.ResizeMemoryPoolRequest, 1)
+	runner := delayedPoolRunner{resize: func(ctx context.Context, req vmrunner.ResizeMemoryPoolRequest) error {
+		started <- req
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	p := &Provisioner{cfg: cfg, store: st, vmRunner: runner, readHostMemoryBytes: func() (int64, error) { return 8 << 30, nil }}
+	pool, err := p.CreateMemoryPool(ctx, "pool-a", model.Actor{}, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestCtx, interrupt := context.WithCancel(ctx)
+	defer interrupt()
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.ResizeMemoryPool(requestCtx, pool.Name, 2<<30)
+		done <- err
+	}()
+	var req vmrunner.ResizeMemoryPoolRequest
+	select {
+	case req = <-started:
+	case err := <-done:
+		t.Fatal("resize did not reach runner:", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// An independent admission mutex and an empty pool leave the durable
+	// resize fence as the only thing preventing deletion during the RPC.
+	record := &recordingVMRunner{}
+	other := &Provisioner{cfg: cfg, store: st, vmRunner: record}
+	_, deleteErr := other.DeleteMemoryPool(ctx, pool.Name)
+	interrupt()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted resize: %v", err)
+	}
+	if deleteErr == nil || !strings.Contains(deleteErr.Error(), "resize pending") || len(record.deletedPools) != 0 {
+		t.Fatalf("delete not fenced: %v, runner calls: %+v", deleteErr, record.deletedPools)
+	}
+	stored, err := st.GetMemoryPoolByName(ctx, pool.Name)
+	if err != nil || stored.ID != pool.ID || stored.ReservedBytes != 2<<30 {
+		t.Fatalf("lost reservation: %+v, %v", stored, err)
+	}
+	op, err := st.PendingMemoryPoolResize(ctx, pool.ID)
+	if err != nil || op.RequestID == "" || op.RequestID != req.RequestID || op.SizeBytes != stored.ReservedBytes {
+		t.Fatalf("lost resize request: %+v, %v", op, err)
+	}
+	if _, err := other.ResizeMemoryPool(ctx, pool.Name, op.SizeBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.DeleteMemoryPool(ctx, pool.Name); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := st.FindMemoryPoolByName(ctx, pool.Name); err != nil || found || len(record.deletedPools) != 1 {
+		t.Fatalf("pool not removed after retry: found=%t, runner calls=%+v, err=%v", found, record.deletedPools, err)
+	}
+	if err := st.CheckMemoryPoolResize(ctx, pool.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPoolShrinkRestartAfterRunnerSuccess(t *testing.T) {
+	ctx := t.Context()
+	cfg := loadProvisionTestConfig(t, nil)
+	st := newProvisionTestStore(t, cfg)
+	now := time.Now().UTC()
+	pool := model.MemoryPool{ID: "pool-id", Name: "pool-a", ReservedBytes: 4 << 30, CreatedAt: now, UpdatedAt: now}
+	if err := st.CreateMemoryPool(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var applied vmrunner.ResizeMemoryPoolRequest
+	calls := 0
+	runner := delayedPoolRunner{resize: func(_ context.Context, req vmrunner.ResizeMemoryPoolRequest) error {
+		calls++
+		if calls == 1 {
+			applied = req
+			cancel() // Runner succeeded, but SQLite cannot commit the smaller reservation.
+		} else if req != applied {
+			t.Fatalf("retry changed runner request: %+v, want %+v", req, applied)
+		}
+		return nil
+	}}
+	p := &Provisioner{cfg: cfg, store: st, vmRunner: runner}
+	if _, err := p.ResizeMemoryPool(requestCtx, pool.Name, 2<<30); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled finish, got %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st = newProvisionTestStore(t, cfg)
+	if got, err := st.GetMemoryPoolByID(ctx, pool.ID); err != nil || got.ReservedBytes != pool.ReservedBytes {
+		t.Fatalf("released reservation before commit: %+v, %v", got, err)
+	}
+	if op, err := st.PendingMemoryPoolResize(ctx, pool.ID); err != nil || op.RequestID == "" || op.RequestID != applied.RequestID || op.SizeBytes != 2<<30 {
+		t.Fatalf("lost pending shrink: %+v, %v", op, err)
+	}
+	p = &Provisioner{cfg: cfg, store: st, vmRunner: runner}
+	if _, err := p.ResizeMemoryPool(ctx, pool.Name, 2<<30); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected initial runner call and one retry, got %d calls", calls)
+	}
+	if got, err := st.GetMemoryPoolByID(ctx, pool.ID); err != nil || got.ReservedBytes != 2<<30 {
+		t.Fatalf("shrink not committed: %+v, %v", got, err)
+	}
+	if err := st.CheckMemoryPoolResize(ctx, pool.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCanceledPoolResizeFencesLaterOperations(t *testing.T) {
 	ctx := context.Background()
 	cfg := loadProvisionTestConfig(t, nil)

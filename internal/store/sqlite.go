@@ -434,8 +434,16 @@ func (s *Store) FinishMemoryPoolResize(ctx context.Context, pool model.MemoryPoo
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_pool_resizes WHERE pool_id = ? AND request_id = ?`, pool.ID, requestID); err != nil {
+	result, err := tx.ExecContext(ctx, `DELETE FROM memory_pool_resizes WHERE pool_id = ? AND request_id = ?`, pool.ID, requestID)
+	if err != nil {
 		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("memory pool resize %q is not pending for pool %q", requestID, pool.ID)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE memory_pools SET reserved_bytes = ?, updated_at = ? WHERE id = ?`, pool.ReservedBytes, timeString(pool.UpdatedAt), pool.ID); err != nil {
 		return err

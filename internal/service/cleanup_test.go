@@ -897,6 +897,8 @@ func TestDeleteProofQuiescesGatewaysBeforeReceipt(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { _, err := a.dispatch(deleteCtx, actor, commandRequest{args: args}); done <- err }()
+			var start <-chan error
+			var startID string
 			if late {
 				select {
 				case <-dialCancelled:
@@ -915,6 +917,11 @@ func TestDeleteProofQuiescesGatewaysBeforeReceipt(t *testing.T) {
 				default:
 				}
 				if scenario == "cancelled-drain" {
+					// The start outlives the interrupted delete, but not its durable fence.
+					startCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+					defer stop()
+					startID = uuid.NewString()
+					start = queueBoundStart(t, startCtx, a, i, startID)
 					cancel()
 				} else {
 					release()
@@ -926,6 +933,14 @@ func TestDeleteProofQuiescesGatewaysBeforeReceipt(t *testing.T) {
 				t.Fatal("unexpected delete result", err)
 			}
 			release()
+			if start != nil {
+				if err := <-start; err == nil || !strings.Contains(err.Error(), "unresolved authoritative cleanup") {
+					t.Fatal("queued start missed the cleanup fence", err)
+				}
+				if _, err := st.GetLifecycleRequest(ctx, startID, actor.UserLogin); !errors.Is(err, sql.ErrNoRows) {
+					t.Fatal("fenced start reached admission", err)
+				}
+			}
 			if failed {
 				if _, err := st.CleanupReceipt(ctx, id, actor.UserLogin); !errors.Is(err, sql.ErrNoRows) {
 					t.Fatal("failed cleanup published receipt", err)
@@ -1013,6 +1028,15 @@ func TestDeleteProofQuiescesGatewaysBeforeReceipt(t *testing.T) {
 				replacement.ID, replacement.CreatedByUser = uuid.NewString(), "new-owner"
 				if err := st.CreateInstance(ctx, replacement); err != nil {
 					t.Fatal(err)
+				}
+				if replay, err := a.dispatch(ctx, actor, commandRequest{args: args}); err != nil || replay.stdout != first.stdout {
+					t.Fatal("stale delete did not replay the original receipt", replay, err)
+				}
+				if current, err := st.GetInstance(ctx, i.Name); err != nil || current.ID != replacement.ID || current.State != model.StateStopped {
+					t.Fatal("stale delete changed the replacement", current, err)
+				}
+				if err := st.CheckCleanupFence(ctx, replacement.ID); err != nil {
+					t.Fatal("stale delete fenced the replacement", err)
 				}
 				for _, login := range []string{i.CreatedByUser, "cleanup-admin", "new-owner", "unrelated"} {
 					result, err := a.dispatch(ctx, model.Actor{UserLogin: login}, commandRequest{args: []string{"cleanup-receipt", "--instance", i.ID}})

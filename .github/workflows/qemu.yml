@@ -1,0 +1,55 @@
+name: QEMU recovery and networking
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  pull_request:
+    paths:
+      - '.github/workflows/qemu.yml'
+      - 'test/qemu/**'
+      - 'internal/**'
+      - 'cmd/**'
+      - 'go.mod'
+      - 'go.sum'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  qemu:
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [net, durability]
+    steps:
+      - name: Install QEMU and guest kernel
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git python3 qemu-system-x86 busybox-static kmod \
+            linux-image-amd64 e2fsprogs iproute2 iptables nftables
+
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test ${{ matrix.suite }} in QEMU
+        env:
+          GOFLAGS: -buildvcs=false
+        run: |
+          kernel=$(readlink -e /vmlinuz)
+          python3 test/qemu/run.py ${{ matrix.suite }} --kernel "$kernel" \
+            --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: qemu-${{ matrix.suite }}-serial-logs
+          path: logs/

@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -87,7 +89,8 @@ func TestColdRetentionEligibility(t *testing.T) {
 }
 
 func TestColdRetentionOffloadsAfterBoundCachePause(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	cfg := loadServiceTestConfig(t, nil)
 	cfg.ColdStorageHost, cfg.ColdStorageRetention = "storage.example", 48*time.Hour
 	inst := serviceTestInstance("retained-orb", model.StateReady, time.Now().UTC().Add(-time.Hour))
@@ -121,6 +124,8 @@ func TestColdRetentionOffloadsAfterBoundCachePause(t *testing.T) {
 		t.Fatal(err)
 	}
 	stops, offloads := make(chan vmrunner.StopRequest, 2), make(chan vmrunner.ColdRequest, 2)
+	reached, release := make(chan struct{}, 1), make(chan struct{})
+	hydrates := make(chan vmrunner.ColdRequest, 2)
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/vm/stop":
@@ -138,7 +143,17 @@ func TestColdRetentionOffloadsAfterBoundCachePause(t *testing.T) {
 				t.Error(err)
 			}
 			if q.Action == "offload" {
+				reached <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return
+				}
 				offloads <- q
+			}
+			if q.Action == "hydrate" {
+				hydrates <- q
+				// Leave the disk cold: start must not proceed to network or VM setup.
 			}
 			phase := "hot"
 			if len(offloads) != 0 {
@@ -184,7 +199,30 @@ func TestColdRetentionOffloadsAfterBoundCachePause(t *testing.T) {
 	if len(offloads) != 0 {
 		t.Fatal("disk offloaded before retention expired")
 	}
-	a.offloadExpiredDisks(ctx, due)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		a.offloadExpiredDisks(ctx, due)
+	}()
+	select {
+	case <-reached:
+	case <-finished:
+		t.Fatal("retention did not reach offload")
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	start := queueBoundStart(t, ctx, a, inst, uuid.NewString())
+	close(release)
+	<-finished
+	if err := <-start; err == nil || !strings.Contains(err.Error(), "hydration did not produce a hot disk") {
+		t.Fatal("queued start did not respect the newly cold disk", err)
+	}
+	if len(hydrates) != 1 || (<-hydrates).InstanceID != inst.ID {
+		t.Fatal("expected one hydration attempt for the offloaded instance")
+	}
+	if current, err := st.GetInstance(ctx, inst.Name); err != nil || current.State != model.StateStopped || current.FirecrackerPID != 0 {
+		t.Fatal("failed hydration did not preserve stopped state", current, err)
+	}
 	if len(offloads) != 1 {
 		t.Fatalf("got %d offloads at the deadline, want one", len(offloads))
 	}
@@ -202,6 +240,19 @@ func TestColdRetentionOffloadsAfterBoundCachePause(t *testing.T) {
 // that the caller's local rootfs exists.
 func serviceTestHotColdDiskSocket(t *testing.T) string {
 	t.Helper()
+	return serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		var q vmrunner.ColdRequest
+		if r.URL.Path != "/vm/cold-disk-v1" || json.NewDecoder(r.Body).Decode(&q) != nil || q.Action != "status" || q.Name == "" || q.InstanceID == "" {
+			t.Errorf("unexpected runner request: %s %+v", r.URL.Path, q)
+			http.Error(w, "unexpected runner request", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(vmrunner.ColdStatus{Phase: "hot", Remote: false, JournalPresent: false})
+	})
+}
+
+func serviceTestColdRunner(t *testing.T, handler http.HandlerFunc) string {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "srv-cold-test-")
 	if err != nil {
 		t.Fatal(err)
@@ -212,19 +263,79 @@ func serviceTestHotColdDiskSocket(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var q vmrunner.ColdRequest
-		if r.URL.Path != "/vm/cold-disk-v1" || json.NewDecoder(r.Body).Decode(&q) != nil || q.Action != "status" || q.Name == "" || q.InstanceID == "" {
-			t.Errorf("unexpected runner request: %s %+v", r.URL.Path, q)
-			http.Error(w, "unexpected runner request", http.StatusBadRequest)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(vmrunner.ColdStatus{Phase: "hot", Remote: false, JournalPresent: false})
-	})}
+	server := &http.Server{Handler: handler}
 	done := make(chan struct{})
 	go func() { defer close(done); _ = server.Serve(listener) }()
 	t.Cleanup(func() { _ = server.Close(); <-done })
 	return socket
+}
+
+func TestBoundStartQueuedBehindMigrationPrepare(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cfg := loadServiceTestConfig(t, nil)
+	st := newServiceTestStore(t)
+	i := serviceTestInstance("source", model.StateStopped, time.Now().UTC())
+	i.ID, i.Kind, i.Image = uuid.NewString(), model.KindOrb, "amp-orb"
+	i.RootFSPath = filepath.Join(cfg.InstancesDir(), i.Name, "disk", "rootfs.img")
+	if err := os.MkdirAll(filepath.Dir(i.RootFSPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(i.RootFSPath, []byte("source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateInstance(ctx, i); err != nil {
+		t.Fatal(err)
+	}
+	reached, release := make(chan struct{}, 1), make(chan struct{})
+	cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		var q vmrunner.ColdRequest
+		if r.URL.Path != "/vm/cold-disk-v1" || json.NewDecoder(r.Body).Decode(&q) != nil || q.Action != "status" || q.InstanceID != i.ID {
+			t.Errorf("unexpected runner request: %s %+v", r.URL.Path, q)
+			http.Error(w, "unexpected runner request", http.StatusBadRequest)
+			return
+		}
+		reached <- struct{}{}
+		select {
+		case <-release:
+			_ = json.NewEncoder(w).Encode(vmrunner.ColdStatus{Phase: "hot"})
+		case <-ctx.Done():
+		}
+	})
+	a := &App{cfg: cfg, store: st, backendID: "backend", log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	var err error
+	a.provisioner, err = provision.New(cfg, a.log, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared := make(chan error, 1)
+	go func() {
+		args := []string{"migration", "prepare", i.Name, "target", "migration-token"}
+		_, err := a.dispatch(ctx, model.Actor{UserLogin: i.CreatedByUser}, commandRequest{args: args, format: outputFormatJSON})
+		prepared <- err
+	}()
+	select {
+	case <-reached:
+	case err := <-prepared:
+		t.Fatal("prepare did not reach disk inspection", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	id := uuid.NewString()
+	start := queueBoundStart(t, ctx, a, i, id)
+	close(release)
+	if err := <-prepared; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-start; err == nil || !strings.Contains(err.Error(), "migration excludes bound orb operations") {
+		t.Fatal("queued start missed the migration fence", err)
+	}
+	if _, err := st.GetLifecycleRequest(ctx, id, i.CreatedByUser); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("fenced start reached admission", err)
+	}
+	if m, err := st.GetMigration(ctx, i.ID); err != nil || m.Phase != "prepared" || m.Token != "migration-token" || m.WasRunning {
+		t.Fatal("unexpected migration", m, err)
+	}
 }
 
 func TestColdDiskMutationsFailClosedWithoutRunner(t *testing.T) {

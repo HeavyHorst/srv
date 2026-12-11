@@ -46,7 +46,8 @@ func TestImportAfterDeleteUsesFreshIncarnation(t *testing.T) {
 			name = "migration-return"
 		}
 		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
 			cfg := loadProvisionTestConfig(t, nil)
 			cfg.ColdStorageHost = "cold-host"
 			cfg.BaseKernelPath = filepath.Join(t.TempDir(), "kernel")
@@ -58,7 +59,17 @@ func TestImportAfterDeleteUsesFreshIncarnation(t *testing.T) {
 			st := newProvisionTestStore(t, cfg)
 			runner := &importIncarnationRunner{deleted: make(map[string]bool), admitted: errors.New("fresh incarnation admitted")}
 			p := &Provisioner{cfg: cfg, store: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), vmRunner: runner, networkHelper: noopNetworkHelper{}, readFilesystemUsage: host.DefaultReadFilesystemUsage}
-			p.SetCleanup("backend", func(context.Context, model.Instance) error { return nil })
+			// Pause after BeginCleanup commits the deletion fence, before disk cleanup.
+			deleting, resume := make(chan struct{}), make(chan struct{})
+			p.SetCleanup("backend", func(ctx context.Context, _ model.Instance) error {
+				close(deleting)
+				select {
+				case <-resume:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			})
 			inst := provisionTestInstance(cfg, "returning", model.StateStopped, time.Now().UTC())
 			inst.Kind = model.KindOrb
 			inst.RootFSSizeBytes = 6
@@ -91,8 +102,35 @@ func TestImportAfterDeleteUsesFreshIncarnation(t *testing.T) {
 				artifact.Reset()
 				artifact.Write(portableArtifactTestStream(t, manifest, map[string][]byte{backupRootFSName: []byte("rootfs")}))
 			}
-			if _, err := p.Delete(ctx, inst.Name); err != nil {
+			deleteDone := make(chan error, 1)
+			go func() {
+				_, err := p.Delete(ctx, inst.Name)
+				deleteDone <- err
+			}()
+			select {
+			case <-deleting:
+			case err := <-deleteDone:
+				t.Fatal("delete did not reach gateway cleanup:", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			wantFence := "state deleting"
+			if migration {
+				wantFence = "fenced by migration (completed)"
+			}
+			if _, _, err := p.ImportInstance(ctx, model.Actor{}, bytes.NewReader(artifact.Bytes())); err == nil || !strings.Contains(err.Error(), wantFence) {
+				t.Errorf("same-name import during deletion: %v", err)
+			}
+			if data, err := os.ReadFile(inst.RootFSPath); err != nil || string(data) != "rootfs" {
+				t.Errorf("original disk changed during deletion: %q, %v", data, err)
+			}
+			close(resume)
+			if err := <-deleteDone; err != nil {
 				t.Fatal(err)
+			}
+			deleted, err := st.GetInstance(ctx, inst.Name)
+			if err != nil || deleted.ID != inst.ID || deleted.State != model.StateDeleted {
+				t.Fatalf("missing original tombstone: %+v, %v", deleted, err)
 			}
 			imported, info, err := p.ImportInstance(ctx, model.Actor{}, bytes.NewReader(artifact.Bytes()))
 			if err != nil {

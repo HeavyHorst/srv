@@ -23,7 +23,7 @@ jobs:
           cache: true
 
       - name: Check formatting
-        run: test -z "$(gofmt -l cmd internal)"
+        run: test -z "$(gofmt -l cmd internal test/lifecycle)"
 
       - name: Vet
         run: go vet ./...
@@ -32,10 +32,39 @@ jobs:
         run: go build ./...
 
       - name: Test
-        run: go test ./... -count=1 -coverprofile=coverage.out
+        run: |
+          go test ./... -count=1 -json -coverpkg=./internal/... -coverprofile=coverage.out > tests.json || {
+            jq -r '.Output // empty' tests.json
+            exit 1
+          }
+
+      - name: Check out PR base for comparison
+        id: checkout_base
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base
+
+      - name: Measure PR base with the same instrumentation
+        id: baseline
+        if: steps.checkout_base.outcome == 'success'
+        continue-on-error: true
+        working-directory: .base
+        run: go test ./... -count=1 -json -coverpkg=./internal/... -coverprofile=coverage.out > tests.json
 
       - name: Report coverage
-        run: go tool cover -func=coverage.out | tail -1
+        run: |
+          go tool cover -func=coverage.out | tail -1
+          if [[ '${{ steps.baseline.outcome }}' == success ]]; then
+            python3 test/coverage.py . .base >> "$GITHUB_STEP_SUMMARY"
+          else
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              echo '::warning::PR base unavailable or tests failed. Reporting current coverage only.'
+            fi
+            python3 test/coverage.py . >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   btrfs:
     runs-on: ubuntu-latest
@@ -55,6 +84,13 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Test cold storage as root inside the container
+        env:
+          GOFLAGS: -buildvcs=false
+        run: |
+          test "$(id -u)" = 0
+          go test -count=1 -v -skip '^TestBtrfsTwoFilesystems$' ./internal/coldstore
 
       - name: Test send and receive on separate Btrfs filesystems
         env:

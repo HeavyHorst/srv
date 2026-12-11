@@ -14,6 +14,7 @@ import (
 	"hegel.dev/go/hegel"
 
 	"srv/internal/model"
+	"srv/test/lifecycle"
 )
 
 var lifecycleCreatedAt = time.Date(2026, 4, 5, 12, 0, 0, 0, time.UTC)
@@ -442,6 +443,7 @@ func (m *lifecycleMachine) RuleFinalizeImport(tc hegel.TestCase) {
 }
 
 func (m *lifecycleMachine) RuleInterrupt(tc hegel.TestCase) {
+	tc.Event("interrupt")
 	if err := m.store.InterruptLifecycleRequests(context.Background()); err != nil {
 		tc.Errorf("interrupt requests: %v", err)
 		return
@@ -759,6 +761,7 @@ func (m *lifecycleMachine) seedAdmitted(tc hegel.TestCase, name, id string) {
 }
 
 func TestLifecycleStateMachine(t *testing.T) {
+	steps, opts := lifecycle.Profile(t, 40, 15, 50)
 	hegel.Test(t, func(ht *hegel.T) {
 		st, err := Open(filepath.Join(ht.TempDir(), "state.db"))
 		if err != nil {
@@ -774,7 +777,7 @@ func TestLifecycleStateMachine(t *testing.T) {
 		hegel.RunStateful(
 			ht,
 			machine,
-			hegel.WithStatefulStepCount(15),
+			hegel.WithStatefulStepCount(steps),
 			hegel.WithAlwaysCheckInvariants(
 				"InvariantInstances",
 				"InvariantRequests",
@@ -783,5 +786,5 @@ func TestLifecycleStateMachine(t *testing.T) {
 				"InvariantTerminalRequests",
 			),
 		)
-	}, hegel.WithTestCases(40), hegel.WithDerandomize(true))
+	}, opts...)
 }

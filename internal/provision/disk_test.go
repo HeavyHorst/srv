@@ -75,7 +75,7 @@ func useTestDiskStorage(t *testing.T) {
 			return storage.SubvolumeIdentity{}, errors.New("not a directory")
 		}
 		id := fmt.Sprint(st.Sys().(*syscall.Stat_t).Ino)
-		return storage.SubvolumeIdentity{ID: id, UUID: id}, nil
+		return storage.SubvolumeIdentity{ID: id, UUID: uuid.NewSHA1(uuid.Nil, []byte(id)).String()}, nil
 	}
 	storage.SnapshotSubvolume = func(ctx context.Context, source, dest string, ro bool) error {
 		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
@@ -326,6 +326,36 @@ func TestBaseDiskSnapshotLineageAndIsolation(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(parents[0], "rootfs.img")); err != nil || string(data) != "pristine distribution" {
 		t.Fatalf("base changed: %q %v", data, err)
+	}
+	immutable, err := storage.ValidateDiskSubvolume(ctx, parents[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := storage.ReadImageBase(filepath.Join(cfg.InstancesDir(), "one", "disk"))
+	if err != nil || base.Digest != filepath.Base(filepath.Dir(parents[0])) || base.UUID != immutable.UUID {
+		t.Fatalf("clone lost immutable image identity: %+v %v", base, err)
+	}
+	// A template and its descendants retain the original image identity even
+	// after the intermediate template has been collected.
+	template := filepath.Join(cfg.DataDirAbs(), "template", "disk")
+	if err := os.Mkdir(filepath.Dir(template), 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot(ctx, filepath.Join(cfg.InstancesDir(), "one", "disk"), template, true); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(cfg.InstancesDir(), "child")
+	if err := os.Mkdir(child, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.cloneInstanceDisk(ctx, filepath.Join(template, "rootfs.img"), filepath.Join(child, "disk", "rootfs.img"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(template); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := storage.ReadImageBase(filepath.Join(child, "disk")); err != nil || got != base {
+		t.Fatalf("template descendant lost original base: %+v %v", got, err)
 	}
 }
 

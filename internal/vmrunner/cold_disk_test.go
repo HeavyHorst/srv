@@ -30,6 +30,8 @@ type coldFixture struct {
 	disk                         string
 	ids                          map[uint64]storage.SubvolumeIdentity
 	objects                      map[string][]byte
+	bases                        map[string]storage.ImageBase
+	manifests                    map[string]coldstore.Object
 	failPut, failGet, failDelete bool
 	putWait                      func(context.Context) error
 }
@@ -41,7 +43,7 @@ func newColdFixture(t *testing.T) *coldFixture {
 	cfg.CgroupRoot = root
 	cfg.ColdStorage = coldstore.Config{Host: "storage.example"}
 	s = NewServer(nil, cfg)
-	f := &coldFixture{t: t, s: s, q: ColdRequest{Name: "demo", InstanceID: uuid.NewString()}, ids: make(map[uint64]storage.SubvolumeIdentity), objects: make(map[string][]byte)}
+	f := &coldFixture{t: t, s: s, q: ColdRequest{Name: "demo", InstanceID: uuid.NewString()}, ids: make(map[uint64]storage.SubvolumeIdentity), objects: make(map[string][]byte), bases: make(map[string]storage.ImageBase), manifests: make(map[string]coldstore.Object)}
 	f.disk = filepath.Join(s.config.InstancesDir, "demo", "disk")
 	oldInspect, oldSnapshot, oldDelete, oldReadonly, oldRemote := storage.InspectSubvolume, storage.SnapshotSubvolume, storage.DeleteSubvolume, storage.RequireReadonly, newColdRemote
 	oldLoop := coldNoLoop
@@ -100,6 +102,13 @@ func newColdFixture(t *testing.T) *coldFixture {
 			return err
 		}
 		f.volume(dest, data, id.UUID, "")
+		base, err := storage.ReadImageBase(source)
+		if err != nil {
+			return err
+		}
+		if base.Digest != "" {
+			return storage.WriteImageBase(dest, base)
+		}
 		return nil
 	}
 	storage.DeleteSubvolume = func(ctx context.Context, path string, want storage.SubvolumeIdentity) error {
@@ -142,6 +151,11 @@ func (f *coldFixture) Put(ctx context.Context, o coldstore.Object, path, parent 
 		return err
 	}
 	f.objects[o.ID] = b
+	f.manifests[o.ID] = o
+	f.bases[o.ID], err = storage.ReadImageBase(path)
+	if err != nil {
+		return err
+	}
 	if f.putWait != nil {
 		if err := f.putWait(ctx); err != nil {
 			return err
@@ -162,6 +176,11 @@ func (f *coldFixture) Get(ctx context.Context, o coldstore.Object, dest, parent 
 	}
 	path := filepath.Join(dest, o.ID, "disk")
 	f.volume(path, b, "", o.UUID)
+	if base := f.bases[o.ID]; base.Digest != "" {
+		if err := storage.WriteImageBase(path, base); err != nil {
+			return "", err
+		}
+	}
 	return path, nil
 }
 func (f *coldFixture) Delete(ctx context.Context, id string) error {
@@ -169,6 +188,8 @@ func (f *coldFixture) Delete(ctx context.Context, id string) error {
 		return errors.New("remote unavailable")
 	}
 	delete(f.objects, id)
+	delete(f.manifests, id)
+	delete(f.bases, id)
 	return nil
 }
 func (f *coldFixture) call(action string) (ColdStatus, error) {
@@ -708,6 +729,86 @@ func TestNativeMigrationSnapshotAndIncarnation(t *testing.T) {
 	}
 	if _, err := os.Stat(basePath); err != nil {
 		t.Fatal("cleanup removed shared image base", err)
+	}
+}
+
+func TestColdOffloadOriginalImageBase(t *testing.T) {
+	for _, scenario := range []string{"template-collected", "base-missing", "base-replaced", "base-writable", "base-received", "base-received-local", "legacy"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newColdFixture(t)
+			digest := strings.Repeat("a", 64)
+			path := filepath.Join(filepath.Dir(f.s.config.InstancesDir), "image-bases", digest, "disk")
+			base := f.volume(path, []byte("original immutable image"), "", "")
+			identity := storage.ImageBase{Digest: digest, UUID: base.UUID}
+			// The template's UUID is deliberately not the image's UUID. Its
+			// subvolume has already been collected; only provenance survives.
+			id := f.volume(f.disk, []byte("prepared template plus guest changes"), uuid.NewString(), "")
+			if scenario == "legacy" {
+				st, _ := os.Stat(f.disk)
+				id.ParentUUID = base.UUID
+				f.ids[st.Sys().(*syscall.Stat_t).Ino] = id
+			} else if err := storage.WriteImageBase(f.disk, identity); err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "base-missing":
+				if err := os.RemoveAll(path); err != nil {
+					t.Fatal(err)
+				}
+			case "base-replaced":
+				f.volume(path, []byte("different image at same pathname"), "", "")
+			case "base-received":
+				// Btrfs send emits the received UUID, not the local UUID.
+				// The SSH uploader does not support such image parents yet.
+				f.volume(path, []byte("original immutable image"), "", identity.UUID)
+			case "base-received-local":
+				received := f.volume(path, []byte("original immutable image"), "", uuid.NewString())
+				identity.UUID = received.UUID
+				if err := storage.WriteImageBase(f.disk, identity); err != nil {
+					t.Fatal(err)
+				}
+			case "base-writable":
+				storage.RequireReadonly = func(_ context.Context, p string) error {
+					if p == path {
+						return errors.New("writable base")
+					}
+					return nil
+				}
+			}
+			wantParent := ""
+			if scenario == "template-collected" || scenario == "legacy" {
+				wantParent = base.UUID
+			}
+			for round := 0; round < 2; round++ {
+				f.must("offload", "cold")
+				found := false
+				for objectID, data := range f.objects {
+					if string(data) == "prepared template plus guest changes" {
+						found = true
+						if got := f.manifests[objectID].Parent; got != wantParent {
+							t.Fatalf("round %d: remote parent %q, want %q", round, got, wantParent)
+						}
+					}
+				}
+				if !found {
+					t.Fatal("guest object not published")
+				}
+				f.must("hydrate", "hot")
+				if f.contents() != "prepared template plus guest changes" {
+					t.Fatal("roundtrip lost template or guest changes")
+				}
+				if scenario != "legacy" {
+					if got, err := storage.ReadImageBase(f.disk); err != nil || got != identity {
+						t.Fatalf("roundtrip lost image identity: %+v %v", got, err)
+					}
+				}
+				if round == 0 && scenario != "legacy" {
+					// Explicit purge drops the journal's remembered base; the
+					// next offload must rediscover it from the hydrated disk.
+					f.must("purge", "hot")
+				}
+			}
+		})
 	}
 }
 

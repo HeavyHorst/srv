@@ -817,6 +817,11 @@ func (s *Store) migrate(ctx context.Context) error {
 		{name: "guest_network", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "wazuh_in_place", decl: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "stopped_since", decl: "TEXT"},
+		{name: "restart_policy", decl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "shutdown_seconds", decl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "restart_due", decl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "restart_attempts", decl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "restart_last", decl: "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := s.ensureColumn(ctx, "instances", column.name, column.decl); err != nil {
 			return err
@@ -833,6 +838,10 @@ func (s *Store) migrate(ctx context.Context) error {
 		WHEN OLD.state != NEW.state BEGIN
 			UPDATE instances SET stopped_since = CASE WHEN NEW.state = 'stopped' THEN NEW.updated_at ELSE NULL END
 			WHERE id = NEW.id;
+		END;`,
+		`CREATE TRIGGER IF NOT EXISTS instances_restart_ready AFTER UPDATE OF state ON instances
+		WHEN NEW.state='ready' AND NEW.restart_due<>0 BEGIN
+			UPDATE instances SET restart_due=0 WHERE id=NEW.id;
 		END;`,
 		`CREATE INDEX IF NOT EXISTS idx_instance_integrations_integration_id
 			ON instance_integrations (integration_id)

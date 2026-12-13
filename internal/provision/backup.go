@@ -25,6 +25,7 @@ import (
 
 const (
 	backupManifestVersion   = 1
+	volumeBackupVersion     = 2
 	portableManifestVersion = 2
 	portableManifestMaxSize = 1 << 20
 	portableLogMaxSize      = 256 << 20
@@ -35,6 +36,7 @@ const (
 )
 
 type BackupInfo struct {
+	Volumes           []VolumeInfo
 	ID                string
 	Name              string
 	CreatedAt         time.Time
@@ -71,6 +73,7 @@ type backupManifest struct {
 	CreatedAt time.Time      `json:"created_at"`
 	Instance  model.Instance `json:"instance"`
 	Files     backupFiles    `json:"files"`
+	Volumes   []VolumeInfo   `json:"volumes,omitempty"`
 }
 
 type backupFiles struct {
@@ -147,6 +150,9 @@ func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo
 	if err != nil {
 		return BackupInfo{}, err
 	}
+	if err := storage.ValidatePath(backupDir); err != nil {
+		return BackupInfo{}, err
+	}
 	if err := os.MkdirAll(filepath.Dir(backupDir), 0o770); err != nil {
 		return BackupInfo{}, fmt.Errorf("create backups directory: %w", err)
 	}
@@ -194,6 +200,13 @@ func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo
 		if err := removePathAll(sourceDisk); err != nil {
 			return BackupInfo{}, err
 		}
+	}
+	manifest.Volumes, err = p.backupVolumes(ctx, name, backupDir)
+	if err != nil {
+		return BackupInfo{}, fmt.Errorf("backup volumes for %q: %w", name, err)
+	}
+	if len(manifest.Volumes) != 0 {
+		manifest.Version = volumeBackupVersion
 	}
 
 	serialCopied, err := cloneBackupFileIfPresent(ctx, inst.SerialLogPath, filepath.Join(backupDir, backupSerialLogName))
@@ -321,6 +334,18 @@ func (p *Provisioner) RestoreBackup(ctx context.Context, name, backupID string) 
 	if manifest.Instance.ID != inst.ID {
 		return model.Instance{}, BackupInfo{}, fmt.Errorf("backup %q belongs to a different instance record for %q; restoring onto a recreated VM is not supported", backupID, name)
 	}
+	if manifest.ID != backupID {
+		return model.Instance{}, BackupInfo{}, fmt.Errorf("backup directory %q contains manifest for backup %q", backupID, manifest.ID)
+	}
+	volumes, err := p.stageVolumeRestore(ctx, name, backupDir, manifest.Volumes)
+	if err != nil {
+		return model.Instance{}, BackupInfo{}, fmt.Errorf("stage volumes for %q: %w", name, err)
+	}
+	defer func() {
+		if err := volumes.cleanup(); err != nil && p.log != nil {
+			p.log.Warn("cleanup volume restore stage", "name", name, "err", err)
+		}
+	}()
 
 	staged := make([]stagedRestoreFile, 0, 3)
 	cleanupStaged := func() {
@@ -341,6 +366,9 @@ func (p *Provisioner) RestoreBackup(ctx context.Context, name, backupID string) 
 	} {
 		if target.backupPath == "" {
 			continue
+		}
+		if err := storage.ValidatePath(filepath.Join(backupDir, target.backupPath)); err != nil {
+			return model.Instance{}, BackupInfo{}, err
 		}
 		stagedFile, err := prepareStagedRestoreFile(ctx, filepath.Join(backupDir, target.backupPath), target.dest, 0o660)
 		if err != nil {
@@ -364,20 +392,28 @@ func (p *Provisioner) RestoreBackup(ctx context.Context, name, backupID string) 
 	restored.LastError = ""
 	restored.DeletedAt = nil
 	restored.UpdatedAt = time.Now().UTC()
+	if err := ctx.Err(); err != nil {
+		return model.Instance{}, BackupInfo{}, err
+	}
 	replaced, err := commitStagedRestoreFiles(staged)
 	if err != nil {
 		return model.Instance{}, BackupInfo{}, fmt.Errorf("restore files for %q from backup %q: %w", name, backupID, err)
 	}
-	if err := p.store.UpdateInstance(ctx, restored); err != nil {
-		rollbackErr := rollbackCommittedRestoreFiles(replaced)
+	if err = volumes.publish(); err != nil {
+		err = fmt.Errorf("publish restored volumes: %w", err)
+	} else if err = p.store.UpdateInstance(ctx, restored); err != nil {
+		err = fmt.Errorf("update instance after restore: %w", err)
+	}
+	if err != nil {
+		rollbackErr := errors.Join(volumes.rollback(), rollbackCommittedRestoreFiles(replaced))
 		var cleanupErr error
 		if rollbackErr == nil {
 			cleanupErr = cleanupReplacedRestoreFiles(replaced)
 		}
 		if rollbackErr != nil || cleanupErr != nil {
-			return model.Instance{}, BackupInfo{}, fmt.Errorf("update instance after restore: %w (file rollback failed: %v)", err, errors.Join(rollbackErr, cleanupErr))
+			return model.Instance{}, BackupInfo{}, fmt.Errorf("%w (file rollback failed: %v)", err, errors.Join(rollbackErr, cleanupErr))
 		}
-		return model.Instance{}, BackupInfo{}, fmt.Errorf("update instance after restore: %w", err)
+		return model.Instance{}, BackupInfo{}, err
 	}
 	if cleanupErr := cleanupReplacedRestoreFiles(replaced); cleanupErr != nil && p.log != nil {
 		p.log.Warn("cleanup restore rollback files", "name", name, "backup_id", backupID, "err", cleanupErr)
@@ -483,7 +519,11 @@ func (p *Provisioner) readBackupManifest(name, backupID string) (backupManifest,
 	if err != nil {
 		return backupManifest{}, "", err
 	}
-	payload, err := os.ReadFile(filepath.Join(backupDir, backupManifestName))
+	path := filepath.Join(backupDir, backupManifestName)
+	if err := storage.ValidatePath(path); err != nil {
+		return backupManifest{}, "", err
+	}
+	payload, err := os.ReadFile(path)
 	if err != nil {
 		return backupManifest{}, "", fmt.Errorf("read backup manifest for %q backup %q: %w", name, backupID, err)
 	}
@@ -491,17 +531,23 @@ func (p *Provisioner) readBackupManifest(name, backupID string) (backupManifest,
 	if err := json.Unmarshal(payload, &manifest); err != nil {
 		return backupManifest{}, "", fmt.Errorf("parse backup manifest for %q backup %q: %w", name, backupID, err)
 	}
-	if manifest.Version != backupManifestVersion {
+	if manifest.Version != backupManifestVersion && manifest.Version != volumeBackupVersion {
 		return backupManifest{}, "", fmt.Errorf("backup %q uses unsupported manifest version %d", backupID, manifest.Version)
 	}
-	if manifest.Files.RootFS == "" {
-		return backupManifest{}, "", fmt.Errorf("backup %q is missing a rootfs entry", backupID)
+	if (manifest.Version == volumeBackupVersion) != (len(manifest.Volumes) > 0) {
+		return backupManifest{}, "", fmt.Errorf("backup %q has inconsistent volume metadata", backupID)
+	}
+	f := manifest.Files
+	if (f.RootFS != backupRootFSName && f.RootFS != filepath.Join("disk", backupRootFSName)) ||
+		(f.SerialLog != "" && f.SerialLog != backupSerialLogName) || (f.FirecrackerLog != "" && f.FirecrackerLog != backupFirecrackerName) {
+		return backupManifest{}, "", fmt.Errorf("backup %q has invalid file entries", backupID)
 	}
 	return manifest, backupDir, nil
 }
 
 func backupInfoFromManifest(path string, manifest backupManifest) BackupInfo {
 	return BackupInfo{
+		Volumes:           manifest.Volumes,
 		ID:                manifest.ID,
 		Name:              manifest.Instance.Name,
 		CreatedAt:         manifest.CreatedAt,

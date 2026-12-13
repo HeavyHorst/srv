@@ -1,6 +1,6 @@
 # Operations runbook
 
-This runbook is for the supported prepared-host path: systemd-managed `srv`, `srv-net-helper`, and `srv-vm-runner` on a Linux host with cgroup v2, `/dev/kvm`, `SRV_DATA_DIR` as a btrfs subvolume root, all base rootfs images on the same btrfs filesystem, `btrfs-progs`, the `user_subvol_rm_allowed` mount option, and the official static Firecracker/jailer release pair.
+This runbook is for the supported prepared-host path: systemd-managed `srv`, `srv-net-helper`, and `srv-vm-runner` on a Linux host with cgroup v2, `/dev/kvm`, `io_uring`, `SRV_DATA_DIR` as a btrfs subvolume root, all base rootfs images on the same btrfs filesystem, `btrfs-progs`, the `user_subvol_rm_allowed` mount option, and the static Firecracker/jailer pair from `make firecracker`.
 
 Same-host reboot recovery is already built into the control plane: when `srv` comes back under systemd, previously active instances are restarted automatically. The steps below cover the larger operator workflows that were previously only implied.
 
@@ -452,6 +452,7 @@ If the exported VM was in pooled mode, import preserves that metadata. The desti
 2. Reinstall the managed assets.
 
 ```bash
+make firecracker
 sudo ./contrib/systemd/install.sh
 ```
 
@@ -495,9 +496,9 @@ per-launch nonce over the serial channel. An old base image will leave new guest
 pending rather than accepting an unrelated same-name Tailscale record. Existing
 enrolled guests do not need an in-place rootfs update for warm starts.
 
-1. Take the quiesced backup above before starting the upgraded `srv` binary for the first time.
+1. Before upgrading from Firecracker 1.17, resume suspended guests and save their work to disk. The new build cannot restore v12 RAM snapshots. Take the quiesced backup above before starting the upgraded `srv` binary for the first time.
 2. Build and install the new `srv`, `srv-net-helper`, and `srv-vm-runner` binaries.
-3. If you also refreshed Firecracker, use the matching official static `firecracker` and `jailer` pair and verify `/etc/srv/srv.env` still points at those paths.
+3. Install the [pinned Firecracker and jailer pair](../getting-started/install.md#install-and-configure) with the runner and verify `/etc/srv/srv.env` still points at those paths.
 4. Restart the services.
 
 ```bash

@@ -1077,19 +1077,28 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 	return StartResponse{PID: pid}, nil
 }
 
-// The SDK's Drive model predates discard. Keep its jail-adjusted paths,
-// but send the extra field ourselves. Retain the handler name so RAM
+// The SDK's Drive model predates discard and num_queues. Keep its jail-adjusted
+// paths and send both fields ourselves. Retain the handler name so RAM
 // restore removes it along with the other cold-boot device setup.
 func (s *Server) attachDrivesHandler(socketPath string) firecracker.Handler {
 	return firecracker.Handler{
 		Name: firecracker.AttachDrivesHandlerName,
 		Fn: func(ctx context.Context, m *firecracker.Machine) error {
+			// Workers share the VM's CPU budget. Omit num_queues on one vCPU
+			// to keep the single queue on the VMM thread.
+			var queues int
+			switch cpus := firecracker.Int64Value(m.Cfg.MachineCfg.VcpuCount); {
+			case cpus >= 8:
+				queues = 4
+			case cpus >= 2:
+				queues = 2
+			}
 			for _, drive := range m.Cfg.Drives {
-				drive.IoEngine = firecracker.String("Sync") // Discard requires synchronous I/O.
 				payload := struct {
 					models.Drive
-					Discard bool `json:"discard"`
-				}{Drive: drive, Discard: true}
+					Discard   bool `json:"discard"`
+					NumQueues int  `json:"num_queues,omitempty"`
+				}{Drive: drive, Discard: true, NumQueues: queues}
 				if err := s.doFirecrackerAPIRequest(ctx, socketPath, http.MethodPut, "/drives/"+firecracker.StringValue(drive.DriveID), payload, http.StatusNoContent, nil); err != nil {
 					return fmt.Errorf("attach drive with discard: %w", err)
 				}
@@ -1097,6 +1106,18 @@ func (s *Server) attachDrivesHandler(socketPath string) firecracker.Handler {
 			return nil
 		},
 	}
+}
+
+func instanceDrives(root string, ids []string) []models.Drive {
+	drives := []models.Drive{newRootDrive(root)}
+	for _, id := range ids {
+		drive := newRootDrive(filepath.Join(filepath.Dir(filepath.Dir(root)), "volumes", id, "data.img"))
+		// Firecracker forbids hyphens. Volume IDs exclude underscores, so this mapping is unique.
+		drive.DriveID = firecracker.String("data_" + strings.ReplaceAll(id, "-", "_"))
+		drive.IsRootDevice = firecracker.Bool(false)
+		drives = append(drives, drive)
+	}
+	return drives
 }
 
 func newRootDrive(path string) models.Drive {
@@ -1108,6 +1129,7 @@ func newRootDrive(path string) models.Drive {
 	return models.Drive{
 		CacheType:    &cacheType,
 		DriveID:      &rootDriveID,
+		IoEngine:     firecracker.String(models.DriveIoEngineAsync),
 		PathOnHost:   &path,
 		IsReadOnly:   &isReadOnly,
 		IsRootDevice: &isRootDevice,

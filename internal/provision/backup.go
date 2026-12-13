@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -83,6 +84,7 @@ type backupFiles struct {
 }
 
 type portableManifest struct {
+	Volumes        []VolumeInfo            `json:"volumes,omitempty"`
 	Version        int                     `json:"version"`
 	MigrationToken string                  `json:"migration_token,omitempty"`
 	ExportedAt     time.Time               `json:"exported_at"`
@@ -564,8 +566,8 @@ func (p *Provisioner) ExportInstance(ctx context.Context, name string, w io.Writ
 	return p.exportInstance(ctx, name, w, nil)
 }
 
-// ExportNativeMetadata retains the existing manifest/log framing. The disk
-// itself has already travelled through the privileged Send/Receive path.
+// Only the root disk travels via Btrfs send/receive. Volume images are
+// ordinary files and travel in the same stream as the manifest and logs.
 func (p *Provisioner) ExportNativeMetadata(ctx context.Context, name string, w io.Writer, transfer vmrunner.MigrationDisk) (PortableArtifactInfo, error) {
 	return p.exportInstance(ctx, name, w, &transfer)
 }
@@ -578,6 +580,20 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 
 	exportedAt := time.Now().UTC()
 	manifest := portableManifestFromInstance(exportedAt, inst)
+	volumeRoot, err := p.volumesDir(name)
+	if err != nil {
+		return PortableArtifactInfo{}, err
+	}
+	manifest.Volumes, err = ReadVolumes(volumeRoot)
+	if err != nil {
+		return PortableArtifactInfo{}, err
+	}
+	if len(manifest.Volumes) > 0 {
+		manifest.Version = 6 // Older readers must reject rather than silently omit disks.
+		if err := manifest.validate(); err != nil {
+			return PortableArtifactInfo{}, err
+		}
+	}
 	migration, migrationErr := p.store.GetMigration(ctx, inst.ID)
 	if migrationErr != nil && !errors.Is(migrationErr, sql.ErrNoRows) {
 		return PortableArtifactInfo{}, migrationErr
@@ -609,36 +625,101 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 		manifest.Files.FirecrackerLog = backupFirecrackerName
 	}
 
+	var logs exportLogs
+	info, err := logs.write(w, manifest, inst, volumeRoot)
+	if err != nil {
+		return PortableArtifactInfo{}, err
+	}
+	p.recordEvent(inst.ID, "export", "instance exported as portable artifact", map[string]any{
+		"exported_at":               info.ExportedAt,
+		"has_serial_log":            info.HasSerialLog,
+		"has_firecracker_log":       info.HasFirecrackerLog,
+		"rootfs_size_bytes":         info.RootFSSizeBytes,
+		"serial_log_truncated":      logs.serialTruncated,
+		"firecracker_log_truncated": logs.firecrackerTruncated,
+	})
+	return info, nil
+}
+
+// ExportRecoveredVM reads only the isolated restore tree. In particular, the
+// absolute disk and log paths in the saved database belong to another host.
+func ExportRecoveredVM(w io.Writer, inst model.Instance, dir string, at time.Time) error {
+	if !validName.MatchString(inst.Name) || inst.KindName() != model.KindVM || inst.State == model.StateDeleted || inst.DeletedAt != nil {
+		return errors.New("backup does not contain an active VM with this name")
+	}
+	inst.RootFSPath = filepath.Join(dir, "disk", backupRootFSName)
+	if _, err := os.Lstat(filepath.Join(dir, "disk")); errors.Is(err, os.ErrNotExist) {
+		inst.RootFSPath = filepath.Join(dir, backupRootFSName)
+	}
+	if err := storage.ValidatePath(inst.RootFSPath); err != nil {
+		return err
+	}
+	st, err := os.Lstat(inst.RootFSPath)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Size() != inst.RootFSSizeBytes || st.Size() <= 0 {
+		return errors.New("restored root disk does not match VM metadata")
+	}
+	manifest := portableManifestFromInstance(at, inst)
+	volumeRoot := filepath.Join(dir, "volumes")
+	manifest.Volumes, err = ReadVolumes(volumeRoot)
+	if err != nil {
+		return err
+	}
+	if len(manifest.Volumes) > 0 {
+		manifest.Version = 6
+	}
+	if err := manifest.validate(); err != nil {
+		return err
+	}
+	var logs exportLogs
+	_, err = logs.write(w, manifest, inst, volumeRoot)
+	return err
+}
+
+type exportLogs struct{ serialTruncated, firecrackerTruncated bool }
+
+func (logs *exportLogs) write(w io.Writer, manifest portableManifest, inst model.Instance, volumeRoot string) (PortableArtifactInfo, error) {
 	payload, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return PortableArtifactInfo{}, fmt.Errorf("marshal portable artifact manifest: %w", err)
 	}
 
+	if len(payload) > portableManifestMaxSize {
+		return PortableArtifactInfo{}, errors.New("portable artifact manifest exceeds size limit")
+	}
 	tw, zw, err := newPortableArtifactTarWriter(w)
 	if err != nil {
 		return PortableArtifactInfo{}, err
 	}
-	if err := writeTarBytes(tw, backupManifestName, payload, 0o640, exportedAt); err != nil {
+	if err := writeTarBytes(tw, backupManifestName, payload, 0o640, manifest.ExportedAt); err != nil {
 		_ = closePortableArtifactTarWriter(tw, zw)
 		return PortableArtifactInfo{}, fmt.Errorf("write portable artifact manifest: %w", err)
 	}
-	if native == nil {
+	if manifest.NativeDisk == nil {
 		if err := writeTarFile(tw, manifest.Files.RootFS, inst.RootFSPath, 0o660); err != nil {
 			_ = closePortableArtifactTarWriter(tw, zw)
 			return PortableArtifactInfo{}, fmt.Errorf("write rootfs to portable artifact: %w", err)
 		}
 	}
-	serialTruncated := false
+	for _, v := range manifest.Volumes {
+		for _, file := range v.images() {
+			if err := writeTarFile(tw, filepath.Join("volumes", v.ID, file), filepath.Join(volumeRoot, v.ID, file), 0660); err != nil {
+				_ = closePortableArtifactTarWriter(tw, zw)
+				return PortableArtifactInfo{}, fmt.Errorf("write volume %s: %w", v.ID, err)
+			}
+		}
+	}
 	if manifest.Files.SerialLog != "" {
-		serialTruncated, err = writeTarFileTail(tw, manifest.Files.SerialLog, inst.SerialLogPath, 0o660, portableLogMaxSize)
+		logs.serialTruncated, err = writeTarFileTail(tw, manifest.Files.SerialLog, inst.SerialLogPath, 0o660, portableLogMaxSize)
 		if err != nil {
 			_ = closePortableArtifactTarWriter(tw, zw)
 			return PortableArtifactInfo{}, fmt.Errorf("write serial log to portable artifact: %w", err)
 		}
 	}
-	firecrackerTruncated := false
 	if manifest.Files.FirecrackerLog != "" {
-		firecrackerTruncated, err = writeTarFileTail(tw, manifest.Files.FirecrackerLog, inst.LogPath, 0o660, portableLogMaxSize)
+		logs.firecrackerTruncated, err = writeTarFileTail(tw, manifest.Files.FirecrackerLog, inst.LogPath, 0o660, portableLogMaxSize)
 		if err != nil {
 			_ = closePortableArtifactTarWriter(tw, zw)
 			return PortableArtifactInfo{}, fmt.Errorf("write firecracker log to portable artifact: %w", err)
@@ -647,17 +728,7 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 	if err := closePortableArtifactTarWriter(tw, zw); err != nil {
 		return PortableArtifactInfo{}, fmt.Errorf("finalize portable artifact stream: %w", err)
 	}
-
-	info := portableArtifactInfoFromManifest(manifest)
-	p.recordEvent(inst.ID, "export", "instance exported as portable artifact", map[string]any{
-		"exported_at":               info.ExportedAt,
-		"has_serial_log":            info.HasSerialLog,
-		"has_firecracker_log":       info.HasFirecrackerLog,
-		"rootfs_size_bytes":         info.RootFSSizeBytes,
-		"serial_log_truncated":      serialTruncated,
-		"firecracker_log_truncated": firecrackerTruncated,
-	})
-	return info, nil
+	return portableArtifactInfoFromManifest(manifest), nil
 }
 
 func PeekPortableArtifactInfo(r io.Reader) (PortableArtifactInfo, io.Reader, error) {
@@ -683,6 +754,7 @@ func (p *Provisioner) ImportInstance(ctx context.Context, actor model.Actor, r i
 type ImportOptions struct {
 	MemoryPoolName  string
 	FixedMemory     bool
+	RestoreVM       string
 	nativeMigration bool
 }
 
@@ -704,7 +776,12 @@ func (opts ImportOptions) Validate(pooledSource bool) error {
 }
 
 func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model.Actor, r io.Reader, opts ImportOptions, progressFns ...func(ImportProgress)) (model.Instance, PortableArtifactInfo, error) {
-	tr, zr, err := newPortableArtifactTarReader(r)
+	var decoderOpts []zstd.DOption
+	if opts.RestoreVM != "" {
+		// Do not wait on a background reader when rejecting a live SSH stream.
+		decoderOpts = append(decoderOpts, zstd.WithDecoderConcurrency(1))
+	}
+	tr, zr, err := newPortableArtifactTarReader(r, decoderOpts...)
 	if err != nil {
 		return model.Instance{}, PortableArtifactInfo{}, err
 	}
@@ -729,6 +806,16 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 	}
 
 	targetName := manifest.Instance.Name
+	if opts.RestoreVM != "" {
+		if targetName != opts.RestoreVM || manifest.Instance.Kind == model.KindOrb || manifest.MigrationToken != "" {
+			return model.Instance{}, info, errors.New("backup did not return the requested VM")
+		}
+		if existing, found, err := p.store.FindInstance(ctx, targetName); err != nil {
+			return model.Instance{}, info, err
+		} else if found && existing.State != model.StateDeleted {
+			return model.Instance{}, info, fmt.Errorf("restore refuses to replace existing instance %q", targetName)
+		}
+	}
 	if !validName.MatchString(targetName) {
 		return model.Instance{}, PortableArtifactInfo{}, fmt.Errorf("invalid instance name %q", targetName)
 	}
@@ -759,9 +846,17 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 	if manifest.NativeDisk == nil {
 		payload = manifest.Instance.RootFSSizeBytes
 	}
+	for _, v := range manifest.Volumes {
+		for range v.images() {
+			if payload > math.MaxInt64-v.SizeBytes {
+				return model.Instance{}, PortableArtifactInfo{}, errors.New("portable payload size overflows")
+			}
+			payload += v.SizeBytes
+		}
+	}
 	for _, log := range []string{manifest.Files.SerialLog, manifest.Files.FirecrackerLog} {
 		if log != "" {
-			if payload > int64(^uint64(0)>>1)-portableLogMaxSize {
+			if payload > math.MaxInt64-portableLogMaxSize {
 				return model.Instance{}, PortableArtifactInfo{}, errors.New("portable payload size overflows")
 			}
 			payload += portableLogMaxSize
@@ -881,29 +976,25 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 	}
 	defer cleanupStaged()
 
-	targets := map[string]struct {
-		dest     string
-		label    string
-		required bool
-	}{
-		manifest.Files.RootFS: {dest: imported.RootFSPath, label: "rootfs", required: true},
+	type importTarget struct {
+		dest, label string
+		size        int64 // zero for size-limited logs
 	}
-	if manifest.NativeDisk != nil {
-		delete(targets, manifest.Files.RootFS)
+	targets := make(map[string]importTarget)
+	if manifest.NativeDisk == nil {
+		targets[manifest.Files.RootFS] = importTarget{imported.RootFSPath, "rootfs", imported.RootFSSizeBytes}
+	}
+	for _, v := range manifest.Volumes {
+		for _, file := range v.images() {
+			entry := filepath.Join("volumes", v.ID, file)
+			targets[entry] = importTarget{filepath.Join(instanceDir, entry), entry, v.SizeBytes}
+		}
 	}
 	if manifest.Files.SerialLog != "" {
-		targets[manifest.Files.SerialLog] = struct {
-			dest     string
-			label    string
-			required bool
-		}{dest: imported.SerialLogPath, label: "serial log", required: true}
+		targets[manifest.Files.SerialLog] = importTarget{imported.SerialLogPath, "serial log", 0}
 	}
 	if manifest.Files.FirecrackerLog != "" {
-		targets[manifest.Files.FirecrackerLog] = struct {
-			dest     string
-			label    string
-			required bool
-		}{dest: imported.LogPath, label: "firecracker log", required: true}
+		targets[manifest.Files.FirecrackerLog] = importTarget{imported.LogPath, "firecracker log", 0}
 	}
 
 	seen := make(map[string]bool, len(targets))
@@ -928,14 +1019,10 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 		if hdr.Size < 0 {
 			return model.Instance{}, PortableArtifactInfo{}, fmt.Errorf("portable artifact entry %q has invalid size %d", hdr.Name, hdr.Size)
 		}
-		if hdr.Name == manifest.Files.RootFS && hdr.Size != imported.RootFSSizeBytes {
-			return model.Instance{}, PortableArtifactInfo{}, fmt.Errorf(
-				"portable artifact rootfs size %d does not match manifest size %d",
-				hdr.Size,
-				imported.RootFSSizeBytes,
-			)
+		if target.size > 0 && hdr.Size != target.size {
+			return model.Instance{}, PortableArtifactInfo{}, fmt.Errorf("portable artifact %s size %d does not match manifest size %d", target.label, hdr.Size, target.size)
 		}
-		if hdr.Name != manifest.Files.RootFS && hdr.Size > portableLogMaxSize {
+		if target.size == 0 && hdr.Size > portableLogMaxSize {
 			return model.Instance{}, PortableArtifactInfo{}, fmt.Errorf(
 				"portable artifact %s is too large: %s exceeds %s",
 				target.label,
@@ -960,9 +1047,16 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 		staged = append(staged, stagedFile)
 		seen[hdr.Name] = true
 	}
+	if opts.RestoreVM != "" {
+		// Tar EOF can precede the zstd checksum and the recovery command's
+		// exit status. Both must succeed before publishing the VM.
+		if n, err := io.Copy(io.Discard, zr); err != nil || n != 0 {
+			return model.Instance{}, info, errors.Join(errors.New("invalid end of backup stream"), err)
+		}
+	}
 
 	for name, target := range targets {
-		if target.required && !seen[name] {
+		if !seen[name] {
 			return model.Instance{}, PortableArtifactInfo{}, fmt.Errorf("portable artifact is missing %s entry %q", target.label, name)
 		}
 	}
@@ -978,25 +1072,37 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 	// The SQLite receipt must not become durable before the disk payload and
 	// renamed directory entries it certifies.
 	for _, file := range staged {
-		f, err := os.Open(file.dest)
-		if err != nil {
+		if err := storage.SyncPath(file.dest); err != nil {
 			return model.Instance{}, PortableArtifactInfo{}, err
-		}
-		err = f.Sync()
-		closeErr := f.Close()
-		if err != nil || closeErr != nil {
-			return model.Instance{}, PortableArtifactInfo{}, errors.Join(err, closeErr)
 		}
 	}
-	for _, path := range []string{instanceDir, filepath.Dir(instanceDir)} {
-		dir, err := os.Open(path)
-		if err != nil {
+	var dirs []string
+	for _, v := range manifest.Volumes {
+		dir := filepath.Join(instanceDir, "volumes", v.ID)
+		if v.Attached {
+			marker := filepath.Join(dir, "attached")
+			if err := os.WriteFile(marker, nil, 0600); err != nil {
+				return model.Instance{}, PortableArtifactInfo{}, err
+			}
+			if err := storage.SyncPath(marker); err != nil {
+				return model.Instance{}, PortableArtifactInfo{}, err
+			}
+		}
+		if err := os.Chmod(dir, 0770); err != nil {
 			return model.Instance{}, PortableArtifactInfo{}, err
 		}
-		syncErr := dir.Sync()
-		closeErr := dir.Close()
-		if syncErr != nil || closeErr != nil {
-			return model.Instance{}, PortableArtifactInfo{}, errors.Join(syncErr, closeErr)
+		dirs = append(dirs, dir)
+	}
+	if len(manifest.Volumes) > 0 {
+		root := filepath.Join(instanceDir, "volumes")
+		if err := os.Chmod(root, 0770); err != nil {
+			return model.Instance{}, PortableArtifactInfo{}, err
+		}
+		dirs = append(dirs, root)
+	}
+	for _, path := range append(dirs, filepath.Dir(imported.RootFSPath), instanceDir, filepath.Dir(instanceDir)) {
+		if err := storage.SyncPath(path); err != nil {
+			return model.Instance{}, PortableArtifactInfo{}, err
 		}
 	}
 	imported.State = model.StateStopped
@@ -1113,8 +1219,25 @@ func readPortableManifest(tr *tar.Reader) (portableManifest, error) {
 }
 
 func (m portableManifest) validate() error {
-	if m.Version != 1 && m.Version != portableManifestVersion && m.Version != 3 && m.Version != 4 && m.Version != 5 {
+	if m.Version < 1 || m.Version > 6 {
 		return fmt.Errorf("portable artifact uses unsupported manifest version %d", m.Version)
+	}
+	if len(m.Volumes) > 0 && (m.Version < 6 || m.Instance.Kind == model.KindOrb) {
+		return errors.New("volumes require a VM and portable manifest version 6")
+	}
+	seen := make(map[string]bool)
+	attached := 0
+	for _, v := range m.Volumes {
+		if !volumeID.MatchString(v.ID) || seen[v.ID] || v.SizeBytes <= 0 || v.SizeBytes%512 != 0 {
+			return fmt.Errorf("invalid or duplicate volume %q", v.ID)
+		}
+		seen[v.ID] = true
+		if v.Attached {
+			attached++
+		}
+	}
+	if attached > maxAttachedVolumes {
+		return errors.New("too many attached volumes")
 	}
 	if m.Instance.Kind != "" && m.Instance.Kind != model.KindVM && m.Instance.Kind != model.KindOrb {
 		return errors.New("invalid portable workload kind")
@@ -1306,6 +1429,31 @@ func prepareStagedRestoreFile(ctx context.Context, src, dest string, mode os.Fil
 	return stagedRestoreFile{dest: dest, tmp: tmpPath}, nil
 }
 
+// A tar stream expands holes into zeros. Avoid allocating empty stretches of
+// large disks on the destination, including a hole at the end of the image.
+func copySparse(dst *os.File, src io.Reader) error {
+	buf := make([]byte, 128<<10)
+	zeros := make([]byte, len(buf))
+	var size int64
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if !bytes.Equal(buf[:n], zeros[:n]) {
+				if _, writeErr := dst.WriteAt(buf[:n], size); writeErr != nil {
+					return writeErr
+				}
+			}
+			size += int64(n)
+		}
+		if err == io.EOF {
+			return dst.Truncate(size)
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
 func prepareStagedRestoreFileFromReader(src io.Reader, dest string, mode os.FileMode) (stagedRestoreFile, error) {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o770); err != nil {
 		return stagedRestoreFile{}, fmt.Errorf("create destination directory: %w", err)
@@ -1315,7 +1463,7 @@ func prepareStagedRestoreFileFromReader(src io.Reader, dest string, mode os.File
 		return stagedRestoreFile{}, fmt.Errorf("create temporary restore file: %w", err)
 	}
 	tmpPath := tmp.Name()
-	if _, err := io.Copy(tmp, src); err != nil {
+	if err := copySparse(tmp, src); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 		return stagedRestoreFile{}, fmt.Errorf("write temporary restore file: %w", err)

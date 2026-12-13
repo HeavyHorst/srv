@@ -1279,11 +1279,7 @@ func portableArtifactTestStream(t *testing.T, manifest portableManifest, files m
 	if err := writeTarBytes(tw, backupManifestName, payload, 0o640, manifest.ExportedAt); err != nil {
 		t.Fatalf("writeTarBytes(manifest): %v", err)
 	}
-	for _, name := range []string{backupRootFSName, backupSerialLogName, backupFirecrackerName} {
-		payload, ok := files[name]
-		if !ok {
-			continue
-		}
+	for name, payload := range files {
 		if err := writeTarBytes(tw, name, payload, 0o660, manifest.ExportedAt); err != nil {
 			t.Fatalf("writeTarBytes(%s): %v", name, err)
 		}
@@ -3989,6 +3985,13 @@ func TestGuestAuthTagsForUser(t *testing.T) {
 
 func loadProvisionTestConfig(t *testing.T, env map[string]string) config.Config {
 	t.Helper()
+	cfg := loadProvisionConfig(t, env)
+	useTestDiskStorage(t)
+	return cfg
+}
+
+func loadProvisionConfig(t *testing.T, env map[string]string) config.Config {
+	t.Helper()
 	oldArgs := os.Args
 	oldCommandLine := flag.CommandLine
 
@@ -4012,7 +4015,6 @@ func loadProvisionTestConfig(t *testing.T, env map[string]string) config.Config 
 	if err != nil {
 		t.Fatalf("config.Load(): %v", err)
 	}
-	useTestDiskStorage(t)
 	return cfg
 }
 

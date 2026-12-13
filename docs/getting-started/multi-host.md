@@ -162,7 +162,10 @@ retains the existing immutable base.
 
 The destination verifies the received UUID, rootfs size and SHA256 before
 publication, creates a writable snapshot for the VM, and imports its metadata
-and logs using the existing archive framing (without rootfs bytes). A root-owned
+and logs using the existing archive framing (without rootfs bytes). This stream
+also carries attached and detached [volumes](../tasks/volumes.md) and their local
+backup copies in full. Upgrade both hosts before migrating a VM with volumes.
+A root-owned
 receipt binds this writable incarnation to its retained original base so onward
 and return migrations can remain incremental. The existing SQLite import receipt
 still fences incomplete imports. Only after the destination commits does the
@@ -209,7 +212,8 @@ still needed by migrated guests. This change does not add a space-reservation
 ledger. One srv per host serializes its portable imports, native receives and
 cold hydrations using the installer-provisioned `SRV_DATA_DIR/.host-locks/payload.lock`.
 Admission measures available space after acquiring this lock, requiring the
-1 GiB runtime floor plus the announced payload (logical rootfs size and logs
+1 GiB runtime floor plus the announced payload (logical sizes of the rootfs,
+volumes, volume backup copies and logs
 where applicable). Create, grow, start, backup and template operations check only
 the floor; virtual disk sizes are not lifetime space reservations.
 

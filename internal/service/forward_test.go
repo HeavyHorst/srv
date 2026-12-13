@@ -301,6 +301,33 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 	if err := apps[0].store.CreateInstance(ctx, source); err != nil {
 		t.Fatal(err)
 	}
+	volumes := map[string][]byte{
+		"db/data.img":      bytes.Repeat([]byte{1}, 1024),
+		"db/attached":      nil,
+		"db/backup.img":    bytes.Repeat([]byte{2}, 1024),
+		"archive/data.img": bytes.Repeat([]byte{3}, 512),
+	}
+	for file, data := range volumes {
+		path := filepath.Join(apps[0].cfg.InstancesDir(), source.Name, "volumes", file)
+		if err := os.MkdirAll(filepath.Dir(path), 0770); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0660); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkVolumes := func(host int) {
+		t.Helper()
+		root := filepath.Join(apps[host].cfg.InstancesDir(), source.Name, "volumes")
+		for file, data := range volumes {
+			if got, err := os.ReadFile(filepath.Join(root, file)); err != nil || !bytes.Equal(data, got) {
+				t.Fatalf("host %d: %s mismatch: %v", host, file, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(root, "archive", "attached")); !os.IsNotExist(err) {
+			t.Fatalf("archive must remain detached: %v", err)
+		}
+	}
 	router := front.Router{Hosts: hosts, Transport: front.SSHTransport{Dial: (&net.Dialer{}).DialContext}}
 	actor := model.Actor{UserLogin: source.CreatedByUser}
 	var out, stderr bytes.Buffer
@@ -334,6 +361,7 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("destination payload mismatch: %v", err)
 	}
+	checkVolumes(1)
 	migration, err := apps[0].store.GetMigration(ctx, source.ID)
 	if err != nil || migration.Phase != "completed" || migration.Target != "b" {
 		t.Fatalf("source migration: %+v %v", migration, err)
@@ -371,6 +399,7 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 		t.Fatalf("return migration: %v %s", err, &stderr)
 	}
 	returned, err := apps[0].store.GetInstance(ctx, source.Name)
+	checkVolumes(0)
 	if err != nil || returned.State != model.StateStopped || returned.CreatedByUser != source.CreatedByUser {
 		t.Fatalf("returned instance: %+v %v", returned, err)
 	}

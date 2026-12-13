@@ -869,7 +869,8 @@ func TestCmdBackupListFormatsBackupsAsTable(t *testing.T) {
 		t.Fatalf("MkdirAll(backup dir): %v", err)
 	}
 	manifest := map[string]any{
-		"version":    1,
+		"version":    2,
+		"volumes":    []provision.VolumeInfo{{ID: "mysql", SizeBytes: 1 << 30, Attached: true}},
 		"id":         backupID,
 		"created_at": inst.CreatedAt.Add(5 * time.Minute),
 		"instance":   inst,
@@ -895,7 +896,7 @@ func TestCmdBackupListFormatsBackupsAsTable(t *testing.T) {
 		t.Fatalf("cmdBackup(list) exitCode = %d, want 0", result.exitCode)
 	}
 	upperOutput := strings.ToUpper(result.stdout)
-	for _, want := range []string{"backups for alpha:", "ID", "Created At", "RootFS Size", "VCPUs", "Memory", "Logs", backupID, "8.0 GiB", "serial,firecracker"} {
+	for _, want := range []string{"backups for alpha:", "ID", "Created At", "RootFS Size", "VCPUs", "Memory", "Logs", "Volumes", "mysql", backupID, "8.0 GiB", "serial,firecracker"} {
 		if !strings.Contains(upperOutput, strings.ToUpper(want)) {
 			t.Fatalf("cmdBackup(list) stdout missing %q\nfull output:\n%s", want, result.stdout)
 		}
@@ -938,7 +939,8 @@ func TestCmdBackupListJSONReturnsStructuredBackups(t *testing.T) {
 		t.Fatalf("MkdirAll(backup dir): %v", err)
 	}
 	manifest := map[string]any{
-		"version":    1,
+		"version":    2,
+		"volumes":    []provision.VolumeInfo{{ID: "mysql", SizeBytes: 1 << 30, Attached: true}},
 		"id":         backupID,
 		"created_at": inst.CreatedAt.Add(5 * time.Minute),
 		"instance":   inst,
@@ -969,6 +971,9 @@ func TestCmdBackupListJSONReturnsStructuredBackups(t *testing.T) {
 		t.Fatalf("cmdBackup(list json) response = %#v", response)
 	}
 	backup := response.Backups[0]
+	if len(backup.Volumes) != 1 || backup.Volumes[0].ID != "mysql" || !backup.Volumes[0].Attached || backup.Volumes[0].SizeBytes != 1<<30 {
+		t.Fatalf("unexpected backup volumes: %+v", backup.Volumes)
+	}
 	if backup.ID != backupID || backup.RootFSSizeBytes != 8<<30 || !backup.HasSerialLog || !backup.HasFirecrackerLog {
 		t.Fatalf("cmdBackup(list json) backup = %#v", backup)
 	}

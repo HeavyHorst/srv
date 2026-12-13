@@ -177,15 +177,16 @@ type inspectIntegrationJSON struct {
 }
 
 type backupJSON struct {
-	ID                string    `json:"id"`
-	Name              string    `json:"name,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	Path              string    `json:"path,omitempty"`
-	RootFSSizeBytes   int64     `json:"rootfs_size_bytes,omitempty"`
-	VCPUCount         int64     `json:"vcpu_count,omitempty"`
-	MemoryMiB         int64     `json:"memory_mib,omitempty"`
-	HasSerialLog      bool      `json:"has_serial_log"`
-	HasFirecrackerLog bool      `json:"has_firecracker_log"`
+	Volumes           []provision.VolumeInfo `json:"volumes,omitempty"`
+	ID                string                 `json:"id"`
+	Name              string                 `json:"name,omitempty"`
+	CreatedAt         time.Time              `json:"created_at"`
+	Path              string                 `json:"path,omitempty"`
+	RootFSSizeBytes   int64                  `json:"rootfs_size_bytes,omitempty"`
+	VCPUCount         int64                  `json:"vcpu_count,omitempty"`
+	MemoryMiB         int64                  `json:"memory_mib,omitempty"`
+	HasSerialLog      bool                   `json:"has_serial_log"`
+	HasFirecrackerLog bool                   `json:"has_firecracker_log"`
 }
 
 type backupCreateResponseJSON struct {
@@ -365,6 +366,7 @@ func instanceSummaryPayload(cfg config.Config, inst model.Instance, includeConne
 
 func backupPayload(info provision.BackupInfo) backupJSON {
 	return backupJSON{
+		Volumes:           info.Volumes,
 		ID:                info.ID,
 		Name:              info.Name,
 		CreatedAt:         info.CreatedAt,
@@ -1331,6 +1333,10 @@ func (a *App) cmdBackup(ctx context.Context, actor model.Actor, args []string, o
 
 		rows := make([][]string, 0, len(backups))
 		for _, backup := range backups {
+			var volumes []string
+			for _, v := range backup.Volumes {
+				volumes = append(volumes, v.ID)
+			}
 			logs := make([]string, 0, 2)
 			if backup.HasSerialLog {
 				logs = append(logs, "serial")
@@ -1345,10 +1351,11 @@ func (a *App) cmdBackup(ctx context.Context, actor model.Actor, args []string, o
 				strconv.FormatInt(backup.VCPUCount, 10),
 				fmt.Sprintf("%d MiB", backup.MemoryMiB),
 				strings.Join(logs, ","),
+				strings.Join(volumes, ","),
 			})
 		}
 
-		tableOutput, err := renderTextTable([]string{"ID", "Created At", "RootFS Size", "VCPUs", "Memory", "Logs"}, rows)
+		tableOutput, err := renderTextTable([]string{"ID", "Created At", "RootFS Size", "VCPUs", "Memory", "Logs", "Volumes"}, rows)
 		if err != nil {
 			return commandResult{stderr: fmt.Sprintf("render backup list: %v\n", err), exitCode: 1}, err
 		}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in x86-64 QEMU tests. Lifecycle and orb-cold require nested KVM.
+"""Opt-in x86-64 QEMU tests. Backup, lifecycle and orb-cold require nested KVM.
 
 Supply a Linux kernel with devtmpfs, initramfs, namespaces and the requested
 drivers (tested with Debian 12's amd64 kernel and its matching modules).
@@ -64,6 +64,8 @@ for arg in $(cat /proc/cmdline); do
 done
 if [ "${mode#life-}" != "$mode" ]; then
     /bin/sh /life.sh "${mode#life-}"
+elif [ "${mode#backup-}" != "$mode" ]; then
+    /bin/sh /backup.sh "${mode#backup-}"
 elif [ "${mode#drbd-}" != "$mode" ]; then
     /bin/sh /drbd-guest.sh "${mode#drbd-}"
 elif [ "$mode" = net ]; then
@@ -91,6 +93,7 @@ elif [ "$mode" = btrfs ]; then
     export COLDSTORE_TEST_SOURCE=/source COLDSTORE_TEST_REMOTE=/remote
     /coldstore.test -test.v -test.run '^TestBtrfsTwoFilesystems$'
     /vmrunner.test -test.v -test.run '^TestNativeMigrationFilesystemIntegration$'
+    /hostbackup.test -test.v -test.run '^TestHostBackupBtrfs$'
     echo SRV-PASS btrfs
 else
     for module in @DISK_MODULES@; do /sbin/modprobe "$module"; done
@@ -158,6 +161,10 @@ def initramfs(args, base, mode):
         if args.mode == 'orb-cold':
             from orb_cold import prepare_orb
             prepare_orb(base, root, libraries)
+    if mode == 'backup':
+        from backup import prepare
+        prepare(args, base, root)
+        binaries.update({name: tool(name) for name in ('btrfs', 'ssh', 'sshd')})
     if mode == 'drbd':
         copy(REPO / 'test/qemu/drbd-guest.sh', root / 'drbd-guest.sh')
         binaries.update({name: tool(name) for name in ('drbdadm', 'drbdmeta', 'drbdsetup', 'mkfs.btrfs', 'sqlite3')})
@@ -184,9 +191,9 @@ def initramfs(args, base, mode):
     for metadata in ('modules.builtin', 'modules.builtin.modinfo', 'modules.order'):
         copy(modules / metadata, target / metadata)
     drivers = (NET_MODULES if mode_net else ()) + (DISK_MODULES if mode_disk else ())
-    if mode_btrfs or mode_front or mode in ('drbd', 'lifecycle'):
+    if mode_btrfs or mode_front or mode in ('drbd', 'backup', 'lifecycle'):
         drivers += ('virtio_pci', 'virtio_blk', 'btrfs')
-    if mode == 'lifecycle':
+    if mode in ('backup', 'lifecycle'):
         drivers += ('virtio_net', args.kvm_module)
     if mode == 'lifecycle':
         drivers += ('tun', 'loop')
@@ -218,12 +225,12 @@ def initramfs(args, base, mode):
         command('go', 'build', '-tags', 'srv_qemu_guest', '-o', root / 'guest', './test/qemu', cwd=REPO, env=env)
     if mode_front:
         command('go', 'build', '-o', str(root) + '/', './cmd/srv', './cmd/srv-front', cwd=REPO, env=env)
-    if mode == 'lifecycle':
+    if mode in ('backup', 'lifecycle'):
         command('go', 'build', '-o', root / 'srv', './cmd/srv', cwd=REPO, env=env)
-    if mode_front or mode == 'lifecycle':
+    if mode_front or mode in ('backup', 'lifecycle'):
         command('go', 'test', '-c', '-tags', 'srv_qemu_front', '-o', root / 'front.test', './test/qemu', cwd=REPO, env=env)
     if mode_btrfs:
-        for pkg in ('coldstore', 'vmrunner'):
+        for pkg in ('coldstore', 'vmrunner', 'hostbackup'):
             command('go', 'test', '-c', '-o', root / f'{pkg}.test', f'./internal/{pkg}', cwd=REPO, env=env)
     archive = base / 'initramfs.gz'
     with gzip.open(archive, 'wb', compresslevel=3) as stream:
@@ -289,7 +296,7 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     cmdline = f'console=ttyS0 quiet panic=1 srv.mode={mode}'
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
-    nested = mode.startswith('life-')
+    nested = mode.startswith(('backup-', 'life-'))
     accel = ['-accel', 'kvm', '-cpu', 'host'] if nested else ['-accel', 'tcg']
     cmd = ['qemu-system-x86_64', *accel, '-m', '1536M' if mode == 'front' or nested else '384M', '-smp', '2',
            '-nic', 'none', '-nodefaults', '-display', 'none', '-monitor', 'none',
@@ -301,7 +308,7 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     if remote:
         cmd += ['-drive', f'if=virtio,format=raw,file={remote}']
     if link:
-        server = mode in ('drbd-b', 'life-b', 'life-vault')
+        server = mode in ('drbd-b', 'backup-b', 'life-b', 'life-vault')
         mac = '02:00:00:00:00:' + ('02' if server else '01')
         cmd += ['-netdev', f'stream,id=replica,server={"on" if server else "off"},addr.type=unix,addr.path={link}',
                 '-device', f'virtio-net-pci,netdev=replica,mac={mac}']
@@ -381,7 +388,7 @@ def btrfs(args, archive, base):
     with guest(args, archive, base / 'btrfs.log', 'btrfs', disk=source, remote=remote) as console:
         # Go can report a parent PASS even if its subtests skipped.
         for name in ('TestBtrfsTwoFilesystems/compression=', 'TestBtrfsTwoFilesystems/compression=zstd',
-                     'TestNativeMigrationFilesystemIntegration'):
+                     'TestNativeMigrationFilesystemIntegration', 'TestHostBackupBtrfs'):
             console.until(f'--- PASS: {name} (')
         console.until('SRV-PASS btrfs')
 
@@ -511,10 +518,10 @@ def drbd(args, archive, base, case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'lifecycle', 'orb-cold', 'all'))
+    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'backup', 'lifecycle', 'orb-cold', 'all'))
     parser.add_argument('--upgrade-kernel', type=Path, help='lifecycle: second PCI-capable Firecracker vmlinux')
     parser.add_argument('--firecracker', type=Path, help='patched Firecracker binary (lifecycle also needs jailer alongside it)')
-    parser.add_argument('--guest-kernel', type=Path, help='Firecracker vmlinux with ext4 and virtio-pci')
+    parser.add_argument('--guest-kernel', type=Path, help='Firecracker vmlinux with ext4 and virtio-mmio (backup) or virtio-pci (lifecycle)')
     parser.add_argument('--kernel', required=True, type=Path)
     parser.add_argument('--modules', required=True, type=Path, help='matching /lib/modules/<release> directory')
     parser.add_argument('--busybox', required=True, type=Path, help='static x86-64 BusyBox')
@@ -535,12 +542,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix='srv-qemu-', dir='/tmp') as tmp:
         base = Path(tmp)
         try:
-            if args.mode in ('orb-cold', 'lifecycle'):
+            if args.mode in ('orb-cold', 'lifecycle', 'backup'):
                 if not args.firecracker or not args.guest_kernel:
                     parser.error(f'{args.mode} needs --firecracker and --guest-kernel')
                 mode = 'lifecycle'
                 if args.mode == 'orb-cold':
                     from orb_cold import run
+                elif args.mode == 'backup':
+                    from backup import run
+                    mode = 'backup'
                 else:
                     from lifecycle import run
                     if not args.upgrade_kernel:

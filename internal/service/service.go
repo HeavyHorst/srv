@@ -335,7 +335,7 @@ func maybeUnsupportedJSONCommand(command string, format outputFormat) (commandRe
 		return commandResult{}, nil, false
 	}
 	switch command {
-	case "logs", "export", "import", "snapshot", "help", "top":
+	case "logs", "export", "import", "snapshot", "external-backup", "help", "top":
 		result, err := unsupportedJSONResult(command)
 		return result, err, true
 	default:
@@ -976,6 +976,17 @@ func (a *App) handleSession(sess gssh.Session) {
 		_ = sess.Exit(exitCode)
 		return
 	}
+	if command == "external-backup" {
+		err := a.externalBackup(sess, actor, req.args[1:], lease)
+		finalize(actor, true, reason, err)
+		if err != nil {
+			fmt.Fprintln(sess.Stderr(), err)
+			_ = sess.Exit(1)
+			return
+		}
+		_ = sess.Exit(0)
+		return
+	}
 	if req.args[0] == "snapshot" {
 		result, err := a.cmdSnapshot(sess.Context(), req.args, lease)
 		if result.stdout != "" {
@@ -1013,7 +1024,7 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 		return func() {}
 	}
 	switch args[0] {
-	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "project-template":
+	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "external-backup", "restore", "export", "migration", "project-template":
 	case "orb":
 		if len(args) < 2 || args[1] != "bootstrap" {
 			return func() {}
@@ -2837,6 +2848,14 @@ func helpResult() commandResult {
 				{"pool delete <name>", "Delete an empty memory pool."},
 				{"status", "Show host capacity and allocation summary."},
 				{"snapshot create", "Create a read-only btrfs data snapshot."},
+				{"external-backup run", "Back up the host and wait for the vault receipt."},
+				{"external-backup status", "Show the last acknowledged checkpoint."},
+				{"external-backup list", "List generations, receipts and parents."},
+				{"external-backup verify ID RECEIPT", "Verify all hashes back to the full backup."},
+				{"external-backup restore-test ID RECEIPT", "Reconstruct and check a disposable copy."},
+				{"external-backup export-vm ID RECEIPT NAME", "Write a portable VM archive to stdout."},
+				{"external-backup restore-vm ID RECEIPT NAME [--pool POOL | --fixed-memory]", "Recover a VM and its volumes stopped. Refuses an existing VM."},
+				{"external-backup maintain [--apply]", "Preview expiration. --apply tests recovery and prunes expired backups."},
 				{"wazuh enable <name>", "Opt a VM in to Wazuh enrollment; VMs are opted out by default."},
 				{"wazuh disable <name>", "Opt a VM out of Wazuh enrollment again."},
 			},
@@ -3450,8 +3469,12 @@ func lifecycleReadyResult(action string, inst model.Instance) commandResult {
 	return commandResult{stdout: stdout, exitCode: 0}
 }
 
+func adminCommand(command string) bool {
+	return command == "snapshot" || command == "external-backup" || command == "status" || command == "integration" || command == "pool" || command == "wazuh"
+}
+
 func (a *App) authorize(actor model.Actor, command string) (bool, string) {
-	if command == "snapshot" || command == "status" || command == "integration" || command == "pool" || command == "wazuh" {
+	if adminCommand(command) {
 		if !a.isAdmin(actor) {
 			return false, fmt.Sprintf("%s is not in SRV_ADMIN_USERS", actor.UserLogin)
 		}

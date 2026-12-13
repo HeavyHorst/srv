@@ -245,6 +245,7 @@ disk status|offload|hydrate|purge NAME Manage optional cold storage
 export NAME / import --host HOST      Stream portable VM artifacts
 migrate NAME --to HOST                Cold migration (no --json)
 pool / integration / snapshot         Require --host
+external-backup                       Admin only, requires --host
 project-template create|delete        Require --host
 migration status|receipt NAME         Require --host
 
@@ -358,7 +359,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 				return fmt.Errorf("conflicting host")
 			}
 		}
-	case "list", "status", "pool", "integration", "snapshot", "migration", "import", "project-template", "help", "cleanup-receipt", "operation-result", "operation-cancel":
+	case "list", "status", "pool", "integration", "snapshot", "external-backup", "migration", "import", "project-template", "help", "cleanup-receipt", "operation-result", "operation-cancel":
 		if hostName == "" {
 			return fmt.Errorf("%s requires --host", cmd)
 		}

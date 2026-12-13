@@ -29,6 +29,26 @@ Control-plane examples omit a username because authorization is based on that Ta
 
 Most non-streaming instance and backup commands accept a global `--json` flag. With OpenSSH, terminate local ssh option parsing first, for example `ssh srv -- --json inspect demo` or `ssh srv -- --json list`.
 
+## Run a long-lived service
+
+Deploy matching versions of `srv`, `srv-vm-runner` and the systemd units before
+using these options. A runner without support refuses the new start request.
+Do not downgrade while VMs rely on volumes or custom shutdown timeouts.
+
+```bash
+ssh srv stop demo
+ssh srv policy demo --restart on-failure --shutdown-timeout 120s
+ssh srv volume create demo data --size 20G
+ssh srv start demo
+```
+
+Mount the new ext4 filesystem by UUID inside the guest. A [data volume](docs/tasks/volumes.md)
+has its own backup and restore. VM backups, exports and migrations include
+both attached and detached volumes. Stop the VM for a consistent multi-disk backup.
+See [restart and shutdown policies](docs/getting-started/running-as-daemon.md#vm-policies),
+[Prometheus](docs/tasks/prometheus.md) and [off-host backups and restore drills](docs/tasks/external-backups.md).
+Monitoring and scheduled transfers are off by default.
+
 ## Upgrade a VM's kernel and modules
 
 Install a complete new build in a **new image directory**, including `vmlinux`,

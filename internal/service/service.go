@@ -589,6 +589,9 @@ func (a *App) Run(ctx context.Context) error {
 		return err
 	}
 	g, groupCtx := errgroup.WithContext(ctx)
+	if a.cfg.MetricsAddr != "" {
+		g.Go(func() error { return a.runMetrics(groupCtx) })
+	}
 	g.Go(func() error {
 		err := a.sshServer.Serve(listener)
 		// Shutdown on cancellation makes Serve return ErrServerClosed.

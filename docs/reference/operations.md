@@ -555,9 +555,9 @@ Important caveat: existing guests keep their own writable `rootfs.img`. There is
 - Fixed VMs use `firecracker-vms/<name>` leaves with enforced `cpu.max`, `memory.max`, `memory.swap.max`, and `pids.max`. The guest sees the configured RAM; the host `memory.max` adds a small Firecracker overhead reserve (`max(256 MiB, RAM/16)`) so VMM/page-table overhead does not consume guest-visible memory headroom.
 - Pooled VMs use `firecracker-pools/<pool>/<name>` leaves. The pool parent holds the hard memory reservation with `memory.max=<pool size>` and `memory.swap.max=0`, while child VM cgroups still carry CPU and PID limits.
 - IPv4 forwarding must stay enabled on the host. Guest egress depends on forwarding packets from each TAP device through the host's outbound interface after the helper installs MASQUERADE and `FORWARD` rules.
-- `srv-vm-runner.service` must keep `User=root`, `Group=srv`, `Delegate=cpu memory pids`, `DelegateSubgroup=supervisor`, and a group-accessible socket under `/run/srv-vm-runner/`.
+- `srv-vm-runner.service` must keep `User=root`, `Group=srv`, `Delegate=cpu memory pids io`, `DelegateSubgroup=supervisor`, and a group-accessible socket under `/run/srv-vm-runner/`.
 - Do not add `NoNewPrivileges=yes` to `srv-vm-runner.service`; the jailer must drop privileges and `exec` Firecracker on real hosts.
-- Keep using the official static Firecracker and jailer release pairing. Distro-provided dynamically linked binaries can fail after chroot before the API socket appears.
+- Use the static pair from `make firecracker`. Distro-provided dynamically linked binaries can fail after chroot before the API socket appears.
 - Preserve `/etc/srv/srv.env` across reinstall or upgrade unless you are intentionally changing configuration and have accounted for the stored absolute paths.
 - Keep the `SRV_DATA_DIR` subvolume and every base rootfs image on the same btrfs filesystem. Fast per-instance provisioning still depends on reflink cloning the configured base rootfs.
 - Use pooled mode only for workloads that tolerate an elastic memory contract. Fixed mode remains the supported choice for databases, JVMs, and other memory-sensitive services.

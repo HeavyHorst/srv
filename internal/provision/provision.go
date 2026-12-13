@@ -640,6 +640,14 @@ func (p *Provisioner) restoreInstance(ctx context.Context, inst model.Instance) 
 		return err
 	}
 	shouldAutoStart := shouldAutoStartAfterStartup(inst)
+	policy, err := p.store.VMPolicy(ctx, inst.ID)
+	if err != nil {
+		return err
+	}
+	if policy.Restart == "no" {
+		shouldAutoStart = false
+	}
+	wasActive := inst.State == model.StateReady || inst.State == model.StateAwaitingGuest || inst.State == model.StateAwaitingTailnet
 	if err := p.resolveRuntime(ctx, &inst); err != nil {
 		return err
 	}
@@ -653,6 +661,18 @@ func (p *Provisioner) restoreInstance(ctx context.Context, inst model.Instance) 
 			return p.reapplyExternalNetwork(ctx, inst)
 		}
 		return nil
+	}
+	if wasActive && inst.State == model.StateStopped && (policy.Restart == "always" || policy.Restart == "on-failure") {
+		// A same-boot exit belongs to the normal retry path, including its
+		// persisted deadline. After a host reboot, recover even a drained VM.
+		boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		if err != nil {
+			return err
+		}
+		if inst.StartBootID == strings.TrimSpace(string(boot)) {
+			_, err := p.ReconcileInstance(ctx, inst.Name)
+			return err
+		}
 	}
 	if inst.FirecrackerPID != 0 {
 		var err error
@@ -688,7 +708,7 @@ func (p *Provisioner) ReconcileInstanceRuntime(ctx context.Context, name string)
 	return p.store.GetInstance(ctx, name)
 }
 
-// ReconcileInstance resumes durable intent, but never creates new start intent.
+// ReconcileInstance resumes durable intent, including opt-in restart policies.
 // The caller must hold the same instance lock as interactive lifecycle commands.
 func (p *Provisioner) ReconcileInstance(ctx context.Context, name string) (model.Instance, error) {
 	inst, err := p.store.GetInstance(ctx, name)
@@ -709,7 +729,22 @@ func (p *Provisioner) ReconcileInstance(ctx context.Context, name string) (model
 	}
 	switch inst.State {
 	case model.StateStopping:
-		return p.Stop(ctx, name)
+		return p.StopWithOptions(ctx, name, StopOptions{reconciling: true})
+	case model.StateStopped:
+		if inst.KindName() != model.KindVM {
+			return inst, nil
+		}
+		start, err := p.store.BeginRestart(ctx, inst.ID, time.Now())
+		if err != nil || !start {
+			return inst, err
+		}
+		started, err := p.Start(ctx, name)
+		if started.FirecrackerPID > 0 {
+			p.recordEvent(inst.ID, "auto-restart", "restarted VM after unexpected exit", nil)
+		} else if err != nil {
+			p.recordEvent(inst.ID, "restart-failed", "automatic VM restart failed", map[string]any{"error": err.Error()})
+		}
+		return started, err
 	case model.StateAwaitingTailnet:
 		_, err = p.reconcileLateTailnetJoin(ctx, &inst)
 	case model.StateAwaitingGuest:
@@ -775,8 +810,11 @@ func (p *Provisioner) reconcileRuntime(ctx context.Context, inst model.Instance)
 	} else {
 		p.recordEvent(inst.ID, "runtime", "guest halted; stopping firecracker runtime", map[string]any{"pid": inst.FirecrackerPID})
 	}
+	if err := p.store.QueueRestart(ctx, inst.ID, guestHalted || serialLogShowsGuestHalted(inst.SerialLogPath), time.Now()); err != nil {
+		return false, err
+	}
 	// Stop persists cleanup intent first and retains it on either helper failure.
-	_, err := p.Stop(ctx, inst.Name)
+	_, err := p.StopWithOptions(ctx, inst.Name, StopOptions{reconciling: true})
 	return err == nil, err
 }
 
@@ -788,6 +826,7 @@ func (p *Provisioner) Stop(ctx context.Context, name string) (model.Instance, er
 // RAM cache admits it, and otherwise stops the instance normally.
 type StopOptions struct {
 	SaveState, CacheState bool
+	reconciling           bool
 	// CacheStopID binds the stop to this exact managed start attempt.
 	CacheStopID string
 }
@@ -810,6 +849,19 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 		}
 		if pending {
 			return inst, errors.New("resume the original cache stop before issuing another stop")
+		}
+	}
+	if opts.SaveState && inst.State == model.StateStopped && inst.FirecrackerPID == 0 {
+		return inst, fmt.Errorf("instance %q is already stopped", name)
+	}
+	if !opts.reconciling && inst.KindName() == model.KindVM {
+		cancelled, err := p.store.CancelRestart(ctx, inst.ID)
+		if err != nil {
+			return inst, err
+		}
+		if cancelled && inst.State == model.StateStopped && inst.FirecrackerPID == 0 {
+			p.recordEvent(inst.ID, "stop", "pending automatic restart cancelled", nil)
+			return inst, nil
 		}
 	}
 	if inst.State == model.StateStopped && inst.FirecrackerPID == 0 {
@@ -2054,6 +2106,14 @@ func (p *Provisioner) startFirecracker(ctx context.Context, inst *model.Instance
 	if p.vmRunner == nil {
 		return 0, errors.New("vm runner client is unavailable")
 	}
+	policy, err := p.store.VMPolicy(ctx, inst.ID)
+	if err != nil {
+		return 0, err
+	}
+	volumes, err := p.AttachedVolumes(inst.Name)
+	if err != nil {
+		return 0, err
+	}
 	bootID, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
 		return 0, err
@@ -2071,23 +2131,25 @@ func (p *Provisioner) startFirecracker(ctx context.Context, inst *model.Instance
 	}
 	resp, err := p.vmRunner.StartInstanceVM(ctx, vmrunner.StartRequest{
 		InstanceID: inst.ID, RequestID: inst.StartRequestID, HostBootID: inst.StartBootID,
-		DiscardState:        discardState,
-		Kind:                inst.KindName(),
-		KernelPath:          inst.KernelPath,
-		InitrdPath:          inst.InitrdPath,
-		Name:                inst.Name,
-		TapDevice:           inst.TapDevice,
-		GuestMAC:            inst.GuestMAC,
-		GuestAddr:           inst.GuestAddr,
-		GatewayAddr:         inst.GatewayAddr,
-		Nameservers:         p.cfg.VMDNSServers,
-		VCPUCount:           p.effectiveVCPUCount(*inst),
-		MemoryMiB:           p.effectiveMemoryMiB(*inst),
-		MemoryMode:          inst.NormalizedMemoryMode(),
-		MemoryPoolName:      pool.Name,
-		MemoryPoolSizeBytes: pool.ReservedBytes,
-		KernelArgs:          kernelArgs(p.cfg.ExtraKernelArgs),
-		Bootstrap:           bootstrap,
+		ShutdownTimeoutSeconds: policy.ShutdownSeconds,
+		Volumes:                volumes,
+		DiscardState:           discardState,
+		Kind:                   inst.KindName(),
+		KernelPath:             inst.KernelPath,
+		InitrdPath:             inst.InitrdPath,
+		Name:                   inst.Name,
+		TapDevice:              inst.TapDevice,
+		GuestMAC:               inst.GuestMAC,
+		GuestAddr:              inst.GuestAddr,
+		GatewayAddr:            inst.GatewayAddr,
+		Nameservers:            p.cfg.VMDNSServers,
+		VCPUCount:              p.effectiveVCPUCount(*inst),
+		MemoryMiB:              p.effectiveMemoryMiB(*inst),
+		MemoryMode:             inst.NormalizedMemoryMode(),
+		MemoryPoolName:         pool.Name,
+		MemoryPoolSizeBytes:    pool.ReservedBytes,
+		KernelArgs:             kernelArgs(p.cfg.ExtraKernelArgs),
+		Bootstrap:              bootstrap,
 	})
 	if err != nil {
 		recoverCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2297,13 +2359,18 @@ func (p *Provisioner) stopFirecrackerWithState(_ context.Context, inst model.Ins
 	if p.vmRunner == nil {
 		return errors.New("vm runner client is unavailable")
 	}
-	timeout := 20 * time.Second
+	// The runner uses the deadline persisted at boot. Allow its full range
+	// even during recovery when the control plane has stale metadata.
+	timeout := 320 * time.Second
 	if opts.SaveState {
 		timeout = 10 * time.Minute
 	} else if opts.CacheState {
 		// The runner budgets three minutes for the snapshot. Leave room for
 		// fallback without using up the dispatcher's 270-second SSH deadline.
 		timeout = 4 * time.Minute
+		if inst.KindName() == model.KindVM {
+			timeout += 5 * time.Minute
+		}
 	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -2432,17 +2499,16 @@ func serialLogShowsGuestHalted(path string) bool {
 	if _, err := file.ReadAt(buf, offset); err != nil && !errors.Is(err, io.EOF) {
 		return false
 	}
-	text := string(buf)
-	return serialLogEndsWith(text, "reboot: Power off not available: System halted instead") || serialLogEndsWith(text, "reboot: System halted")
-}
-
-func serialLogEndsWith(text, marker string) bool {
-	idx := strings.LastIndex(text, marker)
-	if idx < 0 {
-		return false
+	text := strings.TrimRight(string(buf), "\x00\t\n\v\f\r ")
+	// The Arch image maps poweroff to reboot=k to exit Firecracker. A panic
+	// can also end in machine restart, but skips the orderly restart message.
+	if strings.HasSuffix(text, "reboot: machine restart") {
+		last := strings.LastIndexByte(text, '\n')
+		return last >= 0 && strings.HasSuffix(strings.TrimRight(text[:last], "\r"), "reboot: Restarting system")
 	}
-	after := strings.TrimRight(text[idx+len(marker):], "\x00\t\n\v\f\r ")
-	return after == ""
+	return strings.HasSuffix(text, "reboot: Power off not available: System halted instead") ||
+		strings.HasSuffix(text, "reboot: System halted") || strings.HasSuffix(text, "reboot: Power down") ||
+		strings.HasSuffix(text, "reboot: Restarting system")
 }
 
 func uint32ToIP(v uint32) net.IP {

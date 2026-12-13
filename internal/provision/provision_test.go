@@ -3878,6 +3878,18 @@ func TestSerialLogShowsGuestHalted(t *testing.T) {
 	if serialLogShowsGuestHalted(path) {
 		t.Fatal("serialLogShowsGuestHalted() = true after later boot log, want false")
 	}
+	for log, clean := range map[string]bool{
+		"[ 3.67] reboot: Restarting system\r\n":                                                 true,
+		"[ 3.67] reboot: Restarting system\r\n[ 3.68] reboot: machine restart\r\n":              true,
+		"reboot: Restarting system\nLinux version 6.1\nKernel panic\nreboot: machine restart\n": false,
+	} {
+		if err := os.WriteFile(path, []byte(log), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if serialLogShowsGuestHalted(path) != clean {
+			t.Errorf("expected clean=%t for %q", clean, log)
+		}
+	}
 }
 
 func TestShouldAutoStartAfterStartup(t *testing.T) {

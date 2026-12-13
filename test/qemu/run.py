@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in x86-64 QEMU tests. Backup, lifecycle and orb-cold require nested KVM.
+"""Opt-in x86-64 QEMU tests. Backup, lifecycle, drbd-vm and orb-cold require nested KVM.
 
 Supply a Linux kernel with devtmpfs, initramfs, namespaces and the requested
 drivers (tested with Debian 12's amd64 kernel and its matching modules).
@@ -168,6 +168,9 @@ def initramfs(args, base, mode):
     if mode == 'drbd':
         copy(REPO / 'test/qemu/drbd-guest.sh', root / 'drbd-guest.sh')
         binaries.update({name: tool(name) for name in ('drbdadm', 'drbdmeta', 'drbdsetup', 'mkfs.btrfs', 'sqlite3')})
+        if args.mode == 'drbd-vm':
+            from drbd_vm import prepare
+            prepare(args, base, root, libraries)
     if mode_front:
         binaries['btrfs'] = tool('btrfs')
     if mode_btrfs:
@@ -193,7 +196,7 @@ def initramfs(args, base, mode):
     drivers = (NET_MODULES if mode_net else ()) + (DISK_MODULES if mode_disk else ())
     if mode_btrfs or mode_front or mode in ('drbd', 'backup', 'lifecycle'):
         drivers += ('virtio_pci', 'virtio_blk', 'btrfs')
-    if mode in ('backup', 'lifecycle'):
+    if mode in ('backup', 'lifecycle') or args.mode == 'drbd-vm':
         drivers += ('virtio_net', args.kvm_module)
     if mode == 'lifecycle':
         drivers += ('tun', 'loop')
@@ -296,7 +299,7 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     cmdline = f'console=ttyS0 quiet panic=1 srv.mode={mode}'
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
-    nested = mode.startswith(('backup-', 'life-'))
+    nested = mode.startswith(('backup-', 'life-')) or args.mode == 'drbd-vm'
     accel = ['-accel', 'kvm', '-cpu', 'host'] if nested else ['-accel', 'tcg']
     cmd = ['qemu-system-x86_64', *accel, '-m', '1536M' if mode == 'front' or nested else '384M', '-smp', '2',
            '-nic', 'none', '-nodefaults', '-display', 'none', '-monitor', 'none',
@@ -518,7 +521,7 @@ def drbd(args, archive, base, case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'backup', 'lifecycle', 'orb-cold', 'all'))
+    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'drbd-vm', 'backup', 'lifecycle', 'orb-cold', 'all'))
     parser.add_argument('--upgrade-kernel', type=Path, help='lifecycle: second PCI-capable Firecracker vmlinux')
     parser.add_argument('--firecracker', type=Path, help='patched Firecracker binary (lifecycle also needs jailer alongside it)')
     parser.add_argument('--guest-kernel', type=Path, help='Firecracker vmlinux with ext4 and virtio-mmio (backup) or virtio-pci (lifecycle)')
@@ -542,7 +545,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='srv-qemu-', dir='/tmp') as tmp:
         base = Path(tmp)
         try:
-            if args.mode in ('orb-cold', 'lifecycle', 'backup'):
+            if args.mode in ('orb-cold', 'lifecycle', 'backup', 'drbd-vm'):
                 if not args.firecracker or not args.guest_kernel:
                     parser.error(f'{args.mode} needs --firecracker and --guest-kernel')
                 mode = 'lifecycle'
@@ -551,6 +554,9 @@ def main():
                 elif args.mode == 'backup':
                     from backup import run
                     mode = 'backup'
+                elif args.mode == 'drbd-vm':
+                    from drbd_vm import run
+                    mode = 'drbd'
                 else:
                     from lifecycle import run
                     if not args.upgrade_kernel:

@@ -41,6 +41,27 @@ func TestLifecycleRequestRecoveryAndBinding(t *testing.T) {
 	}
 }
 
+func TestBeginOrbCacheStopRejectsWrongBinding(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	for _, tc := range []struct{ command, actor string }{{"start", "alice"}, {"stop", "bob"}} {
+		r := LifecycleRequest{ID: tc.command, Actor: "alice", Command: tc.command, Name: "vm"}
+		if ok, err := s.AdmitLifecycleRequest(ctx, r); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		if err := s.BeginOrbCacheStop(ctx, r.ID, tc.actor, "start-id", "boot"); err == nil {
+			t.Fatalf("accepted %s as %s", tc.command, tc.actor)
+		}
+		r.Phase = "admitted"
+		if got, err := s.GetLifecycleRequest(ctx, r.ID, r.Actor); err != nil || got != r {
+			t.Fatal(got, err)
+		}
+		if _, _, err := s.OrbCacheStopAttempt(ctx, r.ID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("unexpected cache stop binding: %v", err)
+		}
+	}
+}
+
 func TestBeginOrbCacheStopCommitsBindingAndPhaseTogether(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

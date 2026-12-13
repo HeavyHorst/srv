@@ -335,7 +335,7 @@ func TestAuthorize(t *testing.T) {
 
 func TestAdminCommandRoles(t *testing.T) {
 	app := &App{cfg: config.Config{AllowedUsers: []string{"owner", "ops"}, AdminUsers: []string{"ops", "other-admin"}}}
-	for _, command := range []string{"pool", "integration", "wazuh"} {
+	for _, command := range []string{"pool", "integration", "wazuh", "external-backup"} {
 		for _, login := range []string{"outsider", "owner", "other-admin", "ops"} {
 			allowed, reason := app.authorize(model.Actor{UserLogin: login}, command)
 			if allowed != (login == "ops") {
@@ -869,7 +869,8 @@ func TestCmdBackupListFormatsBackupsAsTable(t *testing.T) {
 		t.Fatalf("MkdirAll(backup dir): %v", err)
 	}
 	manifest := map[string]any{
-		"version":    1,
+		"version":    2,
+		"volumes":    []provision.VolumeInfo{{ID: "mysql", SizeBytes: 1 << 30, Attached: true}},
 		"id":         backupID,
 		"created_at": inst.CreatedAt.Add(5 * time.Minute),
 		"instance":   inst,
@@ -895,7 +896,7 @@ func TestCmdBackupListFormatsBackupsAsTable(t *testing.T) {
 		t.Fatalf("cmdBackup(list) exitCode = %d, want 0", result.exitCode)
 	}
 	upperOutput := strings.ToUpper(result.stdout)
-	for _, want := range []string{"backups for alpha:", "ID", "Created At", "RootFS Size", "VCPUs", "Memory", "Logs", backupID, "8.0 GiB", "serial,firecracker"} {
+	for _, want := range []string{"backups for alpha:", "ID", "Created At", "RootFS Size", "VCPUs", "Memory", "Logs", "Volumes", "mysql", backupID, "8.0 GiB", "serial,firecracker"} {
 		if !strings.Contains(upperOutput, strings.ToUpper(want)) {
 			t.Fatalf("cmdBackup(list) stdout missing %q\nfull output:\n%s", want, result.stdout)
 		}
@@ -938,7 +939,8 @@ func TestCmdBackupListJSONReturnsStructuredBackups(t *testing.T) {
 		t.Fatalf("MkdirAll(backup dir): %v", err)
 	}
 	manifest := map[string]any{
-		"version":    1,
+		"version":    2,
+		"volumes":    []provision.VolumeInfo{{ID: "mysql", SizeBytes: 1 << 30, Attached: true}},
 		"id":         backupID,
 		"created_at": inst.CreatedAt.Add(5 * time.Minute),
 		"instance":   inst,
@@ -969,6 +971,9 @@ func TestCmdBackupListJSONReturnsStructuredBackups(t *testing.T) {
 		t.Fatalf("cmdBackup(list json) response = %#v", response)
 	}
 	backup := response.Backups[0]
+	if len(backup.Volumes) != 1 || backup.Volumes[0].ID != "mysql" || !backup.Volumes[0].Attached || backup.Volumes[0].SizeBytes != 1<<30 {
+		t.Fatalf("unexpected backup volumes: %+v", backup.Volumes)
+	}
 	if backup.ID != backupID || backup.RootFSSizeBytes != 8<<30 || !backup.HasSerialLog || !backup.HasFirecrackerLog {
 		t.Fatalf("cmdBackup(list json) backup = %#v", backup)
 	}
@@ -1457,7 +1462,10 @@ func TestEnsureHostSignerPersistsKey(t *testing.T) {
 }
 
 func TestHelpResultIncludesLifecycleCommands(t *testing.T) {
-	result := helpResult()
+	result, err := (&App{}).cmdHelp(model.Actor{}, nil, outputFormatText)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
 		"ssh srv [--json] <command>",
 		"new <name> [--image NAME] [--template ID] [--cpus N] [--ram SIZE] [--pool NAME] [--rootfs-size SIZE] [--integration NAME]",
@@ -1519,7 +1527,7 @@ func TestMaybeUnsupportedJSONCommand(t *testing.T) {
 		{name: "export json rejected", command: "export", format: outputFormatJSON, wantRejected: true, wantStderr: "export does not support --json\n"},
 		{name: "import json rejected", command: "import", format: outputFormatJSON, wantRejected: true, wantStderr: "import does not support --json\n"},
 		{name: "snapshot json rejected", command: "snapshot", format: outputFormatJSON, wantRejected: true, wantStderr: "snapshot does not support --json\n"},
-		{name: "help json rejected", command: "help", format: outputFormatJSON, wantRejected: true, wantStderr: "help does not support --json\n"},
+		{name: "help json allowed", command: "help", format: outputFormatJSON},
 		{name: "top json rejected", command: "top", format: outputFormatJSON, wantRejected: true, wantStderr: "top does not support --json\n"},
 		{name: "list json allowed", command: "list", format: outputFormatJSON, wantRejected: false},
 		{name: "logs text allowed", command: "logs", format: outputFormatText, wantRejected: false},
@@ -1550,17 +1558,39 @@ func TestMaybeUnsupportedJSONCommand(t *testing.T) {
 	}
 }
 
-func TestDispatchRejectsJSONHelp(t *testing.T) {
-	app := &App{}
-	result, err := app.dispatch(context.Background(), model.Actor{}, commandRequest{args: []string{"help"}, format: outputFormatJSON})
-	if err == nil {
-		t.Fatalf("dispatch(help json) error = nil, want non-nil")
+func TestDispatchHelpPermissions(t *testing.T) {
+	app := &App{cfg: config.Config{AdminUsers: []string{"ops"}}}
+	for _, tc := range []struct {
+		topic       string
+		admin, json bool
+	}{
+		{"volume delete", false, true}, {"migration abort", true, true}, {"integration list", true, true}, {"orb bootstrap", false, false}, {"external-backup restore-vm", true, false}, {"help", false, true},
+	} {
+		for _, login := range []string{"ops", "owner"} {
+			actor := model.Actor{UserLogin: login}
+			args := strings.Fields("help " + tc.topic)
+			res, err := app.dispatch(t.Context(), actor, commandRequest{args: args, format: outputFormatJSON})
+			var got struct {
+				Commands []commandHelp `json:"commands"`
+			}
+			if err != nil || json.Unmarshal([]byte(res.stdout), &got) != nil || len(got.Commands) != 1 {
+				t.Fatal(tc.topic, res, err)
+			}
+			entry := got.Commands[0]
+			if tc.topic == "orb bootstrap" && (entry.Synopsis != "orb bootstrap NAME --expect REQUEST_ID UUID CREATED_AT BACKEND_ID IMAGE" || !strings.Contains(entry.Description, "JSON credentials and generation on stdin")) {
+				t.Fatal(entry)
+			}
+			if entry.AdminOnly != tc.admin || entry.SupportsJSON != tc.json || entry.Allowed != (!tc.admin || login == "ops") {
+				t.Fatal(login, entry)
+			}
+			text, err := app.dispatch(t.Context(), actor, commandRequest{args: args})
+			if err != nil || !strings.Contains(text.stdout, entry.Synopsis) || strings.Contains(text.stdout, "[denied") == entry.Allowed {
+				t.Fatal(text, err)
+			}
+		}
 	}
-	if result.exitCode != 2 {
-		t.Fatalf("dispatch(help json) exitCode = %d, want 2", result.exitCode)
-	}
-	if result.stderr != "help does not support --json\n" {
-		t.Fatalf("dispatch(help json) stderr = %q", result.stderr)
+	if res, err := app.dispatch(t.Context(), model.Actor{}, commandRequest{args: []string{"help", "volume", "unknown"}}); err == nil || res.exitCode != 2 {
+		t.Fatal(res, err)
 	}
 }
 

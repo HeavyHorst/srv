@@ -33,6 +33,7 @@ func TestCommandKeepAliveOverSSH(t *testing.T) {
 		{"migration prepare vm destination token", false, true},
 		{"export vm", false, true},
 		{"backup vm", false, true},
+		{"external-backup run", false, true},
 		{"restore vm backup-id", false, true},
 		{"resize vm --cpus 4", false, true},
 		{"fsck vm", false, true},

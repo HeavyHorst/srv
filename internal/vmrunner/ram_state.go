@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +30,7 @@ type ramState struct {
 	Attempt         StartResultRequest
 	Config          string
 	Disk            fileStamp
+	Volumes         map[string]fileStamp `json:",omitempty"`
 	Binary          string
 	SnapshotVersion string
 	// A cache entry may be dropped at any time: its guest froze its disks
@@ -43,7 +46,11 @@ type fileStamp struct {
 }
 
 func stampFile(path string) (fileStamp, error) {
-	f, err := storage.OpenNoSymlinks(path, unix.O_RDONLY)
+	return stampDrive(path, "")
+}
+
+func stampDrive(path, mounted string) (fileStamp, error) {
+	f, err := storage.OpenNoSymlinks(path, unix.O_PATH)
 	if err != nil {
 		return fileStamp{}, err
 	}
@@ -55,13 +62,52 @@ func stampFile(path string) (fileStamp, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return fileStamp{}, fmt.Errorf("not a regular file: %s", path)
 	}
+	if mounted != "" {
+		var drive unix.Stat_t
+		if err := unix.Lstat(mounted, &drive); err != nil {
+			return fileStamp{}, fmt.Errorf("check jailed drive %s: %w", mounted, err)
+		}
+		if st.Dev != drive.Dev || st.Ino != drive.Ino {
+			return fileStamp{}, fmt.Errorf("%s no longer matches jailed drive %s", path, mounted)
+		}
+	}
 	return fileStamp{st.Ino, st.Size, st.Mtim}, nil
+}
+
+// A running VMM uses pinned bind mounts, not necessarily the current files at
+// the instance paths. Check the mapping before pause and again at capture.
+func (s *Server) stampVolumes(name string, ids []string, jailRoot string) (map[string]fileStamp, error) {
+	stamps := make(map[string]fileStamp, len(ids))
+	for i, id := range ids {
+		if !dataVolumeID.MatchString(id) || (i > 0 && id <= ids[i-1]) {
+			return nil, errors.New("invalid or unordered data volume IDs")
+		}
+		path := filepath.Join(s.config.InstancesDir, name, "volumes", id, "data.img")
+		var mounted string
+		if jailRoot != "" {
+			mounted = filepath.Join(jailRoot, fmt.Sprintf("drive-%d", i+1))
+		}
+		stamp, err := stampDrive(path, mounted)
+		if err != nil {
+			return nil, fmt.Errorf("stamp volume %q: %w", id, err)
+		}
+		stamps[id] = stamp
+	}
+	if jailRoot != "" {
+		// Old receipts did not record attachments. Never infer them from
+		// today's attachment markers or save a root-only image by mistake.
+		if _, err := os.Lstat(filepath.Join(jailRoot, fmt.Sprintf("drive-%d", len(ids)+1))); !errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("cannot verify jailed drives against start receipt; cold-start before suspending")
+		}
+	}
+	return stamps, nil
 }
 
 func resumeConfig(req StartRequest) string {
 	req.RequestID, req.HostBootID = "", ""
 	req.Bootstrap = Bootstrap{}
 	req.DiscardState = false
+	req.ShutdownTimeoutSeconds = 0 // Runner policy does not affect the saved guest.
 	b, _ := json.Marshal(req)
 	return receiptKey(string(b))
 }
@@ -118,9 +164,13 @@ func (s *Server) discardRAMState(name string) error {
 
 // Probe the actual rename boundary, including distinct mounts of one device
 // and Btrfs subvolumes. Reject unsupported layouts before recording save intent.
-func (s *Server) checkRAMStateLayout(name string) error {
+func (s *Server) checkRAMStateLayout(r *startReceipt) error {
+	name := r.Name
 	jail, err := resolveJailerRuntimePaths(s.config.JailerBaseDir, s.config.FirecrackerBinary, name)
 	if err != nil {
+		return err
+	}
+	if _, err := s.stampVolumes(name, r.Volumes, jail.RootDir); err != nil {
 		return err
 	}
 	source, err := os.CreateTemp(jail.RootDir, ".ram-layout-")
@@ -316,6 +366,10 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopA
 	if err != nil {
 		return err
 	}
+	state.Volumes, err = s.stampVolumes(r.Name, r.Volumes, jail.RootDir)
+	if err != nil {
+		return err
+	}
 	for _, name := range []string{"vmstate", "memory"} {
 		path := filepath.Join(stage, name)
 		f, err := storage.OpenNoSymlinks(path, unix.O_RDONLY)
@@ -380,6 +434,16 @@ func (s *Server) ramStateUnusable(ctx context.Context, req StartRequest, state *
 	}
 	if disk != state.Disk {
 		return "", errors.New("disk changed since suspend; use start --discard-state")
+	}
+	if !slices.Equal(r.Volumes, req.Volumes) || len(state.Volumes) != len(req.Volumes) {
+		return "", errors.New("RAM state does not match attached volumes; use start --discard-state")
+	}
+	volumes, err := s.stampVolumes(req.Name, req.Volumes, "")
+	if err != nil {
+		return "", fmt.Errorf("verify suspended volumes: %w; use start --discard-state", err)
+	}
+	if !maps.Equal(volumes, state.Volumes) {
+		return "", errors.New("volume changed since suspend; use start --discard-state")
 	}
 	if state.SnapshotVersion == "" {
 		return "snapshot manifest has no format version", nil

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -23,6 +24,63 @@ type SubvolumeIdentity struct {
 	ID           string `json:"id"`
 	ParentUUID   string `json:"parent_uuid,omitempty"`
 	ReceivedUUID string `json:"received_uuid,omitempty"`
+}
+
+// ImageBase follows a disk through snapshots and send/receive, independently
+// of short-lived template parents. Digest identifies the immutable image cache
+// entry; UUID prevents adopting a replacement subvolume at the same pathname.
+type ImageBase struct {
+	Digest string `json:"digest"`
+	UUID   string `json:"uuid"`
+}
+
+const imageBaseAttribute = "user.srv.image-base"
+
+func (b ImageBase) valid() bool {
+	id, err := uuid.Parse(b.UUID)
+	return len(b.Digest) == 64 && strings.Trim(b.Digest, "0123456789abcdef") == "" &&
+		err == nil && id != uuid.Nil && id.String() == b.UUID
+}
+
+// ReadImageBase returns an empty identity for legacy disks without provenance.
+func ReadImageBase(path string) (ImageBase, error) {
+	f, err := OpenNoSymlinks(path, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return ImageBase{}, err
+	}
+	defer f.Close()
+	var buf [256]byte
+	n, err := unix.Fgetxattr(int(f.Fd()), imageBaseAttribute, buf[:])
+	if errors.Is(err, unix.ENODATA) {
+		return ImageBase{}, nil
+	}
+	if err != nil {
+		return ImageBase{}, err
+	}
+	var base ImageBase
+	if err := json.Unmarshal(buf[:n], &base); err != nil || !base.valid() {
+		return ImageBase{}, errors.New("invalid disk image-base identity")
+	}
+	return base, nil
+}
+
+func WriteImageBase(path string, base ImageBase) error {
+	if !base.valid() {
+		return errors.New("invalid disk image-base identity")
+	}
+	f, err := OpenNoSymlinks(path, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	b, err := json.Marshal(base)
+	if err != nil {
+		return err
+	}
+	if err := unix.Fsetxattr(int(f.Fd()), imageBaseAttribute, b, 0); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 // Command is a test seam. Production operations never invoke sudo or acquire

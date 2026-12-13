@@ -1,0 +1,15 @@
+[Unit]
+Description=Create and replicate a complete srv host snapshot
+Wants=network-online.target
+After=network-online.target srv.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/srv/backup.env
+StateDirectory=srv-backup
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/srv backup run $BACKUP_ARGS /var/lib/srv-backup ${SRV_DATA_DIR} ${SRV_ADMIN} ${BACKUP_HOST}
+UMask=0077
+TimeoutStartSec=8h
+PrivateTmp=yes
+NoNewPrivileges=yes

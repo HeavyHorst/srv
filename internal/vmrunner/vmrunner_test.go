@@ -91,8 +91,22 @@ func TestNewRootDriveUsesWritebackCache(t *testing.T) {
 }
 
 func TestDriveAttachmentWithDiscard(t *testing.T) {
-	for _, mode := range []string{"cold-boot", "rejected", "ram-restore"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		mode   string
+		vcpus  int64
+		queues int
+	}{
+		{"single-cpu", 1, 0},
+		{"two-cpus", 2, 2},
+		{"four-cpus", 4, 2},
+		{"seven-cpus", 7, 2},
+		{"eight-cpus", 8, 4},
+		{"large", 32, 4},
+		{"rejected", 4, 2},
+		{"ram-restore", 4, 2},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			mode := tc.mode
 			root := shortReceiptDir(t)
 			s := NewServer(nil, ServerConfig{InstancesDir: root})
 			instance := filepath.Join(root, "demo")
@@ -104,11 +118,13 @@ func TestDriveAttachmentWithDiscard(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			bodies := make(chan map[string]any, 1)
+			bodies := make(chan map[string]any, 2)
 			api := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				wantPath := "/drives/rootfs"
 				if mode == "ram-restore" {
 					wantPath = "/snapshot/load" // A restore must not replace the saved device.
+				} else if len(bodies) == 1 {
+					wantPath = "/drives/data_db_1"
 				}
 				if r.Method != http.MethodPut || r.URL.Path != wantPath {
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
@@ -132,7 +148,8 @@ func TestDriveAttachmentWithDiscard(t *testing.T) {
 			t.Cleanup(func() { api.Close(); s.closeFirecrackerClient(socket) })
 
 			m, err := firecracker.NewMachine(context.Background(), firecracker.Config{
-				Drives: []models.Drive{newRootDrive("/host/rootfs.img")},
+				Drives:     instanceDrives("/host/disk/rootfs.img", []string{"db-1"}),
+				MachineCfg: models.MachineConfiguration{VcpuCount: &tc.vcpus},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -141,6 +158,7 @@ func TestDriveAttachmentWithDiscard(t *testing.T) {
 			// The jail setup rewrites this after handler construction. Attachment
 			// must use the current machine config, not a captured host path.
 			m.Cfg.Drives[0].PathOnHost = firecracker.String("drive-0")
+			m.Cfg.Drives[1].PathOnHost = firecracker.String("drive-1")
 			if mode == "ram-restore" {
 				if err := os.Mkdir(s.ramStateDir("demo"), 0700); err != nil {
 					t.Fatal(err)
@@ -168,10 +186,28 @@ func TestDriveAttachmentWithDiscard(t *testing.T) {
 				want := map[string]any{
 					"drive_id": "rootfs", "path_on_host": "drive-0",
 					"is_root_device": true, "is_read_only": false,
-					"cache_type": "Writeback", "io_engine": "Sync", "discard": true,
+					"cache_type": "Writeback", "io_engine": "Async", "discard": true,
+				}
+				if tc.queues != 0 {
+					want["num_queues"] = float64(tc.queues)
 				}
 				if !reflect.DeepEqual(body, want) {
 					t.Fatalf("drive configuration = %#v, want %#v", body, want)
+				}
+				if mode == "rejected" {
+					if len(bodies) != 0 {
+						t.Fatal("retried or attached another drive after rejection")
+					}
+					return
+				}
+				want["drive_id"], want["path_on_host"], want["is_root_device"] = "data_db_1", "drive-1", false
+				select {
+				case data := <-bodies:
+					if !reflect.DeepEqual(data, want) {
+						t.Fatalf("volume configuration = %#v, want %#v", data, want)
+					}
+				default:
+					t.Fatal("no volume configuration received")
 				}
 			default:
 				t.Fatal("no device configuration received")

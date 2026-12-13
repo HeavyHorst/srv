@@ -9,11 +9,22 @@ changed boundary.
 ```bash
 go test ./...
 go vet ./...
-gofmt -l cmd internal
+gofmt -l cmd internal test
 ```
+
+Branch pushes and pull requests run formatting, vet (including the QEMU build
+tags), build, coverage and race checks. They do not boot VMs. At 01:43 UTC,
+`Nightly Go tests` runs the generated lifecycle models, fuzzing and mutation
+audit. Both nightly workflows also support **Run workflow** in GitHub Actions.
 
 The default suite covers the store, provision, service, vmrunner, nethelper,
 config, front, and CLI packages. It needs no root, no KVM, and no network.
+
+CI instruments `./internal/...` across all test binaries. The job summary
+shows statement coverage by package. Pull requests compare against the base
+commit on the same runner and list newly skipped tests separately. If the base
+checkout or test run fails, CI warns and reports current coverage alone. A coverage
+drop or a new skip calls for review; neither imposes a percentage gate.
 
 ## Race
 
@@ -41,16 +52,40 @@ stops. Generation is derandomized, and eligible IDs are sorted for replay and
 shrinking.
 
 The store model remains sequential. A separate service property test generates
-groups of `inspect`, `stop`, `delete`, and `migration prepare` commands and queues
-them behind a runner RPC barrier, then races two retries of the original stop.
+groups of `inspect`, `stop`, `delete`, `migration prepare` and resume commands
+with a foreign request ID. It queues them behind a runner RPC barrier, then
+queues duplicate retries behind the original retry.
 It checks the actual command handlers and SQLite, including absence of conflicting
 fences and exactly one successful retry. It does not enumerate all schedules.
+
+Other tests queue a start behind cleanup, migration preparation, or cold
+offload. They check that the start sees the new fence or disk state. The
+provisioner tests also try to import a name during deletion and delete a pool
+while the runner is resizing it.
 
 ```bash
 go test ./internal/service -run '^TestConcurrentCacheStopLifecycle$' -count=1
 ```
 
-Set `HEGEL_STATISTICS=1` to print rule-event counts.
+Use `HEGEL_STATISTICS=1` and `go test -v` to see the percentage of cases that
+exercised each event. The fast profile runs 40 store cases and 20 service
+cases with up to four contenders and four duplicate retries.
+
+The Nightly Go tests workflow uses its run ID as the seed. Both models run
+500 cases, with up to 50 store steps or ten contenders and ten duplicate
+retries. The job fails if either model does not pass and warns about missing
+critical events. Its `lifecycle-replay`
+artifact records the seed, event frequencies and Hegel's minimized example
+on failure. To repeat the inputs, use the same revision and seed:
+
+```bash
+SRV_LIFECYCLE_SEED=20261211 go test -v -count=1 -timeout=55m \
+  ./internal/store ./internal/service \
+  -run '^(TestLifecycleStateMachine|TestConcurrentCacheStopLifecycle)$'
+```
+
+The seed controls generated inputs, not goroutine scheduling. The workflow
+also accepts a seed when started manually.
 
 ## Provision policy matrix
 
@@ -69,7 +104,11 @@ skipped.
 ## Process-crash matrices
 
 - `internal/store`: SIGKILL at every scripted lifecycle boundary, reopen, and
-  exact durable-prefix checks.
+  exact durable-prefix checks. Bootstrap admission must persist the generation
+  and request together. Pool growth reserves memory before the runner call;
+  shrink releases it only when the matching request finishes. A provisioner
+  test cancels the database write after runner success, reopens the store,
+  and retries the original shrink.
 - `internal/vmrunner`: SIGKILL while holding the name lock, SIGKILL after the
   accepted receipt is durable, receipt-scan recovery, and a started receipt whose
   runtime cannot be verified.
@@ -102,6 +141,30 @@ subprocess fixture. They do not simulate power loss, all kernel I/O errors, or
 real Firecracker end to end.
 
 ## QEMU integration tests
+
+At 02:17 UTC, `Nightly QEMU` runs `net`, `durability`, `btrfs`, `front` and
+`drbd` on GitHub-hosted runners using software emulation.
+Failed jobs upload the guest serial logs. The Btrfs job runs the coldstore
+tests as root in its Debian container, then runs `TestBtrfsTwoFilesystems`
+inside QEMU so only the guest needs to mount disks.
+
+The same workflow runs `backup`, `lifecycle`, `orb-cold`, `cluster` and
+`drbd-vm` one at a time on a dedicated runner, only on the default branch.
+Without the runner setting, CI warns and skips these five suites. To enable them:
+
+1. Provision isolated, disposable Linux x64 GitHub Actions runners with label
+   `srv-kvm`, Docker, nested KVM and enough RAM for four 1536 MiB guests plus
+   the build. Restrict the runner group to this repository's `qemu.yml` on
+   `main`. Do not use a production machine for this public repository.
+2. Place the Firecracker CI kernels `vmlinux-6.1.141` and `vmlinux-6.1.155`
+   in `/opt/srv-ci/`. Run `make firecracker` and copy the entire directory
+   `build/firecracker/<revision>-x86_64` under `/opt/srv-ci/`. Refresh it
+   when `contrib/firecracker/revision` changes. CI mounts this directory
+   read-only and checks the binary hashes before each test.
+3. Set the repository Actions variable `SRV_NESTED_KVM` to `true` and run
+   **Nightly QEMU** on `main`. Check that all ten suites ran.
+
+To run the software-emulated suites locally:
 
 ```bash
 python3 test/qemu/run.py all --kernel /path/to/vmlinuz \
@@ -179,6 +242,95 @@ needs neither root nor KVM. QEMU has no external NIC.
   isolation. Check that an orphan firewall rule blocks absence proof and that
   retrying an old cleanup receipt preserves a reused TAP's policy.
 
+### VM lifecycle with nested KVM
+
+Run `lifecycle` separately from `all`. QEMU needs access to `/dev/kvm` and
+nested virtualization. Use the Firecracker and jailer pair from `make firecracker`
+and two guest kernels with different releases, virtio PCI, IP autoconfiguration
+and ext4 built in. The test ran with the Firecracker CI kernels 6.1.141 and
+6.1.155. The outer kernel needs cgroup v2, Btrfs, KVM, TAP, dummy and loop
+support. Install `iproute2`, `e2fsprogs`, `losetup`, GNU `cp` and the Btrfs
+tools described above.
+
+```bash
+python3 test/qemu/run.py lifecycle --kernel "$QEMU_KERNEL" --modules "$MODULE_DIR" \
+    --busybox /usr/bin/busybox --firecracker "$FIRECRACKER" \
+    --guest-kernel "$VMLINUX_A" --upgrade-kernel "$VMLINUX_B" --logs /tmp/srv-life-logs
+```
+
+The guest checks files on the root disk and two data volumes before reporting
+ready. The test switches kernels, fails guest bootstrap and rolls back. It kills
+Firecracker, restarts `srv` during backoff and restarts the runner before draining
+the host. A 20-second guest flush distinguishes forced stops from clean shutdowns.
+
+The source host boots again from the same Btrfs disk. It takes a snapshot,
+reassembles writable copies of its components and starts the VM. After a live
+backup and restore, the test interrupts a portable migration, boots the source
+again and retries. The second host checks the migration receipt and volume
+checksums before booting. The hosts use an isolated TCP link and preconfigured
+TAPs. This suite skips frontend SSH routing, NAT and systemd unit ordering.
+
+### Native migration through the frontend
+
+`cluster` runs four QEMU hosts with separate Btrfs disks on a private Ethernet
+hub. The storage host runs the SSH cold store, test tailnet and SSH client.
+The frontend routes commands to two independent `srv` hosts, each with its own
+network helper, runner and jailed Firecracker guests. No external tailnet or
+host network bridge is involved.
+
+Use the `lifecycle` prerequisites, one guest kernel, the `net` firewall tools
+and modules, OpenSSH client and server tools, `zstd`, `setpriv` and `fallocate`.
+Allow 1536 MiB per QEMU host plus room for the build. Run separately from `all`:
+
+```bash
+python3 test/qemu/run.py cluster --kernel "$QEMU_KERNEL" --modules "$MODULE_DIR" \
+    --busybox /usr/bin/busybox --firecracker "$FIRECRACKER" \
+    --guest-kernel "$VMLINUX_A" --logs /tmp/srv-cluster-logs
+```
+
+The test compares source NIC bytes for two migrations from the same image.
+The second transfer must skip the shared base. The guest checks its data by
+printing SHA-256 digests and a boot ID on each boot. The suite also exercises
+return migration with a volume, pooled and fixed memory, migration from cold
+storage, placement, duplicate names, capacity limits and a backend that dies
+during creation.
+
+The receiver pauses after 256 KiB so the harness can fill the target, cut
+connectivity or kill the frontend, source or target. After each host crash
+the harness restarts all four hosts from disk. It checks the source fence,
+discards the incomplete transfer on the destination and explicitly aborts
+before restarting the source. A separate client disconnect after import tests
+recovery with a matching receipt. These are operator recovery steps, not
+automatic retries. See [migration recovery](../getting-started/multi-host.md#interrupted-migrations).
+
+For a replicated disk rather than a migration, run the separate
+[DRBD Firecracker takeover test](../../test/qemu/drbd-vm.md). It verifies
+SQLite commits acknowledged before the primary died. The harness confirms
+that the primary QEMU process has exited before authorizing promotion.
+
+### Orb cold storage across host restarts
+
+Use the same nested KVM setup with one guest kernel that supports virtio-vsock.
+Install OpenSSH client and server tools, `zstd` and Python 3 with `AF_VSOCK`
+support. The harness copies the local Python interpreter and standard library
+into a small ext4 guest image to run the repository's Orb agent.
+
+```bash
+python3 test/qemu/run.py orb-cold --kernel "$QEMU_KERNEL" --modules "$MODULE_DIR" \
+    --busybox /usr/bin/busybox --firecracker "$FIRECRACKER" \
+    --guest-kernel "$VMLINUX_A" --logs /tmp/srv-orb-logs
+```
+
+The Orb writes 8 MiB of random data before a cache stop. The test calls the
+retention sweep just before and at the deadline instead of waiting an hour.
+It cuts the SSH upload and then fills the second host's disposable Btrfs disk.
+Both failures must leave the local disk byte-for-byte intact. A successful retry
+must remove the local disk and cached RAM.
+
+Both QEMU hosts boot again from their respective disks. The test cuts the
+first download and checks that the Orb stays stopped without a partial rootfs.
+On retry the guest must report the original SHA-256 digest and a new boot ID.
+
 ## Firecracker and Btrfs recovery
 
 Run on a disposable Linux host with root, systemd, `/dev/kvm`, Btrfs and
@@ -228,7 +380,11 @@ Targets:
 
 A returned error is a normal result only when the target's contract expects one;
 a panic, hang, or violated contract fails. The committed seeds run in the normal
-`go test` tier. CI runs a 20-second campaign for nine high-value targets.
+`go test` tier.
+The nightly workflow discovers every fuzz target in the six packages above,
+checks that all 14 required targets are present, and runs each for two minutes.
+On failure, download the package's `fuzz-*`
+artifact and restore its contents under that package's `testdata/fuzz/`.
 
 ## Mutation audit
 
@@ -239,11 +395,12 @@ python3 test/mutation_audit.py
 The audit copies the worktree, verifies the unmodified focused tests pass, then
 disables one durable guard at a time. Each mutant must fail with a focused test
 assertion; a surviving mutant, missing anchor, build/setup failure, or timeout
-fails the audit. It covers cleanup fence deletion, deleting-state commit, request
-rebinding, begin-phase gating, reserve collision, finalize receipt publication,
-the migration import-fence policy guard, and the dispatcher rule that only
-srv's explicit create refusal (exit status 3) releases a `creating` fence. The original worktree is not
-modified.
+fails the audit. Store checks cover pool resize request IDs, cache-stop commands,
+cleanup fences and TAP identity, deleting-state commits, request rebinding,
+begin-phase gating, import collisions, and the phase and publication of import
+receipts. The audit also checks migration and deletion policy and verifies that
+only srv's explicit create refusal (exit status 3) releases a `creating` fence
+in the dispatcher. The original worktree is not modified.
 
 ## Benchmarks
 

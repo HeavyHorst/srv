@@ -16,6 +16,24 @@ ssh srv -- --json inspect demo
 ssh srv -- --json status
 ```
 
+## Discover commands and permissions
+
+```bash
+ssh srv help
+ssh srv help volume create
+ssh srv -- --json help | jq -r '.commands[] | select(.allowed) | .synopsis'
+ssh srv -- --json help external-backup restore-vm
+```
+
+Text and JSON use the same catalog. Each entry reports its syntax, purpose,
+`admin_only`, `allowed` for the caller and `supports_json`. These are command
+permissions. Individual resources, options, host configuration and VM state
+can impose further restrictions. Asking for help never runs the command.
+
+On `srv-front`, `help` explains routing. `--json help` includes frontend rules
+and each backend's catalog in `hosts[].data` or an error in `hosts[].error`.
+Use `help volume --host HOST` or `--json help --host HOST` for one backend.
+
 ## Instance commands
 
 | Command | Description |
@@ -238,7 +256,7 @@ For pooled VMs, `resize --ram` keeps the VM in the same pool unless `--pool` or 
 
 | Command | Description |
 |---------|-------------|
-| `backup create <name>` | Create a backup from a stopped VM |
+| `backup create <name>` | Back up the VM and all volumes. Stop the VM first for consistency across disks. |
 | `backup list <name>` | List backups for a VM |
 | `backup delete <name> <backup-id>` | Permanently delete a backup |
 | `restore <name> <backup-id>` | Restore a stopped VM from a backup |
@@ -246,6 +264,27 @@ For pooled VMs, `resize --ram` keeps the VM in the same pool unless `--pool` or 
 Backup and restore commands support normal VMs only. Orbs reject all four
 commands, including for admins. Old Orb backups remain untouched even when the Orb
 is deleted; clean them up manually if desired. Project templates remain supported.
+
+For a single volume, use `volume backup <name> <id>` or `volume restore <name> <id>`
+while the VM is stopped. Each volume has one local backup slot. `snapshot create`
+is an admin command for a local host snapshot.
+
+### External backups (admin only)
+
+Configure [restricted backup roles](../tasks/external-backups.md#admin-commands-over-ssh)
+first. Use `--host HOST` on the frontend. These commands require a non-PTY
+session and do not support `--json`.
+
+| Command | Description |
+| --- | --- |
+| `external-backup run` | Start a host backup and wait for the vault receipt |
+| `external-backup status` | Show the last acknowledged source checkpoint |
+| `external-backup list` | Show generations, receipts, depths and parents |
+| `external-backup verify ID RECEIPT` | Check the chain including all file hashes |
+| `external-backup restore-test ID RECEIPT` | Reconstruct and check a disposable host tree |
+| `external-backup export-vm ID RECEIPT NAME` | Stream one portable VM to stdout |
+| `external-backup restore-vm ID RECEIPT NAME [--pool POOL\|--fixed-memory]` | Import one VM stopped on this host, without replacing a live or stopped instance |
+| `external-backup maintain [--apply]` | Preview expiry, or test the latest restore and prune |
 
 ## Project templates
 

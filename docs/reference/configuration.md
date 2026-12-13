@@ -266,7 +266,7 @@ SRV_FIRECRACKER_BIN=/opt/srvorb/bin/fc
 
 Here `j` is an ordinary directory in the data-root subvolume, not a separate
 subvolume or bind mount. `fc` must be a regular, root-owned executable copy of the
-matching official static Firecracker binary (root:root, mode 0755), with identical
+static Firecracker binary from `make firecracker` (root:root, mode 0755), with identical
 bytes. Do not use a symlink: the jailer canonicalizes its executable path, while
 srv derives the workspace from the configured executable basename. The jailed
 API socket path is 103 bytes for a 60-character name and 106 for a 63-character

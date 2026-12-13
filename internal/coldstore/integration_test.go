@@ -132,6 +132,105 @@ func testBtrfsTwoFilesystems(t *testing.T, compression string) {
 			t.Fatal(err)
 		}
 	}
+	t.Run("original image survives template GC", func(t *testing.T) {
+		original := filepath.Join(local, "image-work")
+		if err := storage.CreateSubvolume(ctx, original); err != nil {
+			t.Fatal(err)
+		}
+		contents := make([]byte, 512<<10)
+		for i := range contents {
+			contents[i] = byte(i*31 + i/256)
+		}
+		if err := os.WriteFile(filepath.Join(original, "rootfs.img"), contents, 0600); err != nil {
+			t.Fatal(err)
+		}
+		basePath := filepath.Join(local, "original-image")
+		if err := storage.SnapshotSubvolume(ctx, original, basePath, true); err != nil {
+			t.Fatal(err)
+		}
+		baseID, err := storage.ValidateDiskSubvolume(ctx, basePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := fmt.Sprintf("%x", sha256.Sum256(contents))
+		base := Object{ID: baseID.UUID, UUID: baseID.UUID, SHA256: digest, Size: int64(len(contents))}
+		identity := storage.ImageBase{Digest: digest, UUID: baseID.UUID}
+		if err := storage.WriteImageBase(original, identity); err != nil {
+			t.Fatal(err)
+		}
+		// Include both prepared-project changes and subsequent guest writes.
+		write := func(path string, offset int64, data []byte) {
+			t.Helper()
+			f, err := os.OpenFile(filepath.Join(path, "rootfs.img"), os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if _, err := f.WriteAt(data, offset); err != nil {
+				t.Fatal(err)
+			}
+		}
+		prepared := bytes.Repeat([]byte("prepared project"), 256)
+		write(original, 64<<10, prepared)
+		copy(contents[64<<10:], prepared)
+		template := filepath.Join(local, "project-template")
+		guest := filepath.Join(local, "template-guest")
+		if err := storage.SnapshotSubvolume(ctx, original, template, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.SnapshotSubvolume(ctx, template, guest, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.RemoveTree(ctx, template); err != nil {
+			t.Fatal(err)
+		}
+		changed := bytes.Repeat([]byte("guest writes"), 256)
+		write(guest, 256<<10, changed)
+		copy(contents[256<<10:], changed)
+		snapshot := filepath.Join(local, "template-guest-send")
+		if err := storage.SnapshotSubvolume(ctx, guest, snapshot, true); err != nil {
+			t.Fatal(err)
+		}
+		id, err := storage.ValidateDiskSubvolume(ctx, snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id.ParentUUID == base.UUID {
+			t.Fatal("fixture did not create an indirect base")
+		}
+		o := Object{ID: uuid.NewString(), UUID: id.UUID, Parent: base.ID, Size: int64(len(contents)), SHA256: fmt.Sprintf("%x", sha256.Sum256(contents))}
+		upload(base, basePath, "")
+		upload(o, snapshot, basePath)
+		remoteDisk := filepath.Join(root, "objects", o.ID, "disk")
+		if got, err := storage.ReadImageBase(remoteDisk); err != nil || got != identity {
+			t.Fatalf("send/receive lost image identity: %+v %v", got, err)
+		}
+		var stream bytes.Buffer
+		if err := invoke(request{Operation: "get", Object: Object{ID: o.ID}, Parent: base.ID}, nil, &stream); err != nil {
+			t.Fatal(err)
+		}
+		restored := filepath.Join(local, "template-guest-return")
+		if err := os.Mkdir(restored, 0700); err != nil {
+			t.Fatal(err)
+		}
+		commands := [][]string{{"btrfs", "receive", restored}}
+		if compression == "zstd" {
+			commands = append([][]string{{"zstd", "-q", "-d", "-c"}}, commands...)
+		}
+		if err := pipeline(ctx, &stream, io.Discard, commands...); err != nil {
+			t.Fatal("incremental hydration against original image", err)
+		}
+		disk, err := receivedDisk(ctx, restored, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(filepath.Join(disk, "rootfs.img")); err != nil || !bytes.Equal(got, contents) {
+			t.Fatalf("roundtrip lost template or guest data: %v", err)
+		}
+		if got, err := storage.ReadImageBase(disk); err != nil || got != identity {
+			t.Fatalf("hydration lost image identity: %+v %v", got, err)
+		}
+	})
 	t.Run("local shared base migration", func(t *testing.T) {
 		store, err := os.MkdirTemp(remote, "coldstore-local-test-")
 		if err != nil {

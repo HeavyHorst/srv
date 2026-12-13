@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"time"
 
@@ -131,7 +132,7 @@ func (s *Server) evictRAMCache(ctx context.Context, entry ramCacheEntry) (bool, 
 	}
 	defer unlock()
 	state, err := s.readRAMState(entry.name)
-	if err != nil || state == nil || *state != entry.state {
+	if err != nil || state == nil || !reflect.DeepEqual(*state, entry.state) {
 		return false, nil
 	}
 	return true, s.discardRAMState(entry.name)

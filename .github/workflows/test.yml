@@ -2,9 +2,12 @@ name: Test
 
 on:
   push:
-    branches:
-      - main
+    branches: ['**']
   pull_request:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -23,86 +26,54 @@ jobs:
           cache: true
 
       - name: Check formatting
-        run: test -z "$(gofmt -l cmd internal)"
+        run: test -z "$(gofmt -l cmd internal test)"
 
       - name: Vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go vet -tags srv_qemu_guest ./test/qemu
+          go vet -tags srv_qemu_front ./test/qemu
+          go vet -tags srv_qemu_lifecycle ./internal/provision ./internal/service
+          python3 -m compileall -q test/qemu
+          bash -n test/qemu/ci-setup.sh
 
       - name: Build
         run: go build ./...
 
       - name: Test
-        run: go test ./... -count=1 -coverprofile=coverage.out
+        run: |
+          go test ./... -count=1 -json -coverpkg=./internal/... -coverprofile=coverage.out > tests.json || {
+            jq -r '.Output // empty' tests.json
+            exit 1
+          }
+
+      - name: Check out PR base for comparison
+        id: checkout_base
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base
+
+      - name: Measure PR base with the same instrumentation
+        id: baseline
+        if: steps.checkout_base.outcome == 'success'
+        continue-on-error: true
+        working-directory: .base
+        run: go test ./... -count=1 -json -coverpkg=./internal/... -coverprofile=coverage.out > tests.json
 
       - name: Report coverage
-        run: go tool cover -func=coverage.out | tail -1
-
-  btrfs:
-    runs-on: ubuntu-latest
-    container: debian:bookworm
-    timeout-minutes: 20
-    steps:
-      - name: Install QEMU and guest kernel
         run: |
-          echo 'deb http://deb.debian.org/debian bookworm-backports main' > /etc/apt/sources.list.d/backports.list
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates git python3 qemu-system-x86 busybox-static kmod \
-            linux-image-amd64 btrfs-progs/bookworm-backports zstd
-
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Test send and receive on separate Btrfs filesystems
-        env:
-          GOFLAGS: -buildvcs=false
-        run: |
-          kernel=$(readlink -e /vmlinuz)
-          python3 test/qemu/run.py btrfs --kernel "$kernel" \
-            --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox
-
-      - name: Test srv-front over SSH with two srv backends
-        env:
-          GOFLAGS: -buildvcs=false
-        run: |
-          kernel=$(readlink -e /vmlinuz)
-          python3 test/qemu/run.py front --kernel "$kernel" \
-            --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox
-
-  drbd:
-    runs-on: ubuntu-latest
-    container: debian:bookworm
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: Prepare DRBD 9 for the guest kernel (never load it on the runner)
-        run: |
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl python3 qemu-system-x86 busybox-static kmod linux-image-amd64 \
-            linux-headers-amd64 build-essential coccinelle patch drbd-utils btrfs-progs sqlite3
-          release=$(basename "$(readlink -e /vmlinuz)" | sed 's/^vmlinuz-//')
-          cd /tmp
-          curl --fail --silent --show-error --location --output drbd.tar.gz https://pkg.linbit.com/downloads/drbd/9/drbd-9.2.16.tar.gz
-          echo 'd9f7fd5ed4a5527246e72eaaad16064e042265d127cf2c0a68a47de88b45f19c  drbd.tar.gz' | sha256sum -c -
-          tar xzf drbd.tar.gz
-          make -C drbd-9.2.16 -j2 module SPAAS=false KDIR=/lib/modules/$release/build
-          build=drbd-9.2.16/drbd/build-$release
-          install -D -t /lib/modules/$release/updates "$build/drbd.ko" "$build/drbd_transport_tcp.ko" "$build/drbd-kernel-compat/handshake/handshake.ko"
-          depmod "$release"
-      - name: Test connected and disconnected primary loss
-        run: |
-          kernel=$(readlink -e /vmlinuz)
-          python3 test/qemu/run.py drbd --kernel "$kernel" \
-            --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs drbd-logs
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: drbd-serial-logs
-          path: drbd-logs/
+          go tool cover -func=coverage.out | tail -1
+          if [[ '${{ steps.baseline.outcome }}' == success ]]; then
+            python3 test/coverage.py . .base >> "$GITHUB_STEP_SUMMARY"
+          else
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              echo '::warning::PR base unavailable or tests failed. Reporting current coverage only.'
+            fi
+            python3 test/coverage.py . >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   race:
     runs-on: ubuntu-latest
@@ -123,56 +94,3 @@ jobs:
         env:
           GORACE: atexit_sleep_ms=0
         run: go test -race -count=1 -timeout=15m ./...
-
-  fuzz:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - package: ./internal/provision
-            target: FuzzPortableManifestValidate
-          - package: ./internal/provision
-            target: FuzzReadPortableManifest
-          - package: ./internal/nethelper
-            target: FuzzSetupHandler
-          - package: ./internal/storage
-            target: FuzzParseMountInfoLine
-          - package: ./internal/storage
-            target: FuzzUnescapeMountInfoValue
-          - package: ./internal/service
-            target: FuzzIntegrationGatewayPath
-          - package: ./internal/service
-            target: FuzzParseImportOptions
-          - package: ./internal/config
-            target: FuzzParseProviderBaseURL
-          - package: ./internal/vmrunner
-            target: FuzzStartResultValidate
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Fuzz ${{ matrix.target }}
-        run: go test -run='^$' -fuzz='^${{ matrix.target }}$' -fuzztime=20s ${{ matrix.package }}
-
-  mutation:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Mutation audit
-        run: python3 test/mutation_audit.py

@@ -83,6 +83,17 @@ if [ "$node" = replacement-a ]; then
 fi
 until synced; do sleep 1; done
 
+boot_vm() {
+    /sbin/modprobe "$(cat /kvm-module)"
+    [ -c /dev/kvm ]
+    cat >/tmp/config <<EOF
+{"boot-source":{"kernel_image_path":"/vmlinux","boot_args":"console=ttyS0 reboot=k panic=1 quiet root=/dev/vda rw init=/init drbd.node=$node"},
+ "machine-config":{"vcpu_count":1,"mem_size_mib":128},
+ "drives":[{"drive_id":"rootfs","path_on_host":"/disk/root.img","is_root_device":true,"is_read_only":false,"cache_type":"Writeback"}]}
+EOF
+    /fc --no-api --config-file /tmp/config </dev/null
+}
+
 commit() {
     if [ "$#" = 0 ]; then read -r token; else token=$1; fi
     case "$token" in ''|*[!0-9a-f]*) exit 1;; esac
@@ -106,6 +117,17 @@ fi
 if [ "$node" = a ]; then
     mkfs.btrfs -q /dev/drbd0
     mount -t btrfs /dev/drbd0 /disk
+    if [ -f /fc ]; then
+        cp /root.img /disk/root.img
+        sync
+        echo 'SRV-READY a'
+        read -r action
+        [ "$action" = boot ]
+        synced
+        printf '%s\n' "$snapshot"
+        boot_vm
+        exit 1  # The writer must run until the host dies.
+    fi
     sqlite3 /disk/test.db 'pragma journal_mode=WAL; create table commits(token text unique not null);'
     echo 'SRV-READY a'
     commit
@@ -143,6 +165,10 @@ observer=$!
 until grep -q 'replication:Established peer-disk:UpToDate' /tmp/drbd-events; do sleep 1; done
 echo 'SRV-READY b'
 read -r action
+if [ -f /fc ]; then
+    [ "$action" = observe ]
+    standby
+fi
 if [ "$action" = observe ]; then
     synced
     first=$(( $(wc -l < /tmp/drbd-events) + 1 ))
@@ -164,6 +190,21 @@ if [ "$action" = observe ]; then
     until tail -n +"$first" /tmp/drbd-events | grep 'change connection .*connection:Connecting'; do sleep 1; done
     echo 'SRV-ALARM replication lost, standby passive'
     read -r action
+    if [ -f /fc ]; then
+        [ "$action" = fenced-vm ]
+        kill -0 "$observer"
+        [ ! -s /tmp/drbd-events.err ]
+        if grep -q '^- skipped' /tmp/drbd-events; then exit 1; fi
+        standby
+        [ "$(drbdadm cstate srv)" = Connecting ]
+        [ "$(drbdadm dstate srv)" = UpToDate/DUnknown ]
+        drbdadm primary srv
+        echo 'SRV-PROMOTED b after fence'
+        mount -t btrfs /dev/drbd0 /disk
+        boot_vm
+        echo 'SRV-PASS VM takeover'
+        exit 0
+    fi
     if [ "$action" = heal ]; then
         until synced; do sleep 1; done
         standby

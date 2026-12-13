@@ -2,15 +2,18 @@
 
 srv provides in-place backup and restore for VMs. This is useful for checkpointing VMs before risky changes and rolling them back when something goes wrong.
 
+For scheduled replication of all VMs and volumes to a separate host, see
+[incremental host backups and restore tests](external-backups.md).
+
 ## Create a backup
 
 ```bash
 ssh srv backup create demo
 ```
 
-This copies the current rootfs image into the backup store under `SRV_DATA_DIR/backups/demo/<backup-id>/`.
+This saves the rootfs and all [data volumes](volumes.md), including detached disks, under `SRV_DATA_DIR/backups/demo/<backup-id>/`.
 
-**Stopping the VM first is strongly recommended.** If you back up a running VM, the resulting rootfs is crash-consistent only — like pulling the power cord on a running machine — and the guest filesystem may need journal replay on restore. A crash-consistent backup is still better than no backup at all.
+**Stop the VM first for a consistent multi-disk backup.** On a running VM, each disk is crash-consistent and may need journal replay. Writes can occur between the individual snapshots.
 
 ## List backups
 
@@ -34,7 +37,7 @@ This permanently removes the selected backup. The VM may be running or stopped.
 ssh srv restore demo <backup-id>
 ```
 
-This replaces the current rootfs with the backup's rootfs. The VM must be stopped.
+Stop the VM first. Restore replaces the rootfs and every saved volume by ID, including its attachment state. Disks added under other IDs and independent volume backup copies survive. Older rootfs-only backups leave all volumes untouched.
 
 ## Full workflow
 
@@ -65,7 +68,6 @@ ssh srv start demo
 - **Stopped recommended for backup**: backing up a stopped VM produces a fully safe, clean-filesystem snapshot. Backups of running VMs are crash-consistent only
 - **In-place only**: backups are tied to the original VM record. They cannot be restored onto a newly created VM that reuses the same name
 - **Single host**: backups live on the same host. For cross-host migration, use [export/import](export-import-vm.md)
-- **Rootfs only**: backups capture the writable rootfs. The kernel and initrd come from the host's current configuration on the next `start`
 
 ## Backup storage
 
@@ -75,4 +77,4 @@ Backups are stored under:
 SRV_DATA_DIR/backups/<name>/<backup-id>/
 ```
 
-Monitor disk usage if you create many backups — each one is a full copy of the rootfs at that point in time.
+Snapshots and reflinks share unchanged blocks. Monitor free space as the live disks diverge from their backups.

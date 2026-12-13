@@ -1,4 +1,4 @@
-.PHONY: manual pages-build build bench mutation-audit
+.PHONY: manual pages-build build firecracker bench mutation-audit
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
@@ -12,6 +12,9 @@ pages-build:
 
 build:
 	go build -ldflags "-X srv/internal/version.Version=$(VERSION)" ./cmd/srv
+
+firecracker:
+	bash contrib/firecracker/build.sh
 
 bench:
 	go test -run '^$$' -bench . ./internal/store ./internal/service

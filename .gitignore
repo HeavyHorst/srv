@@ -10,3 +10,4 @@ images/arch-base/out/
 /srv-manual
 /manual.html
 /dist/
+/build/firecracker/

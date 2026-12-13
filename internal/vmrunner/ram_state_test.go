@@ -317,6 +317,83 @@ func TestRAMStateLifecycle(t *testing.T) {
 	}
 }
 
+func TestRAMStateVolumes(t *testing.T) {
+	for _, mode := range []string{"resume", "changed", "missing", "detached", "unstamped", "cache-changed", "legacy-receipt", "replaced-before-save"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newRAMCacheFixture(t, 64*miBBytes)
+			q := f.boot("demo", "db", "logs")
+			f.restartRunner()
+			path := filepath.Join(f.dir(q.Name), "volumes", "logs", "data.img")
+			if mode == "legacy-receipt" {
+				r, err := f.s.readReceipt(resultRequest(q))
+				if err != nil || r == nil {
+					t.Fatalf("receipt: %+v %v", r, err)
+				}
+				r.Volumes = nil
+				if err := f.s.writeReceipt(*r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "replaced-before-save" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("logs"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cache := mode == "cache-changed"
+			err := f.stop(q, func(r *StopRequest) { r.CacheState, r.SaveState = cache, !cache })
+			if mode == "legacy-receipt" || mode == "replaced-before-save" {
+				if err == nil || f.cached(q.Name) != nil || f.read(q.Name, "vm-state") != "" {
+					t.Fatalf("unsafe capture: %v", err)
+				}
+				if err := f.stop(q, func(r *StopRequest) { r.CacheState = false }); err != nil {
+					t.Fatal("plain stop blocked:", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := f.cached(q.Name)
+			if state == nil || state.Cache != cache || len(state.Volumes) != 2 || state.Volumes["db"].Size != 2 || state.Volumes["logs"].Size != 4 {
+				t.Fatalf("volume stamps: %+v", state)
+			}
+			switch mode {
+			case "changed", "cache-changed":
+				err = os.WriteFile(path, []byte("changed"), 0600)
+			case "missing":
+				err = os.Remove(path)
+			case "detached":
+				q.Volumes = q.Volumes[:1]
+			case "unstamped":
+				state.Volumes = nil
+				err = atomicColdJSON(filepath.Join(f.s.ramStateDir(q.Name), "state.json"), state, 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			q.RequestID = "next"
+			resume, err := f.s.checkRAMState(context.Background(), q)
+			switch {
+			case mode == "resume":
+				if err != nil || resume == nil {
+					t.Fatalf("unchanged volumes refused: %v", err)
+				}
+			case cache:
+				if err != nil || resume != nil || f.cached(q.Name) != nil {
+					t.Fatalf("stale cache not discarded: %+v %v", resume, err)
+				}
+			default:
+				if err == nil || !strings.Contains(err.Error(), "--discard-state") || resume != nil || f.cached(q.Name) == nil {
+					t.Fatalf("expected refusal with retained image: %+v %v", resume, err)
+				}
+			}
+		})
+	}
+}
+
 func TestRAMStateRejectsLegacySave(t *testing.T) {
 	s, _, _ := newRunnerShutdownTestServer(t)
 	c := receiptHTTPClient(t, s.Handler())

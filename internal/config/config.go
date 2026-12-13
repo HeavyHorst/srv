@@ -40,6 +40,7 @@ type Config struct {
 	DataDir                string
 	Hostname               string
 	ListenAddr             string
+	MetricsAddr            string
 	TailscalePort          int
 	TailscaleAuthKey       string
 	TailscaleClientID      string
@@ -121,6 +122,7 @@ func Load() (Config, error) {
 	flag.StringVar(&cfg.DataDir, "data-dir", getenv("SRV_DATA_DIR", defaultDataDir), "service state directory (must be a btrfs subvolume root; requires btrfs-progs and user_subvol_rm_allowed)")
 	flag.StringVar(&cfg.Hostname, "hostname", getenv("SRV_HOSTNAME", defaultHostname), "tailscale hostname for the control plane")
 	flag.StringVar(&cfg.ListenAddr, "listen-addr", getenv("SRV_LISTEN_ADDR", defaultListenAddr), "tailnet TCP listen address for the SSH API")
+	flag.StringVar(&cfg.MetricsAddr, "metrics-addr", getenv("SRV_METRICS_ADDR", ""), "Prometheus listen address (disabled when empty)")
 	flag.IntVar(&cfg.TailscalePort, "tailscale-port", getenvInt("SRV_TAILSCALE_PORT", 0), "UDP port for the embedded Tailscale node (0 selects automatically)")
 	flag.StringVar(&cfg.TailscaleAuthKey, "tailscale-auth-key", os.Getenv("TS_AUTHKEY"), "tailscale auth key for the control-plane node")
 	flag.StringVar(&cfg.TailscaleClientID, "tailscale-client-id", getenv("TS_CLIENT_ID", os.Getenv("TS_API_CLIENT_ID")), "tailscale OAuth client id")

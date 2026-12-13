@@ -44,5 +44,5 @@ func (a *App) cmdUpgrade(ctx context.Context, actor model.Actor, args []string, 
 	if finalize {
 		return commandResult{stdout: fmt.Sprintf("finalized: %s\nstate: %s\nrollback disk discarded; boot files retained\n", name, inst.State)}, nil
 	}
-	return commandResult{stdout: fmt.Sprintf("%s: %s\nstate: stopped\nkernel: %s\nrollback restores the entire pre-upgrade disk, including guest data\n", action, name, inst.KernelPath)}, nil
+	return commandResult{stdout: fmt.Sprintf("%s: %s\nstate: stopped\nkernel: %s\nrollback preserves guest data outside /usr/lib/modules\n", action, name, inst.KernelPath)}, nil
 }

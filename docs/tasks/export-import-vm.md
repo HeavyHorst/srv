@@ -11,10 +11,11 @@ ssh srv stop demo
 ssh srv export demo
 ```
 
-The command writes a tar stream to stdout. The artifact contains:
+The command writes a zstd-compressed tar stream to stdout. The artifact contains:
 
 - A versioned manifest
 - The writable `rootfs.img`
+- All [data volumes](volumes.md), their attachment state and any independent volume backups. Archives with volumes require a reader that supports manifest version 6.
 - Serial and Firecracker logs when present (each capped to the newest 256 MiB)
 
 ## Import

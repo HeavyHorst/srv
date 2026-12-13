@@ -29,6 +29,26 @@ Control-plane examples omit a username because authorization is based on that Ta
 
 Most non-streaming instance and backup commands accept a global `--json` flag. With OpenSSH, terminate local ssh option parsing first, for example `ssh srv -- --json inspect demo` or `ssh srv -- --json list`.
 
+## Run a long-lived service
+
+Deploy matching versions of `srv`, `srv-vm-runner` and the systemd units before
+using these options. A runner without support refuses the new start request.
+Do not downgrade while VMs rely on volumes or custom shutdown timeouts.
+
+```bash
+ssh srv stop demo
+ssh srv policy demo --restart on-failure --shutdown-timeout 120s
+ssh srv volume create demo data --size 20G
+ssh srv start demo
+```
+
+Mount the new ext4 filesystem by UUID inside the guest. A [data volume](docs/tasks/volumes.md)
+has its own backup and restore. VM backups, exports and migrations include
+both attached and detached volumes. Stop the VM for a consistent multi-disk backup.
+See [restart and shutdown policies](docs/getting-started/running-as-daemon.md#vm-policies),
+[Prometheus](docs/tasks/prometheus.md) and [off-host backups and restore drills](docs/tasks/external-backups.md).
+Monitoring and scheduled transfers are off by default.
+
 ## Upgrade a VM's kernel and modules
 
 Install a complete new build in a **new image directory**, including `vmlinux`,
@@ -77,10 +97,12 @@ ssh srv upgrade demo --rollback
 ssh srv start demo
 ```
 
-**Rollback restores the entire pre-upgrade disk, including guest data.** Writes
-made since the upgrade are lost. It also restores private copies of the old
-kernel and optional initrd. There is no automatic restart or rollback after a
-failed boot; stop the VM before requesting rollback.
+**Rollback keeps guest changes outside `/usr/lib/modules` and the current disk size.**
+It restores the old kernel and optional initrd, and replaces `/usr/lib/modules`
+on a copy of the current disk with the saved module tree. If preparation fails,
+srv leaves the active disk in place. It never falls back to restoring the whole
+disk. Stop the VM before requesting rollback. A failed boot does not trigger
+an automatic restart or rollback.
 
 After verifying the upgrade, permanently discard its rollback disk:
 
@@ -100,7 +122,7 @@ much smaller than the disk's logical size.
 Preparation failures leave the active disk and boot paths unchanged. Before
 replacing the disk, srv durably records a pending upgrade. If the process or
 host crashes during the disk/database switch, starts and disk-changing commands
-remain fenced; `upgrade NAME --rollback` restores the saved pair and clears the
+remain fenced; `upgrade NAME --rollback` restores the old kernel and modules and clears the
 fence. A failed rollback can be retried. Upgrade recovery lives in the instance
 directory, separately from `backup list`; older generations remain there until
 the instance is deleted, so retained backups can still reference their kernels.
@@ -125,9 +147,10 @@ sudo OUTPUT_DIR=/var/lib/srv/images/arch-base ./images/arch-base/build.sh
 
 If your host is not Arch and does not provide `pacstrap`, use the documented `podman` workflow in [`images/arch-base/README.md`](images/arch-base/README.md) instead of running the builder directly on the host.
 
-2. Install the systemd assets:
+2. Build the pinned Firecracker and jailer pair as a regular user, then install the systemd assets. See [build prerequisites](docs/getting-started/install.md#install-and-configure).
 
 ```bash
+make firecracker
 sudo ./contrib/systemd/install.sh
 sudo tee /etc/sysctl.d/90-srv-ip-forward.conf >/dev/null <<'EOF'
 net.ipv4.ip_forward = 1
@@ -143,7 +166,7 @@ sudo ./contrib/systemd/install.sh --enable-now
 sudo ./contrib/smoke/host-smoke.sh
 ```
 
-The installer downloads the matching official static Firecracker and jailer release pair into `/usr/local/bin` by default. If `/etc/srv/srv.env` already exists, it is kept by default, so upgraded hosts should verify that `SRV_FIRECRACKER_BIN` and `SRV_JAILER_BIN` still point at the intended static binaries.
+The installer copies the pinned static pair into `/usr/local/bin`. Firecracker 1.17 and 1.18 reject Async with discard. Check `SRV_FIRECRACKER_BIN` and `SRV_JAILER_BIN` in existing environment files before restarting. Resume and cleanly stop any suspended guests you need to preserve first: the new build cannot resume 1.17 RAM snapshots.
 
 The prepared-host systemd path is the one the repo currently validates. Manual foreground runs are still useful for development, but they are not the documented production path.
 
@@ -215,13 +238,13 @@ can evict a stopped VM or Orb's local disk after verified remote publication:
 `disk purge demo`. Start hydrates the entire disk before booting. Cold storage is
 disabled by default; it is not a substitute for backups.
 
-`snapshot create` is a separate host-local disaster-recovery primitive. It briefly blocks all SSH commands, checkpoints SQLite, flushes the filesystem, and creates a bundle of readonly root and disk subvolume snapshots with a manifest under `SRV_DATA_DIR/.snapshots/<timestamp>`. It is control-plane consistent, with stopped guests fully safe and running guests crash-consistent only; it does not provide global disk atomicity. See [host snapshot bundles](docs/tasks/host-snapshots.md) for backup and restore requirements.
+`snapshot create` briefly blocks SSH commands, checkpoints SQLite, flushes the filesystem, and creates a bundle of readonly root and disk subvolume snapshots with a manifest under `SRV_DATA_DIR/.snapshots/<timestamp>`. Running guests are crash-consistent per disk only. Stop writers before capture if disks must agree. See [host snapshot bundles](docs/tasks/host-snapshots.md) for backup and restore requirements.
 
 `status` is an admin-only host summary. It reports instance counts plus host CPU, memory, and disk headroom. CPU is intentionally advisory so hosts can be overcommitted; memory uses reservation budgets. Disk uses measured physical usage and available space with a 1 GiB runtime floor, not virtual rootfs reservations (the existing `DISK RSV` label is retained). `FS SPACE` includes backups, reflink divergence, logs, and unrelated data. Shared reflink extents contribute once to filesystem usage, while divergence and new metadata consume additional space. Bulk import/receive/hydration admission additionally checks an estimated payload under a host lock; neither this estimate nor the runtime floor guarantees physical fit. See [disk admission and migration](docs/getting-started/multi-host.md#enable-native-transfer).
 
 ## Host Requirements
 
-- Linux host (kernel 5.6 or newer) with cgroup v2 and `/dev/kvm`
+- Linux host (kernel 5.10.51 or newer) with cgroup v2, `/dev/kvm` and `io_uring` available to the jailed Firecracker process
 - IPv4 forwarding enabled on the host, for example `net.ipv4.ip_forward=1`
 - `SRV_DATA_DIR` must be a dedicated btrfs subvolume root with its own UUID (not top-level ID 5) for all VMs and Orbs, with every base rootfs image on the same btrfs filesystem
 - `btrfs-progs` installed and `user_subvol_rm_allowed` enabled so the unprivileged service can delete subvolumes it owns; no new capabilities are granted to the main `srv` process
@@ -229,7 +252,7 @@ disabled by default; it is not a substitute for backups.
 - Tailscale installed and working on the host
 - Tailscale OAuth client credentials with permission to mint auth keys for the configured guest tags
 - `ip`, `iptables`, `cp`, `e2fsck`, and `resize2fs` available on the host
-- Official static Firecracker and jailer release pair, or let `contrib/systemd/install.sh` install them
+- Static Firecracker and jailer pair from `make firecracker`
 
 VM and Orb disks live at `SRV_DATA_DIR/instances/<name>/disk/rootfs.img` in dedicated
 disk subvolumes. Legacy stopped instances migrate automatically on start with a

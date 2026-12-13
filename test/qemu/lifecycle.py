@@ -1,0 +1,50 @@
+"""Run the production jailer/runner in disposable Btrfs hosts with nested KVM."""
+
+from pathlib import Path
+import shutil
+import subprocess
+
+
+def prepare(args, base, root):
+    args.kvm_module = 'kvm_amd' if 'AuthenticAMD' in Path('/proc/cpuinfo').read_text() else 'kvm_intel'
+    (root / 'module').write_text(args.kvm_module)
+    shutil.copy2(Path(__file__).with_name('life.sh'), root / 'life.sh')
+    shutil.copy2(args.firecracker, root / 'firecracker')
+    shutil.copy2(args.firecracker.with_name('jailer'), root / 'jailer')
+    with (root / 'etc/passwd').open('a') as f:
+        f.write('srv-vm:x:101:101:vm:/:/bin/sh\n')
+    with (root / 'etc/group').open('a') as f:
+        f.write('srv:x:101:\n')
+    inner = base / 'inner'
+    for d in ('bin', 'sbin', 'etc', 'dev', 'proc', 'db', 'log', 'usr/lib/modules'):
+        (inner / d).mkdir(parents=True)
+    shutil.copy2(args.busybox, inner / 'bin/busybox')
+    (inner / 'sbin/init').symlink_to('/bin/busybox')
+    (inner / 'etc/inittab').write_text('::sysinit:/bin/busybox sh /boot\n::ctrlaltdel:/bin/busybox sh /boot stop\n')
+    shutil.copy2(Path(__file__).with_name('life-guest.sh'), inner / 'boot')
+    if args.mode in ('orb-cold', 'cluster'):
+        shutil.copy2(args.guest_kernel, root / 'new')
+        return
+    for tag, kernel in [('old', args.guest_kernel), ('new', args.upgrade_kernel)]:
+        shutil.copy2(kernel, root / tag)
+        # Both kernels have built-in drivers. Track replacement of the module tree independently.
+        (inner / 'usr/lib/modules/generation.ko').write_text(tag)
+        subprocess.run(['mkfs.ext4', '-q', '-F', '-d', inner, root / (tag + '.img'), '32M'], check=True)
+
+
+def run(base, guest, args, archive):
+    source, target = base / 'source', base / 'target'
+    for disk in (source, target):
+        with disk.open('xb') as f:
+            f.truncate(4 << 30)
+        subprocess.run(['mkfs.btrfs', '-q', disk], check=True)
+    with guest(args, archive, base / 'first.log', 'life-first', disk=source) as a:
+        a.until('BACKOFF')
+        a.until('--- PASS: TestDaemonBackoff (')
+        a.until('SRV-PASS first')
+    link = base / 'life.sock'
+    with guest(args, archive, base / 'target.log', 'life-b', disk=target, link=link) as b:
+        b.until('LISTENING')
+        with guest(args, archive, base / 'source.log', 'life-a', disk=source, link=link) as a:
+            a.until('SRV-PASS a')
+        b.until('SRV-PASS b')

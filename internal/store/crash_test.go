@@ -37,10 +37,14 @@ type crashExpectation struct {
 	receipt       bool
 	importPhase   string
 	cacheBound    bool
+	reservedBytes int64
+	resize        MemoryPoolResize
+	generation    int64
 }
 
 type crashPlan struct {
 	steps         []crashStep
+	poolID        string
 	instanceName  string
 	instanceID    string
 	requestID     string
@@ -53,6 +57,59 @@ type crashPlan struct {
 
 func crashPlanFor(script string, s *Store) (*crashPlan, error) {
 	switch script {
+	case "pool-resize":
+		now := time.Date(2026, 10, 22, 1, 2, 3, 4, time.UTC)
+		pool := model.MemoryPool{ID: "pool-id", Name: "shared", ReservedBytes: 4 << 30, CreatedAt: now, UpdatedAt: now}
+		grow := MemoryPoolResize{RequestID: "grow", SizeBytes: 8 << 30, Running: true}
+		shrink := MemoryPoolResize{RequestID: "shrink", SizeBytes: 2 << 30}
+		return &crashPlan{
+			poolID: pool.ID,
+			steps: []crashStep{
+				func(ctx context.Context) error { return s.CreateMemoryPool(ctx, pool) },
+				func(ctx context.Context) error {
+					pool.ReservedBytes = grow.SizeBytes
+					return s.BeginMemoryPoolResize(ctx, pool, grow)
+				},
+				func(ctx context.Context) error { return s.FinishMemoryPoolResize(ctx, pool, grow.RequestID) },
+				func(ctx context.Context) error { return s.BeginMemoryPoolResize(ctx, pool, shrink) },
+				func(ctx context.Context) error {
+					pool.ReservedBytes = shrink.SizeBytes
+					return s.FinishMemoryPoolResize(ctx, pool, shrink.RequestID)
+				},
+			},
+			expected: []crashExpectation{
+				{},
+				{reservedBytes: 4 << 30},
+				{reservedBytes: 8 << 30, resize: grow},
+				{reservedBytes: 8 << 30},
+				{reservedBytes: 8 << 30, resize: shrink},
+				{reservedBytes: 2 << 30},
+			},
+		}, nil
+	case "bootstrap":
+		inst, _ := cleanupValues()
+		r := LifecycleRequest{ID: "bootstrap-id", Actor: "owner", Command: "bootstrap", Name: inst.Name, Arguments: "generation-7"}
+		return &crashPlan{
+			instanceName: inst.Name, instanceID: inst.ID, requestID: r.ID, actor: r.Actor,
+			command: r.Command, arguments: r.Arguments, admittedAfter: 2,
+			steps: []crashStep{
+				func(ctx context.Context) error { return s.CreateInstance(ctx, inst) },
+				func(ctx context.Context) error { return s.AdmitBootstrap(ctx, r, inst.ID, inst.CreatedAt, 7) },
+				func(ctx context.Context) error {
+					ok, err := s.FinishLifecycleRequest(ctx, r.ID, r.Actor, 0)
+					if err == nil && !ok {
+						return errors.New("bootstrap did not finish")
+					}
+					return err
+				},
+			},
+			expected: []crashExpectation{
+				{},
+				{instanceState: model.StateStopped},
+				{instanceState: model.StateStopped, generation: 7, requestPhase: "interrupted"},
+				{instanceState: model.StateStopped, generation: 7, requestPhase: "done"},
+			},
+		}, nil
 	case "cleanup":
 		inst, receipt := cleanupValues()
 		request := LifecycleRequest{ID: receipt.RequestID, Actor: receipt.Actor, Command: "delete-proof", Name: inst.Name, Arguments: "bound-arguments"}
@@ -214,7 +271,7 @@ func killSelf(t *testing.T) {
 }
 
 func TestCrashConsistency(t *testing.T) {
-	for _, script := range []string{"cleanup", "import", "lifecycle", "cache-stop"} {
+	for _, script := range []string{"cleanup", "import", "lifecycle", "cache-stop", "pool-resize", "bootstrap"} {
 		t.Run(script, func(t *testing.T) {
 			probe, err := Open(filepath.Join(t.TempDir(), "probe.db"))
 			if err != nil {
@@ -287,6 +344,21 @@ func verifyCrashInvariants(t *testing.T, dbPath string, plan *crashPlan, complet
 		t.Fatalf("interrupt lifecycle requests: %v", err)
 	}
 
+	if plan.poolID != "" {
+		pool, err := s.GetMemoryPoolByID(ctx, plan.poolID)
+		if want.reservedBytes == 0 {
+			if !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("expected no pool: %+v, %v", pool, err)
+			}
+		} else if err != nil || pool.ReservedBytes != want.reservedBytes {
+			t.Fatalf("reservation = %d, %v, want %d", pool.ReservedBytes, err, want.reservedBytes)
+		}
+		if op, err := s.PendingMemoryPoolResize(ctx, plan.poolID); err != nil || op != want.resize {
+			t.Fatalf("pending resize = %+v, %v, want %+v", op, err, want.resize)
+		}
+		return
+	}
+
 	inst, found, err := s.FindInstance(ctx, plan.instanceName)
 	if err != nil {
 		t.Fatalf("find instance: %v", err)
@@ -303,6 +375,11 @@ func verifyCrashInvariants(t *testing.T, dbPath string, plan *crashPlan, complet
 		}
 		if inst.ID != plan.instanceID {
 			t.Errorf("instance %s ID = %q, want %q", plan.instanceName, inst.ID, plan.instanceID)
+		}
+		if plan.command == "bootstrap" {
+			if gen, err := s.BootstrapGeneration(ctx, inst.ID, inst.CreatedAt); err != nil || gen != want.generation {
+				t.Errorf("bootstrap generation = %d, %v, want %d", gen, err, want.generation)
+			}
 		}
 	}
 

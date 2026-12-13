@@ -27,15 +27,37 @@ sudo systemctl start srv-vm-runner srv-net-helper srv
 ```
 
 !!! warning
-    `srv-vm-runner.service` must keep `User=root`, `Group=srv`, `Delegate=cpu memory pids`, `DelegateSubgroup=supervisor`, and a group-accessible socket under `/run/srv-vm-runner/`. Do not add `NoNewPrivileges=yes` — the jailer must drop privileges and `exec` Firecracker on real hosts.
+    `srv-vm-runner.service` must keep `User=root`, `Group=srv`, `Delegate=cpu memory pids io`, `DelegateSubgroup=supervisor`, and a group-accessible socket under `/run/srv-vm-runner/`. Do not add `NoNewPrivileges=yes`: the jailer must drop privileges and `exec` Firecracker on real hosts.
+
+## VM policies
+
+Run `ssh srv policy demo` to see the policy and any pending restart. Set it with
+`ssh srv policy demo --restart on-failure --shutdown-timeout 120s`. These settings
+belong to the local VM record, not the image or a portable export. They do not
+apply to Orbs. Change the timeout while stopped. It accepts whole seconds from
+1s through 300s, defaults to 10s and takes effect at the next start.
+
+| Restart mode | After a runtime exit | When srv starts |
+| --- | --- | --- |
+| `startup-only` (original default) | Stay offline | Recover previously active VMs |
+| `no` | Stay offline | Stay offline |
+| `on-failure` | Restart unless the serial log ends with a recognized guest halt | Recover previously active VMs |
+| `always` | Restart even after a guest halt | Recover previously active VMs |
+
+An explicit `srv stop` cancels pending retries in every mode. Changing the policy
+does not start a stopped guest. The 30-second reconciliation sweep checks for
+exits. Failed boots and repeated crashes back off for 30, 60, 120, 240 and then
+300 seconds between attempts. After ten minutes without an attempt the next
+retry delay resets to 30 seconds. The control plane persists the deadline in
+SQLite. The runner must confirm that the previous runtime has gone away.
+This does not monitor services inside the guest. A shutdown without a recognized
+serial marker looks like a crash to `on-failure`.
 
 ## Host reboot recovery
 
-When `srv-vm-runner.service` stops, its systemd `ExecStop` drain discovers running fixed and pooled Firecracker VMs, asks up to eight guests at a time to shut down cleanly, and falls back to terminating guests that do not exit. The drain is bounded by the unit's 120-second stop timeout. It cleans runtime cgroups and sockets without changing the control plane's desired instance state.
+When `srv-vm-runner.service` stops, its systemd `ExecStop` drain discovers running fixed and pooled Firecracker VMs, asks up to eight guests at a time to shut down cleanly, and falls back to terminating guests that do not exit. The runner budgets 12 minutes for drain, the client waits 13 minutes and the unit allows 14 minutes. Stop large fleets in batches before reboot if more than 16 guests might each need five minutes. Drain cleans runtime cgroups and sockets without changing the control plane's desired instance state.
 
-Same-host reboot recovery is built into the control plane. Because the drain preserves that desired state, previously active instances are restarted automatically when `srv` comes back under systemd.
-
-You do not need to manually restart VMs after a host reboot.
+When `srv` comes back under systemd, it tries to restart previously active instances unless you set `--restart no`.
 
 Check `journalctl -u srv-vm-runner` if a service stop reports a drain failure. After the timeout, systemd still terminates processes left in the unit cgroup; the next control-plane startup reconciles persisted state.
 

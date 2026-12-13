@@ -56,6 +56,11 @@ func (p *Provisioner) resolveRuntime(ctx context.Context, inst *model.Instance) 
 			inst.State = awaitingState(*inst)
 		}
 	case vmrunner.StartAbsent:
+		if inst.KindName() == model.KindVM && (inst.State == model.StateReady || inst.State == model.StateAwaitingGuest || inst.State == model.StateAwaitingTailnet) {
+			if err := p.store.QueueRestart(ctx, inst.ID, serialLogShowsGuestHalted(inst.SerialLogPath), time.Now()); err != nil {
+				return err
+			}
+		}
 		if inst.FirecrackerPID != 0 || inst.State == model.StateProvisioning || inst.State == model.StateAwaitingTailnet || inst.State == model.StateAwaitingGuest || inst.State == model.StateReady {
 			if err := p.cleanupNetworking(*inst); err != nil {
 				return err

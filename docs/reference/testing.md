@@ -9,8 +9,13 @@ changed boundary.
 ```bash
 go test ./...
 go vet ./...
-gofmt -l cmd internal test/lifecycle
+gofmt -l cmd internal test
 ```
+
+Branch pushes and pull requests run formatting, vet (including the QEMU build
+tags), build, coverage and race checks. They do not boot VMs. At 01:43 UTC,
+`Nightly Go tests` runs the generated lifecycle models, fuzzing and mutation
+audit. Both nightly workflows also support **Run workflow** in GitHub Actions.
 
 The default suite covers the store, provision, service, vmrunner, nethelper,
 config, front, and CLI packages. It needs no root, no KVM, and no network.
@@ -137,11 +142,29 @@ real Firecracker end to end.
 
 ## QEMU integration tests
 
-CI runs `net` and `durability` on pushes to `main`, on pull requests changing
-Go code, dependencies, the QEMU harness or its workflow, and daily at 02:17 UTC.
+At 02:17 UTC, `Nightly QEMU` runs `net`, `durability`, `btrfs`, `front` and
+`drbd` on GitHub-hosted runners using software emulation.
 Failed jobs upload the guest serial logs. The Btrfs job runs the coldstore
 tests as root in its Debian container, then runs `TestBtrfsTwoFilesystems`
 inside QEMU so only the guest needs to mount disks.
+
+The same workflow runs `backup`, `lifecycle`, `orb-cold`, `cluster` and
+`drbd-vm` one at a time on a dedicated runner, only on the default branch.
+Without the runner setting, CI warns and skips these five suites. To enable them:
+
+1. Provision isolated, disposable Linux x64 GitHub Actions runners with label
+   `srv-kvm`, Docker, nested KVM and enough RAM for four 1536 MiB guests plus
+   the build. Restrict the runner group to this repository's `qemu.yml` on
+   `main`. Do not use a production machine for this public repository.
+2. Place the Firecracker CI kernels `vmlinux-6.1.141` and `vmlinux-6.1.155`
+   in `/opt/srv-ci/`. Run `make firecracker` and copy the entire directory
+   `build/firecracker/<revision>-x86_64` under `/opt/srv-ci/`. Refresh it
+   when `contrib/firecracker/revision` changes. CI mounts this directory
+   read-only and checks the binary hashes before each test.
+3. Set the repository Actions variable `SRV_NESTED_KVM` to `true` and run
+   **Nightly QEMU** on `main`. Check that all ten suites ran.
+
+To run the software-emulated suites locally:
 
 ```bash
 python3 test/qemu/run.py all --kernel /path/to/vmlinuz \
@@ -357,7 +380,7 @@ Targets:
 
 A returned error is a normal result only when the target's contract expects one;
 a panic, hang, or violated contract fails. The committed seeds run in the normal
-`go test` tier. CI runs a 20-second campaign for nine high-value targets.
+`go test` tier.
 The nightly workflow discovers every fuzz target in the six packages above,
 checks that all 14 required targets are present, and runs each for two minutes.
 On failure, download the package's `fuzz-*`

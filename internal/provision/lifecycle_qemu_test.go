@@ -1,0 +1,404 @@
+//go:build srv_qemu_lifecycle && linux
+
+package provision
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"srv/internal/model"
+	"srv/internal/storage"
+	"srv/internal/store"
+	"srv/internal/vmrunner"
+)
+
+var phase = flag.String("phase", "", "disposable QEMU host test phase")
+
+func TestQEMULifecycle(t *testing.T) {
+	cmdline, err := os.ReadFile("/proc/cmdline")
+	if *phase == "" || err != nil || !strings.Contains(string(cmdline), "srv.mode=life-") {
+		t.Skip("run via test/qemu/run.py lifecycle")
+	}
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(syscall.Setgid(101))
+	cfg := loadProvisionConfig(t, map[string]string{"SRV_DATA_DIR": "/disk/data"})
+	cfg.GuestReadyTimeout = 10 * time.Second
+	cfg.OutboundInterface = "eth0"
+	st := newProvisionTestStore(t, cfg)
+	p, err := New(cfg, slog.Default(), st)
+	must(err)
+	p.networkHelper = noopNetworkHelper{}
+	const name = "demo"
+	const id = "01d5dbaf-90a3-43c5-a3c3-431590e772fd"
+	start := func(mode string) model.Instance {
+		t.Helper()
+		p.cfg.ExtraKernelArgs = "quiet " + mode
+		vm, err := p.Start(ctx, name)
+		must(err)
+		if vm.State != model.StateReady || vm.FirecrackerPID <= 1 {
+			t.Fatal("not ready", vm.State)
+		}
+		return vm
+	}
+	stop := func() {
+		t.Helper()
+		_, err := p.Stop(ctx, name)
+		must(err)
+	}
+	policy := func(restart string, seconds int) {
+		t.Helper()
+		must(st.SetVMPolicy(ctx, id, store.VMPolicy{Restart: restart, ShutdownSeconds: seconds}))
+	}
+	reconcile := func() model.Instance {
+		t.Helper()
+		vm, err := p.ReconcileInstance(ctx, name)
+		must(err)
+		return vm
+	}
+	volumeDigest := func() []byte {
+		t.Helper()
+		digest := sha256.New()
+		for _, vol := range []string{"db", "log"} {
+			data, err := os.ReadFile(filepath.Join(cfg.InstancesDir(), name, "volumes", vol, "data.img"))
+			must(err)
+			digest.Write(data)
+		}
+		return digest.Sum(nil)
+	}
+	checkFlush := func(vm model.Instance, want bool) {
+		t.Helper()
+		data, err := exec.Command("debugfs", "-R", "cat /flush", vm.RootFSPath).Output()
+		must(err)
+		if (strings.TrimSpace(string(data)) == vm.StartRequestID) != want {
+			t.Fatalf("unexpected persistent flush marker %q, want flush=%t", data, want)
+		}
+	}
+	exit := func(vm model.Instance, crash bool) {
+		t.Helper()
+		if crash {
+			must(syscall.Kill(vm.FirecrackerPID, syscall.SIGKILL))
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for processExists(vm.FirecrackerPID) {
+			if time.Now().After(deadline) {
+				t.Fatal("VMM did not exit")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	switch *phase {
+	case "orb", "wake":
+		vm := provisionTestInstance(cfg, name, model.StateStopped, time.Now())
+		if *phase == "orb" {
+			vm.ID, vm.Kind = id, model.KindOrb
+			vm.MemoryMiB, vm.VCPUCount, vm.RootFSSizeBytes = 256, 1, 128<<20
+			vm.KernelPath, vm.InitrdPath = filepath.Join(cfg.ImagesDir(), "new"), ""
+			must(os.MkdirAll(filepath.Dir(vm.SerialLogPath), 0770))
+			must(storage.CreateSubvolume(ctx, filepath.Dir(vm.RootFSPath)))
+			must(exec.Command("cp", "/new.img", vm.RootFSPath).Run())
+			must(os.Chmod(vm.RootFSPath, 0660))
+			must(st.CreateInstance(ctx, vm))
+			vm = start("seed")
+		} else {
+			if _, err := p.Start(ctx, name); err == nil {
+				t.Fatal("start succeeded despite interrupted hydration")
+			}
+			if _, err := os.Stat(vm.RootFSPath); !os.IsNotExist(err) {
+				t.Fatal("partial disk published", err)
+			}
+			current, err := st.GetInstance(ctx, name)
+			must(err)
+			if current.State != model.StateStopped || current.FirecrackerPID != 0 {
+				t.Fatal("failed hydration did not preserve stopped state")
+			}
+			fmt.Println("HYDRATE-INTERRUPTED")
+			vm = start("verify")
+		}
+		text, err := serialTail(vm.SerialLogPath)
+		must(err)
+		proof := regexp.MustCompile(`orb-proof ([a-f0-9]{64}) ([a-f0-9-]{36})`).FindAllStringSubmatch(text, -1)
+		if len(proof) == 0 {
+			t.Fatal("missing guest proof", text)
+		}
+		last := proof[len(proof)-1]
+		if *phase == "wake" {
+			fmt.Println("ORB-READ", last[1], last[2])
+			stop()
+			return
+		}
+		fmt.Println("ORB-WROTE", last[1], last[2])
+		_, err = p.StopWithOptions(ctx, name, StopOptions{CacheState: true})
+		must(err)
+		_, err = os.Stat(filepath.Join(cfg.InstancesDir(), name, "ram-state", "state.json"))
+		must(err)
+		fmt.Println("RAM-CACHED")
+	case "first":
+		vm := provisionTestInstance(cfg, name, model.StateStopped, time.Now())
+		vm.ID = id
+		vm.GuestNetwork = model.GuestNetworkHost
+		vm.MemoryMiB, vm.VCPUCount, vm.RootFSSizeBytes = 128, 1, 32<<20
+		vm.KernelPath, vm.InitrdPath = filepath.Join(cfg.ImagesDir(), "old"), ""
+		must(os.MkdirAll(filepath.Dir(vm.SerialLogPath), 0770))
+		must(storage.CreateSubvolume(ctx, filepath.Dir(vm.RootFSPath)))
+		must(exec.Command("cp", "/old.img", vm.RootFSPath).Run())
+		must(os.Chmod(vm.RootFSPath, 0660))
+		must(st.CreateInstance(ctx, vm))
+		for _, id := range []string{"log", "db"} {
+			must(p.ChangeVolume(ctx, name, "create", id, 16<<20))
+		}
+		boot := func(mode, gen string) string {
+			t.Helper()
+			vm := start(mode)
+			text, err := serialTail(vm.SerialLogPath)
+			must(err)
+			matches := regexp.MustCompile(`kernel=(\S+) generation=(\S+)`).FindAllStringSubmatch(text, -1)
+			if len(matches) == 0 || matches[len(matches)-1][2] != gen {
+				t.Fatal("wrong module generation", matches)
+			}
+			release := matches[len(matches)-1][1]
+			t.Log(mode, release, gen)
+			stop()
+			return release
+		}
+		old := boot("seed", "old")
+		_, err = p.UpgradeKernel(ctx, name, false)
+		must(err)
+		if boot("update", "new") == old {
+			t.Fatal("kernel did not change")
+		}
+		p.cfg.ExtraKernelArgs = "quiet failboot"
+		if _, err = p.Start(ctx, name); !errors.Is(err, errBootFailed) || !strings.Contains(err.Error(), "fixture failure") {
+			t.Fatal("expected failed bootstrap", err)
+		}
+		stop()
+		_, err = p.UpgradeKernel(ctx, name, true)
+		must(err)
+		if boot("verify", "old") != old {
+			t.Fatal("wrong rollback kernel")
+		}
+		policy("no", 0)
+		exit(start("verify"), true)
+		if reconcile().State != model.StateStopped {
+			t.Fatal("restart=no restarted after a crash")
+		}
+		policy("on-failure", 0)
+		exit(start("orderly"), false)
+		if reconcile().State != model.StateStopped {
+			t.Fatal("orderly shutdown restarted")
+		}
+		exit(start("verify"), true)
+		restarted := reconcile()
+		if restarted.State != model.StateReady {
+			t.Fatal("crash did not restart")
+		}
+		exit(restarted, true)
+		if reconcile().State != model.StateStopped {
+			t.Fatal("backoff skipped")
+		}
+		state, err := st.VMPolicy(ctx, id)
+		must(err)
+		if d := state.RestartDue - time.Now().Unix(); d < 15 || d > 30 {
+			t.Fatal("unexpected backoff", d)
+		}
+		t.Log("backoff until", state.RestartDue)
+	case "resume":
+		vm, err := st.GetInstance(ctx, name)
+		must(err)
+		if vm.State != model.StateReady {
+			t.Fatal("retry did not run")
+		}
+		exit(vm, true)
+		if reconcile().State != model.StateStopped {
+			t.Fatal("second backoff skipped")
+		}
+		state, err := st.VMPolicy(ctx, id)
+		must(err)
+		if d := state.RestartDue - time.Now().Unix(); d < 45 || d > 60 {
+			t.Fatal("second backoff", d)
+		}
+		stop()
+		policy("always", 0)
+		exit(start("verify"), true)
+		if reconcile().State != model.StateReady {
+			t.Fatal("always did not restart after a crash")
+		}
+		stop()
+		if reconcile().State != model.StateStopped {
+			t.Fatal("manual stop restarted a running VM")
+		}
+		exit(start("orderly"), false)
+		p.cfg.ExtraKernelArgs = "quiet"
+		if reconcile().State != model.StateStopped {
+			t.Fatal("always skipped backoff")
+		}
+		state, err = st.VMPolicy(ctx, id)
+		must(err)
+		if d := state.RestartDue - time.Now().Unix(); d <= 0 || d > 30 {
+			t.Fatal("always did not schedule a restart", d)
+		}
+		stop()
+		if reconcile().State != model.StateStopped {
+			t.Fatal("manual stop failed to cancel pending retry")
+		}
+		for _, seconds := range []int{10, 30} {
+			policy("always", seconds)
+			vm := start("slow")
+			before := time.Now()
+			stop()
+			elapsed := time.Since(before)
+			checkFlush(vm, seconds == 30)
+			log, err := serialTail(vm.SerialLogPath)
+			must(err)
+			_, last, ok := strings.Cut(log, vm.StartRequestID)
+			if !ok || !strings.Contains(last, "stopping") || strings.Contains(last, "flushed") != (seconds == 30) ||
+				elapsed < time.Duration(min(seconds, 20)-1)*time.Second || elapsed > time.Duration(seconds+5)*time.Second {
+				t.Fatal("unexpected shutdown", seconds, elapsed, last)
+			}
+			t.Log("shutdown", seconds, elapsed)
+		}
+		policy("always", 120)
+		start("slow")
+	case "drain":
+		before := time.Now()
+		must(vmrunner.NewClient(cfg.VMRunnerSocketPath).Drain(ctx))
+		vm, err := st.GetInstance(ctx, name)
+		must(err)
+		log, err := serialTail(vm.SerialLogPath)
+		must(err)
+		_, last, ok := strings.Cut(log, vm.StartRequestID)
+		if !ok || !strings.Contains(last, "flushed") || time.Since(before) < 19*time.Second {
+			t.Fatal("runner lost shutdown timeout", last)
+		}
+		checkFlush(vm, true)
+		t.Log("drain", time.Since(before))
+	case "a":
+		previous, err := st.GetInstance(ctx, name)
+		must(err)
+		must(p.RestoreInstance(ctx, name))
+		running, err := st.GetInstance(ctx, name)
+		must(err)
+		if running.State != model.StateReady || previous.StartBootID == running.StartBootID {
+			t.Fatal("failed host reboot")
+		}
+		t.Log("VM ready after host reboot and snapshot recovery")
+		backup, err := p.CreateBackup(ctx, name)
+		must(err)
+		stop()
+		start("mutate")
+		stop()
+		_, _, err = p.RestoreBackup(ctx, name, backup.ID)
+		must(err)
+		start("verify")
+		stop()
+		t.Log("guest verified both volumes after live backup and restore")
+		for _, token := range []string{"interrupted", "retry"} {
+			_, err = p.PrepareMigration(ctx, name, "target", token)
+			must(err)
+			if _, err = p.Start(ctx, name); err == nil || !strings.Contains(err.Error(), "fenced by migration") {
+				t.Fatal("source not fenced", err)
+			}
+			conn, err := net.DialTimeout("tcp", "192.0.2.2:8888", 5*time.Second)
+			must(err)
+			defer conn.Close()
+			must(conn.SetDeadline(time.Now().Add(time.Minute)))
+			if token == "interrupted" {
+				r, w := io.Pipe()
+				done := make(chan error, 1)
+				go func() {
+					_, err := p.ExportInstance(ctx, name, w)
+					w.CloseWithError(err)
+					done <- err
+				}()
+				_, err = io.CopyN(conn, r, 256<<10)
+				must(err)
+				r.Close()
+				if <-done == nil {
+					t.Fatal("truncated export succeeded")
+				}
+			} else {
+				_, err = conn.Write(volumeDigest())
+				must(err)
+				_, err = p.ExportInstance(ctx, name, conn)
+				must(err)
+			}
+			must(conn.(*net.TCPConn).CloseWrite())
+			reply, err := io.ReadAll(conn)
+			must(err)
+			if string(reply) != token {
+				t.Fatal("missing destination confirmation", token)
+			}
+			_, err = p.FinishMigration(ctx, name, token, token == "interrupted")
+			must(err)
+			if token == "interrupted" {
+				start("verify")
+				stop()
+				t.Log("source booted after aborted migration")
+			}
+		}
+		if _, err = p.Start(ctx, name); err == nil || !strings.Contains(err.Error(), "fenced by migration") {
+			t.Fatal("completed source not fenced", err)
+		}
+	case "b":
+		listener, err := net.Listen("tcp", "192.0.2.2:8888")
+		must(err)
+		defer listener.Close()
+		fmt.Println("LISTENING")
+		conn, err := listener.Accept()
+		must(err)
+		defer conn.Close()
+		if _, _, err = p.ImportInstance(ctx, model.Actor{}, conn); err == nil {
+			t.Fatal("accepted incomplete migration")
+		}
+		if _, err = st.GetInstance(ctx, name); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal("partial target", err)
+		}
+		_, err = io.WriteString(conn, "interrupted")
+		must(err)
+		conn.Close()
+		conn, err = listener.Accept()
+		must(err)
+		defer conn.Close()
+		want := make([]byte, sha256.Size)
+		_, err = io.ReadFull(conn, want)
+		must(err)
+		imported, info, err := p.ImportInstance(ctx, model.Actor{}, conn)
+		must(err)
+		receipt, err := st.GetImportReceipt(ctx, imported.ID)
+		must(err)
+		if imported.ID == id || imported.Name != name || receipt.SourceInstanceID != id || receipt.Phase != "imported" || receipt.Token != "retry" || info.MigrationToken != "retry" {
+			t.Fatal("invalid migration identity", receipt)
+		}
+		if string(volumeDigest()) != string(want) {
+			t.Fatal("volume checksum mismatch")
+		}
+		must(exec.Command("ip", "tuntap", "add", "dev", imported.TapDevice, "mode", "tap", "user", "101").Run())
+		must(exec.Command("ip", "link", "set", imported.TapDevice, "up").Run())
+		start("verify")
+		stop()
+		t.Logf("destination booted, verified db and log, SHA-256 %x", want)
+		_, err = io.WriteString(conn, "retry")
+		must(err)
+	default:
+		t.Fatal("unknown test phase", *phase)
+	}
+}

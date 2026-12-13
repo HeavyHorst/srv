@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in, rootless x86-64 QEMU tests. No host TAP, disk mounts, or KVM.
+"""Opt-in x86-64 QEMU tests. Lifecycle and orb-cold require nested KVM.
 
 Supply a Linux kernel with devtmpfs, initramfs, namespaces and the requested
 drivers (tested with Debian 12's amd64 kernel and its matching modules).
@@ -36,6 +36,15 @@ CUTS = ('baseline', 'admitted', 'executing', 'done', 'accepted', 'receipt', 'vol
 CONSOLE_TIMEOUT = 180
 INIT = '''#!/bin/busybox sh
 set -eu
+# The jailer's pivot_root cannot run from the initial ramfs.
+if [ -f /life.sh ] && [ "$#" = 0 ]; then
+    /bin/busybox mkdir /realroot
+    /bin/busybox mount -t tmpfs tmpfs /realroot
+    for path in /*; do
+        [ "$path" = /realroot ] || /bin/busybox cp -a "$path" /realroot/
+    done
+    exec /bin/busybox switch_root /realroot /init switched
+fi
 # Keep ELF library lookup independent of the host's ld.so.cache.
 export PATH=/sbin:/bin LD_LIBRARY_PATH=/lib
 /bin/busybox --install -s /bin
@@ -53,7 +62,9 @@ for arg in $(cat /proc/cmdline); do
         srv.boot=*) original=${arg#*=} ;;
     esac
 done
-if [ "${mode#drbd-}" != "$mode" ]; then
+if [ "${mode#life-}" != "$mode" ]; then
+    /bin/sh /life.sh "${mode#life-}"
+elif [ "${mode#drbd-}" != "$mode" ]; then
     /bin/sh /drbd-guest.sh "${mode#drbd-}"
 elif [ "$mode" = net ]; then
     for module in @NET_MODULES@; do /sbin/modprobe "$module"; done
@@ -136,6 +147,17 @@ def initramfs(args, base, mode):
     mode_btrfs = mode in ('btrfs', 'all')
     mode_front = mode == 'front'
     binaries = {'modprobe': tool('modprobe')}
+    if mode == 'lifecycle':
+        from lifecycle import prepare
+        prepare(args, base, root)
+        binaries.update({name: tool(name) for name in ('ip', 'btrfs', 'cp', 'mkfs.ext4', 'debugfs', 'losetup', 'e2fsck')})
+        if args.mode == 'orb-cold':
+            from orb_cold import prepare_vault
+            prepare_vault(root)
+            binaries.update({name: tool(name) for name in ('ssh', 'sshd', 'zstd')})
+        if args.mode == 'orb-cold':
+            from orb_cold import prepare_orb
+            prepare_orb(base, root, libraries)
     if mode == 'drbd':
         copy(REPO / 'test/qemu/drbd-guest.sh', root / 'drbd-guest.sh')
         binaries.update({name: tool(name) for name in ('drbdadm', 'drbdmeta', 'drbdsetup', 'mkfs.btrfs', 'sqlite3')})
@@ -162,11 +184,15 @@ def initramfs(args, base, mode):
     for metadata in ('modules.builtin', 'modules.builtin.modinfo', 'modules.order'):
         copy(modules / metadata, target / metadata)
     drivers = (NET_MODULES if mode_net else ()) + (DISK_MODULES if mode_disk else ())
-    if mode_btrfs or mode_front or mode == 'drbd':
+    if mode_btrfs or mode_front or mode in ('drbd', 'lifecycle'):
         drivers += ('virtio_pci', 'virtio_blk', 'btrfs')
+    if mode == 'lifecycle':
+        drivers += ('virtio_net', args.kvm_module)
+    if mode == 'lifecycle':
+        drivers += ('tun', 'loop')
     if mode == 'drbd':
         drivers += ('virtio_net', 'drbd_transport_tcp', 'crc32c_generic')
-    if mode_front:
+    if mode_front or mode == 'lifecycle':
         drivers += ('dummy',)
     for name in dict.fromkeys(drivers):
         p = command('modprobe', '-d', modules.parents[2], '-S', version,
@@ -180,10 +206,21 @@ def initramfs(args, base, mode):
     (root / 'init').write_text(init)
     (root / 'init').chmod(0o755)
     env = {**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'}
-    if mode_net or mode_disk:
+    if mode == 'lifecycle':
+        if args.mode == 'orb-cold':
+            command('go', 'build', '-o', root / 'cold-store', './cmd/srv-cold-store', cwd=REPO, env=env)
+        command('go', 'build', '-o', root / 'runner', './cmd/srv-vm-runner', cwd=REPO, env=env)
+    if mode == 'lifecycle':
+        command('go', 'test', '-c', '-tags', 'srv_qemu_lifecycle', '-o', root / 'life.test', './internal/provision', cwd=REPO, env=env)
+        command('go', 'test', '-c', '-tags', 'srv_qemu_lifecycle', '-o', root / 'snapshot.test', './internal/service', cwd=REPO, env=env)
+        libraries(root / 'life.test', root)
+    if mode in ('net', 'durability', 'all'):
         command('go', 'build', '-tags', 'srv_qemu_guest', '-o', root / 'guest', './test/qemu', cwd=REPO, env=env)
     if mode_front:
         command('go', 'build', '-o', str(root) + '/', './cmd/srv', './cmd/srv-front', cwd=REPO, env=env)
+    if mode == 'lifecycle':
+        command('go', 'build', '-o', root / 'srv', './cmd/srv', cwd=REPO, env=env)
+    if mode_front or mode == 'lifecycle':
         command('go', 'test', '-c', '-tags', 'srv_qemu_front', '-o', root / 'front.test', './test/qemu', cwd=REPO, env=env)
     if mode_btrfs:
         for pkg in ('coldstore', 'vmrunner'):
@@ -242,8 +279,8 @@ class Console:
                 print(line, flush=True)
         raise RuntimeError(f'guest did not reach {marker!r}:\n' + '\n'.join(tail))
 
-    def advance(self):
-        self.proc.stdin.write(b'continue\n')
+    def advance(self, message='continue'):
+        self.proc.stdin.write((message + '\n').encode())
         self.proc.stdin.flush()
 
 
@@ -252,7 +289,9 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     cmdline = f'console=ttyS0 quiet panic=1 srv.mode={mode}'
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
-    cmd = ['qemu-system-x86_64', '-accel', 'tcg', '-m', '1536M' if mode == 'front' else '384M', '-smp', '2',
+    nested = mode.startswith('life-')
+    accel = ['-accel', 'kvm', '-cpu', 'host'] if nested else ['-accel', 'tcg']
+    cmd = ['qemu-system-x86_64', *accel, '-m', '1536M' if mode == 'front' or nested else '384M', '-smp', '2',
            '-nic', 'none', '-nodefaults', '-display', 'none', '-monitor', 'none',
            '-serial', 'stdio', '-no-reboot', '-kernel', str(args.kernel),
            '-initrd', str(archive), '-append', cmdline]
@@ -262,7 +301,7 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     if remote:
         cmd += ['-drive', f'if=virtio,format=raw,file={remote}']
     if link:
-        server = mode == 'drbd-b'
+        server = mode in ('drbd-b', 'life-b', 'life-vault')
         mac = '02:00:00:00:00:' + ('02' if server else '01')
         cmd += ['-netdev', f'stream,id=replica,server={"on" if server else "off"},addr.type=unix,addr.path={link}',
                 '-device', f'virtio-net-pci,netdev=replica,mac={mac}']
@@ -472,7 +511,10 @@ def drbd(args, archive, base, case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'all'))
+    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'lifecycle', 'orb-cold', 'all'))
+    parser.add_argument('--upgrade-kernel', type=Path, help='lifecycle: second PCI-capable Firecracker vmlinux')
+    parser.add_argument('--firecracker', type=Path, help='patched Firecracker binary (lifecycle also needs jailer alongside it)')
+    parser.add_argument('--guest-kernel', type=Path, help='Firecracker vmlinux with ext4 and virtio-pci')
     parser.add_argument('--kernel', required=True, type=Path)
     parser.add_argument('--modules', required=True, type=Path, help='matching /lib/modules/<release> directory')
     parser.add_argument('--busybox', required=True, type=Path, help='static x86-64 BusyBox')
@@ -493,6 +535,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix='srv-qemu-', dir='/tmp') as tmp:
         base = Path(tmp)
         try:
+            if args.mode in ('orb-cold', 'lifecycle'):
+                if not args.firecracker or not args.guest_kernel:
+                    parser.error(f'{args.mode} needs --firecracker and --guest-kernel')
+                mode = 'lifecycle'
+                if args.mode == 'orb-cold':
+                    from orb_cold import run
+                else:
+                    from lifecycle import run
+                    if not args.upgrade_kernel:
+                        parser.error('lifecycle needs --upgrade-kernel')
+                run(base, guest, args, initramfs(args, base, mode))
+                return
             if args.mode == 'drbd':
                 archive = initramfs(args, base, 'drbd')
                 for case in ('replacement', 'connected', 'reconnect', 'disconnected', 'gap'):

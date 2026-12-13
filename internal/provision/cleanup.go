@@ -88,12 +88,6 @@ func (p *Provisioner) Delete(ctx context.Context, name string) (model.Instance, 
 // Shared snapshots and project templates are outside this deletion's scope.
 func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, requestID, actor, backendID string, closeGateways func(context.Context, model.Instance) error) (model.CleanupReceipt, error) {
 	var r model.CleanupReceipt
-	if closeGateways == nil {
-		return r, errors.New("gateway quiescence proof unavailable")
-	}
-	if (inst.KindName() != model.KindOrb && inst.KindName() != model.KindVM) || backendID == "" {
-		return r, errors.New("cleanup requires a supported instance and backend identity")
-	}
 	migration, err := p.store.GetMigration(ctx, inst.ID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return r, err
@@ -107,6 +101,17 @@ func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, 
 		return r, err
 	}
 	partialImport := err == nil && importReceipt.Phase == "importing"
+	if !moved && !partialImport {
+		if err := p.CheckNoVolumes(inst.Name); err != nil {
+			return r, err
+		}
+	}
+	if closeGateways == nil {
+		return r, errors.New("gateway quiescence proof unavailable")
+	}
+	if (inst.KindName() != model.KindOrb && inst.KindName() != model.KindVM) || backendID == "" {
+		return r, errors.New("cleanup requires a supported instance and backend identity")
+	}
 	if inst.KindName() == model.KindOrb {
 		if _, err := p.store.EnrollmentKey(ctx, inst.ID); !errors.Is(err, sql.ErrNoRows) || inst.TailnetNodeID != "" {
 			return r, errors.New("native orb enrollment history is not empty")

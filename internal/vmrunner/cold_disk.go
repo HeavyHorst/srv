@@ -560,6 +560,21 @@ func (s *Server) offloadCold(ctx context.Context, q ColdRequest, r *coldDiskReco
 		}
 	}
 	if r.BaseName == "" {
+		base, err := storage.ReadImageBase(disk)
+		if err != nil {
+			return err
+		}
+		if base.Digest != "" {
+			path := filepath.Join(filepath.Dir(s.config.InstancesDir), "image-bases", base.Digest, "disk")
+			id, err := storage.ValidateDiskSubvolume(ctx, path)
+			// Client.Put expects an original local UUID; received bases emit
+			// their received UUID on the wire and are not supported here.
+			if err == nil && id.UUID == base.UUID && id.ReceivedUUID == "" && storage.RequireReadonly(ctx, path) == nil {
+				r.BaseName, r.Base = base.Digest, id
+			}
+		}
+	}
+	if r.BaseName == "" {
 		r.BaseName, r.Base, err = s.findColdBase(ctx, r.Disk.ParentUUID)
 		if err != nil {
 			return err

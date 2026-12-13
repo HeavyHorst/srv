@@ -1,6 +1,6 @@
 # Operations runbook
 
-This runbook is for the supported prepared-host path: systemd-managed `srv`, `srv-net-helper`, and `srv-vm-runner` on a Linux host with cgroup v2, `/dev/kvm`, `SRV_DATA_DIR` as a btrfs subvolume root, all base rootfs images on the same btrfs filesystem, `btrfs-progs`, the `user_subvol_rm_allowed` mount option, and the official static Firecracker/jailer release pair.
+This runbook is for the supported prepared-host path: systemd-managed `srv`, `srv-net-helper`, and `srv-vm-runner` on a Linux host with cgroup v2, `/dev/kvm`, `io_uring`, `SRV_DATA_DIR` as a btrfs subvolume root, all base rootfs images on the same btrfs filesystem, `btrfs-progs`, the `user_subvol_rm_allowed` mount option, and the static Firecracker/jailer pair from `make firecracker`.
 
 Same-host reboot recovery is already built into the control plane: when `srv` comes back under systemd, previously active instances are restarted automatically. The steps below cover the larger operator workflows that were previously only implied.
 
@@ -41,7 +41,7 @@ Snapshot semantics are intentionally limited and explicit:
 
 - control-plane consistent
 - stopped guests fully safe
-- running guests crash-consistent
+- running guests crash-consistent per disk only, even within one VM
 - no global atomic point across guest disks; the barrier does not pause guest writes
 
 Important caveats for this path:
@@ -452,6 +452,7 @@ If the exported VM was in pooled mode, import preserves that metadata. The desti
 2. Reinstall the managed assets.
 
 ```bash
+make firecracker
 sudo ./contrib/systemd/install.sh
 ```
 
@@ -495,9 +496,9 @@ per-launch nonce over the serial channel. An old base image will leave new guest
 pending rather than accepting an unrelated same-name Tailscale record. Existing
 enrolled guests do not need an in-place rootfs update for warm starts.
 
-1. Take the quiesced backup above before starting the upgraded `srv` binary for the first time.
+1. Before upgrading from Firecracker 1.17, resume suspended guests and save their work to disk. The new build cannot restore v12 RAM snapshots. Take the quiesced backup above before starting the upgraded `srv` binary for the first time.
 2. Build and install the new `srv`, `srv-net-helper`, and `srv-vm-runner` binaries.
-3. If you also refreshed Firecracker, use the matching official static `firecracker` and `jailer` pair and verify `/etc/srv/srv.env` still points at those paths.
+3. Install the [pinned Firecracker and jailer pair](../getting-started/install.md#install-and-configure) with the runner and verify `/etc/srv/srv.env` still points at those paths.
 4. Restart the services.
 
 ```bash
@@ -532,7 +533,7 @@ is not a substitute for the restore-based procedure below.
 2. Run `sudo systemctl restart srv.service` to load the updated image catalog.
 3. Follow the [kernel and module upgrade procedure](../../README.md#upgrade-a-vms-kernel-and-modules): stop a canary guest, run `ssh srv upgrade <name>`, then start it and verify its workload before upgrading more guests.
 
-Changing `SRV_BASE_KERNEL` or `SRV_BASE_INITRD` does not update an existing guest's stored boot paths. Use `upgrade` to replace the kernel and module tree together, even if the kernel release string is unchanged. To roll back, stop the guest and run `ssh srv upgrade <name> --rollback` before starting it again. Rollback restores the entire pre-upgrade disk, so guest writes since the upgrade are lost.
+Changing `SRV_BASE_KERNEL` or `SRV_BASE_INITRD` does not update an existing guest's stored boot paths. Use `upgrade` to replace the kernel and module tree together, even if the kernel release string is unchanged. To roll back, stop the guest and run `ssh srv upgrade <name> --rollback` before starting it again. Rollback restores the old kernel, optional initrd and `/usr/lib/modules` tree. It keeps the current disk size and all changes outside that directory, including deletions. If srv cannot prepare the module tree, it stops without replacing the current disk.
 
 ### Golden Rootfs Rollout
 
@@ -554,9 +555,9 @@ Important caveat: existing guests keep their own writable `rootfs.img`. There is
 - Fixed VMs use `firecracker-vms/<name>` leaves with enforced `cpu.max`, `memory.max`, `memory.swap.max`, and `pids.max`. The guest sees the configured RAM; the host `memory.max` adds a small Firecracker overhead reserve (`max(256 MiB, RAM/16)`) so VMM/page-table overhead does not consume guest-visible memory headroom.
 - Pooled VMs use `firecracker-pools/<pool>/<name>` leaves. The pool parent holds the hard memory reservation with `memory.max=<pool size>` and `memory.swap.max=0`, while child VM cgroups still carry CPU and PID limits.
 - IPv4 forwarding must stay enabled on the host. Guest egress depends on forwarding packets from each TAP device through the host's outbound interface after the helper installs MASQUERADE and `FORWARD` rules.
-- `srv-vm-runner.service` must keep `User=root`, `Group=srv`, `Delegate=cpu memory pids`, `DelegateSubgroup=supervisor`, and a group-accessible socket under `/run/srv-vm-runner/`.
+- `srv-vm-runner.service` must keep `User=root`, `Group=srv`, `Delegate=cpu memory pids io`, `DelegateSubgroup=supervisor`, and a group-accessible socket under `/run/srv-vm-runner/`.
 - Do not add `NoNewPrivileges=yes` to `srv-vm-runner.service`; the jailer must drop privileges and `exec` Firecracker on real hosts.
-- Keep using the official static Firecracker and jailer release pairing. Distro-provided dynamically linked binaries can fail after chroot before the API socket appears.
+- Use the static pair from `make firecracker`. Distro-provided dynamically linked binaries can fail after chroot before the API socket appears.
 - Preserve `/etc/srv/srv.env` across reinstall or upgrade unless you are intentionally changing configuration and have accounted for the stored absolute paths.
 - Keep the `SRV_DATA_DIR` subvolume and every base rootfs image on the same btrfs filesystem. Fast per-instance provisioning still depends on reflink cloning the configured base rootfs.
 - Use pooled mode only for workloads that tolerate an elastic memory contract. Fixed mode remains the supported choice for databases, JVMs, and other memory-sensitive services.

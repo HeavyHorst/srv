@@ -9,8 +9,8 @@ HELPER_BINARY_PATH="${HELPER_BINARY_PATH:-/usr/local/bin/srv-net-helper}"
 VM_RUNNER_BINARY_PATH="${VM_RUNNER_BINARY_PATH:-/usr/local/bin/srv-vm-runner}"
 FIRECRACKER_BINARY_PATH="${FIRECRACKER_BINARY_PATH:-/usr/local/bin/firecracker}"
 JAILER_BINARY_PATH="${JAILER_BINARY_PATH:-/usr/local/bin/jailer}"
-FIRECRACKER_RELEASE_VERSION="${FIRECRACKER_RELEASE_VERSION:-v1.17.0}"
-FIRECRACKER_RELEASE_BASE_URL="${FIRECRACKER_RELEASE_BASE_URL:-https://github.com/firecracker-microvm/firecracker/releases/download}"
+FIRECRACKER_REVISION=$(<"${REPO_ROOT}/contrib/firecracker/revision")
+FIRECRACKER_BUILD="${REPO_ROOT}/build/firecracker/${FIRECRACKER_REVISION}-$(uname -m)"
 INSTALL_FIRECRACKER_RELEASE="${INSTALL_FIRECRACKER_RELEASE:-1}"
 UNIT_PATH="${UNIT_PATH:-/etc/systemd/system/srv.service}"
 HELPER_UNIT_PATH="${HELPER_UNIT_PATH:-/etc/systemd/system/srv-net-helper.service}"
@@ -31,8 +31,8 @@ usage() {
 	cat <<EOF
 usage: sudo ./contrib/systemd/install.sh [options]
 
-Installs the srv binaries, the systemd units, the environment file, and an
-official static Firecracker/jailer release pair by default.
+Installs the srv binaries, systemd units, environment file, and the static
+Firecracker/jailer pair from 'make firecracker' (${FIRECRACKER_REVISION}).
 
 Options:
   --overwrite-env  replace ${ENV_PATH} with the repo example file
@@ -47,8 +47,6 @@ Environment overrides:
   VM_RUNNER_BINARY_PATH default: ${VM_RUNNER_BINARY_PATH}
   FIRECRACKER_BINARY_PATH default: ${FIRECRACKER_BINARY_PATH}
   JAILER_BINARY_PATH  default: ${JAILER_BINARY_PATH}
-  FIRECRACKER_RELEASE_VERSION default: ${FIRECRACKER_RELEASE_VERSION}
-  FIRECRACKER_RELEASE_BASE_URL default: ${FIRECRACKER_RELEASE_BASE_URL}
   INSTALL_FIRECRACKER_RELEASE default: ${INSTALL_FIRECRACKER_RELEASE}
   UNIT_PATH           default: ${UNIT_PATH}
   HELPER_UNIT_PATH    default: ${HELPER_UNIT_PATH}
@@ -72,7 +70,7 @@ require_root() {
 require_commands() {
 	local missing=()
 	local cmd
-	for cmd in awk btrfs chown curl go install sha256sum stat systemctl tar id useradd; do
+	for cmd in awk btrfs chown cmp go install sha256sum stat systemctl id useradd; do
 		if ! command -v "${cmd}" >/dev/null 2>&1; then
 			missing+=("${cmd}")
 		fi
@@ -135,16 +133,14 @@ build_binary() {
 	rm -f "${tmp_bin}"
 }
 
-firecracker_release_arch() {
-	case "$(uname -m)" in
-		x86_64|aarch64)
-			printf '%s\n' "$(uname -m)"
-			;;
-		*)
-			echo "unsupported architecture for Firecracker release download: $(uname -m)" >&2
-			exit 1
-			;;
-	esac
+check_firecracker_build() {
+	if [[ "${INSTALL_FIRECRACKER_RELEASE}" != "1" ]]; then
+		return
+	fi
+	if ! (cd "${FIRECRACKER_BUILD}" && sha256sum firecracker jailer | cmp -s - SHA256SUMS); then
+		echo "missing or damaged Firecracker build; run 'make firecracker' before installing" >&2
+		exit 1
+	fi
 }
 
 install_firecracker_release() {
@@ -152,27 +148,8 @@ install_firecracker_release() {
 		return
 	fi
 
-	local arch version archive_name download_url checksum_url tmp_dir archive_path checksum_path release_dir
-	arch="$(firecracker_release_arch)"
-	version="${FIRECRACKER_RELEASE_VERSION}"
-	archive_name="firecracker-${version}-${arch}.tgz"
-	download_url="${FIRECRACKER_RELEASE_BASE_URL}/${version}/${archive_name}"
-	checksum_url="${download_url}.sha256.txt"
-	tmp_dir="$(mktemp -d)"
-	archive_path="${tmp_dir}/${archive_name}"
-	checksum_path="${archive_path}.sha256.txt"
-
-	curl -fsSL -o "${archive_path}" "${download_url}"
-	curl -fsSL -o "${checksum_path}" "${checksum_url}"
-	(
-		cd "${tmp_dir}"
-		sha256sum -c "$(basename "${checksum_path}")"
-	)
-	tar -xzf "${archive_path}" -C "${tmp_dir}"
-	release_dir="${tmp_dir}/release-${version}-${arch}"
-	install -D -m 0755 "${release_dir}/firecracker-${version}-${arch}" "${FIRECRACKER_BINARY_PATH}"
-	install -D -m 0755 "${release_dir}/jailer-${version}-${arch}" "${JAILER_BINARY_PATH}"
-	rm -rf "${tmp_dir}"
+	install -D -m 0755 "${FIRECRACKER_BUILD}/firecracker" "${FIRECRACKER_BINARY_PATH}"
+	install -D -m 0755 "${FIRECRACKER_BUILD}/jailer" "${JAILER_BINARY_PATH}"
 }
 
 install_main_unit() {
@@ -427,6 +404,7 @@ main() {
 	require_root
 	require_commands
 	cd "${REPO_ROOT}"
+	check_firecracker_build
 	ensure_service_user
 	ensure_vm_runner_user
 	build_binary ./cmd/srv "${BINARY_PATH}"

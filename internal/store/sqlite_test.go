@@ -14,6 +14,72 @@ import (
 	"srv/internal/model"
 )
 
+func TestFinishMemoryPoolResizeRejectsStaleRequest(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	pool := model.MemoryPool{ID: "pool", Name: "shared", ReservedBytes: 4 << 30, CreatedAt: now, UpdatedAt: now}
+	if err := s.CreateMemoryPool(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BeginMemoryPoolResize(ctx, pool, MemoryPoolResize{RequestID: "old", SizeBytes: pool.ReservedBytes}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishMemoryPoolResize(ctx, pool, "old"); err != nil {
+		t.Fatal(err)
+	}
+	stale := pool
+	pool.ReservedBytes = 8 << 30
+	pool.UpdatedAt = now.Add(time.Minute)
+	op := MemoryPoolResize{RequestID: "current", SizeBytes: pool.ReservedBytes, Running: true}
+	if err := s.BeginMemoryPoolResize(ctx, pool, op); err != nil {
+		t.Fatal(err)
+	}
+	checkStale := func(pending MemoryPoolResize) {
+		t.Helper()
+		if err := s.FinishMemoryPoolResize(ctx, stale, "old"); err == nil {
+			t.Errorf("accepted stale finish with pending %+v", pending)
+		}
+		if got, err := s.GetMemoryPoolByID(ctx, pool.ID); err != nil || got != pool {
+			t.Fatalf("stale finish changed pool: %+v, %v", got, err)
+		}
+		if got, err := s.PendingMemoryPoolResize(ctx, pool.ID); err != nil || got != pending {
+			t.Fatalf("pending resize = %+v, %v, want %+v", got, err, pending)
+		}
+	}
+	checkStale(op)
+	if err := s.FinishMemoryPoolResize(ctx, pool, op.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	checkStale(MemoryPoolResize{})
+}
+
+func TestFinalizeImportRejectsAlreadyImportedReceipt(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	i := testInstance("import", model.StateProvisioning, time.Now().UTC())
+	if err := s.CreateInstance(ctx, i); err != nil {
+		t.Fatal(err)
+	}
+	r := model.ImportReceipt{InstanceID: i.ID, Token: "token", Phase: "imported"}
+	if err := s.PutImportReceipt(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.GetInstance(ctx, i.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinalizeImport(ctx, i.ID, i.UpdatedAt.Add(time.Hour)); err == nil {
+		t.Fatal("finalized without an importing receipt")
+	}
+	if got, err := s.GetInstance(ctx, i.Name); err != nil || !reflect.DeepEqual(got, before) {
+		t.Fatalf("failed finalize changed reservation: %+v, %v", got, err)
+	}
+	if got, err := s.GetImportReceipt(ctx, i.ID); err != nil || got != r {
+		t.Fatalf("failed finalize changed receipt: %+v, %v", got, err)
+	}
+}
+
 func TestStoppedSinceTracksContinuousStop(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "retention.db")

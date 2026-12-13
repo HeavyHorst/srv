@@ -70,6 +70,15 @@ func TestSnapshotBundleBtrfsIntegration(t *testing.T) {
 	if err := os.Symlink("/run/nonexistent/firecracker.sock", filepath.Join(root, "instances/vm/firecracker.sock")); err != nil {
 		t.Fatal(err)
 	}
+	volume := "instances/vm/volumes/db"
+	if err := os.MkdirAll(filepath.Join(root, volume), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"data.img", "backup.img", "attached"} {
+		if err := os.WriteFile(filepath.Join(root, volume, file), []byte(file), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for n := 0; n < 2; n++ {
 		paths, err := inventorySnapshotDisks(root, snapshotSubvolume)
 		if err != nil {
@@ -101,6 +110,12 @@ func TestSnapshotBundleBtrfsIntegration(t *testing.T) {
 				t.Fatalf("not readonly: %s %v", output, err)
 			}
 			if component.Source == "." {
+				for _, file := range []string{"data.img", "backup.img", "attached"} {
+					data, err := os.ReadFile(filepath.Join(path, volume, file))
+					if err != nil || string(data) != file {
+						t.Fatalf("missing volume file %s: %q %v", file, data, err)
+					}
+				}
 				entries, err := os.ReadDir(filepath.Join(path, ".snapshots"))
 				if err != nil || len(entries) != 0 {
 					t.Fatalf("recursive archive capture: %v %v", entries, err)
@@ -122,7 +137,7 @@ func TestSnapshotBundleBtrfsIntegration(t *testing.T) {
 }
 
 func TestSnapshotInventory(t *testing.T) {
-	for _, scenario := range []string{"complete", "missing-disk", "plain-disk", "missing-image", "unknown", "nested", "symlink", "archive-plain", "base-stage", "base-legacy"} {
+	for _, scenario := range []string{"complete", "missing-disk", "plain-disk", "missing-image", "unknown", "nested", "symlink", "volume-link", "archive-plain", "base-stage", "base-legacy"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			disks := []string{"backups/vm/backup/disk", "image-bases/" + strings.Repeat("a", 64) + "/disk", "instances/orb/disk", "instances/vm/disk", "templates/owner/template/disk"}
@@ -140,7 +155,19 @@ func TestSnapshotInventory(t *testing.T) {
 				t.Fatal(err)
 			}
 			subvols[".snapshots/old/unknown"] = true
+			volume := filepath.Join(root, "instances/vm/volumes/db")
+			if err := os.MkdirAll(volume, 0770); err != nil {
+				t.Fatal(err)
+			}
 			switch scenario {
+			case "complete":
+				if err := os.WriteFile(filepath.Join(volume, "data.img"), make([]byte, 512), 0660); err != nil {
+					t.Fatal(err)
+				}
+			case "volume-link":
+				if err := os.Symlink("/outside", filepath.Join(volume, "data.img")); err != nil {
+					t.Fatal(err)
+				}
 			case "missing-disk":
 				if err := os.RemoveAll(filepath.Join(root, disks[0])); err != nil {
 					t.Fatal(err)

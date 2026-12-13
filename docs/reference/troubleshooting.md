@@ -55,9 +55,9 @@ and outcome lookup get a 10-second attempt budget per instance. Shutdown and
 network cleanup retain their own bounded completion deadlines. Slow sweeps can
 delay later checks; 30 seconds is not a recovery-time guarantee.
 
-The sweep resumes `stopping` and `deleting` intent and checks pending readiness.
-It does not start stopped guests, restart crashed guests, or monitor application
-health. Startup recovery remains the separate path for reboot-time auto-start.
+The sweep resumes `stopping` and `deleting` intent, checks pending readiness and
+retries eligible exits under the [VM policy](../getting-started/running-as-daemon.md#vm-policies).
+It does not monitor application health. Startup recovery remains the separate path for reboot-time auto-start.
 
 Do not repair this state with raw SQL or restart shared services just to refresh
 it. Deployments and rollback still require the maintenance and backup procedure
@@ -178,7 +178,7 @@ sudo journalctl -u srv-vm-runner -f
 Common issues:
 
 - Jailer chroot setup failures — check that `SRV_JAILER_BASE_DIR` is on the same filesystem as `SRV_DATA_DIR`
-- Permission errors — verify `srv-vm-runner.service` keeps `User=root`, `Group=srv`, `Delegate=cpu memory pids`, `DelegateSubgroup=supervisor`, and no `NoNewPrivileges=yes`
+- Permission errors: verify `srv-vm-runner.service` keeps `User=root`, `Group=srv`, `Delegate=cpu memory pids io`, `DelegateSubgroup=supervisor`, and no `NoNewPrivileges=yes`
 - `/dev/kvm` not available — check permissions and that KVM is loaded
 
 ## Smoke test

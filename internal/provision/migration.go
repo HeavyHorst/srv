@@ -135,6 +135,9 @@ func migrationTransition(phase, command string) (string, error) {
 // PrepareMigration requires the caller's instance lock. Admission serializes the
 // durable fence with runtime admission; a failed/cancelled stop leaves it fenced.
 func (p *Provisioner) PrepareMigration(ctx context.Context, name, target, token string, options ...ImportOptions) (model.Migration, error) {
+	if _, err := p.AttachedVolumes(name); err != nil {
+		return model.Migration{}, err
+	}
 	opts := ImportOptions{}
 	if len(options) > 0 {
 		opts = options[0]

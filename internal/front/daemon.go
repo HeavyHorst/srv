@@ -109,7 +109,12 @@ func (t SSHTransport) Run(ctx context.Context, h Host, a model.Actor, args []str
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if _, _, err := client.SendRequest("keepalive@openssh.com", false, nil); err != nil {
+				// A dead tsnet peer can still accept buffered writes. Even an
+				// SSH rejection proves liveness, but silence must unblock Run.
+				timer := time.AfterFunc(15*time.Second, func() { raw.Close() })
+				_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+				timer.Stop()
+				if err != nil {
 					client.Close()
 					return
 				}

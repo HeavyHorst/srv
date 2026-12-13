@@ -1279,11 +1279,7 @@ func portableArtifactTestStream(t *testing.T, manifest portableManifest, files m
 	if err := writeTarBytes(tw, backupManifestName, payload, 0o640, manifest.ExportedAt); err != nil {
 		t.Fatalf("writeTarBytes(manifest): %v", err)
 	}
-	for _, name := range []string{backupRootFSName, backupSerialLogName, backupFirecrackerName} {
-		payload, ok := files[name]
-		if !ok {
-			continue
-		}
+	for name, payload := range files {
 		if err := writeTarBytes(tw, name, payload, 0o660, manifest.ExportedAt); err != nil {
 			t.Fatalf("writeTarBytes(%s): %v", name, err)
 		}
@@ -1921,6 +1917,123 @@ type delayedPoolRunner struct {
 
 func (r delayedPoolRunner) ResizeMemoryPool(ctx context.Context, req vmrunner.ResizeMemoryPoolRequest) error {
 	return r.resize(ctx, req)
+}
+
+func TestPendingPoolResizeFencesConcurrentDelete(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg := loadProvisionTestConfig(t, nil)
+	st := newProvisionTestStore(t, cfg)
+	started := make(chan vmrunner.ResizeMemoryPoolRequest, 1)
+	runner := delayedPoolRunner{resize: func(ctx context.Context, req vmrunner.ResizeMemoryPoolRequest) error {
+		started <- req
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	p := &Provisioner{cfg: cfg, store: st, vmRunner: runner, readHostMemoryBytes: func() (int64, error) { return 8 << 30, nil }}
+	pool, err := p.CreateMemoryPool(ctx, "pool-a", model.Actor{}, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestCtx, interrupt := context.WithCancel(ctx)
+	defer interrupt()
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.ResizeMemoryPool(requestCtx, pool.Name, 2<<30)
+		done <- err
+	}()
+	var req vmrunner.ResizeMemoryPoolRequest
+	select {
+	case req = <-started:
+	case err := <-done:
+		t.Fatal("resize did not reach runner:", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// An independent admission mutex and an empty pool leave the durable
+	// resize fence as the only thing preventing deletion during the RPC.
+	record := &recordingVMRunner{}
+	other := &Provisioner{cfg: cfg, store: st, vmRunner: record}
+	_, deleteErr := other.DeleteMemoryPool(ctx, pool.Name)
+	interrupt()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted resize: %v", err)
+	}
+	if deleteErr == nil || !strings.Contains(deleteErr.Error(), "resize pending") || len(record.deletedPools) != 0 {
+		t.Fatalf("delete not fenced: %v, runner calls: %+v", deleteErr, record.deletedPools)
+	}
+	stored, err := st.GetMemoryPoolByName(ctx, pool.Name)
+	if err != nil || stored.ID != pool.ID || stored.ReservedBytes != 2<<30 {
+		t.Fatalf("lost reservation: %+v, %v", stored, err)
+	}
+	op, err := st.PendingMemoryPoolResize(ctx, pool.ID)
+	if err != nil || op.RequestID == "" || op.RequestID != req.RequestID || op.SizeBytes != stored.ReservedBytes {
+		t.Fatalf("lost resize request: %+v, %v", op, err)
+	}
+	if _, err := other.ResizeMemoryPool(ctx, pool.Name, op.SizeBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.DeleteMemoryPool(ctx, pool.Name); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := st.FindMemoryPoolByName(ctx, pool.Name); err != nil || found || len(record.deletedPools) != 1 {
+		t.Fatalf("pool not removed after retry: found=%t, runner calls=%+v, err=%v", found, record.deletedPools, err)
+	}
+	if err := st.CheckMemoryPoolResize(ctx, pool.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPoolShrinkRestartAfterRunnerSuccess(t *testing.T) {
+	ctx := t.Context()
+	cfg := loadProvisionTestConfig(t, nil)
+	st := newProvisionTestStore(t, cfg)
+	now := time.Now().UTC()
+	pool := model.MemoryPool{ID: "pool-id", Name: "pool-a", ReservedBytes: 4 << 30, CreatedAt: now, UpdatedAt: now}
+	if err := st.CreateMemoryPool(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var applied vmrunner.ResizeMemoryPoolRequest
+	calls := 0
+	runner := delayedPoolRunner{resize: func(_ context.Context, req vmrunner.ResizeMemoryPoolRequest) error {
+		calls++
+		if calls == 1 {
+			applied = req
+			cancel() // Runner succeeded, but SQLite cannot commit the smaller reservation.
+		} else if req != applied {
+			t.Fatalf("retry changed runner request: %+v, want %+v", req, applied)
+		}
+		return nil
+	}}
+	p := &Provisioner{cfg: cfg, store: st, vmRunner: runner}
+	if _, err := p.ResizeMemoryPool(requestCtx, pool.Name, 2<<30); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled finish, got %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st = newProvisionTestStore(t, cfg)
+	if got, err := st.GetMemoryPoolByID(ctx, pool.ID); err != nil || got.ReservedBytes != pool.ReservedBytes {
+		t.Fatalf("released reservation before commit: %+v, %v", got, err)
+	}
+	if op, err := st.PendingMemoryPoolResize(ctx, pool.ID); err != nil || op.RequestID == "" || op.RequestID != applied.RequestID || op.SizeBytes != 2<<30 {
+		t.Fatalf("lost pending shrink: %+v, %v", op, err)
+	}
+	p = &Provisioner{cfg: cfg, store: st, vmRunner: runner}
+	if _, err := p.ResizeMemoryPool(ctx, pool.Name, 2<<30); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected initial runner call and one retry, got %d calls", calls)
+	}
+	if got, err := st.GetMemoryPoolByID(ctx, pool.ID); err != nil || got.ReservedBytes != 2<<30 {
+		t.Fatalf("shrink not committed: %+v, %v", got, err)
+	}
+	if err := st.CheckMemoryPoolResize(ctx, pool.ID); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCanceledPoolResizeFencesLaterOperations(t *testing.T) {
@@ -3761,6 +3874,18 @@ func TestSerialLogShowsGuestHalted(t *testing.T) {
 	if serialLogShowsGuestHalted(path) {
 		t.Fatal("serialLogShowsGuestHalted() = true after later boot log, want false")
 	}
+	for log, clean := range map[string]bool{
+		"[ 3.67] reboot: Restarting system\r\n":                                                 true,
+		"[ 3.67] reboot: Restarting system\r\n[ 3.68] reboot: machine restart\r\n":              true,
+		"reboot: Restarting system\nLinux version 6.1\nKernel panic\nreboot: machine restart\n": false,
+	} {
+		if err := os.WriteFile(path, []byte(log), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if serialLogShowsGuestHalted(path) != clean {
+			t.Errorf("expected clean=%t for %q", clean, log)
+		}
+	}
 }
 
 func TestShouldAutoStartAfterStartup(t *testing.T) {
@@ -3860,6 +3985,13 @@ func TestGuestAuthTagsForUser(t *testing.T) {
 
 func loadProvisionTestConfig(t *testing.T, env map[string]string) config.Config {
 	t.Helper()
+	cfg := loadProvisionConfig(t, env)
+	useTestDiskStorage(t)
+	return cfg
+}
+
+func loadProvisionConfig(t *testing.T, env map[string]string) config.Config {
+	t.Helper()
 	oldArgs := os.Args
 	oldCommandLine := flag.CommandLine
 
@@ -3883,7 +4015,6 @@ func loadProvisionTestConfig(t *testing.T, env map[string]string) config.Config 
 	if err != nil {
 		t.Fatalf("config.Load(): %v", err)
 	}
-	useTestDiskStorage(t)
 	return cfg
 }
 

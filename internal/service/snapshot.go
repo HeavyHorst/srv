@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"srv/internal/hostbackup"
 	"srv/internal/storage"
 )
 
@@ -165,7 +166,7 @@ func (a *App) cmdSnapshotCreate(ctx context.Context, lease *commandGateLease) (c
 	}
 
 	stdout := fmt.Sprintf(
-		"snapshot-created: %s\npath: %s\ncreated-at: %s\nconsistency: control-plane consistent; stopped guests fully safe; running guests individually crash-consistent (not a global instant)\n",
+		"snapshot-created: %s\npath: %s\ncreated-at: %s\nconsistency: control-plane consistent; stopped guests fully safe; running guests crash-consistent per disk only (not across disks)\n",
 		info.ID,
 		info.Path,
 		info.CreatedAt.Format(time.RFC3339),
@@ -215,24 +216,14 @@ func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) 
 	return createSnapshotBundle(ctx, dataDir, archive, paths, snapshotNow(), createReadonlyBtrfsSnapshot, syncPathFilesystem, snapshotUUID)
 }
 
-type snapshotComponent struct {
-	Source       string `json:"source"` // relative to SRV_DATA_DIR; "." is the root
-	Path         string `json:"path"`   // relative to the bundle directory
-	SourceUUID   string `json:"source_uuid"`
-	SnapshotUUID string `json:"snapshot_uuid"`
-}
+type snapshotComponent = hostbackup.Component
 
 func snapshotUUID(ctx context.Context, path string) (string, error) {
 	id, err := storage.InspectSubvolume(ctx, path)
 	return id.UUID, err
 }
 
-type snapshotManifest struct {
-	Version    int                 `json:"version"`
-	ID         string              `json:"id"`
-	CreatedAt  time.Time           `json:"created_at"`
-	Components []snapshotComponent `json:"components"`
-}
+type snapshotManifest = hostbackup.Manifest
 
 func snapshotSubvolume(path string) (bool, error) {
 	var st unix.Stat_t
@@ -308,7 +299,7 @@ func inventorySnapshotDisks(root string, isSubvolume func(string) (bool, error))
 		if parts[0] == "instances" || parts[0] == "image-bases" {
 			depth = 2
 		}
-		storagePath := managed && (len(parts) <= depth || parts[depth] == "disk" || parts[depth] == "rootfs.img")
+		storagePath := managed && (len(parts) <= depth || parts[depth] == "disk" || parts[depth] == "rootfs.img" || parts[depth] == "volumes")
 		if entry.Type()&os.ModeSymlink != 0 && (storagePath || rel == ".snapshots") {
 			return fmt.Errorf("snapshot inventory: symlink at %s", rel)
 		}

@@ -224,17 +224,21 @@ func (r *Router) Run(ctx context.Context, a model.Actor, args []string, in io.Re
 			return fmt.Errorf("usage: orb bootstrap NAME (without --json)")
 		}
 	}
-	if cmd == "help" && hostName == "" {
-		if asJSON {
-			return fmt.Errorf("help does not support --json")
+	if cmd == "help" && hostName == "" && !asJSON {
+		if len(args) > 1 {
+			return fmt.Errorf("use help COMMAND [ACTION] --host HOST for backend permissions")
 		}
 		_, err := io.WriteString(out, `srv-front: [--json] COMMAND [--host HOST]
 
+help [COMMAND [ACTION]] --host HOST   Backend syntax and your permissions
+--json help                           Discover commands and permissions per host
 node list                            Server CPU, RAM and disk overview
 list / status                        Query all hosts
 new NAME [sizing/image options]       Automatically choose a host
 inspect / start / stop / restart NAME Route to the owning host
 resize / fsck / delete NAME           Manage a VM
+policy NAME [options]                 Show or change VM restart and shutdown policy
+volume ACTION NAME [id] [options]     Manage VM data volumes
 upgrade NAME [--rollback | --finalize] Upgrade, roll back, or discard the rollback disk
 logs [-f] NAME [serial|firecracker]   Read or follow logs
 backup create|list NAME               Manage backups on the owning host
@@ -243,6 +247,7 @@ disk status|offload|hydrate|purge NAME Manage optional cold storage
 export NAME / import --host HOST      Stream portable VM artifacts
 migrate NAME --to HOST                Cold migration (no --json)
 pool / integration / snapshot         Require --host
+external-backup                       Admin only, requires --host
 project-template create|delete        Require --host
 migration status|receipt NAME         Require --host
 
@@ -260,7 +265,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 	if cmd == "top" {
 		return fmt.Errorf("top/PTY is not supported by srv-front")
 	}
-	if ((cmd == "list" || cmd == "status") && hostName == "") || cmd == "node" {
+	if ((cmd == "list" || cmd == "status" || cmd == "help") && hostName == "") || cmd == "node" {
 		queryArgs := append([]string{"--json"}, args...)
 		if orb {
 			queryArgs = append([]string{"--json", "orb"}, args...)
@@ -282,7 +287,15 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 		results := queryRouter.all(ctx, a, queryArgs)
 		var err error
 		if asJSON {
-			err = json.NewEncoder(out).Encode(map[string]any{"hosts": results})
+			response := map[string]any{"hosts": results}
+			if cmd == "help" {
+				response["frontend"] = map[string]any{
+					"commands":      []string{"node list [--host HOST]", "migrate NAME --to HOST [--pool POOL | --fixed-memory] (no --json)"},
+					"requires_host": []string{"external-backup", "import", "pool", "integration", "snapshot", "project-template", "migration status", "migration receipt", "cleanup-receipt", "operation-result", "operation-cancel", "new --template", "delete --expect"},
+					"direct_only":   []string{"top", "migration prepare", "migration complete", "migration abort", "placement", "import-placement"},
+				}
+			}
+			err = json.NewEncoder(out).Encode(response)
 		} else if cmd == "node" {
 			err = renderNodes(out, results)
 		} else {
@@ -327,7 +340,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 		} else if hostName == "" {
 			h, err = r.choose(ctx, a, args[1:])
 		}
-	case "inspect", "start", "stop", "restart", "delete", "resize", "upgrade", "fsck", "restore", "backup", "disk", "logs", "export", "bootstrap", "wazuh":
+	case "inspect", "start", "stop", "restart", "delete", "resize", "upgrade", "policy", "volume", "fsck", "restore", "backup", "disk", "logs", "export", "bootstrap", "wazuh":
 		if cmd == "delete" && len(args) > 2 && args[2] == "--expect" && hostName == "" {
 			return fmt.Errorf("delete --expect requires --host")
 		}
@@ -335,7 +348,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 			return fmt.Errorf("use orb bootstrap NAME")
 		}
 		nameIndex := 1
-		if cmd == "backup" || cmd == "disk" || cmd == "wazuh" {
+		if cmd == "backup" || cmd == "disk" || cmd == "wazuh" || cmd == "volume" {
 			nameIndex = 2
 		}
 		if cmd == "logs" {
@@ -356,7 +369,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 				return fmt.Errorf("conflicting host")
 			}
 		}
-	case "list", "status", "pool", "integration", "snapshot", "migration", "import", "project-template", "help", "cleanup-receipt", "operation-result", "operation-cancel":
+	case "list", "status", "pool", "integration", "snapshot", "external-backup", "migration", "import", "project-template", "help", "cleanup-receipt", "operation-result", "operation-cancel":
 		if hostName == "" {
 			return fmt.Errorf("%s requires --host", cmd)
 		}

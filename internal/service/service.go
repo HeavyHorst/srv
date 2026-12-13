@@ -177,15 +177,16 @@ type inspectIntegrationJSON struct {
 }
 
 type backupJSON struct {
-	ID                string    `json:"id"`
-	Name              string    `json:"name,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	Path              string    `json:"path,omitempty"`
-	RootFSSizeBytes   int64     `json:"rootfs_size_bytes,omitempty"`
-	VCPUCount         int64     `json:"vcpu_count,omitempty"`
-	MemoryMiB         int64     `json:"memory_mib,omitempty"`
-	HasSerialLog      bool      `json:"has_serial_log"`
-	HasFirecrackerLog bool      `json:"has_firecracker_log"`
+	Volumes           []provision.VolumeInfo `json:"volumes,omitempty"`
+	ID                string                 `json:"id"`
+	Name              string                 `json:"name,omitempty"`
+	CreatedAt         time.Time              `json:"created_at"`
+	Path              string                 `json:"path,omitempty"`
+	RootFSSizeBytes   int64                  `json:"rootfs_size_bytes,omitempty"`
+	VCPUCount         int64                  `json:"vcpu_count,omitempty"`
+	MemoryMiB         int64                  `json:"memory_mib,omitempty"`
+	HasSerialLog      bool                   `json:"has_serial_log"`
+	HasFirecrackerLog bool                   `json:"has_firecracker_log"`
 }
 
 type backupCreateResponseJSON struct {
@@ -334,7 +335,7 @@ func maybeUnsupportedJSONCommand(command string, format outputFormat) (commandRe
 		return commandResult{}, nil, false
 	}
 	switch command {
-	case "logs", "export", "import", "snapshot", "help", "top":
+	case "logs", "export", "import", "snapshot", "external-backup", "top":
 		result, err := unsupportedJSONResult(command)
 		return result, err, true
 	default:
@@ -365,6 +366,7 @@ func instanceSummaryPayload(cfg config.Config, inst model.Instance, includeConne
 
 func backupPayload(info provision.BackupInfo) backupJSON {
 	return backupJSON{
+		Volumes:           info.Volumes,
 		ID:                info.ID,
 		Name:              info.Name,
 		CreatedAt:         info.CreatedAt,
@@ -587,6 +589,9 @@ func (a *App) Run(ctx context.Context) error {
 		return err
 	}
 	g, groupCtx := errgroup.WithContext(ctx)
+	if a.cfg.MetricsAddr != "" {
+		g.Go(func() error { return a.runMetrics(groupCtx) })
+	}
 	g.Go(func() error {
 		err := a.sshServer.Serve(listener)
 		// Shutdown on cancellation makes Serve return ErrServerClosed.
@@ -971,6 +976,17 @@ func (a *App) handleSession(sess gssh.Session) {
 		_ = sess.Exit(exitCode)
 		return
 	}
+	if command == "external-backup" {
+		err := a.externalBackup(sess, actor, req.args[1:], lease)
+		finalize(actor, true, reason, err)
+		if err != nil {
+			fmt.Fprintln(sess.Stderr(), err)
+			_ = sess.Exit(1)
+			return
+		}
+		_ = sess.Exit(0)
+		return
+	}
 	if req.args[0] == "snapshot" {
 		result, err := a.cmdSnapshot(sess.Context(), req.args, lease)
 		if result.stdout != "" {
@@ -1008,7 +1024,7 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 		return func() {}
 	}
 	switch args[0] {
-	case "start", "stop", "restart", "disk", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "project-template":
+	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "external-backup", "restore", "export", "migration", "project-template":
 	case "orb":
 		if len(args) < 2 || args[1] != "bootstrap" {
 			return func() {}
@@ -1072,6 +1088,10 @@ func (a *App) dispatch(ctx context.Context, actor model.Actor, req commandReques
 		return a.cmdResize(ctx, actor, req.args, req.format)
 	case "upgrade":
 		return a.cmdUpgrade(ctx, actor, req.args, req.format)
+	case "policy":
+		return a.cmdPolicy(ctx, actor, req.args, req.format)
+	case "volume":
+		return a.cmdVolume(ctx, actor, req.args, req.format)
 	case "fsck":
 		return a.cmdFSCK(ctx, actor, req.args, req.format)
 	case "wazuh":
@@ -1106,10 +1126,7 @@ func (a *App) dispatch(ctx context.Context, actor model.Actor, req commandReques
 	case "delete":
 		return a.cmdDelete(ctx, actor, req.args, req.format)
 	case "help":
-		if result, err, rejected := maybeUnsupportedJSONCommand(req.args[0], req.format); rejected {
-			return result, err
-		}
-		return helpResult(), nil
+		return a.cmdHelp(actor, req.args[1:], req.format)
 	default:
 		return commandResult{stderr: fmt.Sprintf("unknown command %q\n", req.args[0]), exitCode: 2}, fmt.Errorf("unknown command %q", req.args[0])
 	}
@@ -1331,6 +1348,10 @@ func (a *App) cmdBackup(ctx context.Context, actor model.Actor, args []string, o
 
 		rows := make([][]string, 0, len(backups))
 		for _, backup := range backups {
+			var volumes []string
+			for _, v := range backup.Volumes {
+				volumes = append(volumes, v.ID)
+			}
 			logs := make([]string, 0, 2)
 			if backup.HasSerialLog {
 				logs = append(logs, "serial")
@@ -1345,10 +1366,11 @@ func (a *App) cmdBackup(ctx context.Context, actor model.Actor, args []string, o
 				strconv.FormatInt(backup.VCPUCount, 10),
 				fmt.Sprintf("%d MiB", backup.MemoryMiB),
 				strings.Join(logs, ","),
+				strings.Join(volumes, ","),
 			})
 		}
 
-		tableOutput, err := renderTextTable([]string{"ID", "Created At", "RootFS Size", "VCPUs", "Memory", "Logs"}, rows)
+		tableOutput, err := renderTextTable([]string{"ID", "Created At", "RootFS Size", "VCPUs", "Memory", "Logs", "Volumes"}, rows)
 		if err != nil {
 			return commandResult{stderr: fmt.Sprintf("render backup list: %v\n", err), exitCode: 1}, err
 		}
@@ -2730,7 +2752,16 @@ func formatImportProgress(progress provision.ImportProgress) string {
 	)
 }
 
-func helpResult() commandResult {
+type commandHelp struct {
+	Command      string `json:"command"`
+	Synopsis     string `json:"synopsis"`
+	Description  string `json:"description"`
+	AdminOnly    bool   `json:"admin_only"`
+	Allowed      bool   `json:"allowed"`
+	SupportsJSON bool   `json:"supports_json"`
+}
+
+func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (commandResult, error) {
 	var b strings.Builder
 
 	fmt.Fprintln(&b, "NAME")
@@ -2742,6 +2773,8 @@ func helpResult() commandResult {
 	fmt.Fprintln(&b, "DESCRIPTION")
 	fmt.Fprintln(&b, "    Create, inspect, and control isolated microVM instances")
 	fmt.Fprintln(&b, "    with automatic Tailscale networking.")
+	fmt.Fprintln(&b, "    Use help COMMAND [ACTION] for details or ssh srv -- --json help for discovery.")
+	fmt.Fprintln(&b, "    Access labels cover command permissions. Ownership, configuration and VM state still apply.")
 
 	type helpEntry struct {
 		synopsis    string
@@ -2755,34 +2788,58 @@ func helpResult() commandResult {
 		{
 			header: "INSTANCE COMMANDS",
 			entries: []helpEntry{
-				{"new <name> [--image NAME] [--template ID] [--cpus N] [--ram SIZE] [--pool NAME] [--rootfs-size SIZE] [--integration NAME] [--guest-network tailnet|host|external-only]", "Create a new microvm instance (default image: arch)."},
+				{"help [COMMAND [ACTION]]", "Show command syntax, permissions and JSON support."},
+				{"new <name> [--image NAME] [--template ID] [--cpus N] [--ram SIZE] [--pool NAME] [--rootfs-size SIZE] [--integration NAME] [--guest-network tailnet|host|external-only]", "Create a VM (default image: arch). Only admins may use --integration."},
+				{"placement <name> [new options]", "Check capacity for a new VM without creating it."},
+				{"import-placement <name> [new options]", "Check import capacity without importing."},
 				{"list [--all]", "List VMs; --all includes Orb workloads."},
 				{"orb new <name> [options]", "Create an Orb workload using the new command options."},
 				{"orb list", "List Orb workloads."},
-				{"orb bootstrap <name>", "Bootstrap an Orb workload using a request on stdin."},
+				{"orb bootstrap NAME --expect REQUEST_ID UUID CREATED_AT BACKEND_ID IMAGE", "Send JSON credentials and generation on stdin, never as arguments."},
 				{"inspect <name>", "Show instance details and recent events."},
 				{"start <name> [--discard-state]", "Resume saved RAM automatically, or discard it and cold-start."},
 				{"stop <name> [--save-state | --cache-state]", "Stop a running instance; --save-state must save RAM for one resume, --cache-state saves it only if the host RAM cache has room."},
 				{"restart <name>", "Restart an instance."},
+				{"policy <name> [--restart always|on-failure|no|startup-only] [--shutdown-timeout DURATION]", "Show or set restart policy. Change timeout only while stopped (1s to 300s)."},
+				{"volume list NAME", "List attached and detached volumes and backup slots."},
+				{"volume create NAME ID --size SIZE", "Create a data volume on a stopped VM."},
+				{"volume attach NAME ID", "Attach a volume to a stopped VM."},
+				{"volume detach NAME ID", "Detach a volume from a stopped VM without deleting it."},
+				{"volume backup NAME ID", "Replace this volume's local backup while stopped."},
+				{"volume restore NAME ID", "Overwrite this stopped VM's volume from its backup."},
+				{"volume delete NAME ID --confirm", "Permanently delete the detached volume and backup while stopped."},
 				{"resize <name> [--cpus N] [--ram SIZE] [--pool NAME | --fixed-memory] [--rootfs-size SIZE]", "Change instance resources (must be stopped)."},
 				{"upgrade <name> [--rollback | --finalize]", "Upgrade/rollback a stopped VM; finalize permanently discards its rollback disk, even while running."},
 				{"fsck <name>", "Force-check and repair a stopped instance's rootfs."},
-				{"disk <status|offload|hydrate|purge> <name>", "Manage cold disk storage; mutations require a stopped instance (admin required for Orbs)."},
+				{"disk status NAME", "Inspect cold storage state."},
+				{"disk offload NAME", "Move a stopped instance's disk to cold storage (admin required for Orbs)."},
+				{"disk hydrate NAME", "Retrieve a stopped instance's disk (admin required for Orbs)."},
+				{"disk purge NAME", "Delete the remote copy after hydration (admin required for Orbs)."},
 				{"delete <name>", "Delete an instance."},
 				{"delete <name> --expect REQUEST_ID UUID CREATED_AT BACKEND_ID IMAGE", "Delete an exact incarnation with a replayable cleanup receipt."},
+				{"cleanup-receipt REQUEST_ID | cleanup-receipt --instance UUID", "Read a deletion receipt."},
+				{"operation-result REQUEST_ID", "Read an Orb lifecycle result."},
+				{"operation-cancel REQUEST_ID NAME OPERATION UUID CREATED_AT BACKEND_ID IMAGE", "Cancel a pending Orb start or stop."},
 			},
 		},
 		{
 			header: "BACKUP COMMANDS",
 			entries: []helpEntry{
 				{"project-template create <name> <id>", "Save an immutable sanitized template of a stopped instance."},
+				{"project-template verify NAME ID", "Verify a template against its source."},
+				{"project-template identify ID SOURCE_ID", "Check the template's source identity."},
 				{"project-template delete <id>", "Delete a project template in your owner namespace."},
 				{"backup create <name>", "Back up a normal VM, not an Orb (stop the VM first for safety)."},
 				{"backup list <name>", "List backups for a normal VM, not an Orb."},
 				{"backup delete <name> <backup-id>", "Delete a backup of a normal VM, not an Orb."},
 				{"restore <name> <backup-id>", "Restore a normal VM from a backup; not supported for Orbs."},
 				{"export <name>", "Export instance as a portable archive to stdout."},
-				{"import", "Import instance from stdin."},
+				{"import [--pool POOL | --fixed-memory]", "Import a portable archive from stdin as a stopped instance."},
+				{"migration status NAME", "Inspect source migration state."},
+				{"migration receipt NAME", "Read the destination import receipt."},
+				{"migration prepare NAME TARGET TOKEN [--pool POOL | --fixed-memory]", "Fence the stopped source for migration."},
+				{"migration complete NAME TOKEN", "Complete the migration after verifying the destination."},
+				{"migration abort NAME TOKEN --confirm-destination-destroyed", "Release the source only after destroying every destination copy."},
 			},
 		},
 		{
@@ -2790,7 +2847,7 @@ func helpResult() commandResult {
 			entries: []helpEntry{
 				{"integration list", "List all configured integrations."},
 				{"integration inspect <name>", "Show integration details."},
-				{"integration add http <name> --target URL [options]", "Create an HTTP integration."},
+				{strings.TrimPrefix(integrationAddUsage(), "usage: "), "Create an HTTP integration."},
 				{"integration delete <name>", "Delete an integration."},
 				{"integration enable <vm> <name>", "Enable an integration for a VM."},
 				{"integration disable <vm> <name>", "Disable an integration for a VM."},
@@ -2815,20 +2872,64 @@ func helpResult() commandResult {
 				{"pool delete <name>", "Delete an empty memory pool."},
 				{"status", "Show host capacity and allocation summary."},
 				{"snapshot create", "Create a read-only btrfs data snapshot."},
+				{"external-backup run", "Back up the host and wait for the vault receipt."},
+				{"external-backup status", "Show the last acknowledged checkpoint."},
+				{"external-backup list", "List generations, receipts and parents."},
+				{"external-backup verify ID RECEIPT", "Verify all hashes back to the full backup."},
+				{"external-backup restore-test ID RECEIPT", "Reconstruct and check a disposable copy."},
+				{"external-backup export-vm ID RECEIPT NAME", "Write a portable VM archive to stdout."},
+				{"external-backup restore-vm ID RECEIPT NAME [--pool POOL | --fixed-memory]", "Recover a VM and its volumes stopped. Refuses an existing VM."},
+				{"external-backup maintain [--apply]", "Preview expiration. --apply tests recovery and prunes expired backups."},
 				{"wazuh enable <name>", "Opt a VM in to Wazuh enrollment; VMs are opted out by default."},
 				{"wazuh disable <name>", "Opt a VM out of Wazuh enrollment again."},
 			},
 		},
 	}
 
+	var commands []commandHelp
+	filter := strings.Join(topic, " ")
 	for _, group := range groups {
-		fmt.Fprintln(&b)
-		fmt.Fprintln(&b, group.header)
-		fmt.Fprintln(&b)
+		first := true
 		for _, e := range group.entries {
-			fmt.Fprintf(&b, "    %s\n", e.synopsis)
+			cmd, _, _ := strings.Cut(e.synopsis, " ")
+			if len(topic) > 2 || len(topic) > 0 && (topic[0] != cmd || !strings.HasPrefix(e.synopsis+" ", filter+" ")) {
+				continue
+			}
+			allowed, _ := a.authorize(actor, cmd)
+			admin := adminCommand(cmd) || strings.HasPrefix(e.synopsis, "migration abort ")
+			_, _, unsupported := maybeUnsupportedJSONCommand(cmd, outputFormatJSON)
+			entry := commandHelp{Command: cmd, Synopsis: e.synopsis, Description: e.description, AdminOnly: admin, Allowed: allowed && (!admin || a.isAdmin(actor)), SupportsJSON: !unsupported && !strings.HasPrefix(e.synopsis, "orb bootstrap ")}
+			commands = append(commands, entry)
+			if format == outputFormatJSON {
+				continue
+			}
+			if first {
+				fmt.Fprintf(&b, "\n%s\n\n", group.header)
+				first = false
+			}
+			access := "allowed"
+			if !entry.Allowed {
+				access = "denied"
+			}
+			if entry.AdminOnly {
+				access += "; admin only"
+			}
+			if entry.SupportsJSON {
+				access += "; --json"
+			}
+			fmt.Fprintf(&b, "    %s  [%s]\n", e.synopsis, access)
 			fmt.Fprintf(&b, "        %s\n", e.description)
 		}
+	}
+	if len(commands) == 0 {
+		err := fmt.Errorf("unknown help topic %q; use help [COMMAND [ACTION]]", filter)
+		return commandResult{exitCode: 2, stderr: err.Error() + "\n"}, err
+	}
+	if format == outputFormatJSON {
+		return jsonResult(map[string]any{"commands": commands, "admin": a.isAdmin(actor), "scope": "Command permissions only. Ownership, configuration and VM state still apply."})
+	}
+	if len(topic) > 0 && topic[0] != "new" && topic[0] != "resize" {
+		return commandResult{stdout: b.String()}, nil
 	}
 
 	fmt.Fprintln(&b)
@@ -2865,7 +2966,7 @@ func helpResult() commandResult {
 	fmt.Fprintln(&b, "    --integration NAME")
 	fmt.Fprintln(&b, "        Enable an existing integration during create (admin only).")
 
-	return commandResult{stdout: b.String(), exitCode: 0}
+	return commandResult{stdout: b.String(), exitCode: 0}, nil
 }
 
 func parseLogsArgs(args []string) (logsRequest, error) {
@@ -3428,8 +3529,12 @@ func lifecycleReadyResult(action string, inst model.Instance) commandResult {
 	return commandResult{stdout: stdout, exitCode: 0}
 }
 
+func adminCommand(command string) bool {
+	return command == "snapshot" || command == "external-backup" || command == "status" || command == "integration" || command == "pool" || command == "wazuh"
+}
+
 func (a *App) authorize(actor model.Actor, command string) (bool, string) {
-	if command == "snapshot" || command == "status" || command == "integration" || command == "pool" || command == "wazuh" {
+	if adminCommand(command) {
 		if !a.isAdmin(actor) {
 			return false, fmt.Sprintf("%s is not in SRV_ADMIN_USERS", actor.UserLogin)
 		}

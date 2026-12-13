@@ -269,3 +269,31 @@ func TestDiskValidationRejectsExtraFiles(t *testing.T) {
 		t.Fatal("runtime metadata accepted inside disk snapshot")
 	}
 }
+
+func TestImageBaseProvenance(t *testing.T) {
+	dir := t.TempDir()
+	if got, err := ReadImageBase(dir); err != nil || got != (ImageBase{}) {
+		t.Fatalf("legacy disk: %+v %v", got, err)
+	}
+	want := ImageBase{Digest: strings.Repeat("a", 64), UUID: "01234567-89ab-cdef-0123-456789abcdef"}
+	if err := WriteImageBase(dir, want); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadImageBase(dir); err != nil || got != want {
+		t.Fatalf("provenance roundtrip: %+v %v", got, err)
+	}
+	for _, bad := range []ImageBase{{Digest: "../escape", UUID: want.UUID}, {Digest: want.Digest, UUID: "unknown"}} {
+		if err := WriteImageBase(dir, bad); err == nil {
+			t.Fatal("accepted invalid identity", bad)
+		}
+	}
+	if got, err := ReadImageBase(dir); err != nil || got != want {
+		t.Fatalf("rejected write changed identity: %+v %v", got, err)
+	}
+	if err := unix.Setxattr(dir, imageBaseAttribute, []byte(`{"digest":"../../escape","uuid":"01234567-89ab-cdef-0123-456789abcdef"}`), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadImageBase(dir); err == nil {
+		t.Fatal("accepted corrupted provenance")
+	}
+}

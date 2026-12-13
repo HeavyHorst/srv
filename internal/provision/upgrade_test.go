@@ -220,7 +220,7 @@ func TestFinalizeKernelUpgrade(t *testing.T) {
 
 func TestKernelUpgradeAndRecovery(t *testing.T) {
 	for _, kind := range []string{model.KindVM, model.KindOrb} {
-		for _, failure := range []string{"none", "hash", "database", "symlink", "external-boot", "external-images", "legacy-only", "old-runner", "legacy-symlinks", "boot-symlinks", "disk-symlink", "escape-target", "escape-kernel", "escape-initrd", "private-root", "private-initrd"} {
+		for _, failure := range []string{"none", "hash", "database", "before-switch", "old-empty", "old-fifo", "symlink", "external-boot", "external-images", "legacy-only", "old-runner", "legacy-symlinks", "boot-symlinks", "disk-symlink", "escape-target", "escape-kernel", "escape-initrd", "private-root", "private-initrd"} {
 			t.Run(kind+"/"+failure, func(t *testing.T) {
 				realClone := reflinkCloneFile
 				templateTestTools(t)
@@ -235,7 +235,29 @@ func TestKernelUpgradeAndRecovery(t *testing.T) {
 				}
 				inst.InitrdPath = ""
 				inst.RootFSSizeBytes = 32 << 20
-				templateTestImage(t, inst.RootFSPath, map[string]string{"usr/lib/modules/old/old.ko": "old module", "home/user/data": "keep me"})
+				files := map[string]string{"usr/lib/modules/old/old.ko": "old module", "home/user/data": "keep me", "home/user/deleted": "obsolete"}
+				templateTestImage(t, inst.RootFSPath, files)
+				disk := templateDisk{ctx: ctx, path: inst.RootFSPath}
+				pending := failure == "database" || failure == "before-switch"
+				moduleLinks := map[string]string{"build": "/usr/src/linux-headers-old", "source": "../../../../home/user"}
+				switch failure {
+				case "old-empty":
+					if _, err := disk.command("rm", "/usr/lib/modules/old/old.ko"); err != nil {
+						t.Fatal(err)
+					}
+				case "old-fifo":
+					for _, cmd := range []string{"mknod pipe p", "ln /pipe /usr/lib/modules/old/pipe", "unlink /pipe"} {
+						if _, err := disk.run(cmd); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "database", "before-switch", "none":
+					for name, target := range moduleLinks {
+						if _, err := disk.run("symlink /usr/lib/modules/old/" + name + " " + target); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
 				base := filepath.Join(cfg.ImagesDir(), "new", "rootfs-base.img")
 				runnerImages := cfg.ImagesDir()
 				if failure == "external-images" {
@@ -247,6 +269,12 @@ func TestKernelUpgradeAndRecovery(t *testing.T) {
 				// Real base images contain root-owned files; extraction must work
 				// without CAP_CHOWN in the unprivileged control-plane service.
 				baseDisk := templateDisk{ctx: ctx, path: base}
+				longTarget := "/usr/src/linux-headers-" + strings.Repeat("a", 64)
+				if failure == "none" {
+					if _, err := baseDisk.run("symlink /usr/lib/modules/new/build " + longTarget); err != nil {
+						t.Fatal(err)
+					}
+				}
 				for _, field := range []string{"uid", "gid"} {
 					if _, err := baseDisk.run("set_inode_field /usr/lib/modules/new/new.ko " + field + " 0"); err != nil {
 						t.Fatal(err)
@@ -427,10 +455,30 @@ func TestKernelUpgradeAndRecovery(t *testing.T) {
 				go server.Serve(listener)
 				client := vmrunner.NewClient(socket)
 				p.vmRunner = upgradeTestRunner{cleanupRunner: cleanupRunner{verify: func() error { return nil }}, bootClient: client}
+				clone := reflinkCloneFile
+				if failure == "before-switch" {
+					reflinkCloneFile = func(ctx context.Context, src, dst string) error {
+						if strings.HasPrefix(filepath.Base(dst), ".upgrade-disk-") {
+							return fmt.Errorf("interrupted replacement")
+						}
+						return clone(ctx, src, dst)
+					}
+				}
 				upgraded, err := p.UpgradeKernel(ctx, inst.Name, false)
-				if failure == "hash" || failure == "database" || failure == "symlink" || failure == "disk-symlink" || failure == "old-runner" || strings.HasPrefix(failure, "escape-") || strings.HasPrefix(failure, "private-") {
+				reflinkCloneFile = clone
+				invalidTree := failure == "old-empty" || failure == "old-fifo"
+				if failure == "before-switch" {
+					after, digestErr := diskDigest(ctx, inst.RootFSPath)
+					if err == nil || !strings.Contains(err.Error(), "interrupted replacement") || digestErr != nil || after != before || p.upgradeFence(inst.Name) == nil {
+						t.Fatalf("expected pending upgrade with unchanged disk: %v, %v", err, digestErr)
+					}
+					p = &Provisioner{cfg: p.cfg, store: st, log: p.log, vmRunner: p.vmRunner}
+				} else if invalidTree || failure == "hash" || failure == "database" || failure == "symlink" || failure == "disk-symlink" || failure == "old-runner" || strings.HasPrefix(failure, "escape-") || strings.HasPrefix(failure, "private-") {
 					if err == nil {
 						t.Fatal("unsafe upgrade accepted")
+					}
+					if invalidTree && !strings.Contains(err.Error(), "preflight rollback") {
+						t.Fatalf("wrong rejection for invalid old tree: %v", err)
 					}
 					if strings.HasPrefix(failure, "escape-") && !strings.Contains(err.Error(), "outside images") {
 						t.Fatalf("wrong rejection for escaping boot symlink: %v", err)
@@ -440,17 +488,17 @@ func TestKernelUpgradeAndRecovery(t *testing.T) {
 						if after != before {
 							t.Fatal("failed preparation changed live disk")
 						}
-						if strings.HasPrefix(failure, "private-") {
+						if invalidTree || strings.HasPrefix(failure, "private-") {
 							stored, err := st.GetInstance(ctx, inst.Name)
 							if err != nil || stored.KernelPath != inst.KernelPath || stored.InitrdPath != inst.InitrdPath || stored.State != inst.State {
-								t.Fatalf("rejected private boot pair changed instance: %+v %v", stored, err)
+								t.Fatalf("failed preparation changed instance: %+v %v", stored, err)
 							}
 							if _, err := p.readUpgrade(inst.Name); !os.IsNotExist(err) {
-								t.Fatalf("rejected private boot pair published a journal: %v", err)
+								t.Fatalf("failed preparation published a journal: %v", err)
 							}
 							stages, err := filepath.Glob(filepath.Join(cfg.InstancesDir(), inst.Name, "upgrade-*"))
 							if err != nil || len(stages) != 0 {
-								t.Fatalf("rejected private boot copies were not cleaned up: %v %v", stages, err)
+								t.Fatalf("failed preparation left a stage: %v %v", stages, err)
 							}
 						}
 						return
@@ -496,6 +544,11 @@ func TestKernelUpgradeAndRecovery(t *testing.T) {
 							t.Fatalf("guest %s = %q, %v", path, out, err)
 						}
 					}
+					if failure == "none" {
+						if out, err := disk.command("cat", "/usr/lib/modules/new/build"); err != nil || out != longTarget {
+							t.Fatalf("upgraded block-backed link: %q %v", out, err)
+						}
+					}
 					// Changing the default after upgrade must not redirect the next boot.
 					p.cfg.BaseKernelPath = "/different/default"
 					p.applyConfiguredBootArtifacts(&upgraded)
@@ -508,15 +561,91 @@ func TestKernelUpgradeAndRecovery(t *testing.T) {
 				if err != nil || string(data) != "old kernel" {
 					t.Fatalf("neighbor's kernel changed: %q %v", data, err)
 				}
+				if !pending {
+					payload := filepath.Join(t.TempDir(), "payload")
+					if err := os.WriteFile(payload, []byte("post-upgrade data"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					for _, cmd := range []string{"rm /home/user/deleted", "rm /home/user/data", "write " + payload + " /home/user/data", "write " + payload + " /home/user/created"} {
+						if _, err := disk.run(cmd); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if failure == "none" {
+					upgraded.RootFSSizeBytes = 48 << 20
+					if err := os.Truncate(disk.path, upgraded.RootFSSizeBytes); err != nil {
+						t.Fatal(err)
+					}
+					if err := st.UpdateInstance(ctx, upgraded); err != nil {
+						t.Fatal(err)
+					}
+					// An unreadable module source must never trigger a full-disk restore.
+					current, err := diskDigest(ctx, disk.path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					clone := reflinkCloneFile
+					reflinkCloneFile = func(ctx context.Context, src, dst string) error {
+						if filepath.Base(dst) == "base.img" {
+							return os.WriteFile(dst, []byte("invalid ext4"), 0600)
+						}
+						return clone(ctx, src, dst)
+					}
+					_, rollbackErr := p.UpgradeKernel(ctx, inst.Name, true)
+					reflinkCloneFile = clone
+					after, err := diskDigest(ctx, disk.path)
+					if rollbackErr == nil || err != nil || after != current || p.upgradeFence(inst.Name) != nil {
+						t.Fatalf("unsafe preparation failure: rollback=%v digest=%v", rollbackErr, err)
+					}
+					// A failed publication must retry against the latest guest data.
+					if _, err := db.Exec(`CREATE TRIGGER fail_rollback BEFORE UPDATE ON instances BEGIN SELECT RAISE(FAIL, 'rollback DB failure'); END`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := p.UpgradeKernel(ctx, inst.Name, true); err == nil || !strings.Contains(err.Error(), "rollback DB failure") || p.upgradeFence(inst.Name) == nil {
+						t.Fatalf("failed rollback not fenced: %v", err)
+					}
+					if _, err := db.Exec(`DROP TRIGGER fail_rollback`); err != nil {
+						t.Fatal(err)
+					}
+				}
 				for i := 0; i < 2; i++ {
 					rolled, err := p.UpgradeKernel(ctx, inst.Name, true)
 					if err != nil {
 						t.Fatal(err)
 					}
-					after, _ := diskDigest(ctx, inst.RootFSPath)
 					data, err := os.ReadFile(rolled.KernelPath)
-					if after != before || err != nil || string(data) != "old kernel" {
-						t.Fatalf("rollback did not restore exact pair: disk=%v kernel=%q err=%v", after == before, data, err)
+					if err != nil || string(data) != "old kernel" {
+						t.Fatalf("rollback kernel=%q err=%v", data, err)
+					}
+					if failure == "none" {
+						info, err := os.Stat(disk.path)
+						if err != nil || info.Size() != 48<<20 || rolled.RootFSSizeBytes != 48<<20 {
+							t.Fatalf("rollback reverted disk growth: %v %d %v", info, rolled.RootFSSizeBytes, err)
+						}
+					}
+					want := map[string]string{"/usr/lib/modules/old/old.ko": "old module", "/home/user/data": "keep me"}
+					if pending || failure == "none" {
+						for name, target := range moduleLinks {
+							out, err := disk.command("stat", "/usr/lib/modules/old/"+name)
+							if err != nil || !strings.Contains(out, `Fast link dest: "`+target+`"`) {
+								t.Fatalf("rollback link %s: %s %v", name, out, err)
+							}
+						}
+					}
+					if !pending {
+						want["/home/user/data"], want["/home/user/created"] = "post-upgrade data", "post-upgrade data"
+						if _, err := disk.command("stat", "/home/user/deleted"); err == nil {
+							t.Fatal("rollback resurrected deleted data")
+						}
+					}
+					for path, value := range want {
+						if out, err := disk.command("cat", path); err != nil || out != value {
+							t.Fatalf("rollback %s = %q, want %q: %v", path, out, value, err)
+						}
+					}
+					if _, err := disk.command("stat", "/usr/lib/modules/new"); err == nil {
+						t.Fatal("rollback left new modules installed")
 					}
 					if rolled.KindName() != kind || rolled.ImageName() != inst.ImageName() || rolled.ID != inst.ID {
 						t.Fatal("rollback changed instance identity or image selection")

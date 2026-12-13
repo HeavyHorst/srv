@@ -17,8 +17,8 @@ import (
 )
 
 // The durable pending journal fences disk consumers across the filesystem/SQL
-// boundary. Recovery always restores the retained pre-upgrade pair, never guesses
-// which half of a commit completed. Callers hold the instance lifecycle lock.
+// boundary. Both sides of the disk switch preserve guest data, so recovery can
+// reinstall the old modules on either side. Callers hold the lifecycle lock.
 type upgradeJournal struct {
 	InstanceID string
 	Directory  string
@@ -175,9 +175,8 @@ func (p *Provisioner) FinalizeKernelUpgrade(ctx context.Context, name string) (m
 	return inst, nil
 }
 
-// UpgradeKernel deliberately does not stop or restart a VM. Readiness failures
-// leave the operator a stopped-VM rollback, rather than reverting guest writes
-// automatically. Rollback restores the entire pre-upgrade disk (including data).
+// UpgradeKernel deliberately does not stop or restart a VM. Both directions
+// replace only the module tree on a private copy of the current disk.
 func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback bool) (model.Instance, error) {
 	if err := p.ramStateFence(name); err != nil {
 		return model.Instance{}, err
@@ -271,16 +270,23 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 		if j.InstanceID != inst.ID {
 			return inst, errors.New("upgrade belongs to a different instance")
 		}
+		stage, err := os.MkdirTemp(dir, ".rollback-")
+		if err != nil {
+			return inst, err
+		}
+		defer os.RemoveAll(stage)
+		prepared, err := prepareRollbackDisk(ctx, inst.RootFSPath, filepath.Join(dir, j.Directory), stage)
+		if err != nil {
+			return inst, err
+		}
 		j.Pending = true
 		if err := writeUpgrade(journalPath, j); err != nil {
 			return inst, err
 		}
-		saved := filepath.Join(dir, j.Directory)
-		if err := replaceUpgradeDisk(ctx, filepath.Join(saved, "rootfs.img"), inst.RootFSPath); err != nil {
+		if err := replaceUpgradeDisk(ctx, prepared, inst.RootFSPath); err != nil {
 			return inst, err
 		}
 		inst.KernelPath, inst.InitrdPath = j.Kernel, j.Initrd
-		inst.RootFSSizeBytes = j.RootFSSize
 		inst.UpdatedAt = time.Now().UTC()
 		if err := p.store.UpdateInstance(ctx, inst); err != nil {
 			return inst, err
@@ -369,14 +375,20 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 			return inst, fmt.Errorf("authorize private boot pair: %w", err)
 		}
 	}
-	prepared := filepath.Join(stage, "prepared.img")
-	if err := cloneUpgradeFile(ctx, inst.RootFSPath, prepared, true); err != nil {
+	prepared, err := prepareUpgradeDisk(ctx, inst.RootFSPath, stage)
+	if err != nil {
 		return inst, err
 	}
-	if err := upgradeModules(ctx, filepath.Join(stage, "base.img"), prepared, stage); err != nil {
+	// Removing the old tree does not prove it can be copied back. Exercise
+	// recovery on the proposed disk before publishing the pending fence.
+	trial, err := os.MkdirTemp(stage, ".rollback-")
+	if err != nil {
 		return inst, err
 	}
-	if err := storage.SyncPath(prepared); err != nil {
+	if _, err := prepareRollbackDisk(ctx, prepared, stage, trial); err != nil {
+		return inst, fmt.Errorf("preflight rollback: %w", err)
+	}
+	if err := os.RemoveAll(trial); err != nil {
 		return inst, err
 	}
 	if err := storage.SyncPath(stage); err != nil {
@@ -430,6 +442,25 @@ func cloneUpgradeFile(ctx context.Context, src, dest string, disk bool) error {
 		return err
 	}
 	return storage.SyncPath(dest)
+}
+
+func prepareRollbackDisk(ctx context.Context, current, savedDir, stage string) (string, error) {
+	// debugfs opens its source writable. Never expose the retained disk.
+	if err := cloneUpgradeFile(ctx, filepath.Join(savedDir, "rootfs.img"), filepath.Join(stage, "base.img"), true); err != nil {
+		return "", err
+	}
+	return prepareUpgradeDisk(ctx, current, stage)
+}
+
+func prepareUpgradeDisk(ctx context.Context, current, stage string) (string, error) {
+	prepared := filepath.Join(stage, "prepared.img")
+	if err := cloneUpgradeFile(ctx, current, prepared, true); err != nil {
+		return "", err
+	}
+	if err := upgradeModules(ctx, filepath.Join(stage, "base.img"), prepared, stage); err != nil {
+		return "", err
+	}
+	return prepared, storage.SyncPath(prepared)
 }
 
 func replaceUpgradeDisk(ctx context.Context, source, dest string) error {
@@ -502,6 +533,28 @@ func upgradeModules(ctx context.Context, base, disk, stage string) error {
 				}
 				if strings.Contains(entry.name, ".ko") {
 					count++
+				}
+			case 0120000:
+				// debugfs stat prints inline targets; cat reads the link inode
+				// itself for block-backed targets. Never walk the destination.
+				stat, err := src.command("stat", guest)
+				if err != nil {
+					return err
+				}
+				_, target, inline := strings.Cut(stat, "\nFast link dest: \"")
+				if inline {
+					target, _ = strings.CutSuffix(target, "\"\n")
+				} else {
+					target, err = src.command("cat", guest)
+					if err != nil {
+						return err
+					}
+				}
+				if target == "" || strings.ContainsAny(target, "\x00\r\n\"\\") {
+					return fmt.Errorf("unsupported module symlink: %s", guest)
+				}
+				if _, err := dst.run(`symlink "` + guest + `" "` + target + `"`); err != nil {
+					return err
 				}
 			default:
 				return fmt.Errorf("nonregular module file: %s", guest)

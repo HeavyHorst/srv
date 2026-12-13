@@ -1362,6 +1362,9 @@ func (p *Provisioner) checkInstanceDirReusable(ctx context.Context, name string)
 		}
 		switch existing.State {
 		case model.StateFailed, model.StateDeleted:
+			if err := p.CheckNoVolumes(name); err != nil {
+				return "", nil, err
+			}
 			if existing.State != model.StateDeleted {
 				if err := p.migrationFence(ctx, name); err != nil {
 					return "", nil, err

@@ -68,7 +68,7 @@ the final flush is reported as durability unconfirmed, not success.
 - **Control-plane consistent:** SQLite is checkpointed and lifecycle mutations
   remain blocked for the entire bundle capture.
 - **Stopped guests fully safe:** their disk contents are consistent on disk.
-- **Running guests individually crash-consistent:** each disk is captured at a
+- **Running guests are crash-consistent per disk only:** each component is captured at a
   different instant, like losing power independently. This is **not** a global
   point in time or an application-consistent distributed backup. Guest RAM is
   not captured. Stop guests/application writers first when stronger consistency

@@ -41,7 +41,7 @@ Snapshot semantics are intentionally limited and explicit:
 
 - control-plane consistent
 - stopped guests fully safe
-- running guests crash-consistent
+- running guests crash-consistent per disk only, even within one VM
 - no global atomic point across guest disks; the barrier does not pause guest writes
 
 Important caveats for this path:

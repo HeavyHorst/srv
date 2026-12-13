@@ -2,7 +2,7 @@
 
 ## System requirements
 
-- Linux host with cgroup v2 and `/dev/kvm`
+- Linux 5.10.51 or newer with cgroup v2, `/dev/kvm` and `io_uring` available to the jailed Firecracker process
 - IPv4 forwarding enabled: `net.ipv4.ip_forward=1`
 - `SRV_DATA_DIR` must be a btrfs subvolume root for all VMs and Orbs, with every base rootfs image on the same btrfs filesystem
 - `btrfs-progs` installed and the btrfs mount option `user_subvol_rm_allowed` enabled for deletion of service-owned subvolumes by unprivileged `srv`
@@ -10,7 +10,7 @@
 - Tailscale installed and working on the host
 - Tailscale OAuth client credentials (`TS_CLIENT_ID` and `TS_CLIENT_SECRET`) with permission to mint auth keys for the configured guest tags
 - `ip`, `iptables`, `cp`, `e2fsck`, and `resize2fs` available on the host
-- Official static Firecracker and jailer release pair (the installer can download these for you)
+- The pinned static Firecracker and jailer pair built below
 
 Existing installations must follow the [storage migration runbook](../reference/operations.md#storage-layout-migration) before upgrading a non-btrfs host. Starting the new service on XFS cannot convert it in place.
 
@@ -59,11 +59,18 @@ See [Building a custom guest image](../tasks/build-custom-image.md) and the [gue
 
 ## Install and configure
 
-The systemd installer handles binary installation, unit setup, and downloading the official static Firecracker/jailer pair:
+Build Firecracker and jailer as a regular user on Linux (`x86_64` or `aarch64`). You need Git, Make, Cargo, the native Rust musl target, a musl C compiler with Linux headers, Clang/libclang and CMake. With rustup, Cargo uses Firecracker's pinned toolchain. The build fetches the commit in `contrib/firecracker/revision` and uses its lockfile.
 
 ```bash
+make firecracker
 sudo ./contrib/systemd/install.sh
 ```
+
+The installer checks both binaries in `build/firecracker/<commit>-<architecture>/` before changing the host. You can copy that directory from a trusted build machine of the same architecture. Set `INSTALL_FIRECRACKER_RELEASE=0` only if you manage the same pair separately.
+
+The runner uses [Firecracker PR #5935](https://github.com/firecracker-microvm/firecracker/pull/5935) for Async I/O with Writeback and discard. Official 1.17 and 1.18 releases reject this combination. VMs and Orbs use the VMM thread for one vCPU, two block queues for 2–7 vCPUs and four queues for 8 or more. A RAM restore keeps the saved device configuration.
+
+Before upgrading from 1.17, resume suspended guests with the old build and save their work to disk. The snapshot format changes from v12 to v13. On a mismatch srv discards saved RAM and cold boots from the existing disk.
 
 Enable IPv4 forwarding:
 

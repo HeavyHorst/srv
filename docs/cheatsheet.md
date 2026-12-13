@@ -122,6 +122,7 @@ go build ./cmd/srv-vm-runner
 sudo OUTPUT_DIR=/var/lib/srv/images/arch-base ./images/arch-base/build.sh
 
 # Install
+make firecracker
 sudo ./contrib/systemd/install.sh
 sudoedit /etc/srv/srv.env
 sudo ./contrib/systemd/install.sh --enable-now
@@ -157,6 +158,7 @@ sudo systemctl stop srv srv-net-helper srv-vm-runner
 sudo tar -czf backup.tar.gz /etc/srv /var/lib/srv
 
 # Restore
+make firecracker
 sudo ./contrib/systemd/install.sh
 # restore /etc/srv/srv.env and /var/lib/srv
 sudo systemctl daemon-reload

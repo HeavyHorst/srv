@@ -127,9 +127,10 @@ sudo OUTPUT_DIR=/var/lib/srv/images/arch-base ./images/arch-base/build.sh
 
 If your host is not Arch and does not provide `pacstrap`, use the documented `podman` workflow in [`images/arch-base/README.md`](images/arch-base/README.md) instead of running the builder directly on the host.
 
-2. Install the systemd assets:
+2. Build the pinned Firecracker and jailer pair as a regular user, then install the systemd assets. See [build prerequisites](docs/getting-started/install.md#install-and-configure).
 
 ```bash
+make firecracker
 sudo ./contrib/systemd/install.sh
 sudo tee /etc/sysctl.d/90-srv-ip-forward.conf >/dev/null <<'EOF'
 net.ipv4.ip_forward = 1
@@ -145,7 +146,7 @@ sudo ./contrib/systemd/install.sh --enable-now
 sudo ./contrib/smoke/host-smoke.sh
 ```
 
-The installer downloads the matching official static Firecracker and jailer release pair into `/usr/local/bin` by default. If `/etc/srv/srv.env` already exists, it is kept by default, so upgraded hosts should verify that `SRV_FIRECRACKER_BIN` and `SRV_JAILER_BIN` still point at the intended static binaries.
+The installer copies the pinned static pair into `/usr/local/bin`. Firecracker 1.17 and 1.18 reject Async with discard. Check `SRV_FIRECRACKER_BIN` and `SRV_JAILER_BIN` in existing environment files before restarting. Resume and cleanly stop any suspended guests you need to preserve first: the new build cannot resume 1.17 RAM snapshots.
 
 The prepared-host systemd path is the one the repo currently validates. Manual foreground runs are still useful for development, but they are not the documented production path.
 
@@ -223,7 +224,7 @@ disabled by default; it is not a substitute for backups.
 
 ## Host Requirements
 
-- Linux host (kernel 5.6 or newer) with cgroup v2 and `/dev/kvm`
+- Linux host (kernel 5.10.51 or newer) with cgroup v2, `/dev/kvm` and `io_uring` available to the jailed Firecracker process
 - IPv4 forwarding enabled on the host, for example `net.ipv4.ip_forward=1`
 - `SRV_DATA_DIR` must be a dedicated btrfs subvolume root with its own UUID (not top-level ID 5) for all VMs and Orbs, with every base rootfs image on the same btrfs filesystem
 - `btrfs-progs` installed and `user_subvol_rm_allowed` enabled so the unprivileged service can delete subvolumes it owns; no new capabilities are granted to the main `srv` process
@@ -231,7 +232,7 @@ disabled by default; it is not a substitute for backups.
 - Tailscale installed and working on the host
 - Tailscale OAuth client credentials with permission to mint auth keys for the configured guest tags
 - `ip`, `iptables`, `cp`, `e2fsck`, and `resize2fs` available on the host
-- Official static Firecracker and jailer release pair, or let `contrib/systemd/install.sh` install them
+- Static Firecracker and jailer pair from `make firecracker`
 
 VM and Orb disks live at `SRV_DATA_DIR/instances/<name>/disk/rootfs.img` in dedicated
 disk subvolumes. Legacy stopped instances migrate automatically on start with a

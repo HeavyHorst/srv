@@ -1010,7 +1010,7 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 		return func() {}
 	}
 	switch args[0] {
-	case "start", "stop", "restart", "disk", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "project-template":
+	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "project-template":
 	case "orb":
 		if len(args) < 2 || args[1] != "bootstrap" {
 			return func() {}
@@ -1074,6 +1074,10 @@ func (a *App) dispatch(ctx context.Context, actor model.Actor, req commandReques
 		return a.cmdResize(ctx, actor, req.args, req.format)
 	case "upgrade":
 		return a.cmdUpgrade(ctx, actor, req.args, req.format)
+	case "policy":
+		return a.cmdPolicy(ctx, actor, req.args, req.format)
+	case "volume":
+		return a.cmdVolume(ctx, actor, req.args, req.format)
 	case "fsck":
 		return a.cmdFSCK(ctx, actor, req.args, req.format)
 	case "wazuh":
@@ -2771,6 +2775,14 @@ func helpResult() commandResult {
 				{"start <name> [--discard-state]", "Resume saved RAM automatically, or discard it and cold-start."},
 				{"stop <name> [--save-state | --cache-state]", "Stop a running instance; --save-state must save RAM for one resume, --cache-state saves it only if the host RAM cache has room."},
 				{"restart <name>", "Restart an instance."},
+				{"policy <name> [--restart always|on-failure|no|startup-only] [--shutdown-timeout DURATION]", "Show or set restart policy. Change timeout only while stopped (1s to 300s)."},
+				{"volume list NAME", "List attached and detached volumes and backup slots."},
+				{"volume create NAME ID --size SIZE", "Create a data volume on a stopped VM."},
+				{"volume attach NAME ID", "Attach a volume to a stopped VM."},
+				{"volume detach NAME ID", "Detach a volume from a stopped VM without deleting it."},
+				{"volume backup NAME ID", "Replace this volume's local backup while stopped."},
+				{"volume restore NAME ID", "Overwrite this stopped VM's volume from its backup."},
+				{"volume delete NAME ID --confirm", "Permanently delete the detached volume and backup while stopped."},
 				{"resize <name> [--cpus N] [--ram SIZE] [--pool NAME | --fixed-memory] [--rootfs-size SIZE]", "Change instance resources (must be stopped)."},
 				{"upgrade <name> [--rollback | --finalize]", "Upgrade/rollback a stopped VM; finalize permanently discards its rollback disk, even while running."},
 				{"fsck <name>", "Force-check and repair a stopped instance's rootfs."},

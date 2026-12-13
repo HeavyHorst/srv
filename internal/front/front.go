@@ -235,6 +235,8 @@ list / status                        Query all hosts
 new NAME [sizing/image options]       Automatically choose a host
 inspect / start / stop / restart NAME Route to the owning host
 resize / fsck / delete NAME           Manage a VM
+policy NAME [options]                 Show or change VM restart and shutdown policy
+volume ACTION NAME [id] [options]     Manage VM data volumes
 upgrade NAME [--rollback | --finalize] Upgrade, roll back, or discard the rollback disk
 logs [-f] NAME [serial|firecracker]   Read or follow logs
 backup create|list NAME               Manage backups on the owning host
@@ -327,7 +329,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 		} else if hostName == "" {
 			h, err = r.choose(ctx, a, args[1:])
 		}
-	case "inspect", "start", "stop", "restart", "delete", "resize", "upgrade", "fsck", "restore", "backup", "disk", "logs", "export", "bootstrap", "wazuh":
+	case "inspect", "start", "stop", "restart", "delete", "resize", "upgrade", "policy", "volume", "fsck", "restore", "backup", "disk", "logs", "export", "bootstrap", "wazuh":
 		if cmd == "delete" && len(args) > 2 && args[2] == "--expect" && hostName == "" {
 			return fmt.Errorf("delete --expect requires --host")
 		}
@@ -335,7 +337,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 			return fmt.Errorf("use orb bootstrap NAME")
 		}
 		nameIndex := 1
-		if cmd == "backup" || cmd == "disk" || cmd == "wazuh" {
+		if cmd == "backup" || cmd == "disk" || cmd == "wazuh" || cmd == "volume" {
 			nameIndex = 2
 		}
 		if cmd == "logs" {

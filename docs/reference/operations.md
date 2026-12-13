@@ -532,7 +532,7 @@ is not a substitute for the restore-based procedure below.
 2. Run `sudo systemctl restart srv.service` to load the updated image catalog.
 3. Follow the [kernel and module upgrade procedure](../../README.md#upgrade-a-vms-kernel-and-modules): stop a canary guest, run `ssh srv upgrade <name>`, then start it and verify its workload before upgrading more guests.
 
-Changing `SRV_BASE_KERNEL` or `SRV_BASE_INITRD` does not update an existing guest's stored boot paths. Use `upgrade` to replace the kernel and module tree together, even if the kernel release string is unchanged. To roll back, stop the guest and run `ssh srv upgrade <name> --rollback` before starting it again. Rollback restores the entire pre-upgrade disk, so guest writes since the upgrade are lost.
+Changing `SRV_BASE_KERNEL` or `SRV_BASE_INITRD` does not update an existing guest's stored boot paths. Use `upgrade` to replace the kernel and module tree together, even if the kernel release string is unchanged. To roll back, stop the guest and run `ssh srv upgrade <name> --rollback` before starting it again. Rollback restores the old kernel, optional initrd and `/usr/lib/modules` tree. It keeps the current disk size and all changes outside that directory, including deletions. If srv cannot prepare the module tree, it stops without replacing the current disk.
 
 ### Golden Rootfs Rollout
 

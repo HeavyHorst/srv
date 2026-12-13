@@ -77,10 +77,12 @@ ssh srv upgrade demo --rollback
 ssh srv start demo
 ```
 
-**Rollback restores the entire pre-upgrade disk, including guest data.** Writes
-made since the upgrade are lost. It also restores private copies of the old
-kernel and optional initrd. There is no automatic restart or rollback after a
-failed boot; stop the VM before requesting rollback.
+**Rollback keeps guest changes outside `/usr/lib/modules` and the current disk size.**
+It restores the old kernel and optional initrd, and replaces `/usr/lib/modules`
+on a copy of the current disk with the saved module tree. If preparation fails,
+srv leaves the active disk in place. It never falls back to restoring the whole
+disk. Stop the VM before requesting rollback. A failed boot does not trigger
+an automatic restart or rollback.
 
 After verifying the upgrade, permanently discard its rollback disk:
 
@@ -100,7 +102,7 @@ much smaller than the disk's logical size.
 Preparation failures leave the active disk and boot paths unchanged. Before
 replacing the disk, srv durably records a pending upgrade. If the process or
 host crashes during the disk/database switch, starts and disk-changing commands
-remain fenced; `upgrade NAME --rollback` restores the saved pair and clears the
+remain fenced; `upgrade NAME --rollback` restores the old kernel and modules and clears the
 fence. A failed rollback can be retried. Upgrade recovery lives in the instance
 directory, separately from `backup list`; older generations remain there until
 the instance is deleted, so retained backups can still reference their kernels.

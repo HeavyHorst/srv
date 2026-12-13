@@ -151,6 +151,13 @@ func (f *ramCacheFixture) boot(name string, volumes ...string) StartRequest {
 			}
 		}
 	}
+	f.bootRequest(q)
+	return q
+}
+
+func (f *ramCacheFixture) bootRequest(q StartRequest) {
+	f.t.Helper()
+	name := q.Name
 	if err := os.MkdirAll(filepath.Join(f.dir(name), "disk"), 0700); err != nil {
 		f.t.Fatal(err)
 	}
@@ -162,7 +169,6 @@ func (f *ramCacheFixture) boot(name string, volumes ...string) StartRequest {
 		f.t.Fatalf("start %s: %+v %v", name, resp, err)
 	}
 	f.serveGuest(name)
-	return q
 }
 
 func (f *ramCacheFixture) stop(q StartRequest, mutate func(*StopRequest)) error {
@@ -572,6 +578,21 @@ func TestBoundCacheStopWaitsForSlowGuestShutdown(t *testing.T) {
 	stopID := uuid.NewString()
 	if err := f.stop(q, func(r *StopRequest) { r.CacheStopID = stopID }); err != nil {
 		t.Fatalf("guest exiting %s after an accepted shutdown left the stop unfinished: %v", exitDelay, err)
+	}
+	f.mustBeDiskOnlyStop(q)
+}
+
+func TestCacheFallbackHonorsVMShutdownTimeout(t *testing.T) {
+	old := acceptedShutdownExitTimeout
+	acceptedShutdownExitTimeout = time.Second
+	t.Cleanup(func() { acceptedShutdownExitTimeout = old })
+	f := newRAMCacheFixture(t, 64*miBBytes)
+	f.vmEnv = []string{"SRV_RECEIPT_SNAPSHOT_FAIL=1", "SRV_RECEIPT_SHUTDOWN_EXIT_DELAY=2s"}
+	q := f.request("demo")
+	q.Kind, q.ShutdownTimeoutSeconds = "vm", 120
+	f.bootRequest(q)
+	if err := f.stop(q, nil); err != nil {
+		t.Fatalf("cache fallback ignored the VM shutdown timeout: %v", err)
 	}
 	f.mustBeDiskOnlyStop(q)
 }

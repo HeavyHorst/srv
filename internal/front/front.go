@@ -224,12 +224,14 @@ func (r *Router) Run(ctx context.Context, a model.Actor, args []string, in io.Re
 			return fmt.Errorf("usage: orb bootstrap NAME (without --json)")
 		}
 	}
-	if cmd == "help" && hostName == "" {
-		if asJSON {
-			return fmt.Errorf("help does not support --json")
+	if cmd == "help" && hostName == "" && !asJSON {
+		if len(args) > 1 {
+			return fmt.Errorf("use help COMMAND [ACTION] --host HOST for backend permissions")
 		}
 		_, err := io.WriteString(out, `srv-front: [--json] COMMAND [--host HOST]
 
+help [COMMAND [ACTION]] --host HOST   Backend syntax and your permissions
+--json help                           Discover commands and permissions per host
 node list                            Server CPU, RAM and disk overview
 list / status                        Query all hosts
 new NAME [sizing/image options]       Automatically choose a host
@@ -263,7 +265,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 	if cmd == "top" {
 		return fmt.Errorf("top/PTY is not supported by srv-front")
 	}
-	if ((cmd == "list" || cmd == "status") && hostName == "") || cmd == "node" {
+	if ((cmd == "list" || cmd == "status" || cmd == "help") && hostName == "") || cmd == "node" {
 		queryArgs := append([]string{"--json"}, args...)
 		if orb {
 			queryArgs = append([]string{"--json", "orb"}, args...)
@@ -285,7 +287,15 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 		results := queryRouter.all(ctx, a, queryArgs)
 		var err error
 		if asJSON {
-			err = json.NewEncoder(out).Encode(map[string]any{"hosts": results})
+			response := map[string]any{"hosts": results}
+			if cmd == "help" {
+				response["frontend"] = map[string]any{
+					"commands":      []string{"node list [--host HOST]", "migrate NAME --to HOST [--pool POOL | --fixed-memory] (no --json)"},
+					"requires_host": []string{"external-backup", "import", "pool", "integration", "snapshot", "project-template", "migration status", "migration receipt", "cleanup-receipt", "operation-result", "operation-cancel", "new --template", "delete --expect"},
+					"direct_only":   []string{"top", "migration prepare", "migration complete", "migration abort", "placement", "import-placement"},
+				}
+			}
+			err = json.NewEncoder(out).Encode(response)
 		} else if cmd == "node" {
 			err = renderNodes(out, results)
 		} else {

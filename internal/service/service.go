@@ -335,7 +335,7 @@ func maybeUnsupportedJSONCommand(command string, format outputFormat) (commandRe
 		return commandResult{}, nil, false
 	}
 	switch command {
-	case "logs", "export", "import", "snapshot", "external-backup", "help", "top":
+	case "logs", "export", "import", "snapshot", "external-backup", "top":
 		result, err := unsupportedJSONResult(command)
 		return result, err, true
 	default:
@@ -1126,10 +1126,7 @@ func (a *App) dispatch(ctx context.Context, actor model.Actor, req commandReques
 	case "delete":
 		return a.cmdDelete(ctx, actor, req.args, req.format)
 	case "help":
-		if result, err, rejected := maybeUnsupportedJSONCommand(req.args[0], req.format); rejected {
-			return result, err
-		}
-		return helpResult(), nil
+		return a.cmdHelp(actor, req.args[1:], req.format)
 	default:
 		return commandResult{stderr: fmt.Sprintf("unknown command %q\n", req.args[0]), exitCode: 2}, fmt.Errorf("unknown command %q", req.args[0])
 	}
@@ -2755,7 +2752,16 @@ func formatImportProgress(progress provision.ImportProgress) string {
 	)
 }
 
-func helpResult() commandResult {
+type commandHelp struct {
+	Command      string `json:"command"`
+	Synopsis     string `json:"synopsis"`
+	Description  string `json:"description"`
+	AdminOnly    bool   `json:"admin_only"`
+	Allowed      bool   `json:"allowed"`
+	SupportsJSON bool   `json:"supports_json"`
+}
+
+func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (commandResult, error) {
 	var b strings.Builder
 
 	fmt.Fprintln(&b, "NAME")
@@ -2767,6 +2773,8 @@ func helpResult() commandResult {
 	fmt.Fprintln(&b, "DESCRIPTION")
 	fmt.Fprintln(&b, "    Create, inspect, and control isolated microVM instances")
 	fmt.Fprintln(&b, "    with automatic Tailscale networking.")
+	fmt.Fprintln(&b, "    Use help COMMAND [ACTION] for details or ssh srv -- --json help for discovery.")
+	fmt.Fprintln(&b, "    Access labels cover command permissions. Ownership, configuration and VM state still apply.")
 
 	type helpEntry struct {
 		synopsis    string
@@ -2780,11 +2788,14 @@ func helpResult() commandResult {
 		{
 			header: "INSTANCE COMMANDS",
 			entries: []helpEntry{
-				{"new <name> [--image NAME] [--template ID] [--cpus N] [--ram SIZE] [--pool NAME] [--rootfs-size SIZE] [--integration NAME] [--guest-network tailnet|host|external-only]", "Create a new microvm instance (default image: arch)."},
+				{"help [COMMAND [ACTION]]", "Show command syntax, permissions and JSON support."},
+				{"new <name> [--image NAME] [--template ID] [--cpus N] [--ram SIZE] [--pool NAME] [--rootfs-size SIZE] [--integration NAME] [--guest-network tailnet|host|external-only]", "Create a VM (default image: arch). Only admins may use --integration."},
+				{"placement <name> [new options]", "Check capacity for a new VM without creating it."},
+				{"import-placement <name> [new options]", "Check import capacity without importing."},
 				{"list [--all]", "List VMs; --all includes Orb workloads."},
 				{"orb new <name> [options]", "Create an Orb workload using the new command options."},
 				{"orb list", "List Orb workloads."},
-				{"orb bootstrap <name>", "Bootstrap an Orb workload using a request on stdin."},
+				{"orb bootstrap NAME --expect REQUEST_ID UUID CREATED_AT BACKEND_ID IMAGE", "Send JSON credentials and generation on stdin, never as arguments."},
 				{"inspect <name>", "Show instance details and recent events."},
 				{"start <name> [--discard-state]", "Resume saved RAM automatically, or discard it and cold-start."},
 				{"stop <name> [--save-state | --cache-state]", "Stop a running instance; --save-state must save RAM for one resume, --cache-state saves it only if the host RAM cache has room."},
@@ -2800,22 +2811,35 @@ func helpResult() commandResult {
 				{"resize <name> [--cpus N] [--ram SIZE] [--pool NAME | --fixed-memory] [--rootfs-size SIZE]", "Change instance resources (must be stopped)."},
 				{"upgrade <name> [--rollback | --finalize]", "Upgrade/rollback a stopped VM; finalize permanently discards its rollback disk, even while running."},
 				{"fsck <name>", "Force-check and repair a stopped instance's rootfs."},
-				{"disk <status|offload|hydrate|purge> <name>", "Manage cold disk storage; mutations require a stopped instance (admin required for Orbs)."},
+				{"disk status NAME", "Inspect cold storage state."},
+				{"disk offload NAME", "Move a stopped instance's disk to cold storage (admin required for Orbs)."},
+				{"disk hydrate NAME", "Retrieve a stopped instance's disk (admin required for Orbs)."},
+				{"disk purge NAME", "Delete the remote copy after hydration (admin required for Orbs)."},
 				{"delete <name>", "Delete an instance."},
 				{"delete <name> --expect REQUEST_ID UUID CREATED_AT BACKEND_ID IMAGE", "Delete an exact incarnation with a replayable cleanup receipt."},
+				{"cleanup-receipt REQUEST_ID | cleanup-receipt --instance UUID", "Read a deletion receipt."},
+				{"operation-result REQUEST_ID", "Read an Orb lifecycle result."},
+				{"operation-cancel REQUEST_ID NAME OPERATION UUID CREATED_AT BACKEND_ID IMAGE", "Cancel a pending Orb start or stop."},
 			},
 		},
 		{
 			header: "BACKUP COMMANDS",
 			entries: []helpEntry{
 				{"project-template create <name> <id>", "Save an immutable sanitized template of a stopped instance."},
+				{"project-template verify NAME ID", "Verify a template against its source."},
+				{"project-template identify ID SOURCE_ID", "Check the template's source identity."},
 				{"project-template delete <id>", "Delete a project template in your owner namespace."},
 				{"backup create <name>", "Back up a normal VM, not an Orb (stop the VM first for safety)."},
 				{"backup list <name>", "List backups for a normal VM, not an Orb."},
 				{"backup delete <name> <backup-id>", "Delete a backup of a normal VM, not an Orb."},
 				{"restore <name> <backup-id>", "Restore a normal VM from a backup; not supported for Orbs."},
 				{"export <name>", "Export instance as a portable archive to stdout."},
-				{"import", "Import instance from stdin."},
+				{"import [--pool POOL | --fixed-memory]", "Import a portable archive from stdin as a stopped instance."},
+				{"migration status NAME", "Inspect source migration state."},
+				{"migration receipt NAME", "Read the destination import receipt."},
+				{"migration prepare NAME TARGET TOKEN [--pool POOL | --fixed-memory]", "Fence the stopped source for migration."},
+				{"migration complete NAME TOKEN", "Complete the migration after verifying the destination."},
+				{"migration abort NAME TOKEN --confirm-destination-destroyed", "Release the source only after destroying every destination copy."},
 			},
 		},
 		{
@@ -2823,7 +2847,7 @@ func helpResult() commandResult {
 			entries: []helpEntry{
 				{"integration list", "List all configured integrations."},
 				{"integration inspect <name>", "Show integration details."},
-				{"integration add http <name> --target URL [options]", "Create an HTTP integration."},
+				{strings.TrimPrefix(integrationAddUsage(), "usage: "), "Create an HTTP integration."},
 				{"integration delete <name>", "Delete an integration."},
 				{"integration enable <vm> <name>", "Enable an integration for a VM."},
 				{"integration disable <vm> <name>", "Disable an integration for a VM."},
@@ -2862,14 +2886,50 @@ func helpResult() commandResult {
 		},
 	}
 
+	var commands []commandHelp
+	filter := strings.Join(topic, " ")
 	for _, group := range groups {
-		fmt.Fprintln(&b)
-		fmt.Fprintln(&b, group.header)
-		fmt.Fprintln(&b)
+		first := true
 		for _, e := range group.entries {
-			fmt.Fprintf(&b, "    %s\n", e.synopsis)
+			cmd, _, _ := strings.Cut(e.synopsis, " ")
+			if len(topic) > 2 || len(topic) > 0 && (topic[0] != cmd || !strings.HasPrefix(e.synopsis+" ", filter+" ")) {
+				continue
+			}
+			allowed, _ := a.authorize(actor, cmd)
+			admin := adminCommand(cmd) || strings.HasPrefix(e.synopsis, "migration abort ")
+			_, _, unsupported := maybeUnsupportedJSONCommand(cmd, outputFormatJSON)
+			entry := commandHelp{Command: cmd, Synopsis: e.synopsis, Description: e.description, AdminOnly: admin, Allowed: allowed && (!admin || a.isAdmin(actor)), SupportsJSON: !unsupported && !strings.HasPrefix(e.synopsis, "orb bootstrap ")}
+			commands = append(commands, entry)
+			if format == outputFormatJSON {
+				continue
+			}
+			if first {
+				fmt.Fprintf(&b, "\n%s\n\n", group.header)
+				first = false
+			}
+			access := "allowed"
+			if !entry.Allowed {
+				access = "denied"
+			}
+			if entry.AdminOnly {
+				access += "; admin only"
+			}
+			if entry.SupportsJSON {
+				access += "; --json"
+			}
+			fmt.Fprintf(&b, "    %s  [%s]\n", e.synopsis, access)
 			fmt.Fprintf(&b, "        %s\n", e.description)
 		}
+	}
+	if len(commands) == 0 {
+		err := fmt.Errorf("unknown help topic %q; use help [COMMAND [ACTION]]", filter)
+		return commandResult{exitCode: 2, stderr: err.Error() + "\n"}, err
+	}
+	if format == outputFormatJSON {
+		return jsonResult(map[string]any{"commands": commands, "admin": a.isAdmin(actor), "scope": "Command permissions only. Ownership, configuration and VM state still apply."})
+	}
+	if len(topic) > 0 && topic[0] != "new" && topic[0] != "resize" {
+		return commandResult{stdout: b.String()}, nil
 	}
 
 	fmt.Fprintln(&b)
@@ -2906,7 +2966,7 @@ func helpResult() commandResult {
 	fmt.Fprintln(&b, "    --integration NAME")
 	fmt.Fprintln(&b, "        Enable an existing integration during create (admin only).")
 
-	return commandResult{stdout: b.String(), exitCode: 0}
+	return commandResult{stdout: b.String(), exitCode: 0}, nil
 }
 
 func parseLogsArgs(args []string) (logsRequest, error) {

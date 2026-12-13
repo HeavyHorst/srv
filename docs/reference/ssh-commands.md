@@ -16,6 +16,24 @@ ssh srv -- --json inspect demo
 ssh srv -- --json status
 ```
 
+## Discover commands and permissions
+
+```bash
+ssh srv help
+ssh srv help volume create
+ssh srv -- --json help | jq -r '.commands[] | select(.allowed) | .synopsis'
+ssh srv -- --json help external-backup restore-vm
+```
+
+Text and JSON use the same catalog. Each entry reports its syntax, purpose,
+`admin_only`, `allowed` for the caller and `supports_json`. These are command
+permissions. Individual resources, options, host configuration and VM state
+can impose further restrictions. Asking for help never runs the command.
+
+On `srv-front`, `help` explains routing. `--json help` includes frontend rules
+and each backend's catalog in `hosts[].data` or an error in `hosts[].error`.
+Use `help volume --host HOST` or `--json help --host HOST` for one backend.
+
 ## Instance commands
 
 | Command | Description |

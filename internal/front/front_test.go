@@ -46,6 +46,24 @@ func run(r *front.Router, args ...string) (string, string, error) {
 	err := r.Run(context.Background(), model.Actor{}, args, nil, &out, &stderr)
 	return out.String(), stderr.String(), err
 }
+func TestHelpPerHost(t *testing.T) {
+	r := router(func(h front.Host, args []string, _ io.Reader, out io.Writer) error {
+		if !reflect.DeepEqual(args, []string{"--json", "help", "volume"}) {
+			return fmt.Errorf("unexpected args: %v", args)
+		}
+		fmt.Fprintf(out, `{"admin":%t}`, h.Name == "a")
+		return nil
+	})
+	out, _, err := run(r, "--json", "help", "volume")
+	if err != nil || !json.Valid([]byte(out)) || !strings.Contains(out, `"frontend"`) || !strings.Contains(out, `"host":"a","data":{"admin":true}`) || !strings.Contains(out, `"host":"b","data":{"admin":false}`) {
+		t.Fatal(out, err)
+	}
+	out, _, err = run(r, "--json", "help", "volume", "--host", "b")
+	if err != nil || out != `{"admin":false}` {
+		t.Fatal(out, err)
+	}
+}
+
 func TestAggregatePartialAndUnsafeResolution(t *testing.T) {
 	r := router(func(h front.Host, args []string, _ io.Reader, out io.Writer) error {
 		if h.Name == "b" {

@@ -165,7 +165,7 @@ func (a *App) cmdSnapshotCreate(ctx context.Context, lease *commandGateLease) (c
 	}
 
 	stdout := fmt.Sprintf(
-		"snapshot-created: %s\npath: %s\ncreated-at: %s\nconsistency: control-plane consistent; stopped guests fully safe; running guests individually crash-consistent (not a global instant)\n",
+		"snapshot-created: %s\npath: %s\ncreated-at: %s\nconsistency: control-plane consistent; stopped guests fully safe; running guests crash-consistent per disk only (not across disks)\n",
 		info.ID,
 		info.Path,
 		info.CreatedAt.Format(time.RFC3339),
@@ -308,7 +308,7 @@ func inventorySnapshotDisks(root string, isSubvolume func(string) (bool, error))
 		if parts[0] == "instances" || parts[0] == "image-bases" {
 			depth = 2
 		}
-		storagePath := managed && (len(parts) <= depth || parts[depth] == "disk" || parts[depth] == "rootfs.img")
+		storagePath := managed && (len(parts) <= depth || parts[depth] == "disk" || parts[depth] == "rootfs.img" || parts[depth] == "volumes")
 		if entry.Type()&os.ModeSymlink != 0 && (storagePath || rel == ".snapshots") {
 			return fmt.Errorf("snapshot inventory: symlink at %s", rel)
 		}

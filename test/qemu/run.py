@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in x86-64 QEMU tests. Backup, lifecycle, drbd-vm and orb-cold require nested KVM.
+"""Opt-in x86-64 QEMU tests. Backup, lifecycle, cluster, drbd-vm and orb-cold require nested KVM.
 
 Supply a Linux kernel with devtmpfs, initramfs, namespaces and the requested
 drivers (tested with Debian 12's amd64 kernel and its matching modules).
@@ -62,7 +62,9 @@ for arg in $(cat /proc/cmdline); do
         srv.boot=*) original=${arg#*=} ;;
     esac
 done
-if [ "${mode#life-}" != "$mode" ]; then
+if [ "${mode#cluster-}" != "$mode" ]; then
+    /bin/sh /cluster.sh "${mode#cluster-}"
+elif [ "${mode#life-}" != "$mode" ]; then
     /bin/sh /life.sh "${mode#life-}"
 elif [ "${mode#backup-}" != "$mode" ]; then
     /bin/sh /backup.sh "${mode#backup-}"
@@ -145,7 +147,7 @@ def initramfs(args, base, mode):
     (root / 'etc/passwd').write_text('root:x:0:0:root:/:/bin/sh\n')
     (root / 'etc/group').write_text('root:x:0:\n')
     copy(args.busybox, root / 'bin/busybox')
-    mode_net = mode in ('net', 'all')
+    mode_net = mode in ('net', 'all') or args.mode == 'cluster'
     mode_disk = mode in ('durability', 'all')
     mode_btrfs = mode in ('btrfs', 'all')
     mode_front = mode == 'front'
@@ -154,13 +156,18 @@ def initramfs(args, base, mode):
         from lifecycle import prepare
         prepare(args, base, root)
         binaries.update({name: tool(name) for name in ('ip', 'btrfs', 'cp', 'mkfs.ext4', 'debugfs', 'losetup', 'e2fsck')})
-        if args.mode == 'orb-cold':
+        if args.mode in ('orb-cold', 'cluster'):
             from orb_cold import prepare_vault
             prepare_vault(root)
             binaries.update({name: tool(name) for name in ('ssh', 'sshd', 'zstd')})
         if args.mode == 'orb-cold':
             from orb_cold import prepare_orb
             prepare_orb(base, root, libraries)
+        if args.mode == 'cluster':
+            from cluster import prepare_cluster
+            prepare_cluster(base, root)
+            (root / 'drivers').write_text(' '.join(NET_MODULES))
+            binaries.update({name: tool(name) for name in ('setpriv', 'resize2fs', 'fallocate')})
     if mode == 'backup':
         from backup import prepare
         prepare(args, base, root)
@@ -217,10 +224,12 @@ def initramfs(args, base, mode):
     (root / 'init').chmod(0o755)
     env = {**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'}
     if mode == 'lifecycle':
-        if args.mode == 'orb-cold':
+        if args.mode in ('orb-cold', 'cluster'):
             command('go', 'build', '-o', root / 'cold-store', './cmd/srv-cold-store', cwd=REPO, env=env)
+        if args.mode == 'cluster':
+            command('go', 'build', '-o', str(root) + '/', './cmd/srv-front', './cmd/srv-net-helper', cwd=REPO, env=env)
         command('go', 'build', '-o', root / 'runner', './cmd/srv-vm-runner', cwd=REPO, env=env)
-    if mode == 'lifecycle':
+    if mode == 'lifecycle' and args.mode != 'cluster':
         command('go', 'test', '-c', '-tags', 'srv_qemu_lifecycle', '-o', root / 'life.test', './internal/provision', cwd=REPO, env=env)
         command('go', 'test', '-c', '-tags', 'srv_qemu_lifecycle', '-o', root / 'snapshot.test', './internal/service', cwd=REPO, env=env)
         libraries(root / 'life.test', root)
@@ -299,7 +308,7 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     cmdline = f'console=ttyS0 quiet panic=1 srv.mode={mode}'
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
-    nested = mode.startswith(('backup-', 'life-')) or args.mode == 'drbd-vm'
+    nested = mode.startswith(('backup-', 'life-', 'cluster-')) or args.mode == 'drbd-vm'
     accel = ['-accel', 'kvm', '-cpu', 'host'] if nested else ['-accel', 'tcg']
     cmd = ['qemu-system-x86_64', *accel, '-m', '1536M' if mode == 'front' or nested else '384M', '-smp', '2',
            '-nic', 'none', '-nodefaults', '-display', 'none', '-monitor', 'none',
@@ -310,7 +319,10 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
         cmd += ['-drive', f'if=virtio,format=raw,cache=writeback,file={source}']
     if remote:
         cmd += ['-drive', f'if=virtio,format=raw,file={remote}']
-    if link:
+    if mode.startswith('cluster-'):
+        from cluster import network
+        cmd += network(mode.removeprefix('cluster-'), link)
+    elif link:
         server = mode in ('drbd-b', 'backup-b', 'life-b', 'life-vault')
         mac = '02:00:00:00:00:' + ('02' if server else '01')
         cmd += ['-netdev', f'stream,id=replica,server={"on" if server else "off"},addr.type=unix,addr.path={link}',
@@ -320,7 +332,7 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
         try:
             console = Console(p, log)
             yield console
-            if mode not in ('record', 'drbd-a') and p.wait(timeout=15) != 0:
+            if not mode.startswith('cluster-') and mode not in ('record', 'drbd-a') and p.wait(timeout=15) != 0:
                 raise RuntimeError(f'QEMU exited with {p.returncode}')
         finally:
             if p.poll() is None:
@@ -521,7 +533,7 @@ def drbd(args, archive, base, case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'drbd-vm', 'backup', 'lifecycle', 'orb-cold', 'all'))
+    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'drbd-vm', 'backup', 'lifecycle', 'orb-cold', 'cluster', 'all'))
     parser.add_argument('--upgrade-kernel', type=Path, help='lifecycle: second PCI-capable Firecracker vmlinux')
     parser.add_argument('--firecracker', type=Path, help='patched Firecracker binary (lifecycle also needs jailer alongside it)')
     parser.add_argument('--guest-kernel', type=Path, help='Firecracker vmlinux with ext4 and virtio-mmio (backup) or virtio-pci (lifecycle)')
@@ -545,11 +557,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix='srv-qemu-', dir='/tmp') as tmp:
         base = Path(tmp)
         try:
-            if args.mode in ('orb-cold', 'lifecycle', 'backup', 'drbd-vm'):
+            if args.mode in ('orb-cold', 'cluster', 'lifecycle', 'backup', 'drbd-vm'):
                 if not args.firecracker or not args.guest_kernel:
                     parser.error(f'{args.mode} needs --firecracker and --guest-kernel')
                 mode = 'lifecycle'
-                if args.mode == 'orb-cold':
+                if args.mode == 'cluster':
+                    from cluster import run
+                elif args.mode == 'orb-cold':
                     from orb_cold import run
                 elif args.mode == 'backup':
                     from backup import run

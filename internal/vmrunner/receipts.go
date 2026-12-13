@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -73,8 +74,9 @@ type startReceipt struct {
 	State        string
 	PID          int
 	Ticks        uint64
-	ResumeConfig string `json:",omitempty"`
-	SaveState    bool   `json:",omitempty"`
+	ResumeConfig string   `json:",omitempty"`
+	Volumes      []string `json:",omitempty"`
+	SaveState    bool     `json:",omitempty"`
 	// With SaveState: the save is best-effort and falls back to a plain stop.
 	RAMCache bool `json:",omitempty"`
 	// CacheStopPhase records the point after which a guest might be frozen,
@@ -84,6 +86,15 @@ type startReceipt struct {
 	// after verifying exit on the original host boot.
 	CacheStopID       string `json:",omitempty"`
 	CacheStopAccepted bool   `json:",omitempty"`
+	// Absent in receipts written before per-VM shutdown timeouts.
+	ShutdownTimeoutSeconds int `json:",omitempty"`
+}
+
+func (r startReceipt) shutdownTimeout() time.Duration {
+	if r.ShutdownTimeoutSeconds == 0 {
+		return gracefulStopTimeout
+	}
+	return time.Duration(r.ShutdownTimeoutSeconds) * time.Second
 }
 
 // These strings are part of the on-disk receipt format.
@@ -244,6 +255,9 @@ func (s *Server) readReceipt(q StartResultRequest) (*startReceipt, error) {
 	}
 	if r.State != "closed" && len(r.Digest) != 64 {
 		return nil, errors.New("corrupt receipt digest")
+	}
+	if r.ShutdownTimeoutSeconds < 0 || r.ShutdownTimeoutSeconds > maxShutdownTimeoutSeconds {
+		return nil, errors.New("corrupt receipt shutdown timeout")
 	}
 	if r.State == "started" && (r.PID <= 0 || r.Ticks == 0 || r.Digest == "") {
 		return nil, errors.New("corrupt started receipt")
@@ -471,6 +485,9 @@ func (s *Server) receiptStart(ctx context.Context, req StartRequest) (StartRespo
 	}
 	defer unlock()
 	if req.RequestID == "" {
+		if req.ShutdownTimeoutSeconds != 0 {
+			return StartResponse{}, errors.New("custom shutdown timeout requires a managed start attempt")
+		}
 		if err := s.coldStartFence(ColdRequest{Name: req.Name, InstanceID: req.InstanceID}); err != nil {
 			return StartResponse{}, err
 		}
@@ -554,6 +571,8 @@ func (s *Server) receiptStart(ctx context.Context, req StartRequest) (StartRespo
 	}
 	r.State = "accepted"
 	r.ResumeConfig = resumeConfig(req)
+	r.Volumes = slices.Clone(req.Volumes) // Validated in drive order before acceptance.
+	r.ShutdownTimeoutSeconds = req.ShutdownTimeoutSeconds
 	if err := s.writeReceipt(*r); err != nil {
 		return StartResponse{}, err
 	}
@@ -690,7 +709,7 @@ func (s *Server) receiptStop(ctx context.Context, req StopRequest) error {
 		if r.State != "started" || r.ResumeConfig == "" {
 			return errors.New("saving RAM requires a running VM started with RAM-state support")
 		}
-		if err := s.checkRAMStateLayout(r.Name); err != nil {
+		if err := s.checkRAMStateLayout(r); err != nil {
 			return err
 		}
 		r.SaveState, r.RAMCache = true, false
@@ -699,7 +718,7 @@ func (s *Server) receiptStop(ctx context.Context, req StopRequest) error {
 		}
 	}
 	if req.CacheState && !r.CacheStopAccepted && !r.SaveState && r.CacheStopPhase == cacheStopIdle && r.State == "started" && r.ResumeConfig != "" && s.config.RAMCacheBytes > 0 {
-		if err := s.checkRAMStateLayout(r.Name); err != nil {
+		if err := s.checkRAMStateLayout(r); err != nil {
 			s.log.Warn("not caching RAM; stopping from disk only", "name", r.Name, "err", err)
 		} else {
 			r.SaveState, r.RAMCache = true, true
@@ -774,7 +793,7 @@ func (s *Server) stopReceiptLocked(ctx context.Context, r startReceipt) error {
 		return err
 	}
 	// Signals target the stable pidfd, never a caller-supplied or reused PID.
-	grace := gracefulStopTimeout
+	grace := r.shutdownTimeout()
 	action := r.liveStopAction()
 	switch action {
 	case stopStrictCapture, stopFreezeAndCapture, stopRecoverCapture:

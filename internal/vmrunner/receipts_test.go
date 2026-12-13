@@ -34,6 +34,66 @@ func resultRequest(r StartRequest) StartResultRequest {
 	return StartResultRequest{r.Name, r.InstanceID, r.RequestID, r.HostBootID}
 }
 
+func TestShutdownTimeoutBoundsAndLegacyReceipts(t *testing.T) {
+	s, _, _ := newRunnerShutdownTestServer(t)
+	q := receiptRequest(t)
+	resume := resumeConfig(q)
+	if err := os.MkdirAll(s.receiptDir(q.Name), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, seconds := range []int{-1, 0, 1, 300, 301} {
+		q.ShutdownTimeoutSeconds = seconds
+		valid := seconds >= 0 && seconds <= 300
+		if err := q.Validate(); (err == nil) != valid {
+			t.Errorf("validate %d seconds: %v", seconds, err)
+		}
+		if resumeConfig(q) != resume {
+			t.Error("shutdown policy changed RAM compatibility")
+		}
+		// At zero omitempty writes the old receipt format, without the field.
+		r := startReceipt{StartResultRequest: resultRequest(q), State: "closed", ShutdownTimeoutSeconds: seconds}
+		if err := s.writeReceipt(r); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.readReceipt(resultRequest(q))
+		if (err == nil) != valid {
+			t.Fatalf("read %d seconds: %v", seconds, err)
+		}
+		if valid {
+			want := time.Duration(seconds) * time.Second
+			if seconds == 0 {
+				want = 10 * time.Second
+			}
+			if got.shutdownTimeout() != want {
+				t.Errorf("timeout = %v, want %v", got.shutdownTimeout(), want)
+			}
+		}
+	}
+}
+
+func TestDrainUsesShutdownTimeoutAfterRunnerRestart(t *testing.T) {
+	f := newRAMCacheFixture(t, 0)
+	marker := filepath.Join(t.TempDir(), "ack-without-exit")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.vmEnv = []string{"SRV_RECEIPT_ACK_WITHOUT_EXIT_FILE=" + marker}
+	q := f.request("demo")
+	q.ShutdownTimeoutSeconds = 1
+	resp, err := f.c.StartInstanceVM(context.Background(), q)
+	if err != nil || resp.Outcome != StartRunning {
+		t.Fatalf("start: %+v %v", resp, err)
+	}
+	f.restartRunner()
+	start := time.Now()
+	if err := f.s.shutdownRunningVM(context.Background(), runningVM{Name: q.Name}); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed < time.Second || elapsed >= 5*time.Second {
+		t.Fatalf("drain took %v with a 1s shutdown timeout", elapsed)
+	}
+}
+
 func shortReceiptDir(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "vrr-")

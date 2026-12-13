@@ -53,10 +53,14 @@ const (
 	disabledJailerNumaNode            = -1
 	gracefulStopRequestTimeout        = 2 * time.Second
 	gracefulStopTimeout               = 10 * time.Second
+	maxShutdownTimeoutSeconds         = 300
 	forcedStopTimeout                 = 10 * time.Second
 	postKillWaitTimeout               = 2 * time.Second
-	runnerShutdownTimeout             = 120 * time.Second
 	runnerShutdownConcurrency         = 8
+	// Allow two full batches of slow guests plus request and cleanup time.
+	runnerShutdownTimeout = 2 * (maxShutdownTimeoutSeconds*time.Second + time.Minute)
+	// DrainClientTimeout also covers waiting for admitted starts before drain.
+	DrainClientTimeout = runnerShutdownTimeout + time.Minute
 )
 
 var (
@@ -107,6 +111,7 @@ type Metadata struct {
 }
 
 type StartRequest struct {
+	Volumes             []string  `json:"volumes,omitempty"`
 	DiscardState        bool      `json:"discard_state,omitempty"`
 	Kind                string    `json:"kind,omitempty"`
 	KernelPath          string    `json:"kernel_path,omitempty"`
@@ -127,6 +132,8 @@ type StartRequest struct {
 	MemoryPoolSizeBytes int64     `json:"memory_pool_size_bytes,omitempty"`
 	KernelArgs          string    `json:"kernel_args,omitempty"`
 	Bootstrap           Bootstrap `json:"bootstrap"`
+	// Zero preserves the default and the payload digest of pre-timeout starts.
+	ShutdownTimeoutSeconds int `json:"shutdown_timeout_seconds,omitempty"`
 }
 
 type StartResponse struct {
@@ -214,6 +221,11 @@ func (c *Client) StartInstanceVM(ctx context.Context, req StartRequest) (StartRe
 	}
 	if req.DiscardState {
 		endpoint = "/vm/start-state-v1"
+	}
+	// Older runners ignore unknown JSON fields. They must never boot a VM
+	// without its data drives or with a shorter shutdown deadline.
+	if len(req.Volumes) > 0 || req.ShutdownTimeoutSeconds != 0 {
+		endpoint = "/vm/start-managed-v1"
 	}
 	if err := c.post(ctx, endpoint, req, &resp); err != nil {
 		return StartResponse{}, err
@@ -417,6 +429,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/start", s.handleStart)
 	mux.HandleFunc("/vm/start-v2", s.handleStart)
 	mux.HandleFunc("/vm/start-state-v1", s.handleStart)
+	mux.HandleFunc("/vm/start-managed-v1", s.handleStart)
 	mux.HandleFunc("/vm/boot-artifacts-v1", s.handleBootArtifacts)
 	mux.HandleFunc("/vm/start-result", s.handleStartResult)
 	mux.HandleFunc("/vm/stop", s.handleStop)
@@ -954,6 +967,11 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 		return StartResponse{}, fmt.Errorf("open serial log: %w", err)
 	}
 	defer serialLog.Close()
+	// Until the new kernel prints its first line, a previous shutdown marker
+	// would otherwise make readiness checks report this new boot as halted.
+	if _, err := serialLog.WriteString("\n[srv] starting Firecracker\n"); err != nil {
+		return StartResponse{}, fmt.Errorf("mark serial boot boundary: %w", err)
+	}
 
 	cleanupRuntime := true
 	defer func() {
@@ -980,7 +998,7 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 		KernelImagePath: bootConfig.KernelPath,
 		InitrdPath:      bootConfig.InitrdPath,
 		KernelArgs:      req.KernelArgs,
-		Drives:          []models.Drive{newRootDrive(paths.RootFSPath)},
+		Drives:          instanceDrives(paths.RootFSPath, req.Volumes),
 		NetworkInterfaces: firecracker.NetworkInterfaces{{
 			StaticConfiguration: &firecracker.StaticNetworkConfiguration{
 				MacAddress:  req.GuestMAC,
@@ -1388,7 +1406,20 @@ func liveProcessPIDs(pids []int) []int {
 	return live
 }
 
+var dataVolumeID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
+
 func (r StartRequest) Validate() error {
+	if len(r.Volumes) > 8 || (len(r.Volumes) > 0 && (r.Kind != "vm" || r.RequestID == "")) {
+		return errors.New("data drives require a managed VM with at most eight volumes")
+	}
+	for i, id := range r.Volumes {
+		if !dataVolumeID.MatchString(id) || (i > 0 && id <= r.Volumes[i-1]) {
+			return errors.New("invalid or unordered data volume IDs")
+		}
+	}
+	if r.ShutdownTimeoutSeconds < 0 || r.ShutdownTimeoutSeconds > maxShutdownTimeoutSeconds {
+		return fmt.Errorf("shutdown timeout must be 1–%d seconds or 0 for the default", maxShutdownTimeoutSeconds)
+	}
 	if r.Kind != "" && r.Kind != "vm" && r.Kind != "orb" {
 		return errors.New("invalid instance kind")
 	}
@@ -2164,6 +2195,10 @@ func enableCgroupControllers(cgroupPath string, controllers ...string) error {
 	enabled, err := readCgroupControllerFile(filepath.Join(cgroupPath, "cgroup.subtree_control"))
 	if err != nil {
 		return fmt.Errorf("read cgroup subtree control for %s: %w", cgroupPath, err)
+	}
+	// Account per-VM I/O when delegated, without requiring blkcg on old hosts.
+	if _, ok := available["io"]; ok {
+		controllers = append(controllers, "io")
 	}
 	var ops []string
 	for _, controller := range controllers {

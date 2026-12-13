@@ -52,6 +52,13 @@ func newRAMCacheFixture(t *testing.T, budget int64) *ramCacheFixture {
 		if err := os.MkdirAll(jail.RootDir, 0700); err != nil {
 			return StartResponse{}, err
 		}
+		// Model the jail's pinned drive inodes without requiring mount privileges.
+		for i, id := range req.Volumes {
+			path := filepath.Join(f.dir(req.Name), "volumes", id, "data.img")
+			if err := os.Link(path, filepath.Join(jail.RootDir, fmt.Sprintf("drive-%d", i+1))); err != nil {
+				return StartResponse{}, err
+			}
+		}
 		env := append([]string{"SRV_RECEIPT_RAM_STAGE=" + filepath.Join(jail.RootDir, "ram-save"),
 			"SRV_RECEIPT_PAUSE_MARKER=" + filepath.Join(f.dir(req.Name), "vm-state")}, f.vmEnv...)
 		pid, done := startReceiptSocketProcess(t, s.config, req.Name, env...)
@@ -129,9 +136,21 @@ func (f *ramCacheFixture) request(name string) StartRequest {
 	return q
 }
 
-func (f *ramCacheFixture) boot(name string) StartRequest {
+func (f *ramCacheFixture) boot(name string, volumes ...string) StartRequest {
 	f.t.Helper()
 	q := f.request(name)
+	if len(volumes) > 0 {
+		q.Kind, q.Volumes = "vm", volumes
+		for _, id := range volumes {
+			dir := filepath.Join(f.dir(name), "volumes", id)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				f.t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "data.img"), []byte(id), 0600); err != nil {
+				f.t.Fatal(err)
+			}
+		}
+	}
 	if err := os.MkdirAll(filepath.Join(f.dir(name), "disk"), 0700); err != nil {
 		f.t.Fatal(err)
 	}

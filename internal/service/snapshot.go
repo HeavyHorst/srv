@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"srv/internal/hostbackup"
 	"srv/internal/storage"
 )
 
@@ -215,24 +216,14 @@ func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) 
 	return createSnapshotBundle(ctx, dataDir, archive, paths, snapshotNow(), createReadonlyBtrfsSnapshot, syncPathFilesystem, snapshotUUID)
 }
 
-type snapshotComponent struct {
-	Source       string `json:"source"` // relative to SRV_DATA_DIR; "." is the root
-	Path         string `json:"path"`   // relative to the bundle directory
-	SourceUUID   string `json:"source_uuid"`
-	SnapshotUUID string `json:"snapshot_uuid"`
-}
+type snapshotComponent = hostbackup.Component
 
 func snapshotUUID(ctx context.Context, path string) (string, error) {
 	id, err := storage.InspectSubvolume(ctx, path)
 	return id.UUID, err
 }
 
-type snapshotManifest struct {
-	Version    int                 `json:"version"`
-	ID         string              `json:"id"`
-	CreatedAt  time.Time           `json:"created_at"`
-	Components []snapshotComponent `json:"components"`
-}
+type snapshotManifest = hostbackup.Manifest
 
 func snapshotSubvolume(path string) (bool, error) {
 	var st unix.Stat_t

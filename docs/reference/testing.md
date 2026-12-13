@@ -219,6 +219,95 @@ needs neither root nor KVM. QEMU has no external NIC.
   isolation. Check that an orphan firewall rule blocks absence proof and that
   retrying an old cleanup receipt preserves a reused TAP's policy.
 
+### VM lifecycle with nested KVM
+
+Run `lifecycle` separately from `all`. QEMU needs access to `/dev/kvm` and
+nested virtualization. Use the Firecracker and jailer pair from `make firecracker`
+and two guest kernels with different releases, virtio PCI, IP autoconfiguration
+and ext4 built in. The test ran with the Firecracker CI kernels 6.1.141 and
+6.1.155. The outer kernel needs cgroup v2, Btrfs, KVM, TAP, dummy and loop
+support. Install `iproute2`, `e2fsprogs`, `losetup`, GNU `cp` and the Btrfs
+tools described above.
+
+```bash
+python3 test/qemu/run.py lifecycle --kernel "$QEMU_KERNEL" --modules "$MODULE_DIR" \
+    --busybox /usr/bin/busybox --firecracker "$FIRECRACKER" \
+    --guest-kernel "$VMLINUX_A" --upgrade-kernel "$VMLINUX_B" --logs /tmp/srv-life-logs
+```
+
+The guest checks files on the root disk and two data volumes before reporting
+ready. The test switches kernels, fails guest bootstrap and rolls back. It kills
+Firecracker, restarts `srv` during backoff and restarts the runner before draining
+the host. A 20-second guest flush distinguishes forced stops from clean shutdowns.
+
+The source host boots again from the same Btrfs disk. It takes a snapshot,
+reassembles writable copies of its components and starts the VM. After a live
+backup and restore, the test interrupts a portable migration, boots the source
+again and retries. The second host checks the migration receipt and volume
+checksums before booting. The hosts use an isolated TCP link and preconfigured
+TAPs. This suite skips frontend SSH routing, NAT and systemd unit ordering.
+
+### Native migration through the frontend
+
+`cluster` runs four QEMU hosts with separate Btrfs disks on a private Ethernet
+hub. The storage host runs the SSH cold store, test tailnet and SSH client.
+The frontend routes commands to two independent `srv` hosts, each with its own
+network helper, runner and jailed Firecracker guests. No external tailnet or
+host network bridge is involved.
+
+Use the `lifecycle` prerequisites, one guest kernel, the `net` firewall tools
+and modules, OpenSSH client and server tools, `zstd`, `setpriv` and `fallocate`.
+Allow 1536 MiB per QEMU host plus room for the build. Run separately from `all`:
+
+```bash
+python3 test/qemu/run.py cluster --kernel "$QEMU_KERNEL" --modules "$MODULE_DIR" \
+    --busybox /usr/bin/busybox --firecracker "$FIRECRACKER" \
+    --guest-kernel "$VMLINUX_A" --logs /tmp/srv-cluster-logs
+```
+
+The test compares source NIC bytes for two migrations from the same image.
+The second transfer must skip the shared base. The guest checks its data by
+printing SHA-256 digests and a boot ID on each boot. The suite also exercises
+return migration with a volume, pooled and fixed memory, migration from cold
+storage, placement, duplicate names, capacity limits and a backend that dies
+during creation.
+
+The receiver pauses after 256 KiB so the harness can fill the target, cut
+connectivity or kill the frontend, source or target. After each host crash
+the harness restarts all four hosts from disk. It checks the source fence,
+discards the incomplete transfer on the destination and explicitly aborts
+before restarting the source. A separate client disconnect after import tests
+recovery with a matching receipt. These are operator recovery steps, not
+automatic retries. See [migration recovery](../getting-started/multi-host.md#interrupted-migrations).
+
+For a replicated disk rather than a migration, run the separate
+[DRBD Firecracker takeover test](../../test/qemu/drbd-vm.md). It verifies
+SQLite commits acknowledged before the primary died. The harness confirms
+that the primary QEMU process has exited before authorizing promotion.
+
+### Orb cold storage across host restarts
+
+Use the same nested KVM setup with one guest kernel that supports virtio-vsock.
+Install OpenSSH client and server tools, `zstd` and Python 3 with `AF_VSOCK`
+support. The harness copies the local Python interpreter and standard library
+into a small ext4 guest image to run the repository's Orb agent.
+
+```bash
+python3 test/qemu/run.py orb-cold --kernel "$QEMU_KERNEL" --modules "$MODULE_DIR" \
+    --busybox /usr/bin/busybox --firecracker "$FIRECRACKER" \
+    --guest-kernel "$VMLINUX_A" --logs /tmp/srv-orb-logs
+```
+
+The Orb writes 8 MiB of random data before a cache stop. The test calls the
+retention sweep just before and at the deadline instead of waiting an hour.
+It cuts the SSH upload and then fills the second host's disposable Btrfs disk.
+Both failures must leave the local disk byte-for-byte intact. A successful retry
+must remove the local disk and cached RAM.
+
+Both QEMU hosts boot again from their respective disks. The test cuts the
+first download and checks that the Orb stays stopped without a partial rootfs.
+On retry the guest must report the original SHA-256 digest and a new boot ID.
+
 ## Firecracker and Btrfs recovery
 
 Run on a disposable Linux host with root, systemd, `/dev/kvm`, Btrfs and

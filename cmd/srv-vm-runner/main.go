@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
-	"time"
 
 	"srv/internal/coldstore"
 	"srv/internal/format"
@@ -64,7 +63,7 @@ func main() {
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	if drainOnly {
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), vmrunner.DrainClientTimeout)
 		defer cancel()
 		if err := vmrunner.NewClient(socketPath).Drain(ctx); err != nil {
 			logger.Error("drain running vms", "err", err)

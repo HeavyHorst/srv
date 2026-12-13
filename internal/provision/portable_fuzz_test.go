@@ -146,7 +146,11 @@ func FuzzPortableManifestValidate(f *testing.F) {
 		{"wrong-serial", func(m *portableManifest) { m.Files.SerialLog = "other.log" }},
 		{"wrong-firecracker", func(m *portableManifest) { m.Files.FirecrackerLog = "other.log" }},
 		{"missing-exported", func(m *portableManifest) { m.ExportedAt = time.Time{} }},
-		{"unsupported", func(m *portableManifest) { m.Version = 6 }},
+		{"unsupported", func(m *portableManifest) { m.Version = 7 }},
+		{"volume", func(m *portableManifest) {
+			m.Version = 6
+			m.Volumes = []VolumeInfo{{ID: "db", SizeBytes: 512, Attached: true}}
+		}},
 		{"host-guest-v4", func(m *portableManifest) { m.Version = 4; m.Instance.GuestNetwork = model.GuestNetworkHost }},
 		{"host-guest-v5", func(m *portableManifest) { m.Version = 5; m.Instance.GuestNetwork = model.GuestNetworkHost }},
 		{"host-guest-orb", func(m *portableManifest) {
@@ -178,7 +182,7 @@ func FuzzPortableManifestValidate(f *testing.F) {
 		// Independent model of the accepted contract: weakening validate must
 		// not silently admit a manifest the importer cannot use.
 		switch manifest.Version {
-		case 1, portableManifestVersion, 3, 4, 5:
+		case 1, portableManifestVersion, 3, 4, 5, 6:
 		default:
 			t.Fatalf("accepted version %d", manifest.Version)
 		}

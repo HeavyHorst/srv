@@ -1,52 +1,89 @@
-name: QEMU recovery and networking
+name: Nightly QEMU
 
 on:
   schedule:
     - cron: '17 2 * * *'
-  pull_request:
-    paths:
-      - '.github/workflows/qemu.yml'
-      - 'test/qemu/**'
-      - 'internal/**'
-      - 'cmd/**'
-      - 'go.mod'
-      - 'go.sum'
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  GOFLAGS: -buildvcs=false
 
 jobs:
   qemu:
     runs-on: ubuntu-latest
     container: debian:bookworm
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        suite: [net, durability]
+        suite: [net, durability, btrfs, front, drbd]
     steps:
-      - name: Install QEMU and guest kernel
-        run: |
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates git python3 qemu-system-x86 busybox-static kmod \
-            linux-image-amd64 e2fsprogs iproute2 iptables nftables
-
       - uses: actions/checkout@v4
+      - name: Install QEMU and guest kernel
+        run: bash test/qemu/ci-setup.sh ${{ matrix.suite }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
-
+      - name: Test cold storage as root inside the container
+        if: matrix.suite == 'btrfs'
+        run: |
+          test "$(id -u)" = 0
+          go test -count=1 -v -skip '^TestBtrfsTwoFilesystems$' ./internal/coldstore
       - name: Test ${{ matrix.suite }} in QEMU
-        env:
-          GOFLAGS: -buildvcs=false
         run: |
           kernel=$(readlink -e /vmlinuz)
           python3 test/qemu/run.py ${{ matrix.suite }} --kernel "$kernel" \
             --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs
+
+      - name: Report missing nested KVM coverage
+        if: always() && matrix.suite == 'front' && vars.SRV_NESTED_KVM != 'true'
+        run: echo '::warning::Nested KVM suites disabled. See docs/reference/testing.md for runner setup.'
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: qemu-${{ matrix.suite }}-serial-logs
+          path: logs/
+
+  nested:
+    if: vars.SRV_NESTED_KVM == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, linux, x64, srv-kvm]
+    container:
+      image: debian:bookworm
+      options: --device=/dev/kvm
+      volumes:
+        - /opt/srv-ci:/opt/srv-ci:ro
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        suite: [backup, lifecycle, orb-cold, cluster, drbd-vm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install QEMU and guest kernel
+        run: bash test/qemu/ci-setup.sh ${{ matrix.suite }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test ${{ matrix.suite }} with Firecracker
+        shell: bash
+        run: |
+          kernel=$(readlink -e /vmlinuz)
+          fc=/opt/srv-ci/$(cat contrib/firecracker/revision)-x86_64
+          (cd "$fc" && sha256sum -c SHA256SUMS)
+          extra=()
+          if [[ '${{ matrix.suite }}' == lifecycle ]]; then
+            extra+=(--upgrade-kernel /opt/srv-ci/vmlinux-6.1.155)
+          fi
+          python3 test/qemu/run.py ${{ matrix.suite }} --kernel "$kernel" \
+            --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs \
+            --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141 "${extra[@]}"
 
       - uses: actions/upload-artifact@v4
         if: failure()

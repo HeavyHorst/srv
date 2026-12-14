@@ -836,6 +836,9 @@ func (s *Server) stopReceiptLocked(ctx context.Context, r startReceipt) error {
 			}
 		}
 	}
+	if action == stopWaitAcceptedExit && r.ShutdownTimeoutSeconds == 0 {
+		grace = acceptedShutdownExitTimeout
+	}
 	if err := waitPidfd(fd, grace); err != nil {
 		if !errors.Is(err, errProcessExitTimeout) || action == stopWaitAcceptedExit || r.CacheStopPhase == cacheStopShutdown {
 			return err

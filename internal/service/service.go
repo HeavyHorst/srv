@@ -62,6 +62,7 @@ type App struct {
 	commandOnce        sync.Once
 	snapshotOn         bool
 	inFlight           int
+	recoveryTransfers  sync.WaitGroup
 	mu                 sync.Mutex
 	lockMu             sync.Mutex
 	locks              map[string]*instanceLockEntry
@@ -764,6 +765,7 @@ func (a *App) stopAfterPolicyLoss(ctx context.Context, checked model.Instance) {
 // Background work participates in the snapshot barrier and never queues behind
 // a busy instance. Each guest gets a bounded attempt, then yields to commands.
 func (a *App) runReconciliation(ctx context.Context) {
+	defer a.recoveryTransfers.Wait()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -795,8 +797,17 @@ func (a *App) reconcileInstances(ctx context.Context) {
 			continue
 		}
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, err = a.provisioner.ReconcileInstance(attempt, candidate.Name)
+		_, offload, err := a.provisioner.ReconcileInstanceForSweep(attempt, candidate.Name)
 		cancel()
+		if offload {
+			// Keep both locks through the transfer without delaying other guests.
+			a.recoveryTransfers.Go(func() {
+				defer lease.Release()
+				defer unlock()
+				a.provisioner.OffloadAfterStop(ctx, candidate.Name)
+			})
+			continue
+		}
 		unlock()
 		lease.Release()
 		if err != nil && ctx.Err() == nil {
@@ -3408,9 +3419,7 @@ func (a *App) cmdStop(ctx context.Context, actor model.Actor, args []string, out
 		return cleanupError(err)
 	}
 	if offload {
-		if _, err := a.provisioner.ColdDisk(ctx, inst.Name, "offload"); err != nil {
-			a.log.Warn("cold disk offload after stop failed; stop succeeded", "name", inst.Name, "err", err)
-		}
+		a.provisioner.OffloadAfterStop(ctx, inst.Name)
 	}
 	if outFormat == outputFormatJSON {
 		return jsonResult(commandActionJSON{Action: "stopped", Instance: instanceSummaryPayload(a.cfg, inst, false)})

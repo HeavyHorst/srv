@@ -487,7 +487,7 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 			cleanup = false
 		}
 		if cleanup {
-			_ = p.cleanupNetworking(inst)
+			_ = p.cleanupNetworking(context.Background(), inst)
 			_ = p.removeInstanceDir(inst.Name)
 			if mintedKeyID != "" {
 				_ = p.deleteAuthKey(context.Background(), mintedKeyID)
@@ -711,19 +711,38 @@ func (p *Provisioner) ReconcileInstanceRuntime(ctx context.Context, name string)
 // ReconcileInstance resumes durable intent, including opt-in restart policies.
 // The caller must hold the same instance lock as interactive lifecycle commands.
 func (p *Provisioner) ReconcileInstance(ctx context.Context, name string) (model.Instance, error) {
+	inst, offload, err := p.ReconcileInstanceForSweep(ctx, name)
+	if offload {
+		p.OffloadAfterStop(ctx, name)
+	}
+	return inst, err
+}
+
+// ReconcileInstanceForSweep leaves a confirmed stop's transfer to the caller,
+// which must keep the instance lock but use a separate transfer deadline.
+func (p *Provisioner) ReconcileInstanceForSweep(ctx context.Context, name string) (model.Instance, bool, error) {
 	inst, err := p.store.GetInstance(ctx, name)
 	if err != nil {
-		return inst, err
+		return inst, false, err
 	}
 	if inst.State == model.StateDeleting {
-		return p.Delete(ctx, name)
+		inst, err = p.Delete(ctx, name)
+		return inst, false, err
 	}
 	// Only the original bound request may resume a cache stop. A plain stop
 	// here could force-kill before the cache RPC even reached the runner.
-	if pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID); err != nil || pending {
-		return inst, err
+	if stop, pending, err := p.store.ExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID); err != nil || pending {
+		if err != nil {
+			return inst, false, err
+		}
+		return p.finishExitedCacheStop(ctx, inst, stop)
 	}
-	inst, err = p.ReconcileInstanceRuntime(ctx, name)
+	inst, err = p.reconcileInstancePolicy(ctx, name)
+	return inst, false, err
+}
+
+func (p *Provisioner) reconcileInstancePolicy(ctx context.Context, name string) (model.Instance, error) {
+	inst, err := p.ReconcileInstanceRuntime(ctx, name)
 	if err != nil {
 		return inst, err
 	}
@@ -751,6 +770,42 @@ func (p *Provisioner) ReconcileInstance(ctx context.Context, name string) (model
 		return p.waitForHostOnlyReadiness(ctx, inst)
 	}
 	return inst, err
+}
+
+// A cache stop fails if its guest outlives the runner's wait, and only the
+// original request may finish it. Once the runner reports the VM absent, finish
+// that request here, so the Orb releases its memory reservation without
+// waiting for the provider to touch this Orb again.
+func (p *Provisioner) finishExitedCacheStop(ctx context.Context, inst model.Instance, stop store.LifecycleRequest) (model.Instance, bool, error) {
+	result, err := p.startResult(ctx, inst)
+	if err != nil || result.Outcome != vmrunner.StartAbsent {
+		return inst, false, err
+	}
+	offload := p.cfg.ColdStorageAfterStop && p.cfg.ColdStorageHost != ""
+	opts := StopOptions{CacheState: !offload, CacheStopID: stop.ID}
+	// The runtime is absent. Only verify its bound receipt, using the sweep
+	// deadline rather than starting another full shutdown wait.
+	if err := p.sendStop(ctx, inst, opts); err != nil {
+		return inst, false, err
+	}
+	if inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
+		inst, err = p.finishStoppedInstance(ctx, inst)
+		if err != nil {
+			return inst, false, err
+		}
+	}
+	finishCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if ok, err := p.store.FinishLifecycleRequest(finishCtx, stop.ID, stop.Actor, 0); err != nil || !ok {
+		return inst, false, errors.Join(errors.New("finish interrupted cache stop receipt"), err)
+	}
+	return inst, offload, nil
+}
+
+func (p *Provisioner) OffloadAfterStop(ctx context.Context, name string) {
+	if _, err := p.ColdDisk(ctx, name, "offload"); err != nil {
+		p.log.Warn("cold disk offload after stop failed; stop succeeded", "name", name, "err", err)
+	}
 }
 
 func (p *Provisioner) ReconcileInstancesRuntime(ctx context.Context) error {
@@ -896,7 +951,11 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	if err := p.stopFirecrackerWithState(ctx, inst, opts); err != nil {
 		return inst, err
 	}
-	if err := p.cleanupNetworking(inst); err != nil {
+	return p.finishStoppedInstance(context.WithoutCancel(ctx), inst)
+}
+
+func (p *Provisioner) finishStoppedInstance(ctx context.Context, inst model.Instance) (model.Instance, error) {
+	if err := p.cleanupNetworking(ctx, inst); err != nil {
 		return inst, err
 	}
 
@@ -904,7 +963,7 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	inst.FirecrackerPID = 0
 	inst.LastError = ""
 	inst.UpdatedAt = time.Now().UTC()
-	persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	persistCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := p.store.UpdateInstance(persistCtx, inst); err != nil {
 		return inst, err
@@ -1084,6 +1143,12 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 	if err != nil {
 		return model.Instance{}, err
 	}
+	// A persisted stop may still need the old start identity to finish its receipt.
+	if pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID); err != nil {
+		return inst, err
+	} else if pending {
+		return inst, fmt.Errorf("%w: resume the original cache stop before starting", ErrStartRejected)
+	}
 	p.applyConfiguredBootArtifacts(&inst)
 	if !inst.GuestTailnet() && inst.State == model.StateAwaitingGuest && inst.FirecrackerPID > 0 && processExists(inst.FirecrackerPID) {
 		return p.waitForHostOnlyReadiness(ctx, inst)
@@ -1175,7 +1240,7 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 			cleanup = false
 		}
 		if cleanup {
-			_ = p.cleanupNetworking(inst)
+			_ = p.cleanupNetworking(context.Background(), inst)
 			inst.State = model.StateStopped
 			inst.FirecrackerPID = 0
 			inst.LastError = firstNonEmpty(inst.LastError, "start failed")
@@ -1207,7 +1272,7 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 		}
 		inst.TailnetNodeID = previousDevice.DeviceID
 	}
-	if err := p.cleanupNetworking(inst); err != nil {
+	if err := p.cleanupNetworking(context.Background(), inst); err != nil {
 		return inst, fmt.Errorf("cleanup stale networking before start: %w", err)
 	}
 	if err := p.ensureInstanceRuntimePermissions(inst); err != nil {
@@ -2025,11 +2090,11 @@ func (p *Provisioner) providerGatewayPorts(inst model.Instance) (zen, deepseek i
 	return zen, deepseek
 }
 
-func (p *Provisioner) cleanupNetworking(inst model.Instance) error {
+func (p *Provisioner) cleanupNetworking(ctx context.Context, inst model.Instance) error {
 	if p.networkHelper == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	outbound, _ := p.outboundInterface(ctx)
 	return p.networkHelper.CleanupInstanceNetwork(ctx, nethelper.CleanupRequest{
@@ -2356,9 +2421,6 @@ func (p *Provisioner) stopFirecracker(ctx context.Context, inst model.Instance) 
 }
 
 func (p *Provisioner) stopFirecrackerWithState(_ context.Context, inst model.Instance, opts StopOptions) error {
-	if p.vmRunner == nil {
-		return errors.New("vm runner client is unavailable")
-	}
 	// The runner uses the deadline persisted at boot. Allow its full range
 	// even during recovery when the control plane has stale metadata.
 	timeout := 320 * time.Second
@@ -2374,7 +2436,14 @@ func (p *Provisioner) stopFirecrackerWithState(_ context.Context, inst model.Ins
 	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	if err := p.vmRunner.StopInstanceVM(stopCtx, vmrunner.StopRequest{
+	return p.sendStop(stopCtx, inst, opts)
+}
+
+func (p *Provisioner) sendStop(ctx context.Context, inst model.Instance, opts StopOptions) error {
+	if p.vmRunner == nil {
+		return errors.New("vm runner client is unavailable")
+	}
+	if err := p.vmRunner.StopInstanceVM(ctx, vmrunner.StopRequest{
 		InstanceID: inst.ID, RequestID: inst.StartRequestID, HostBootID: inst.StartBootID,
 		SaveState: opts.SaveState, CacheState: opts.CacheState, CacheStopID: opts.CacheStopID,
 		Name: inst.Name,

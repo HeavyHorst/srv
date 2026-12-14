@@ -76,6 +76,9 @@ type testServer struct {
 	LateStop             bool
 	InterruptedCacheStop bool
 	CanResumeCacheStop   bool
+	// srv's reconciliation finishes the stop between the dispatcher's
+	// operation-result read and its resume.
+	ReconcileFirst       bool
 	LoseBootstrap        bool
 	VM                   *testVM
 	Disk                 string
@@ -354,6 +357,14 @@ func fakeSSH() error {
 		if len(args) == 10 && args[3] == "--resume-cache-stop" {
 			r := s.Results[args[5]]
 			binding, _ := json.Marshal(append([]string{"stop", args[2]}, args[6:]...))
+			if s.ReconcileFirst {
+				s.VM.State = "stopped"
+				r["phase"] = "done"
+				if err := write(); err != nil {
+					return err
+				}
+				return fmt.Errorf("no matching executing stop to resume")
+			}
 			if !s.CanResumeCacheStop || args[4] != "--expect" || r["command"] != "stop" || r["phase"] != "executing" || r["arguments"] != string(binding) {
 				return fmt.Errorf("original cache stop cannot resume")
 			}
@@ -879,6 +890,24 @@ func TestDispatchFailedCachePauseRequiresOriginalTerminalReceipt(t *testing.T) {
 	h.must("spawn", "after-terminal")
 	if got := h.read(); got.Results[requestID]["phase"] != "done" || got.Stops != 1 || got.Creates != 1 || got.VM.ID != originalID || got.VM.Name != originalName || got.VM.State != "ready" || got.VM.Generation != 2 || !strings.Contains(got.Environment, "after-terminal") {
 		t.Fatalf("terminal receipt did not wake the original Orb: %+v", got)
+	}
+}
+
+func TestDispatchAcceptsCachePauseFinishedByReconciliation(t *testing.T) {
+	h := newHarness(t, "")
+	h.must("spawn", "first-token")
+	s := h.read()
+	s.InterruptedCacheStop = true
+	h.write(s)
+	if _, err := h.run("pause", "", "SRV_ORB_RAM_CACHE=true"); err == nil {
+		t.Fatal("cache stop failure was not reported")
+	}
+	s = h.read()
+	s.InterruptedCacheStop, s.ReconcileFirst = false, true
+	h.write(s)
+	h.must("spawn", "after-reconcile")
+	if got := h.read(); got.Stops != 1 || got.VM.State != "ready" || got.VM.Generation != 2 {
+		t.Fatalf("spawn after reconciliation finished the pause: %+v", got)
 	}
 }
 

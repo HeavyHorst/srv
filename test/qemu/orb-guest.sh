@@ -2,6 +2,9 @@
 set -eu
 bb=/bin/busybox
 if [ "${1:-}" = stop ]; then
+    if $bb grep -qw fallback /proc/cmdline; then $bb sleep 15; fi
+    if $bb grep -qw late /proc/cmdline; then $bb sleep 50; fi
+    $bb cat /proc/sys/kernel/random/boot_id >/flushed
     $bb sync
     $bb reboot -f
 fi
@@ -12,6 +15,7 @@ export LD_LIBRARY_PATH=/lib PYTHONHOME=/usr
 if $bb grep -qw seed /proc/cmdline; then
     $bb dd if=/dev/urandom of=/proof bs=1M count=8
 fi
+if [ -f /flushed ]; then echo "flushed $($bb cat /flushed)"; fi
 echo "orb-proof $($bb sha256sum /proof | $bb cut -d' ' -f1) $($bb cat /proc/sys/kernel/random/boot_id)"
 # Start the real readiness and filesystem-freeze endpoint after the write.
 /usr/bin/python3 -BS /agent.py &

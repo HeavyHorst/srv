@@ -4,6 +4,8 @@ bb=/bin/busybox
 if [ "${1:-}" = stop ]; then
     echo stopping
     if $bb grep -qw slow /proc/cmdline; then $bb sleep 20; fi
+    if $bb grep -qw shortfallback /proc/cmdline; then $bb sleep 6; fi
+    if $bb grep -qw fallback /proc/cmdline; then $bb sleep 50; fi
     $bb cp /attempt /flush
     $bb sync
     echo flushed

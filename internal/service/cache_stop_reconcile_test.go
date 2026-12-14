@@ -21,22 +21,24 @@ import (
 )
 
 type cacheStopReconcileFixture struct {
-	a           *App
-	st          *store.Store
-	i           model.Instance
-	id          string
-	actor       model.Actor
-	guestExited atomic.Bool
-	proven      atomic.Bool
-	stops       atomic.Int32
-	unexpected  atomic.Int32
+	a            *App
+	st           *store.Store
+	i            model.Instance
+	id           string
+	actor        model.Actor
+	guestExited  atomic.Bool
+	proven       atomic.Bool
+	blockProof   atomic.Bool
+	proofStarted chan struct{}
+	stops        atomic.Int32
+	unexpected   atomic.Int32
 }
 
 // The fixture's first bound stop fails as if the guest outlived the runner's
 // wait. Later stops succeed only while proven is set.
 func newCacheStopReconcileFixture(t *testing.T, ctx context.Context) *cacheStopReconcileFixture {
 	cfg := loadServiceTestConfig(t, nil)
-	f := &cacheStopReconcileFixture{id: uuid.NewString()}
+	f := &cacheStopReconcileFixture{id: uuid.NewString(), proofStarted: make(chan struct{})}
 	f.proven.Store(true)
 	dir, err := os.MkdirTemp("", "srv-stop-reconcile-")
 	if err != nil {
@@ -78,6 +80,14 @@ func newCacheStopReconcileFixture(t *testing.T, ctx context.Context) *cacheStopR
 				http.Error(w, "process did not exit before timeout", http.StatusInternalServerError)
 				return
 			}
+			if f.blockProof.Load() {
+				close(f.proofStarted)
+				select {
+				case <-r.Context().Done():
+				case <-ctx.Done():
+				}
+				return
+			}
 			if !f.proven.Load() {
 				http.Error(w, "runtime closed without proof of this cache stop", http.StatusInternalServerError)
 				return
@@ -107,6 +117,40 @@ func newCacheStopReconcileFixture(t *testing.T, ctx context.Context) *cacheStopR
 	return f
 }
 
+func TestReconcileCancelsBlockedCacheStopProof(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	f := newCacheStopReconcileFixture(t, ctx)
+	f.guestExited.Store(true)
+	f.blockProof.Store(true)
+	sweep, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.a.reconcileInstances(sweep)
+	}()
+	select {
+	case <-f.proofStarted:
+	case <-ctx.Done():
+		t.Fatal("proof request never reached runner")
+	}
+	stop()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runner proof ignored sweep cancellation")
+	}
+	if r, err := f.st.GetLifecycleRequest(ctx, f.id, f.actor.UserLogin); err != nil || r.Phase != "executing" {
+		t.Fatalf("cancelled proof changed receipt: %+v %v", r, err)
+	}
+	f.blockProof.Store(false)
+	f.a.reconcileInstances(ctx)
+	if r, err := f.st.GetLifecycleRequest(ctx, f.id, f.actor.UserLogin); err != nil || r.Phase != "done" {
+		t.Fatalf("next sweep could not finish stop: %+v %v", r, err)
+	}
+}
+
 func TestReconcileFinishesCacheStopAfterSlowGuestExits(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -131,8 +175,8 @@ func TestReconcileFinishesCacheStopAfterSlowGuestExits(t *testing.T) {
 	if r, err := st.GetLifecycleRequest(ctx, id, actor.UserLogin); err != nil || r.Phase != "done" {
 		t.Fatalf("pause receipt after reconciliation: %+v %v", r, err)
 	}
-	if stops.Load() != 3 || unexpected.Load() != 0 {
-		t.Fatalf("want a proof check and one bound retry, no foreign runner calls: stops=%d unexpected=%d", stops.Load(), unexpected.Load())
+	if stops.Load() != 2 || unexpected.Load() != 0 {
+		t.Fatalf("want one stop and one proof check, no foreign runner calls: stops=%d unexpected=%d", stops.Load(), unexpected.Load())
 	}
 }
 

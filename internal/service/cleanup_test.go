@@ -382,11 +382,12 @@ func TestOrbCancellationAdmissionOrders(t *testing.T) {
 }
 
 func TestServiceResumesBoundCacheStop(t *testing.T) {
-	t.Run("ram-cache", func(t *testing.T) { testServiceResumesBoundCacheStop(t, false) })
-	t.Run("immediate-cold-offload", func(t *testing.T) { testServiceResumesBoundCacheStop(t, true) })
+	t.Run("ram-cache", func(t *testing.T) { testServiceResumesBoundCacheStop(t, false, false) })
+	t.Run("immediate-cold-offload", func(t *testing.T) { testServiceResumesBoundCacheStop(t, true, false) })
+	t.Run("background-cold-offload", func(t *testing.T) { testServiceResumesBoundCacheStop(t, true, true) })
 }
 
-func testServiceResumesBoundCacheStop(t *testing.T, offload bool) {
+func testServiceResumesBoundCacheStop(t *testing.T, offload, background bool) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "state.db")
 	st, err := store.Open(path)
@@ -428,6 +429,9 @@ func testServiceResumesBoundCacheStop(t *testing.T, offload bool) {
 	id, actor := uuid.NewString(), model.Actor{UserLogin: i.CreatedByUser}
 	var stops, networkCleanups, offloads atomic.Int32
 	var absent atomic.Bool
+	uploading, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/vm/start-result":
@@ -466,7 +470,10 @@ func testServiceResumesBoundCacheStop(t *testing.T, offload bool) {
 				if receipt, err := st.GetLifecycleRequest(ctx, id, actor.UserLogin); err != nil || receipt.Phase != "done" {
 					t.Errorf("offload before durable stop completion: %+v, %v", receipt, err)
 				}
-				offloads.Add(1)
+				if offloads.Add(1) == 1 && background {
+					close(uploading)
+					<-release
+				}
 				phase = "cold"
 			}
 			_ = json.NewEncoder(w).Encode(vmrunner.ColdStatus{Phase: phase})
@@ -602,7 +609,17 @@ func testServiceResumesBoundCacheStop(t *testing.T, offload bool) {
 		t.Fatalf("original instance not stopped: %+v, %v", stopped, err)
 	}
 	sqlFault(`DROP TRIGGER fail_done`)
-	if err := command("--resume-cache-stop", binding); err != nil {
+	if _, err := a.dispatch(ctx, actor, commandRequest{args: []string{"start", i.Name}}); !errors.Is(err, provision.ErrStartRejected) || !strings.Contains(err.Error(), "original cache stop") {
+		t.Fatalf("start did not respect pending stop after stopped was persisted: %v", err)
+	}
+	phase("executing")
+	if background {
+		a.reconcileInstances(ctx)
+		checkRecoveryLocks(t, a, i, uploading, resume)
+		phase("done")
+		a.reconcileInstances(ctx)
+		a.recoveryTransfers.Wait()
+	} else if err := command("--resume-cache-stop", binding); err != nil {
 		t.Fatal(err)
 	}
 	phase("done")
@@ -611,6 +628,72 @@ func testServiceResumesBoundCacheStop(t *testing.T, offload bool) {
 	}
 	if got := offloads.Load(); (offload && got != 1) || (!offload && got != 0) {
 		t.Fatalf("unexpected offload count under policy %t: %d", offload, got)
+	}
+}
+
+func checkRecoveryLocks(t *testing.T, a *App, i model.Instance, uploading <-chan struct{}, resume func()) {
+	t.Helper()
+	select {
+	case <-uploading:
+	case <-time.After(15 * time.Second):
+		t.Fatal("recovery did not offload")
+	}
+	wait, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	actor := model.Actor{UserLogin: i.CreatedByUser}
+	// A snapshot must drain the transfer even before other commands queue.
+	lease, err := a.beginCommand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, abort := context.WithTimeout(wait, 100*time.Millisecond)
+	err = lease.PromoteToSnapshot(probe)
+	abort()
+	lease.Release()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("snapshot passed an in-flight upload", err)
+	}
+	// Use a stale incarnation so neither waiter mutates the resumed guest.
+	stale := i
+	stale.ID = uuid.NewString()
+	started := queueBoundStart(t, wait, a, stale, uuid.NewString())
+	stopped := make(chan error, 1)
+	go func() {
+		args := []string{"stop", i.Name, "--expect", uuid.NewString(), stale.ID, i.CreatedAt.Format(time.RFC3339Nano), a.backendID, i.Image}
+		_, err := a.dispatch(wait, actor, commandRequest{args: args})
+		stopped <- err
+	}()
+	if err := waitInstanceRefs(wait, a, i.Name, 3); err != nil {
+		t.Fatal(err)
+	}
+	peer := serviceTestInstance("peer", model.StateStopped, time.Now())
+	peer.ID = uuid.NewString()
+	if err := a.store.CreateInstance(wait, peer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.dispatch(wait, actor, commandRequest{args: []string{"inspect", peer.Name}, format: outputFormatJSON}); err != nil {
+		t.Fatal("unrelated guest blocked", err)
+	}
+	resume()
+	for _, done := range []<-chan error{started, stopped} {
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "incarnation") {
+				t.Fatal("queued command did not recheck identity", err)
+			}
+		case <-wait.Done():
+			t.Fatal("queued command still blocked")
+		}
+	}
+	a.recoveryTransfers.Wait()
+	lease, err = a.beginCommand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = lease.PromoteToSnapshot(wait)
+	lease.Release()
+	if err != nil {
+		t.Fatal("snapshot still blocked", err)
 	}
 }
 

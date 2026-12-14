@@ -414,6 +414,16 @@ func TestImagesWithoutWazuh(t *testing.T) {
 			if !run.exists("usr/local/lib/srv/bootstrap.sh") {
 				t.Error("rootfs lost the rest of the overlay")
 			}
+			// Leave shutdown ordering and filesystem teardown to PID 1.
+			dropIn := "etc/systemd/system/systemd-poweroff.service.d/10-srv-firecracker-exit.conf"
+			poweroff, err := os.ReadFile(filepath.Join(run.dir, "work", "rootfs", dropIn))
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(string(poweroff), "\n")
+			if !slices.Contains(lines, "[Unit]") || !slices.Contains(lines, "SuccessAction=reboot-force") || slices.Contains(lines, "[Service]") {
+				t.Errorf("poweroff must use systemd's final reboot action: %s", poweroff)
+			}
 			args, err := os.ReadFile(filepath.Join(run.dir, "pacstrap-args"))
 			if err != nil {
 				t.Fatal(err)

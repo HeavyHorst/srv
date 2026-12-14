@@ -62,7 +62,7 @@ func (p *Provisioner) resolveRuntime(ctx context.Context, inst *model.Instance) 
 			}
 		}
 		if inst.FirecrackerPID != 0 || inst.State == model.StateProvisioning || inst.State == model.StateAwaitingTailnet || inst.State == model.StateAwaitingGuest || inst.State == model.StateReady {
-			if err := p.cleanupNetworking(*inst); err != nil {
+			if err := p.cleanupNetworking(context.Background(), *inst); err != nil {
 				return err
 			}
 			inst.FirecrackerPID = 0

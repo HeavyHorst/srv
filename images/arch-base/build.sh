@@ -571,6 +571,7 @@ build_rootfs() {
 			--exclude=/var/ossec/
 			--exclude=/usr/local/lib/srv/wazuh-enroll.sh
 			--exclude=/etc/systemd/system/srv-wazuh-enroll.service
+			--exclude=/etc/systemd/system/srv-wazuh-enroll.service.d/
 			--exclude=/etc/systemd/system/wazuh-agent.service.d/
 			--exclude=/etc/tmpfiles.d/srv-wazuh.conf
 			--exclude=/etc/tmpfiles.d/wazuh-agent.conf

@@ -19,6 +19,8 @@ PACKAGES=(systemd-sysv systemd-resolved ca-certificates curl git jq tmux
 # Keep the version and upstream linux/amd64 checksum together when updating.
 COMPOSE_VERSION=2.24.7
 COMPOSE_SHA256=19c9deb6f4d3915f5c93441b8d2da751a09af82df62d55eab097c2cbfebd519f
+WAZUH_VERSION=4.14.9-1
+WAZUH_SHA256=20178fe13fa8fa4742dd3db3a19efaeed15faa79749fc47f606ca61a7ccad1f4
 
 die() { echo "$*" >&2; exit 1; }
 cleanup() {
@@ -41,6 +43,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 EXTERNAL_ONLY="${SRV_EXTERNAL_ONLY:-0}"
+WAZUH_ENABLED="${SRV_WAZUH_AGENT:-1}"
+[[ "$WAZUH_ENABLED" == 0 || "$WAZUH_ENABLED" == 1 ]] || die 'SRV_WAZUH_AGENT must be 0 or 1'
+if [[ "${SRV_AMP_ORB:-0}" == 1 || "$EXTERNAL_ONLY" == 1 ]]; then
+  WAZUH_ENABLED=0
+fi
 AUTHORIZED_KEYS="${SRV_ROOT_AUTHORIZED_KEYS:-}"
 if [[ "$EXTERNAL_ONLY" == 1 ]]; then
   [[ "${SRV_AMP_ORB:-0}" != 1 ]] || die 'SRV_EXTERNAL_ONLY and SRV_AMP_ORB are mutually exclusive'
@@ -112,10 +119,44 @@ install -d "$ROOT/lib/modules/$KERNEL_RELEASE"
 cp -a "$KERNEL_MODULES_DIR/." "$ROOT/lib/modules/$KERNEL_RELEASE/"
 rm -f "$ROOT/lib/modules/$KERNEL_RELEASE/"{build,source}
 chroot "$ROOT" depmod "$KERNEL_RELEASE"
-# Reuse only the guest contract, not Arch's editor/agent configuration.
-cp -a "$OVERLAY/etc/." "$ROOT/etc/"
+# Only copy shared guest settings. The Arch package needs extra ownership units
+# and a tmpfiles mask that do not apply to the Debian package.
+for path in etc/modules-load.d/docker.conf etc/sysctl.d/99-docker.conf \
+  etc/systemd/journald.conf.d/10-serial-console.conf etc/systemd/system/srv-bootstrap.service \
+  etc/systemd/system/systemd-poweroff.service.d/10-srv-firecracker-exit.conf; do
+  install -D -m 0644 "$OVERLAY/$path" "$ROOT/$path"
+done
 install -D -m 0755 "$OVERLAY/usr/local/lib/srv/bootstrap.sh" "$ROOT/usr/local/lib/srv/bootstrap.sh"
 install -d "$ROOT/var/lib/srv"
+if [[ "$WAZUH_ENABLED" == 1 ]]; then
+  curl -fsSL --retry 3 \
+    "https://packages.wazuh.com/4.x/apt/pool/main/w/wazuh-agent/wazuh-agent_${WAZUH_VERSION}_amd64.deb" \
+    -o "$ROOT/tmp/wazuh-agent.deb"
+  printf '%s  %s\n' "$WAZUH_SHA256" "$ROOT/tmp/wazuh-agent.deb" | sha256sum -c -
+  chroot "$ROOT" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /tmp/wazuh-agent.deb net-tools
+  rm "$ROOT/tmp/wazuh-agent.deb"
+  systemctl --root="$ROOT" disable wazuh-agent.service
+  [[ ! -s "$ROOT/var/ossec/etc/client.keys" ]] || die 'unexpected Wazuh identity in base image'
+  for path in etc/tmpfiles.d/srv-wazuh.conf etc/systemd/system/srv-wazuh-enroll.service \
+    etc/systemd/system/wazuh-agent.service.d/10-srv-require-enrollment.conf; do
+    install -D -m 0644 "$OVERLAY/$path" "$ROOT/$path"
+  done
+  install -D -m 0755 "$OVERLAY/usr/local/lib/srv/wazuh-enroll.sh" "$ROOT/usr/local/lib/srv/wazuh-enroll.sh"
+  chroot "$ROOT" install -o root -g wazuh -m 0660 /dev/stdin /var/ossec/etc/ossec.conf < "$OVERLAY/var/ossec/etc/ossec.conf"
+  # Template cleanup removes per-agent state. Unlike Arch, the Debian package
+  # has no tmpfiles rules to recreate these directories on the clone's first boot.
+  install -m 0644 /dev/stdin "$ROOT/etc/tmpfiles.d/srv-wazuh-state.conf" <<'STATE'
+d /var/ossec/queue/rids            0750 wazuh wazuh -
+d /var/ossec/queue/diff            0750 wazuh wazuh -
+d /var/ossec/queue/fim/db          0750 wazuh wazuh -
+d /var/ossec/queue/syscollector/db 0750 wazuh wazuh -
+d /var/ossec/queue/sockets         0770 wazuh wazuh -
+d /var/ossec/queue/alerts          0770 wazuh wazuh -
+d /var/ossec/queue/logcollector    0750 wazuh wazuh -
+d /var/ossec/var/run               0770 root  wazuh -
+d /var/ossec/logs/wazuh            0750 wazuh wazuh -
+STATE
+fi
 systemctl --root="$ROOT" enable systemd-resolved docker.socket fstrim.timer
 if [[ "${SRV_AMP_ORB:-0}" == 1 ]]; then
   install -D -m 0755 "$SCRIPT_DIR/../../contrib/amp/orbs/guest-agent.py" "$ROOT/usr/local/lib/srv/orb-guest.py"
@@ -171,6 +212,12 @@ cp "$KERNEL_IMAGE" "$WORK/vmlinux"
   echo "rootfs_size=$ROOTFS_SIZE"
   echo "docker_compose_version=$COMPOSE_VERSION"
   echo "docker_compose_sha256=$COMPOSE_SHA256"
+  if [[ "$WAZUH_ENABLED" == 1 ]]; then
+    echo "wazuh_agent_version=$WAZUH_VERSION"
+    echo "wazuh_package_sha256=$WAZUH_SHA256"
+  else
+    echo 'wazuh_agent=disabled'
+  fi
   if [[ "${SRV_AMP_ORB:-0}" == 1 ]]; then
     echo 'srv_amp_orb=1'
   fi

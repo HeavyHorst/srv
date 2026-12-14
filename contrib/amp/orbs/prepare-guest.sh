@@ -102,3 +102,6 @@ ln -sfn /home/user/.amp/bin/amp /usr/local/bin/amp
 # Amp writes headless.env before the independent executor can be started.
 python3 /usr/local/lib/srv/install-amp-runtime.py /
 visudo -cf /etc/sudoers.d/amp-systemd-run
+
+# Build tools execute binaries in /tmp. Let the guest size it at boot.
+printf '%s\n' 'tmpfs /tmp tmpfs rw,nosuid,nodev,mode=1777,size=25% 0 0' >> /etc/fstab

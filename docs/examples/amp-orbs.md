@@ -247,6 +247,11 @@ Orb builds omit Tailscale and mask native srv enrollment; ordinary image builds
 retain their existing boot and enrollment behavior. Use an Orb-enabled kernel
 with built-in virtio-vsock support and rebuild older Orb images for this transport.
 
+New Orb images mount `/tmp` as executable tmpfs with a limit of 25% of guest
+RAM. Files there consume memory as they grow and disappear on a cold boot.
+For builds that need more temporary space, set `TMPDIR=/var/tmp` to use disk.
+Existing Orbs and project templates keep their original mount configuration.
+
 Both image builders include Docker and Compose v2; the supported command is
 `docker compose`. Amp runs as `user` with passwordless sudo, not as root:
 use `sudo docker compose` for daemon operations with the default root-owned

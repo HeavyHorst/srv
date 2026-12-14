@@ -22,6 +22,24 @@ builder still targets Debian 13. Update the version and checksum together after
 compatibility testing. The build checks plugin discovery without starting a
 daemon and records its version/checksum in `manifest.txt`.
 
+## Wazuh agent
+
+Regular Debian 13 images include the official `wazuh-agent` 4.14.9-1 amd64
+package. The builder downloads it from `packages.wazuh.com`, checks its SHA-256
+before installation and records the version and checksum in `manifest.txt`.
+It does not add a Wazuh APT repository. Update the version and checksum together
+when rebuilding the image.
+
+The agent starts disabled, with no manager address or identity. An admin can
+run `ssh srv wazuh enable <name>` for a tailnet VM when the controller has
+[Wazuh enrollment configured](../arch-base/README.md#wazuh-agent). The guest
+uses the same enrollment script and startup check as Arch. Debian's package
+sets file ownership itself.
+
+Orb and external-only images omit Wazuh. Set `SRV_WAZUH_AGENT=0` to omit it
+from a regular image too. In all three cases the manifest records
+`wazuh_agent=disabled`.
+
 ## Host requirements
 
 Use a trusted, native x86_64 Linux host with root, chroot, device-node creation

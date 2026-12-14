@@ -36,7 +36,8 @@ def prepare_orb(base, root, libraries):
 
 def run(base, guest, args, archive):
     source, vault = base / 'source', base / 'vault'
-    for disk, size in ((source, 4 << 30), (vault, 256 << 20)):
+    # The second offload needs space for both the retained base and the new disk.
+    for disk, size in ((source, 4 << 30), (vault, 512 << 20)):
         with disk.open('xb') as f:
             f.truncate(size)
         subprocess.run(['mkfs.btrfs', '-q', disk], check=True)
@@ -67,6 +68,19 @@ def run(base, guest, args, archive):
                     result = a.until('ORB-READ ').split()[1:]
                     if len(proof) != 2 or len(result) != 2 or result[0] != proof[0] or result[1] == proof[1]:
                         raise RuntimeError('expected the original payload on a new boot')
+                    a.until('ORB-CACHE-FALLBACK ')
+                    if b'exceeds the 67108864 byte RAM cache' not in (base / 'wake.log').read_bytes():
+                        raise RuntimeError('Orb did not enter the RAM cache fallback')
+                    pending = a.until('ORB-STOP-TIMEOUT ').split()[1]
+                    digest, boot = a.until('ORB-EXITED ').split()[1:]
+                    a.until('ORB-NO-PROOF ' + pending)
+                    a.until('ORB-PROOF-TIMEOUT ')
+                    a.until('ORB-START-BLOCKED ' + pending)
+                    a.until('ORB-LOCKS-VERIFIED ' + pending)
+                    a.until('ORB-RECOVERED-COLD ' + pending)
+                    restored, new_boot = a.until('ORB-RESTORED ').split()[1:]
+                    if digest != restored or boot == new_boot:
+                        raise RuntimeError('recovery did not restore the final payload on a new boot')
                 a.until('SRV-PASS ' + phase)
             b.advance()
             b.until('--- PASS: TestColdVault (')

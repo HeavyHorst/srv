@@ -276,6 +276,32 @@ func TestQEMULifecycle(t *testing.T) {
 			}
 			t.Log("shutdown", seconds, elapsed)
 		}
+		// Host-network VMs normally skip RAM caching at the provisioner.
+		// Exercise the runner's cache RPC against this real VM directly.
+		policy("no", 2)
+		vm = start("shortfallback")
+		before := time.Now()
+		err = p.stopFirecrackerWithState(ctx, vm, StopOptions{CacheState: true})
+		elapsed := time.Since(before)
+		if err == nil || !strings.Contains(err.Error(), "process did not exit before timeout") || elapsed < 2*time.Second || elapsed >= 6*time.Second || !processExists(vm.FirecrackerPID) {
+			t.Fatal("expected short cache timeout with a live guest", elapsed, err)
+		}
+		exit(vm, false)
+		checkFlush(vm, true)
+		if reconcile().State != model.StateStopped {
+			t.Fatal("VM still running after delayed shutdown")
+		}
+		fmt.Println("VM-CACHE-SHORT-TIMEOUT", elapsed)
+		policy("no", 120)
+		vm = start("fallback")
+		before = time.Now()
+		must(p.stopFirecrackerWithState(ctx, vm, StopOptions{CacheState: true}))
+		elapsed = time.Since(before)
+		if elapsed < 49*time.Second || reconcile().State != model.StateStopped {
+			t.Fatal("cache fallback did not wait for guest shutdown", elapsed)
+		}
+		checkFlush(vm, true)
+		fmt.Println("VM-CACHE-FALLBACK", elapsed)
 		policy("always", 120)
 		start("slow")
 	case "drain":

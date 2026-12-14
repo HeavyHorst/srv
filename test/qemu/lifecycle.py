@@ -41,6 +41,10 @@ def run(base, guest, args, archive):
     with guest(args, archive, base / 'first.log', 'life-first', disk=source) as a:
         a.until('BACKOFF')
         a.until('--- PASS: TestDaemonBackoff (')
+        a.until('VM-CACHE-SHORT-TIMEOUT ')
+        a.until('VM-CACHE-FALLBACK ')
+        if (base / 'first.log').read_bytes().count(b'exceeds the 67108864 byte RAM cache') != 2:
+            raise RuntimeError('both VM stops must enter the RAM cache fallback')
         a.until('SRV-PASS first')
     link = base / 'life.sock'
     with guest(args, archive, base / 'target.log', 'life-b', disk=target, link=link) as b:

@@ -28,6 +28,8 @@ fi
 if [ -f /cold-store ]; then
     export SRV_COLD_STORAGE_HOST=192.0.2.2 SRV_COLD_STORAGE_KEY=/client SRV_COLD_STORAGE_KNOWN_HOSTS=/known_hosts SRV_RAM_CACHE_SIZE=512M
 fi
+# Enable capture but force the disk fallback for both 128 and 256 MiB guests.
+if [ "$1" = first ] || [ "$1" = wake ]; then export SRV_RAM_CACHE_SIZE=64M; fi
 export SRV_DATA_DIR=/disk/data SRV_VM_RUNNER_SOCKET=/run/runner.sock
 export SRV_BASE_KERNEL=/disk/data/images/new SRV_BASE_ROOTFS=/disk/data/images/new.img
 if [ "$1" = a ]; then
@@ -54,6 +56,12 @@ runner() {
     pid=$!
     timeout 5 sh -c 'until [ -S /run/runner.sock ]; do sleep .1; done'
 }
+restart_runner() {
+    kill -9 "$pid"
+    wait "$pid" || true
+    rm -f /run/runner.sock
+    runner
+}
 test_phase() {
     /life.test -test.v -test.run '^TestQEMULifecycle$' -test.timeout=160s -phase "$1" || {
         tail -50 /disk/data/instances/*/*.log
@@ -64,15 +72,16 @@ runner
 test_phase "$1"
 if [ "$1" = orb ]; then
     /snapshot.test -test.v -test.run '^TestOrbColdRetention$' -test.timeout=120s
+elif [ "$1" = wake ]; then
+    /snapshot.test -test.v -test.run '^TestOrbSlowCacheStop$' -test.timeout=135s
+    restart_runner
+    /snapshot.test -test.v -test.run '^TestOrbRestartedCacheStop$' -test.timeout=60s
 fi
 if [ "$1" = first ]; then
     echo BACKOFF
     HOME=/tmp TS_NO_LOGS_NO_SUPPORT=true /front.test -test.v -test.run '^TestDaemonBackoff$' -test.timeout=75s
     test_phase resume
-    kill -9 "$pid"
-    wait "$pid" || true
-    rm -f /run/runner.sock
-    runner
+    restart_runner
     test_phase drain
 fi
 sync

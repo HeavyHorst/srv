@@ -135,11 +135,15 @@ A later new orb gets a clone of this prepared template
 and fresh srv allocation, rather than a migration of the source VM. Templates
 retain their workload kind: an Orb cannot clone a normal VM template or vice versa.
 
-Templates are host-local. The dispatcher persists their backend mapping and pins
-new template-based VMs to that host, even when `SRV_ORB_HOST` changes. There is no
-cross-host template replication or failover. A known but incomplete mapping,
-image mismatch, unavailable backend or missing template fails rather than silently
-claiming snapshot reuse. A missing mapping permits Amp's base-image fallback.
+Templates are host-local. The dispatcher clones a ready snapshot on its original
+host using its recorded image name, even after `SRV_ORB_HOST` or `SRV_ORB_IMAGE`
+changes. Keep the old image name in that host's catalog while snapshots use it.
+Version 3 templates include their own kernel and optional initrd.
+
+When changing the default, set `ORB_IMAGE` and `SRV_ORB_IMAGE` to the same new
+name. New orbs without a snapshot mapping use that default. If a mapping is
+incomplete, the host is unavailable, the template is missing or its image differs
+from the mapping, the dispatcher fails the job instead of starting a fresh disk.
 
 Snapshot IDs are immutable: repeat requests from the same source reuse the saved
 copy; another source cannot replace it. Templates survive source-orb deletion.
@@ -591,6 +595,10 @@ configuration, can bind a visible native Orb on the **already recorded** host
 with no import/migration history and bootstrap generation zero. A lost reply to
 automatic frontend placement has no recorded host and cannot use this escape
 hatch. Use a pinned host when deterministic create reconciliation is required.
+`bind` checks the image saved before the create request. For an older `creating`
+record without an `image` field, set `SRV_ORB_IMAGE` to the original image name
+for the `bind` command only.
+
 Missing dispatch records, counters or lock-associated records fail closed.
 Do not delete or hand-edit JSON/lock files to release a fence, except for the
 pre-refusal-rule `creating` repair described above. A VM found without

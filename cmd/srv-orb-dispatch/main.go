@@ -370,11 +370,12 @@ func dispatch(ctx context.Context, c config, j job) error {
 		if r.Phase == "new" && j.operation == "spawn" {
 			// No create was submitted yet, including legacy fresh-start records.
 			r.Name = orbName(j.id, r.PreviousInstanceID)
+			r.Host, r.Image = c.host, c.image
 			if snapshot != nil {
-				if snapshot.Phase != "ready" || snapshot.Image != c.image {
-					return errors.New("snapshot is incomplete or belongs to a different image; repair or retire its mapping")
+				if snapshot.Phase != "ready" {
+					return errors.New("snapshot is incomplete; repair or retire its mapping")
 				}
-				r.Host = snapshot.Host
+				r.Host, r.Image = snapshot.Host, snapshot.Image
 			}
 		}
 		v, host, err = locate(ctx, c, r)
@@ -430,7 +431,7 @@ func dispatch(ctx context.Context, c config, j job) error {
 		if err != nil {
 			return err
 		}
-		args := []string{"orb", "new", r.Name, "--image", c.image, "--cpus", cpus, "--ram", ram, "--rootfs-size", c.disk}
+		args := []string{"orb", "new", r.Name, "--image", r.Image, "--cpus", cpus, "--ram", ram, "--rootfs-size", c.disk}
 		if c.pool != "" {
 			args = append(args, "--pool", c.pool)
 		}
@@ -454,7 +455,7 @@ func dispatch(ctx context.Context, c config, j job) error {
 			// allocated; every other failure, including a lost reply, stays fenced.
 			var exit *exec.ExitError
 			if errors.As(err, &exit) && exit.ExitCode() == model.ExitCreateRejected {
-				r.Phase = "new"
+				r.Phase, r.Host, r.Image = "new", c.host, ""
 				if saveErr := save(path, r); saveErr != nil {
 					return saveErr
 				}
@@ -490,10 +491,14 @@ func dispatch(ctx context.Context, c config, j job) error {
 		if j.expected != "created" && (j.operation != "bind" || j.expected != v.ID) {
 			return errors.New("orb has no incarnation binding; use explicit bind after reconciling the original create")
 		}
-		if _, err := uuid.Parse(v.ID); err != nil || v.CreatedAt == "" || v.BackendID == "" || v.Image != c.image {
+		// Older creating records did not persist the requested image before bind.
+		if r.Image == "" {
+			r.Image = c.image
+		}
+		if _, err := uuid.Parse(v.ID); err != nil || v.CreatedAt == "" || v.BackendID == "" || v.Image != r.Image {
 			return errors.New("incomplete orb identity")
 		}
-		r.InstanceID, r.CreatedAt, r.BackendID, r.Image = v.ID, v.CreatedAt, v.BackendID, v.Image
+		r.InstanceID, r.CreatedAt, r.BackendID = v.ID, v.CreatedAt, v.BackendID
 		if v.BootstrapGeneration == nil || *v.BootstrapGeneration != 0 {
 			return errors.New("cannot initialize a missing bootstrap counter from a used orb")
 		}

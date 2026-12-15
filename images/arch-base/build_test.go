@@ -439,6 +439,11 @@ func TestImagesWithoutWazuh(t *testing.T) {
 			if strings.Contains(string(args), "\nlibelf\n") || strings.Contains(string(args), "\nnet-tools\n") {
 				t.Errorf("pacstrap installs Wazuh dependencies: %s", args)
 			}
+			for _, pkg := range []string{"chromium", "which"} {
+				if !slices.Contains(strings.Fields(string(args)), pkg) {
+					t.Errorf("agent-browser needs %s for automatic browser discovery", pkg)
+				}
+			}
 			// The opt-out drops only the agent: native images keep the Tailscale floor.
 			if tailscale := strings.Contains(string(args), "\ntailscale\n"); tailscale != (tc.orb == "0") {
 				t.Errorf("tailscale selected = %v for orb=%s: %s", tailscale, tc.orb, args)

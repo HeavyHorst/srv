@@ -9,7 +9,7 @@ import (
 
 // Exercise the builder without root, network access or a real kernel. Keep the
 // overlay installation real so an accidental wholesale copy shows up in Orbs.
-func TestWazuhImageVariants(t *testing.T) {
+func TestImageVariants(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		env  string
@@ -31,7 +31,13 @@ echo 'Linux version 7.3.1 test' >"$KERNEL_IMAGE"
 id() { echo 0; }
 uname() { echo x86_64; }
 modinfo() { echo '7.3.1 test'; }
-debootstrap() { mkdir -p "$ROOT"/{usr/sbin,etc,root,tmp,var/ossec/etc}; }
+debootstrap() {
+  if [[ ${!#} == http://* && " $* " != *' --include=ca-certificates '* ]]; then
+    echo 'HTTP bootstrap needs CA certificates before contacting Debian Security' >&2
+    return 1
+  fi
+  mkdir -p "$ROOT"/{usr/sbin,etc,root,tmp,var/ossec/etc}
+}
 mount() { :; }
 mountpoint() { return 1; }
 umount() { :; }
@@ -44,13 +50,20 @@ install() {
 }
 chroot() {
   shift
+  if [[ $* == '/bin/bash -s -- x86_64 debian' ]]; then
+    printf 'agent_browser_version=1.2.3\nplaywright_version=4.5.6\n'
+    return
+  fi
   case $1 in
     docker) echo "$COMPOSE_VERSION" ;;
     install) cat >"$ROOT${!#}" ;;
     *) echo "$*" ;;
   esac
 }
-mkfs.ext4() { find "$ROOT" -printf '%P\n'; }
+mkfs.ext4() {
+  cat "$ROOT/etc/apt/sources.list.d/srv-updates.list"
+  find "$ROOT" -printf '%P\n'
+}
 source ./build.sh
 cat "$OUTPUT_DIR/manifest.txt"
 `)
@@ -58,11 +71,36 @@ cat "$OUTPUT_DIR/manifest.txt"
 			if tc.env != "" {
 				cmd.Env = append(cmd.Env, tc.env)
 			}
+			mirror := "https://deb.debian.org/debian"
+			if tc.name == "orb" {
+				mirror = "http://mirror.test/debian"
+				cmd.Env = append(cmd.Env, "DEBIAN_MIRROR="+mirror)
+			}
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("build: %v\n%s", err, out)
 			}
 			log := strings.ReplaceAll(string(out), dir, "")
+			for _, entry := range []string{
+				"deb " + mirror + " trixie-updates main",
+				"deb https://security.debian.org/debian-security trixie-security main",
+				"etc/systemd/system/srv-kvm.service",
+				"enable systemd-resolved docker.socket fstrim.timer srv-kvm.service",
+			} {
+				if !strings.Contains(log, entry) {
+					t.Errorf("missing %q:\n%s", entry, log)
+				}
+			}
+			update := strings.Index(log, "apt-get update --error-on=any")
+			upgrade := strings.Index(log, "apt-get upgrade")
+			if update < 0 || upgrade <= update || strings.Index(log, "apt-get install") <= upgrade {
+				t.Fatalf("expected update and upgrade before package installation:\n%s", log)
+			}
+			for _, entry := range []string{"agent_browser_version=1.2.3", "playwright_version=4.5.6"} {
+				if strings.Contains(log, entry) != (tc.name == "orb") {
+					t.Fatalf("unexpected browser tool manifest for %s:\n%s", tc.name, log)
+				}
+			}
 			if !strings.Contains(log, "systemd-poweroff.service.d/10-srv-firecracker-exit.conf") {
 				t.Fatal("missing shared poweroff override")
 			}

@@ -10,11 +10,9 @@ ARCH="${ARCH:-x86_64}"
 ROOTFS_SIZE="${ROOTFS_SIZE:-10G}"
 ROOTFS_LABEL="${ROOTFS_LABEL:-srv-root}"
 # Pinned guest kernel tested with both Arch and Debian rootfs images.
-KERNEL_VERSION="${KERNEL_VERSION:-7.3.1}"
+KERNEL_VERSION="${KERNEL_VERSION:-7.3.9}"
 FIRECRACKER_CONFIG_VERSION="${FIRECRACKER_CONFIG_VERSION:-6.1}"
 FIRECRACKER_CONFIG_REVISION="6ea6634994fa13473a0a8b61094989b6131f40d3"
-PI_VERSION="${PI_VERSION:-0.70.2}"
-AGENT_BROWSER_VERSION="${AGENT_BROWSER_VERSION:-0.32.0}"
 
 KERNEL_TARBALL="${WORK_DIR}/linux-${KERNEL_VERSION}.tar.xz"
 KERNEL_SOURCE_DIR="${WORK_DIR}/linux-${KERNEL_VERSION}"
@@ -365,66 +363,6 @@ install_kernel_modules() {
 	rm -f "${modules_dir}/build" "${modules_dir}/source"
 }
 
-install_pi() {
-	local release_arch tarball url
-	case "${ARCH}" in
-		x86_64)
-			release_arch="x64"
-			;;
-		aarch64 | arm64)
-			release_arch="arm64"
-			;;
-		*)
-			echo "unsupported architecture for Pi release tarball: ${ARCH}" >&2
-			exit 1
-			;;
-	esac
-
-	tarball="${WORK_DIR}/pi-linux-${release_arch}-${PI_VERSION}.tar.gz"
-	url="${PI_TARBALL_URL:-https://github.com/badlogic/pi-mono/releases/download/v${PI_VERSION}/pi-linux-${release_arch}.tar.gz}"
-	fetch "${url}" "${tarball}"
-
-	install -d -m 0755 "${ROOTFS_MOUNT_DIR}/opt" "${ROOTFS_MOUNT_DIR}/usr/local/bin"
-	rm -rf "${ROOTFS_MOUNT_DIR}/opt/pi"
-	tar -xzf "${tarball}" -C "${ROOTFS_MOUNT_DIR}/opt"
-	printf 'v%s' "${PI_VERSION}" >"${ROOTFS_MOUNT_DIR}/opt/pi/VERSION"
-	ln -sf /opt/pi/pi "${ROOTFS_MOUNT_DIR}/usr/local/bin/pi"
-}
-
-install_agent_browser() {
-	local release_arch binary binary_url install_dir source_archive source_url
-	case "${ARCH}" in
-		x86_64)
-			release_arch="x64"
-			;;
-		aarch64 | arm64)
-			release_arch="arm64"
-			;;
-		*)
-			echo "unsupported architecture for agent-browser release: ${ARCH}" >&2
-			exit 1
-			;;
-	esac
-
-	binary="${WORK_DIR}/agent-browser-linux-${release_arch}-${AGENT_BROWSER_VERSION}"
-	binary_url="${AGENT_BROWSER_URL:-https://github.com/vercel-labs/agent-browser/releases/download/v${AGENT_BROWSER_VERSION}/agent-browser-linux-${release_arch}}"
-	source_archive="${WORK_DIR}/agent-browser-${AGENT_BROWSER_VERSION}.tar.gz"
-	source_url="${AGENT_BROWSER_SOURCE_URL:-https://github.com/vercel-labs/agent-browser/archive/refs/tags/v${AGENT_BROWSER_VERSION}.tar.gz}"
-	fetch "${binary_url}" "${binary}"
-	fetch "${source_url}" "${source_archive}"
-
-	install_dir="${ROOTFS_MOUNT_DIR}/opt/agent-browser"
-	rm -rf "${install_dir}"
-	install -d -m 0755 "${install_dir}/bin"
-	install -m 0755 "${binary}" "${install_dir}/bin/agent-browser"
-	tar -xzf "${source_archive}" \
-		-C "${install_dir}" \
-		--strip-components=1 \
-		"agent-browser-${AGENT_BROWSER_VERSION}/skills" \
-		"agent-browser-${AGENT_BROWSER_VERSION}/skill-data"
-	ln -sfn /opt/agent-browser/bin/agent-browser "${ROOTFS_MOUNT_DIR}/usr/local/bin/agent-browser"
-}
-
 # Check before the kernel build so a missing or unpinned package fails fast.
 require_wazuh_package() {
 	local sum
@@ -488,11 +426,8 @@ configure_rootfs() {
 	install -d "${ROOTFS_MOUNT_DIR}/var/lib/srv"
 	chmod 0755 "${ROOTFS_MOUNT_DIR}/usr/local/lib/srv/bootstrap.sh"
 	chmod 0755 "${ROOTFS_MOUNT_DIR}/usr/local/bin/update-pi"
-	arch-chroot "${ROOTFS_MOUNT_DIR}" agent-browser --version
-	arch-chroot "${ROOTFS_MOUNT_DIR}" agent-browser skills get core >/dev/null
-	arch-chroot "${ROOTFS_MOUNT_DIR}" agent-browser skills get core --full >/dev/null
-	arch-chroot "${ROOTFS_MOUNT_DIR}" chromium --version
 	systemctl --root="${ROOTFS_MOUNT_DIR}" enable \
+		srv-kvm.service \
 		docker.socket \
 		fstrim.timer \
 		systemd-resolved.service >/dev/null
@@ -585,8 +520,8 @@ build_rootfs() {
 		# The overlay resets /var/ossec modes and owners; restore the package's.
 		arch-chroot "${ROOTFS_MOUNT_DIR}" /usr/local/lib/srv/wazuh-owners.sh
 	fi
-	install_pi
-	install_agent_browser
+	arch-chroot "${ROOTFS_MOUNT_DIR}" /bin/bash -s -- "${ARCH}" arch \
+		<"${SCRIPT_DIR}/../install-tools.sh" >"${WORK_DIR}/tools.txt"
 	bootstrap_lazyvim
 	if [[ "${SRV_AMP_ORB:-0}" == 1 ]]; then
 		(
@@ -608,12 +543,11 @@ arch=${ARCH}
 kernel_version=${KERNEL_VERSION}
 kernel_release=${KERNEL_RELEASE}
 firecracker_config_url=${FIRECRACKER_CONFIG_URL}
-pi_version=${PI_VERSION}
-agent_browser_version=${AGENT_BROWSER_VERSION}
 rootfs_size=${ROOTFS_SIZE}
 packages=$(IFS=,; echo "${ROOTFS_PACKAGES[*]}")
 artifacts=$(basename -- "${VMLINUX_OUTPUT}"),$(basename -- "${ROOTFS_OUTPUT}")
 EOF
+	cat "${WORK_DIR}/tools.txt" >>"${MANIFEST_OUTPUT}"
 	if [[ "${SRV_AMP_ORB:-0}" == 1 ]]; then
 		echo 'srv_amp_orb=1' >>"${MANIFEST_OUTPUT}"
 	else

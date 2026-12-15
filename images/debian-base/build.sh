@@ -12,13 +12,12 @@ DEBIAN_MIRROR="${DEBIAN_MIRROR:-https://deb.debian.org/debian}"
 KERNEL_IMAGE="${KERNEL_IMAGE:-}"
 KERNEL_MODULES_DIR="${KERNEL_MODULES_DIR:-}"
 WORK=""
-PACKAGES=(systemd-sysv systemd-resolved ca-certificates curl git jq tmux
+PACKAGES=(systemd-sysv systemd-resolved curl git jq tmux
   openssh-client iproute2 iptables kmod docker.io docker-cli containerd
   bash-completion less procps iputils-ping)
-# Also works with Debian 12's Docker 20.10 when adapting this builder to bookworm.
 # Keep the version and upstream linux/amd64 checksum together when updating.
-COMPOSE_VERSION=2.24.7
-COMPOSE_SHA256=19c9deb6f4d3915f5c93441b8d2da751a09af82df62d55eab097c2cbfebd519f
+COMPOSE_VERSION=5.8.1
+COMPOSE_SHA256=cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
 WAZUH_VERSION=4.14.9-1
 WAZUH_SHA256=20178fe13fa8fa4742dd3db3a19efaeed15faa79749fc47f606ca61a7ccad1f4
 
@@ -78,17 +77,24 @@ mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR="$(realpath "$OUTPUT_DIR")"
 WORK="$(mktemp -d "$OUTPUT_DIR/.build.XXXXXX")"
 ROOT="$WORK/rootfs"
-debootstrap --arch=amd64 --variant=minbase trixie "$ROOT" "$DEBIAN_MIRROR"
+# Debian Security uses HTTPS even when the bootstrap mirror uses HTTP.
+debootstrap --arch=amd64 --variant=minbase --include=ca-certificates trixie "$ROOT" "$DEBIAN_MIRROR"
 # Suppress package postinst service starts; these must not affect the host.
 printf '#!/bin/sh\nexit 101\n' > "$ROOT/usr/sbin/policy-rc.d"
 chmod 0755 "$ROOT/usr/sbin/policy-rc.d"
 mount -t proc proc "$ROOT/proc"
 mount --rbind /dev "$ROOT/dev"
 mount --make-rslave "$ROOT/dev"
-chroot "$ROOT" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get update
+# Upgrade debootstrap's base packages too, before installing any guest tools.
+install -d "$ROOT/etc/apt/sources.list.d"
+cat > "$ROOT/etc/apt/sources.list.d/srv-updates.list" <<EOF
+deb ${DEBIAN_MIRROR} trixie-updates main
+deb https://security.debian.org/debian-security trixie-security main
+EOF
+chroot "$ROOT" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get update --error-on=any
+chroot "$ROOT" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --with-new-pkgs --no-install-recommends
 chroot "$ROOT" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PACKAGES[@]}"
-# Install the CLI plugin system-wide so root and Amp's user discover the same
-# version. Debian 12's docker-compose package is the incompatible Python v1 CLI.
+# Install the CLI plugin system-wide so root and Amp's user discover the same version.
 curl -fsSL --retry 3 \
   "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64" \
   -o "$WORK/docker-compose"
@@ -101,7 +107,7 @@ curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg \
   -o "$ROOT/usr/share/keyrings/tailscale-archive-keyring.gpg"
 echo 'deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian trixie main' \
   > "$ROOT/etc/apt/sources.list.d/tailscale.list"
-chroot "$ROOT" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get update
+chroot "$ROOT" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get update --error-on=any
 chroot "$ROOT" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tailscale
 fi
 
@@ -113,6 +119,7 @@ if [[ "${SRV_AMP_ORB:-0}" == 1 ]]; then
     install -o root -g root -m 0700 "$SCRIPT_DIR/../../contrib/amp/orbs/prepare-guest.sh" "$guest_script"
     chroot "$ROOT" /bin/bash "${guest_script#"$ROOT"}"
   )
+  chroot "$ROOT" /bin/bash -s -- x86_64 debian < "$SCRIPT_DIR/../install-tools.sh" > "$WORK/tools.txt"
 fi
 
 install -d "$ROOT/lib/modules/$KERNEL_RELEASE"
@@ -123,6 +130,7 @@ chroot "$ROOT" depmod "$KERNEL_RELEASE"
 # and a tmpfiles mask that do not apply to the Debian package.
 for path in etc/modules-load.d/docker.conf etc/sysctl.d/99-docker.conf \
   etc/systemd/journald.conf.d/10-serial-console.conf etc/systemd/system/srv-bootstrap.service \
+  etc/systemd/system/srv-kvm.service \
   etc/systemd/system/systemd-poweroff.service.d/10-srv-firecracker-exit.conf; do
   install -D -m 0644 "$OVERLAY/$path" "$ROOT/$path"
 done
@@ -157,7 +165,7 @@ d /var/ossec/var/run               0770 root  wazuh -
 d /var/ossec/logs/wazuh            0750 wazuh wazuh -
 STATE
 fi
-systemctl --root="$ROOT" enable systemd-resolved docker.socket fstrim.timer
+systemctl --root="$ROOT" enable systemd-resolved docker.socket fstrim.timer srv-kvm.service
 if [[ "${SRV_AMP_ORB:-0}" == 1 ]]; then
   install -D -m 0755 "$SCRIPT_DIR/../../contrib/amp/orbs/guest-agent.py" "$ROOT/usr/local/lib/srv/orb-guest.py"
   install -D -m 0644 "$SCRIPT_DIR/../../contrib/amp/orbs/srv-orb-guest.service" "$ROOT/etc/systemd/system/srv-orb-guest.service"
@@ -220,6 +228,7 @@ cp "$KERNEL_IMAGE" "$WORK/vmlinux"
   fi
   if [[ "${SRV_AMP_ORB:-0}" == 1 ]]; then
     echo 'srv_amp_orb=1'
+    cat "$WORK/tools.txt"
   fi
   if [[ "$EXTERNAL_ONLY" == 1 ]]; then
     echo 'srv_guest_network=external-only'

@@ -16,8 +16,8 @@ case "$ID" in
 		;;
 	debian)
 		export DEBIAN_FRONTEND=noninteractive
-		apt-get update
 		apt-get install -y --no-install-recommends bash coreutils util-linux python3 \
+			chromium chromium-sandbox \
 			ca-certificates libc6 git nodejs tmux curl sudo ripgrep gh openssh-client \
 			xwayland dbus-x11 gsettings-desktop-schemas libglib2.0-bin xsettingsd \
 			wlr-randr pulseaudio ffmpeg fonts-dejavu-core foot swaybg libegl1 \
@@ -30,10 +30,10 @@ esac
 node -e 'if (Number(process.versions.node.split(".")[0]) < 18) process.exit(1)'
 
 # Copy only the Desktop bundle, not the upstream image's users or credentials.
-# linux/amd64 manifest sha256:df8960d9dc5bf49e065af7de3e05928a1e9a4be3a60e42ef9e519c47df574abe
-# Layer 18 is COPY /opt/amp-wayland in the official Amp image. Pin its digest so
+# linux/amd64 manifest sha256:87002d8f2d9c9da7314d13b4fc3a8ee838c493280ceef6570084c2c0922d3643
+# Layer 10 is COPY /opt/amp-wayland in the official Amp image. Pin its digest so
 # upstream tag changes cannot silently replace executable build inputs.
-desktop_sha=d715df8263b45206b11ae9a77882fe540a0fb135feeeb01656e947bd293ed9a8
+desktop_sha=606466c76f97cdc2dcc349690d009a7f4fbcc5bcd7ce40f399baa569ff7ce6a2
 work=$(mktemp -d /tmp/amp-prepare.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 curl -fsSL --retry 3 \

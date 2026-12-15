@@ -4,7 +4,7 @@ This directory builds the Arch guest image expected by `srv`.
 
 It produces two artifacts:
 
-- `vmlinux`: an x86_64 guest kernel built from upstream Linux 7.3.1 using Firecracker's recommended 6.1 guest config as a seed plus a small fragment for Tailscale, Arch guest usability, Firecracker's current x86 ACPI boot requirements, and virtio balloon/page-reporting reclaim.
+- `vmlinux`: an x86_64 guest kernel built from upstream Linux 7.3.9 using Firecracker's recommended 6.1 guest config as a seed plus a small fragment for Tailscale, Arch guest usability, Firecracker's current x86 ACPI boot requirements, and virtio balloon/page-reporting reclaim.
 - `rootfs-base.img`: a sparse ext4 image populated with an Arch userspace via `pacstrap`, including Docker tooling with socket activation, Chromium and `agent-browser`, a small developer toolset (`go`, `gopls`, `lua-language-server`, `neovim`, `opencode`, `pi`, `odin`, `odinfmt`, `ols`, `shfmt`, `stylua`), a root LazyVim starter config preloaded with the BMW heritage amber theme assets mirrored from the `config` repo, default OpenCode and Pi configs that bootstrap rewrites to the per-VM host provider gateways when available, and a matching `/lib/modules/<kernel>` tree for the separately built guest kernel.
 
 The guest rootfs includes a boot-time `srv-bootstrap.service` that:
@@ -33,9 +33,9 @@ That `--ssh` flag is intentional: it makes the control plane's existing `connect
 sudo ./images/arch-base/build.sh
 ```
 
-By default this builds Linux `7.3.1` while reusing Firecracker's `microvm-kernel-ci-x86_64-6.1.config` as the baseline config, pinned to revision `6ea6634994fa13473a0a8b61094989b6131f40d3`.
+By default this builds Linux `7.3.9` while reusing Firecracker's `microvm-kernel-ci-x86_64-6.1.config` as the baseline config, pinned to revision `6ea6634994fa13473a0a8b61094989b6131f40d3`.
 
-This kernel was tested locally with Firecracker 1.17.0 and both Arch and Debian guests; Linux 7 is not listed in Firecracker's supported guest-kernel matrix. A known limitation remains: Docker can report `OOMKilled=false` after a real cgroup OOM kill (exit 137). The same event loss was reproduced under QEMU/KVM and with Linux 6.12.79, but occurred more often with 7.3.1 in these tests. Do not rely on that flag alone to diagnose OOM kills.
+Earlier tests with Linux 7.3.1 and Firecracker 1.17.0 on Arch and Debian guests showed that Docker can report `OOMKilled=false` after a real cgroup OOM kill (exit 137). The same event loss was reproduced under QEMU/KVM and with Linux 6.12.79, but occurred more often with 7.3.1 in these tests. Do not rely on that flag alone to diagnose OOM kills.
 
 The default guest rootfs size is `10G`. Override it with `ROOTFS_SIZE` if you want a different image size.
 
@@ -45,19 +45,9 @@ To keep idle memory low, the image masks getty/serial-getty and the udev device 
 
 The LazyVim config lives under `/root/.config/nvim`. The image overlay now includes the shared BMW LazyVim colorscheme files, a managed `lua/plugins/bootstrap-theme.lua`, and overrides that point `lua_ls`, `gopls`, and `ols` at system binaries already installed in the image while clearing Mason's default `ensure_installed` list. That keeps the build-time `nvim --headless "+Lazy! sync"` prewarm deterministic instead of racing Mason's background installers, so fresh guests inherit the downloaded plugin set and do not need to bootstrap LazyVim on first launch.
 
-OpenCode is installed from Arch's `extra` repository, while Pi is fetched from the upstream `badlogic/pi-mono` release tarball during the image build and installed under `/opt/pi` with `/usr/local/bin/pi` symlinked to the bundled binary. Guest bootstrap manages `/root/.config/opencode/opencode.json` and `/root/.pi/agent/{auth,models,settings}.json` at boot. When host-side provider gateways are enabled, bootstrap points both CLIs at the per-VM gateway URLs and uses a local placeholder `apiKey` only so the clients keep provider model catalogs available; the real upstream credentials still live only on the host and are injected by `srv`'s proxies.
+OpenCode comes from Arch's `extra` repository. Each build fetches the latest stable GitHub releases of [Pi](https://github.com/earendil-works/pi) and [agent-browser](https://github.com/vercel-labs/agent-browser), verifies the release assets against GitHub's SHA-256 digests and records both versions in `manifest.txt`. The builder downloads the matching agent-browser skills from `registry.npmjs.org` and checks npm's SHA-512 digest. If a release or checksum is missing, the build fails instead of using a cached version.
 
-If you want to pin a different Pi release, override `PI_VERSION`:
-
-```bash
-sudo PI_VERSION=0.70.2 ./images/arch-base/build.sh
-```
-
-`agent-browser` is installed as a pinned native binary with the matching upstream skill data and is configured to use the image's Arch-managed Chromium at `/usr/bin/chromium`. Override its release when rebuilding with `AGENT_BROWSER_VERSION`:
-
-```bash
-sudo AGENT_BROWSER_VERSION=0.32.0 ./images/arch-base/build.sh
-```
+`agent-browser` uses Arch's Chromium at `/usr/bin/chromium`. `/usr/local/bin/pi` links to `/opt/pi/pi`. Guest bootstrap manages `/root/.config/opencode/opencode.json` and `/root/.pi/agent/{auth,models,settings}.json` at boot. When host-side provider gateways are enabled, bootstrap points both CLIs at the per-VM host gateway URLs and uses a placeholder `apiKey` to keep provider model catalogs available. The real upstream credentials stay on the host, where `srv`'s proxies inject them.
 
 The kernel build parallelism is conservative by default. Override it if needed:
 
@@ -275,7 +265,6 @@ You can then point the service at those paths with `-base-kernel` and `-base-roo
 - The kernel fragment also enables Landlock and adds it to `CONFIG_LSM`, which keeps pacman's default download sandbox working inside the guest on current Arch releases. Without that, package installs can fail with `landlock is not supported by the kernel` unless you disable pacman's sandbox manually.
 - If the kernel build still fails with a generic top-level `Makefile:... Error 2`, retry with `KERNEL_JOBS=1` to surface the first real error line.
 - The rootfs intentionally still omits the Arch `linux` package. The custom kernel is supplied separately as `vmlinux`, which matches how Firecracker boots guests, and the builder disables `90-mkinitcpio-install.hook` during `pacstrap` because no guest initramfs is needed.
-- The rootfs package set now includes `docker`, `docker-compose`, Chromium, `go`, `gopls`, `lua-language-server`, `neovim`, `opencode`, `odin`, `odinfmt`, `ols`, `perf`, `shfmt`, `stylua`, `valgrind`, `git`, `fd`, `ripgrep`, `tree-sitter-cli`, `gcc`, `iptables-nft`, and `kmod`, while the image build also installs the pinned native `agent-browser` release with matching skill data and the upstream Pi release tarball under `/opt`. This makes fresh guests ready for browser automation, Docker-based workloads, Go or Odin development, low-level profiling/debugging, and both OpenCode and Pi agent workflows without additional package installs. Docker starts on demand through `docker.socket` instead of consuming memory at idle.
 - Guest bootstrap now also manages `/root/.config/opencode/opencode.json` and Pi config under `/root/.pi/agent/` from MMDS/bootstrap metadata so the root account automatically targets per-VM host provider gateways when provider API keys are configured, without ever storing the real API keys inside the guest.
 - The overlay now adds the repo-managed BMW LazyVim theme files and a default `bootstrap-theme.lua`, so new guests start on the same heritage amber colorscheme used by the `config` repo's LazyVim tooling.
 - The builder also prewarms LazyVim inside the guest with `nvim --headless "+Lazy! sync"`, and the shipped config clears Mason's default auto-installs so that bootstrap work finishes before Neovim exits instead of leaving background package installs running.

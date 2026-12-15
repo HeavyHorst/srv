@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 import urllib.request
 
-LAYER_SHA256 = "9571fe6d7a57c153f0dafa679edd453a60171d6f049d4b2c85764ea65f7aedd0"
+LAYER_SHA256 = "4eafe88a3203bca4f90e343df687a4351433b212f0c8996a0db4fbbdb2155d2a"
 LAYER_URL = ("https://us-central1-docker.pkg.dev/v2/amp-prod-0/amp-orb/amp-orb/blobs/sha256:"
              + LAYER_SHA256)
 ASSETS = {

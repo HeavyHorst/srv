@@ -78,6 +78,7 @@ ROOTFS_PACKAGES=(
 	stylua
 	tree-sitter-cli
 	valgrind
+	which # agent-browser uses this to locate Chromium on Linux.
 )
 if [[ "${SRV_AMP_ORB:-0}" != 1 ]]; then
 	ROOTFS_PACKAGES+=(tailscale)

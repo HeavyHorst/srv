@@ -1,0 +1,13 @@
+[Unit]
+Description=Load the guest's nested KVM driver
+Before=srv-bootstrap.service srv-orb-guest.service
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/grep -qwE 'vmx|svm' /proc/cpuinfo
+ExecStart=/bin/sh -ec 'if grep -qw svm /proc/cpuinfo; then modprobe kvm_amd; else modprobe kvm_intel; fi'
+# udev is masked in srv guests. Allow the Orb executor to open the device.
+ExecStartPost=/bin/sh -ec 'if test -f /etc/systemd/system/srv-orb-guest.service; then chgrp user /dev/kvm; chmod 0660 /dev/kvm; fi'
+
+[Install]
+WantedBy=multi-user.target

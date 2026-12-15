@@ -5,22 +5,18 @@ Builds a native **amd64 Debian 13 (trixie)** ext4 development guest with
 `manifest.txt` (kernel release, artifact SHA-256 hashes and installed package
 versions). No partition table, bootloader or initramfs is needed.
 
-This is intentionally smaller in scope than Arch: systemd, systemd-resolved,
-Tailscale, Docker (Debian's docker.io/docker-cli), Compose v2, git, curl, jq, tmux,
+The regular image is smaller in scope than Arch: systemd, systemd-resolved,
+Tailscale, Docker (Debian's docker.io/docker-cli), Compose, git, curl, jq, tmux,
 openssh-client, iproute2, iptables, kmod and basic shell utilities. It does **not**
 include Arch's language toolchains, editors, Chromium, agent-browser, Pi or
 OpenCode. Install project-specific tools with apt or `.agents/setup`; the Amp
 runner installs Amp separately unless you opt into native Amp orb preparation
 below. SSH access uses Tailscale SSH, not an sshd.
 
-Compose is the checksum-pinned upstream linux/amd64 **v2.24.7 CLI plugin** at
-`/usr/local/lib/docker/cli-plugins/docker-compose`; use `docker compose`, not the
-legacy Python `docker-compose` command. This version was qualified with Debian
-12's Docker 20.10 in the deployed bookworm adaptation; pinning it keeps that
-adaptation from accidentally installing Debian 12's v1 package. The default
-builder still targets Debian 13. Update the version and checksum together after
-compatibility testing. The build checks plugin discovery without starting a
-daemon and records its version/checksum in `manifest.txt`.
+The builder installs the upstream **Docker Compose v5.8.1** plugin at
+`/usr/local/lib/docker/cli-plugins/docker-compose`. It checks `docker compose
+version` without starting a daemon and records the version and SHA-256 in
+`manifest.txt`. Update the version and checksum together.
 
 ## Wazuh agent
 
@@ -76,11 +72,11 @@ The builder checks the vmlinux release banner and a module's vermagic, requires
 real .ko files, and regenerates depmod metadata in Debian.
 
 If you built natively on Arch and kept the kernel build directory, export the
-modules from the repository root (adjust 7.3.1 if that build used another
+modules from the repository root (adjust 7.3.9 if that build used another
 KERNEL_VERSION):
 
 ```bash
-kernel_work="$PWD/images/arch-base/out/work/linux-7.3.1"
+kernel_work="$PWD/images/arch-base/out/work/linux-7.3.9"
 module_stage=$(mktemp -d)
 kernel_release=$(cat "$kernel_work/include/config/kernel.release")
 kernel_image="$kernel_work/vmlinux"
@@ -107,8 +103,8 @@ mount -o loop,ro "$2/rootfs-base.img" "$mnt"
 mkdir -p "$stage/lib/modules"
 cp -a "$mnt/lib/modules/." "$stage/lib/modules/"
 EOF
-# Substitute the release directory copied above, e.g. 7.3.1:
-kernel_release=7.3.1
+# Substitute the release directory copied above, e.g. 7.3.9:
+kernel_release=7.3.9
 kernel_image="$arch_output/vmlinux"
 ```
 
@@ -167,6 +163,30 @@ gets writable `/home/user` and passwordless sudo. Amp is installed as that user
 under `/home/user/.amp`; `/usr/local/bin/amp` links to the writable CLI so runtime
 self-updates can replace it. The manifest gains `srv_amp_orb=1`, and its package
 inventory includes the extra Debian packages.
+
+Debian Orbs also include Chromium and its sandbox from Debian, the native
+`agent-browser` CLI with matching skills, and Playwright for Node.js with
+`@playwright/test`. The builder resolves the latest stable agent-browser
+release on GitHub and the latest
+`@playwright/test` release on npm at build time. It matches the skills and
+Playwright packages to those versions, checks GitHub's SHA-256 and npm's SHA-512
+digests, and records both versions in `manifest.txt`. Regular Debian VMs omit
+these browser tools.
+
+Run `agent-browser open http://localhost:3000` as `user`. For a standalone
+CommonJS test, save the following as `browser.spec.js` and run `playwright test`.
+Both tools use the system Chromium. Playwright needs the explicit path because
+the image does not download its bundled browsers. Project dependencies take
+precedence over the system Node packages.
+
+```js
+const { test, expect } = require('@playwright/test');
+test.use({ launchOptions: { executablePath: '/usr/bin/chromium' } });
+test('browser', async ({ page }) => {
+  await page.setContent('<button>Start</button>');
+  await expect(page.getByRole('button')).toHaveText('Start');
+});
+```
 
 Allow build-time access to ampcode.com/static.ampcode.com for the current,
 unpinned installer and CLI. No login, tokens, repository checkout or project
@@ -234,9 +254,10 @@ Optional build variables: `OUTPUT_DIR` (default `images/debian-base/out`),
 (default `https://deb.debian.org/debian`), plus required `KERNEL_IMAGE` and
 `KERNEL_MODULES_DIR`. Output includes a package/version inventory, but upstream
 Debian and Tailscale repositories change: this is a repeatable build recipe,
-**not a bit-for-bit reproducible or snapshot-pinned image**. Only Debian main
-from the selected mirror and Tailscale stable are configured; security updates
-must be managed by the operator (including enabling trixie-security if desired).
+**not a bit-for-bit reproducible or snapshot-pinned image**. All builds use Debian
+main, `trixie-updates` and `trixie-security`. The builder upgrades the base
+system before installing guest tools. Regular tailnet VMs add Tailscale stable.
+Operators manage security updates after the build.
 
 ## Guest contract and limitations
 

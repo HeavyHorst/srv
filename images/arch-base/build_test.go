@@ -100,8 +100,6 @@ require_root() { :; }
 require_commands() { :; }
 build_kernel() { call build_kernel; : >"${VMLINUX_OUTPUT}"; }
 install_kernel_modules() { :; }
-install_pi() { :; }
-install_agent_browser() { :; }
 bootstrap_lazyvim() { :; }
 configure_rootfs() { :; }
 detach_rootfs() { :; }
@@ -155,6 +153,7 @@ arch-chroot() {
       ;;
     'pacman -Q wazuh-agent') printf 'wazuh-agent %s\n' "${TEST_WAZUH_VERSION}" ;;
     '/usr/local/lib/srv/wazuh-owners.sh') ;;
+    '/bin/bash -s -- x86_64 arch') printf 'agent_browser_version=1.2.3\npi_version=4.5.6\n' ;;
     '/bin/bash /root/prepare-amp.'*) return 0 ;;
     *) echo "unexpected chroot command: $*" >&2; return 93 ;;
   esac
@@ -233,6 +232,9 @@ func TestTailscaleImageFloor(t *testing.T) {
 					t.Fatalf("missing minimum-version diagnostic: %s", run.output)
 				}
 				return
+			}
+			if !strings.Contains(run.manifest, "agent_browser_version=1.2.3\n") || !strings.Contains(run.manifest, "pi_version=4.5.6\n") {
+				t.Fatalf("missing resolved tool versions: %s", run.manifest)
 			}
 			args, err := os.ReadFile(filepath.Join(run.dir, "pacstrap-args"))
 			if err != nil {
@@ -416,6 +418,9 @@ func TestImagesWithoutWazuh(t *testing.T) {
 			}
 			if !run.exists("usr/local/lib/srv/bootstrap.sh") {
 				t.Error("rootfs lost the rest of the overlay")
+			}
+			if !run.exists("etc/systemd/system/srv-kvm.service") {
+				t.Error("rootfs lost nested KVM setup")
 			}
 			// Leave shutdown ordering and filesystem teardown to PID 1.
 			dropIn := "etc/systemd/system/systemd-poweroff.service.d/10-srv-firecracker-exit.conf"

@@ -273,10 +273,13 @@ func fakeSSH() error {
 			return fmt.Errorf("duplicate VM")
 		}
 		s.Creates++
-		s.VM = &testVM{ID: fmt.Sprintf("12345678-1234-4234-8234-%012x", s.Creates), CreatedAt: "2026-01-02T03:04:05Z", BackendID: "backend-one", Name: args[2], Kind: "orb", Image: "amp-orb", State: "ready", Proxy: "http://10.0.0.1:8080"}
+		s.VM = &testVM{ID: fmt.Sprintf("12345678-1234-4234-8234-%012x", s.Creates), CreatedAt: "2026-01-02T03:04:05Z", BackendID: "backend-one", Name: args[2], Kind: "orb", State: "ready", Proxy: "http://10.0.0.1:8080"}
 		s.Disk = "fresh disk"
 		s.Pool = ""
 		for i, arg := range args {
+			if arg == "--image" {
+				s.VM.Image = args[i+1]
+			}
 			if arg == "--cpus" {
 				s.CPUs = args[i+1]
 			}
@@ -2268,14 +2271,89 @@ func TestProjectSnapshotLifecycle(t *testing.T) {
 			s = h.read()
 			s.OtherDown = host != ""
 			h.write(s)
-			h.must("spawn", "new-thread", snapshot, "ORB_ID=second-thread", "SRV_ORB_HOST=other")
-			if s = h.read(); s.Disk != "repository and installed dependency" || s.VM.State != "ready" || !strings.Contains(s.Environment, `ORB_TOKEN="new-thread"`) {
+			h.must("spawn", "new-thread", snapshot, "ORB_ID=second-thread", "SRV_ORB_HOST=other", "SRV_ORB_IMAGE=deb13", "ORB_IMAGE=deb13")
+			if s = h.read(); s.Disk != "repository and installed dependency" || s.VM.Image != "amp-orb" || s.VM.State != "ready" || !strings.Contains(s.Environment, `ORB_TOKEN="new-thread"`) {
 				t.Fatalf("new thread did not reuse the prepared disk with fresh bootstrap: %+v", s)
 			}
 			if _, err := h.run("pause", "", snapshot, "ORB_ID=second-thread"); err == nil {
 				t.Fatal("different orb overwrote immutable snapshot ID")
 			}
 		})
+	}
+}
+
+func TestRefusedSnapshotRetryUsesCurrentDefaults(t *testing.T) {
+	h := newHarness(t, "b")
+	const snapshot = "ORB_SNAPSHOT_ID=project"
+	h.must("spawn", "initial")
+	h.must("pause", "", snapshot)
+	h.must("delete", "")
+	s := h.read()
+	s.RefuseCreate = true
+	h.write(s)
+	if out, err := h.run("spawn", "clone", snapshot, "SRV_ORB_HOST=b"); err == nil || !strings.Contains(out, "create rejected") {
+		t.Fatalf("expected admission refusal: %v: %s", err, out)
+	}
+	s = h.read()
+	s.Host, s.RefuseCreate = "a", false
+	h.write(s)
+	h.must("spawn", "retry", "SRV_ORB_HOST=a", "SRV_ORB_IMAGE=deb13", "ORB_IMAGE=deb13")
+	if s = h.read(); s.VM.Image != "deb13" || s.Disk != "fresh disk" {
+		t.Fatal("retry retained the refused clone's image or disk")
+	}
+}
+
+func TestLegacyBindRequiresOriginalDefault(t *testing.T) {
+	h := newHarness(t, "")
+	name := orbName("legacy", "")
+	r := record{OrbID: "legacy", Endpoint: "srv", Name: name, Phase: "creating"}
+	if err := save(filepath.Join(h.dir, "state", name+".json"), r); err != nil {
+		t.Fatal(err)
+	}
+	vm := &testVM{ID: "12345678-1234-4234-8234-000000000001", Name: name, Kind: "orb", Image: "deb12", CreatedAt: "2026-01-02T03:04:05Z", BackendID: "backend-one"}
+	h.write(testServer{VM: vm})
+	bind := []string{"bind", "legacy", vm.ID}
+	if _, err := h.runArgs(bind, "", ""); err == nil {
+		t.Fatal("bound a legacy create with a different default")
+	}
+	if out, err := h.runArgs(bind, "", "", "SRV_ORB_IMAGE=deb12"); err != nil {
+		t.Fatalf("bind with original default: %v: %s", err, out)
+	}
+}
+
+func TestSnapshotImageAfterLostCreate(t *testing.T) {
+	h := newHarness(t, "")
+	const snapshot = "ORB_SNAPSHOT_ID=project"
+	h.must("spawn", "initial", "SRV_ORB_IMAGE=deb12", "ORB_IMAGE=deb12")
+	h.must("pause", "", snapshot)
+	h.must("delete", "")
+	s := h.read()
+	s.LoseCreate = true
+	h.write(s)
+	if _, err := h.run("spawn", "clone", snapshot, "ORB_ID=clone"); err == nil {
+		t.Fatal("lost create reply was not reported")
+	}
+	s = h.read()
+	if s.VM == nil || s.VM.Image != "deb12" {
+		t.Fatal("clone did not request the snapshot image")
+	}
+	bind := []string{"bind", "clone", s.VM.ID}
+	s.VM.Image = "amp-orb"
+	h.write(s)
+	if _, err := h.runArgs(bind, "", ""); err == nil {
+		t.Fatal("bound the default image instead of the requested snapshot image")
+	}
+	s.VM.Image = "deb12"
+	s.LoseCreate = false
+	h.write(s)
+	if out, err := h.runArgs(bind, "", ""); err != nil {
+		t.Fatalf("bind without snapshot environment: %v: %s", err, out)
+	}
+	h.must("spawn", "resume", "ORB_ID=clone")
+	h.must("delete", "", "ORB_ID=clone")
+	h.must("spawn", "fresh", "ORB_ID=clone")
+	if s = h.read(); s.Creates != 3 || s.VM.Image != "amp-orb" || s.Disk != "fresh disk" {
+		t.Fatal("fresh allocation did not use the current default")
 	}
 }
 

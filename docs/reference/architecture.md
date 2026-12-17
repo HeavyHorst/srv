@@ -53,6 +53,8 @@ Caller identity comes from Tailscale `WhoIs` data resolved from the incoming tai
 
 All instance state, event history, command audits, and authorization decisions are stored in SQLite under `SRV_DATA_DIR/state/app.db`. Migrations run during startup and are additive.
 
+`srv` uses a rollback journal (`DELETE`, `synchronous=EXTRA`). On a full Btrfs filesystem, updating a memory-mapped WAL index can terminate the daemon with `SIGBUS`. The rollback journal lets SQLite report a write error instead. On upgrade, SQLite merges committed WAL records into `app.db` before switching modes. If the disk is full, free space and restart `srv`. Keep any `app.db-wal`, `app.db-shm` and `app.db-journal` files in place.
+
 ### Reflink cloning
 
 When a new VM or Orb is created, the base rootfs is reflink-cloned on btrfs into a dedicated `instances/<name>/disk` subvolume. This gives each instance its own writable `rootfs.img` while initially sharing data extents. All base rootfs images must be on the same btrfs filesystem as the data-root subvolume. Legacy stopped instances migrate automatically on start using a durable journal; see [storage migration](operations.md#storage-layout-migration).

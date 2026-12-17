@@ -20,7 +20,7 @@ Hybrid memory pools are now part of the supported runtime model:
 
 ## Backup
 
-Take backups from a quiesced host so `SRV_DATA_DIR` and the SQLite WAL state are self-consistent.
+Take backups from a quiesced host. Keep the SQLite database and any journal files together with the rest of `SRV_DATA_DIR`.
 
 Include `SRV_JAILER_BASE_DIR/.start-receipts` in the same backup and restore it
 with the database. These runner-owned launch records and tombstones fence delayed
@@ -35,7 +35,7 @@ If you need a fast host-local point-in-time copy without shutting the control pl
 ssh srv snapshot create
 ```
 
-That command is admin-only. It briefly rejects every other SSH command, waits for already admitted commands to finish, checkpoints SQLite, flushes the filesystem, and then creates a bundle of readonly root and disk subvolume snapshots with a manifest under `SRV_DATA_DIR/.snapshots/<timestamp>`. Follow the [host snapshot bundle runbook](../tasks/host-snapshots.md) for component layout, replication, restore, and archive migration.
+That command is admin-only. It briefly rejects every other SSH command, waits for already admitted commands to finish, flushes the filesystem, and then creates a bundle of readonly root and disk subvolume snapshots with a manifest under `SRV_DATA_DIR/.snapshots/<timestamp>`. Follow the [host snapshot bundle runbook](../tasks/host-snapshots.md) for component layout, replication, restore, and archive migration.
 
 Snapshot semantics are intentionally limited and explicit:
 
@@ -48,7 +48,8 @@ Important caveats for this path:
 
 - `SRV_DATA_DIR` itself must be a btrfs subvolume root. A plain directory on btrfs is not enough.
 - Root snapshots are not recursive: retain every disk component and the manifest, not just the root. `/etc/srv`, environment files, unit overrides, and external runner receipts still need operator-managed backup.
-- Remote `btrfs send/receive` replication is intentionally out of the barrier path. If you use it for DR or warm standby, run it after the local snapshot already exists.
+- The [external backup job](../tasks/external-backups.md) replicates the sealed bundle with `btrfs send/receive` after the barrier releases. A local snapshot alone cannot protect against host loss.
+- Stop VMs with included RAW or `offline` volumes first. The barrier remains active while srv copies included block devices into the bundle. See [volume policies and capacity](../tasks/volumes.md#choose-what-to-back-up).
 
 1. Stop every VM and Orb and verify no guest remains running, then stop the services.
 
@@ -97,7 +98,7 @@ Before upgrading:
 
 1. Schedule an outage, stop every VM and Orb, verify all guests are stopped, and
    stop all three services. Take and verify an offline backup of the complete data
-   tree, database/WAL, configuration, boot artifacts, and matching runner receipts
+   tree, database and journal files, configuration, boot artifacts, and matching runner receipts
    as described above. Keep the original storage untouched until validation.
 2. For an existing btrfs host, verify the data directory is a subvolume root and
    every base rootfs is on the same filesystem. Install `btrfs-progs`, configure
@@ -215,6 +216,7 @@ before SSH and decompress it before `btrfs receive`. This also applies to
 incremental transfers; stored snapshots and their checksums are unchanged.
 There is no demand paging: `start` restores the entire disk
 before booting. A cold instance remains `stopped` in the instance lifecycle.
+Only the root disk moves. Attached and detached data volumes stay on the VM host.
 
 Use a dedicated, trusted btrfs storage server. Build `./cmd/srv-cold-store` and
 install the binary as `/usr/local/sbin/srv-cold-store` there, owned by root and

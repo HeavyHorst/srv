@@ -477,12 +477,58 @@ func TestReservedIdentityWrapper(t *testing.T) {
 	}
 }
 
+func TestOffsiteBackendSelection(t *testing.T) {
+	r := router(func(h front.Host, args []string, _ io.Reader, out io.Writer) error {
+		if reflect.DeepEqual(args, []string{"--json", "help"}) {
+			_, err := io.WriteString(out, `{}`)
+			return err
+		}
+		if reflect.DeepEqual(args, []string{"--json", "list", "--all"}) {
+			_, err := fmt.Fprintf(out, `{"instances":[{"name":%q}]}`, h.Name+"-vm")
+			return err
+		}
+		_, err := fmt.Fprint(out, h.Name, ":", strings.Join(args, " "))
+		return err
+	})
+	for _, cmd := range []string{"backup list b-vm", "backup create b-vm --store remote", "backup delete b-vm id"} {
+		if out, _, err := run(r, strings.Fields(cmd)...); err != nil || out != "b:"+cmd {
+			t.Errorf("%s should resolve by VM: %q, %v", cmd, out, err)
+		}
+	}
+	help, _, err := run(r, "--json", "help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{
+		"list deleted --store remote", "restore id new --store remote", "verify id --store remote", "restore-test id --store remote",
+		"vacuum --store remote --keep-days 7", "status job", "watch job",
+		"purge --store remote --instance-id 01d5dbaf-90a3-43c5-a3c3-431590e772fd --confirm --wait",
+	} {
+		args := strings.Fields("backup " + action)
+		if _, _, err := run(r, args...); err == nil || !strings.Contains(err.Error(), "requires --host") {
+			t.Errorf("%s: expected host requirement, got %v", action, err)
+		}
+		if out, _, err := run(r, append(args, "--host", "b")...); err != nil || out != "b:backup "+action {
+			t.Errorf("%s: %q %v", action, out, err)
+		}
+		command := "backup " + args[1]
+		if args[1] == "list" {
+			command += " --store"
+		}
+		if !strings.Contains(help, `"`+command+`"`) {
+			t.Errorf("missing host requirement for %s: %s", action, help)
+		}
+	}
+}
+
 func TestBackendArgumentContracts(t *testing.T) {
 	for _, tc := range []struct{ args, want []string }{
 		{[]string{"upgrade", "a/demo"}, []string{"upgrade", "demo"}},
 		{[]string{"upgrade", "a/demo", "--rollback"}, []string{"upgrade", "demo", "--rollback"}},
 		{[]string{"backup", "create", "a/demo"}, []string{"backup", "create", "demo"}},
 		{[]string{"backup", "list", "a/demo"}, []string{"backup", "list", "demo"}},
+		{[]string{"backup", "create", "a/demo", "--store", "remote"}, []string{"backup", "create", "demo", "--store", "remote"}},
+		{[]string{"backup", "list", "a/gone", "--store", "remote"}, []string{"backup", "list", "gone", "--store", "remote"}},
 		{[]string{"backup", "delete", "a/demo", "backup-id"}, []string{"backup", "delete", "demo", "backup-id"}},
 		{[]string{"disk", "offload", "a/demo"}, []string{"disk", "offload", "demo"}},
 		{[]string{"disk", "hydrate", "a/demo"}, []string{"disk", "hydrate", "demo"}},

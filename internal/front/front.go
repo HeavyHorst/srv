@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -184,6 +185,34 @@ func (r *Router) choose(ctx context.Context, a model.Actor, args []string) (Host
 	return candidates[0].h, nil
 }
 
+var hostBackupActions = []string{"restore", "verify", "restore-test", "vacuum", "purge", "status", "watch"}
+
+type BackupRoute int
+
+const (
+	LocalBackup BackupRoute = iota
+	OffsiteVM
+	OffsiteList // The VM may be gone: require --host or HOST/NAME.
+	OffsiteHost
+)
+
+// ClassifyBackup keeps frontend routing and backend admin checks in sync.
+func ClassifyBackup(args []string) BackupRoute {
+	if len(args) < 2 || args[0] != "backup" {
+		return LocalBackup
+	}
+	if slices.Contains(hostBackupActions, args[1]) {
+		return OffsiteHost
+	}
+	if !slices.Contains(args[2:], "--store") {
+		return LocalBackup
+	}
+	if args[1] == "list" {
+		return OffsiteList
+	}
+	return OffsiteVM
+}
+
 // Run accepts argv, not shell text. --host is a frontend-only option.
 func (r *Router) Run(ctx context.Context, a model.Actor, args []string, in io.Reader, out, stderr io.Writer) error {
 	var hostName string
@@ -228,7 +257,7 @@ func (r *Router) Run(ctx context.Context, a model.Actor, args []string, in io.Re
 		if len(args) > 1 {
 			return fmt.Errorf("use help COMMAND [ACTION] --host HOST for backend permissions")
 		}
-		_, err := io.WriteString(out, `srv-front: [--json] COMMAND [--host HOST]
+		_, err := fmt.Fprintf(out, `srv-front: [--json] COMMAND [--host HOST]
 
 help [COMMAND [ACTION]] --host HOST   Backend syntax and your permissions
 --json help                           Discover commands and permissions per host
@@ -243,6 +272,9 @@ upgrade NAME [--rollback | --finalize] Upgrade, roll back, or discard the rollba
 logs [-f] NAME [serial|firecracker]   Read or follow logs
 backup create|list NAME               Manage backups on the owning host
 backup delete NAME ID / restore NAME ID
+backup create NAME --store STORE     Offsite backup on the owning host
+backup list NAME --store STORE       Require --host or HOST/NAME
+backup %s  Require --host
 disk status|offload|hydrate|purge NAME Manage optional cold storage
 export NAME / import --host HOST      Stream portable VM artifacts
 migrate NAME --to HOST                Cold migration (no --json)
@@ -253,7 +285,7 @@ migration status|receipt NAME         Require --host
 
 Use HOST/NAME when a name is ambiguous or another host is unavailable.
 Use direct backend SSH for top/PTY and migration recovery mutations.
-`)
+`, strings.Join(hostBackupActions, "|"))
 		return err
 	}
 	if cmd == "forward" || cmd == "migration-disk" || cmd == "migration-stream" {
@@ -289,9 +321,13 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 		if asJSON {
 			response := map[string]any{"hosts": results}
 			if cmd == "help" {
+				requiresHost := []string{"external-backup", "import", "pool", "integration", "snapshot", "project-template", "migration status", "migration receipt", "cleanup-receipt", "operation-result", "operation-cancel", "new --template", "delete --expect", "backup list --store"}
+				for _, action := range hostBackupActions {
+					requiresHost = append(requiresHost, "backup "+action)
+				}
 				response["frontend"] = map[string]any{
 					"commands":      []string{"node list [--host HOST]", "migrate NAME --to HOST [--pool POOL | --fixed-memory] (no --json)"},
-					"requires_host": []string{"external-backup", "import", "pool", "integration", "snapshot", "project-template", "migration status", "migration receipt", "cleanup-receipt", "operation-result", "operation-cancel", "new --template", "delete --expect"},
+					"requires_host": requiresHost,
 					"direct_only":   []string{"top", "migration prepare", "migration complete", "migration abort", "placement", "import-placement"},
 				}
 			}
@@ -341,6 +377,13 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 			h, err = r.choose(ctx, a, args[1:])
 		}
 	case "inspect", "start", "stop", "restart", "delete", "resize", "upgrade", "policy", "volume", "fsck", "restore", "backup", "disk", "logs", "export", "bootstrap", "wazuh":
+		route := ClassifyBackup(args)
+		if route == OffsiteHost {
+			if hostName == "" {
+				return fmt.Errorf("backup %s requires --host", args[1])
+			}
+			break
+		}
 		if cmd == "delete" && len(args) > 2 && args[2] == "--expect" && hostName == "" {
 			return fmt.Errorf("delete --expect requires --host")
 		}
@@ -362,6 +405,9 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 		}
 		if nameIndex < 0 || len(args) <= nameIndex {
 			return fmt.Errorf("%s requires name", cmd)
+		}
+		if route == OffsiteList && hostName == "" && !strings.Contains(args[nameIndex], "/") {
+			return fmt.Errorf("backup list --store requires --host or HOST/NAME")
 		}
 		if hostName == "" || strings.Contains(args[nameIndex], "/") {
 			h, args[nameIndex], err = r.resolve(ctx, a, args[nameIndex])

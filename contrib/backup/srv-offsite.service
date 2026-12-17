@@ -1,0 +1,13 @@
+[Unit]
+Description=Back up srv VMs, test recovery and apply store retention
+Wants=network-online.target
+After=network-online.target srv.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/srv/offsite.env
+ExecStart=/bin/sh /usr/local/libexec/srv-offsite.sh
+TimeoutStartSec=12h
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes

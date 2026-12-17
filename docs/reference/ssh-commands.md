@@ -87,6 +87,11 @@ same request. A preflight rejection need not change the instance's state. All ba
 retained. A fresh `delete NAME` selects the current incarnation: automation replaying
 an old request after name reuse must use `delete NAME --expect …` instead. Bound
 deletion and receipt queries require an explicit `--host` through srv-front.
+If an interrupted import leaves an `importing` receipt, the destination owner or
+an admin can delete the partial destination even if a volume is incomplete.
+Check `migration receipt NAME` on the destination first. Deleting it does not
+remove a separate [migration stage](../getting-started/multi-host.md).
+
 The former `delete-proof` command is no longer accepted; there is no alias.
 The updated runner and network helper are required; drain old helper work during
 the coordinated upgrade described in [Orb deletion](../examples/amp-orbs.md#authoritative-native-orb-deletion).
@@ -252,22 +257,47 @@ All flags can be combined except `--pool` and `--fixed-memory`, which are mutual
 
 For pooled VMs, `resize --ram` keeps the VM in the same pool unless `--pool` or `--fixed-memory` is also supplied. The VM or Orb must be stopped, and the final guest-visible RAM must fit within the target pool's reservation when using a pool. Both `resize --pool` and `resize --fixed-memory` without `--ram` preserve the current RAM size. Fixed-memory host capacity is checked on the next start; leaving a pool does not delete it or release its reservation.
 
+## VM data volumes
+
+Stop the VM before changing a [volume](../tasks/volumes.md). Owners can manage
+image files. Only admins can change block volumes, including detached ones.
+
+| Command | Description |
+|---------|-------------|
+| `volume list NAME` | List disks, attachment state and backup slots, even while running. |
+| `volume create NAME ID [--size] SIZE [--storage POOL] [--fs ext4\|xfs] [--backup POLICY]` | Format and attach an image (default ext4) or an LV in an admin-selected storage pool. |
+| `volume attach NAME ID [--device ALIAS [--backup offline\|exclude]]` | Reattach a disk, or bind a new ID to a configured raw device without formatting it. |
+| `volume policy NAME ID --backup snapshot\|offline\|exclude\|default` | Admin: set the volume's backup policy. RAW does not support snapshots. |
+| `volume move NAME ID --storage POOL [--confirm-raw-overwrite]` | Admin: place an image on a managed LV or explicitly overwrite `raw:ALIAS`. |
+| `volume grow NAME ID --size SIZE` | Increase an LV's total size. Requires an empty backup slot. Grow the filesystem inside the guest. |
+| `volume detach NAME ID` | Keep the disk and its binding but omit it from the next boot. |
+| `volume backup NAME ID` | Replace the disk's one local backup. LVM supports online capture unless set to `offline`. |
+| `volume restore NAME ID` | Restore as an image, releasing any block binding. |
+| `volume delete NAME ID --confirm` | Remove a detached image or LV and its backup. For a raw device, delete the backup and release the device without erasing it. |
+
 ## Backup commands
 
 | Command | Description |
 |---------|-------------|
-| `backup create <name>` | Back up the VM and all volumes. Stop the VM first for consistency across disks. |
+| `backup create <name>` | Back up the VM and included volumes. Stop the VM first for consistency across disks. |
 | `backup list <name>` | List backups for a VM |
+| `backup create NAME --store STORE [--freeze] [--wait]` | Admin: [back up one VM over SSH, to S3 or to a directory](../tasks/offsite-backups.md). |
+| `backup list NAME --store STORE` | Admin: list generations, logical sizes, uploaded bytes and instance UUIDs. |
+| `backup restore ID NEWNAME --store STORE [--volume-storage ID=POOL]... [--confirm-raw-overwrite] [--wait]` | Admin: restore to a new stopped VM. |
+| `backup verify ID --store STORE [--wait]` | Admin: check each disk and dump against the manifest. |
+| `backup restore-test ID --store STORE [--wait]` | Admin: reconstruct and reread each disk and dump in temporary storage. |
+| `backup vacuum --store STORE --keep-days N [--dry-run] [--wait]` | Admin: expire old backups and prune unreferenced objects. Minimum 7 days, always keep the newest per VM UUID. |
+| `backup purge --store STORE --instance-id UUID (--dry-run \| --confirm) [--wait]` | Admin: [preview or delete all offsite generations](../tasks/offsite-backups.md#delete-all-offsite-backups-for-one-vm) for one instance UUID, including the last. Leaves local backups untouched. Requires `--host HOST` through the frontend. |
+| `backup status JOB`, `backup watch JOB` | Admin: inspect or wait for a recent job on this host. |
 | `backup delete <name> <backup-id>` | Permanently delete a backup |
-| `restore <name> <backup-id>` | Restore a stopped VM from a backup |
+| `restore <name> <backup-id> [--volume-storage ID=POOL]... [--confirm-raw-overwrite]` | Restore a stopped VM. Block volumes and storage selection require admin access. |
 
-Backup and restore commands support normal VMs only. Orbs reject all four
+Backup and restore commands support normal VMs only. Orbs reject these
 commands, including for admins. Old Orb backups remain untouched even when the Orb
 is deleted; clean them up manually if desired. Project templates remain supported.
 
-For a single volume, use `volume backup <name> <id>` or `volume restore <name> <id>`
-while the VM is stopped. Each volume has one local backup slot. `snapshot create`
-is an admin command for a local host snapshot.
+`snapshot create` is an admin command for a local [host snapshot](../tasks/host-snapshots.md).
+Stop VMs with included RAW or `offline` volumes first.
 
 ### External backups (admin only)
 
@@ -283,7 +313,7 @@ session and do not support `--json`.
 | `external-backup verify ID RECEIPT` | Check the chain including all file hashes |
 | `external-backup restore-test ID RECEIPT` | Reconstruct and check a disposable host tree |
 | `external-backup export-vm ID RECEIPT NAME` | Stream one portable VM to stdout |
-| `external-backup restore-vm ID RECEIPT NAME [--pool POOL\|--fixed-memory]` | Import one VM stopped on this host, without replacing a live or stopped instance |
+| `external-backup restore-vm ID RECEIPT NAME [--pool POOL\|--fixed-memory] [--volume-storage ID=POOL]... [--confirm-raw-overwrite]` | Import one stopped VM without replacing an existing instance. See [restore targets](../tasks/volumes.md#restore-to-a-specific-disk). |
 | `external-backup maintain [--apply]` | Preview expiry, or test the latest restore and prune |
 
 ## Project templates
@@ -394,8 +424,8 @@ All integration commands are admin-only.
 - Balloon targets and actual balloon sizes are not measurements of host RAM saved: free-page reporting may already have released those pages. The pool's hard `memory.max` remains authoritative, with swap disabled. The runner logs `pool pressure without responsive safe balloon donors` when pressure persists without pending reclaim or a new safe request; inspect guest responsiveness, reduce demand or grow the pool rather than relying on ballooning to recover memory that every guest is actively using.
 - `resize` requires the VM to be stopped; CPU and RAM may increase or decrease within limits, while rootfs is grow-only
 - `resize --pool <name>` moves a fixed-memory or pooled VM or Orb into an existing pool; `resize --fixed-memory` switches back to fixed memory
-- `resize`, `fsck`, `backup`, and `restore` all require the VM to be stopped
-- Backups are tied to the original VM record — they cannot be restored onto a different VM
+- Stop the VM for `fsck`, in-place `restore` or a backup that includes RAW or `offline` volumes.
+- Local backups restore only to the original VM record. `backup restore --store` creates a new stopped VM.
 - Export requires the source VM to be stopped
 - Import recreates the VM under the same name and leaves it stopped
 - `top` refreshes continuously by default; use `ssh -t srv top --interval 2s` or similar to slow the redraw rate

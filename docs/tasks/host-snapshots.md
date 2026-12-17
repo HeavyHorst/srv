@@ -2,11 +2,22 @@
 
 `ssh srv snapshot create` is an admin-only local disaster-recovery operation.
 It rejects new control-plane commands, drains admitted commands, inventories
-storage, checkpoints SQLite, and flushes the filesystem under the existing
+storage, and flushes the filesystem under the existing
 snapshot barrier. It snapshots the data root **and every managed disk subvolume**
 read-only, flushes the complete bundle, atomically publishes it, then flushes the
 archive before reporting success. Sending just the root snapshot is **not a
 complete backup**: btrfs snapshots are not recursive.
+
+Stop VMs with any included RAW or `offline` volume, even if detached. LVM
+uses temporary snapshots by default. srv copies each included block device into
+the private root snapshot as `instances/NAME/volumes/ID/data.img`, then seals
+the snapshot read-only. Recovery gives you images, not host device bindings.
+The bundle omits `exclude` volumes and their local backup slots. Check guest
+mount dependencies and reapply volume policies before resuming normal service.
+Large copies can take more than five minutes. Keep the SSH session open until
+the command returns. srv sends SSH keepalives during capture without writing
+progress to stdout.
+See [volume policies and capacity](volumes.md#choose-what-to-back-up).
 
 ## Layout and consistency
 
@@ -27,6 +38,10 @@ canonical or legacy layout. Image bases must use the new subvolume layout.
 Missing/nonregular/empty disk images, simultaneous legacy and canonical layouts,
 pending disk migration journals/stages, ordinary `disk` directories, storage-path
 symlinks, and unknown nested subvolumes cause failure, not partial success.
+If the in-tree jailer or its `.start-receipts` directory is root-owned and
+mode 0700, srv checks the data root's Btrfs child subvolume IDs without reading
+private receipts. Only the archive and inventoried disks are allowed. Setting
+`SRV_JAILER_BASE_DIR` outside the data root leaves `jailer/` under normal inspection.
 Runtime links such as `instances/<name>/firecracker.sock` are allowed and captured
 as links, not followed. Do not mutate host storage outside srv during capture.
 
@@ -65,8 +80,8 @@ even if they have a manifest. A manifest describes the intended inventory; its
 presence alone does not prove completion. Failure after publication but before
 the final flush is reported as durability unconfirmed, not success.
 
-- **Control-plane consistent:** SQLite is checkpointed and lifecycle mutations
-  remain blocked for the entire bundle capture.
+- **Control-plane consistent:** SQLite writes committed changes directly to
+  `app.db`. Lifecycle mutations remain blocked for the entire bundle capture.
 - **Stopped guests fully safe:** their disk contents are consistent on disk.
 - **Running guests are crash-consistent per disk only:** each component is captured at a
   different instant, like losing power independently. This is **not** a global
@@ -76,7 +91,10 @@ the final flush is reported as durability unconfirmed, not success.
 
 ## Replicate the whole bundle
 
-Replication happens after publication, outside the barrier. Keep the source
+For scheduled incremental replication and restore drills, use
+[external backups](external-backups.md).
+
+For manual replication, wait for publication and keep the source
 bundle until every component is received and verified. On the receiving btrfs
 filesystem create a private staging directory, e.g.
 `/backup/srv/.incomplete-<id>`; never receive directly into a completed bundle.

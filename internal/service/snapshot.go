@@ -10,14 +10,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
 	"srv/internal/hostbackup"
+	"srv/internal/model"
 	"srv/internal/storage"
+	"srv/internal/vmrunner"
 )
 
 const btrfsSubvolumeRootInode = 256
@@ -40,14 +44,27 @@ type dataSnapshotInfo struct {
 }
 
 func (a *App) beginCommand() (*commandGateLease, error) {
-	a.commandOnce.Do(func() {
-		a.commandCond = sync.NewCond(&a.commandMu)
-	})
+	return a.enterGate(false)
+}
 
+// Streaming commands may have released their lease long before the audit.
+// Join the next drain under the same lock that observes the barrier lifting.
+func (a *App) beginAudit() *commandGateLease {
+	lease, _ := a.enterGate(true)
+	return lease
+}
+
+func (a *App) enterGate(wait bool) (*commandGateLease, error) {
 	a.commandMu.Lock()
 	defer a.commandMu.Unlock()
-	if a.snapshotOn {
-		return nil, errSnapshotInProgress
+	if a.commandCond == nil {
+		a.commandCond = sync.NewCond(&a.commandMu)
+	}
+	for a.snapshotOn {
+		if !wait {
+			return nil, errSnapshotInProgress
+		}
+		a.commandCond.Wait()
 	}
 	a.inFlight++
 	return &commandGateLease{app: a}, nil
@@ -58,10 +75,6 @@ func (l *commandGateLease) PromoteToSnapshot(ctx context.Context) error {
 		return errors.New("snapshot gate is unavailable")
 	}
 	a := l.app
-	a.commandOnce.Do(func() {
-		a.commandCond = sync.NewCond(&a.commandMu)
-	})
-
 	a.commandMu.Lock()
 	defer a.commandMu.Unlock()
 	if l.released {
@@ -102,10 +115,6 @@ func (l *commandGateLease) Release() {
 		return
 	}
 	a := l.app
-	a.commandOnce.Do(func() {
-		a.commandCond = sync.NewCond(&a.commandMu)
-	})
-
 	a.commandMu.Lock()
 	defer a.commandMu.Unlock()
 	if l.released {
@@ -120,18 +129,6 @@ func (l *commandGateLease) Release() {
 	a.inFlight--
 	if a.inFlight == 0 {
 		a.commandCond.Broadcast()
-	}
-}
-
-func (a *App) waitForSnapshotBarrierToLift() {
-	a.commandOnce.Do(func() {
-		a.commandCond = sync.NewCond(&a.commandMu)
-	})
-
-	a.commandMu.Lock()
-	defer a.commandMu.Unlock()
-	for a.snapshotOn {
-		a.commandCond.Wait()
 	}
 }
 
@@ -203,14 +200,80 @@ func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) 
 	for _, path := range paths {
 		inventory[filepath.Join(dataDir, path, "rootfs.img")] = true
 	}
+	var blocks []string
+	var capture bool
 	for _, inst := range instances {
 		dir := filepath.Join(dataDir, "instances", inst.Name)
 		expected, err := snapshotDiskImage(dir, true, snapshotSubvolume)
 		if err != nil || inst.RootFSPath != expected || (expected == filepath.Join(dir, "disk", "rootfs.img") && !inventory[expected]) {
 			return dataSnapshotInfo{}, fmt.Errorf("snapshot inventory: instance %q disk is missing or noncanonical", inst.Name)
 		}
+		volumes, err := a.provisioner.ListVolumes(inst.Name)
+		if err != nil {
+			return dataSnapshotInfo{}, err
+		}
+		prepare := false
+		for _, v := range volumes {
+			if v.NeedsOfflineBackup() && (inst.State != model.StateStopped || inst.FirecrackerPID != 0) {
+				return dataSnapshotInfo{}, fmt.Errorf("stop VM %q before snapshotting offline volume %q", inst.Name, v.ID)
+			}
+			capture = capture || v.Block.Token != "" && v.BackupPolicy != "exclude"
+			prepare = prepare || v.Block.Token != "" || v.BackupPolicy != ""
+		}
+		if prepare {
+			blocks = append(blocks, inst.Name)
+		}
 	}
-	return createSnapshotBundle(ctx, dataDir, archive, paths, snapshotNow(), createReadonlyBtrfsSnapshot, syncPathFilesystem, snapshotUUID)
+	if capture {
+		var release func()
+		ctx, release, err = storage.AcquirePayload(ctx, dataDir)
+		if err != nil {
+			return dataSnapshotInfo{}, err
+		}
+		defer release()
+	}
+	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
+	snapshot := func(ctx context.Context, source, target string) error {
+		// Root-only offline snapshots need no runner when there are no devices.
+		if os.Geteuid() == 0 && len(blocks) == 0 {
+			return createReadonlyBtrfsSnapshot(ctx, source, target)
+		}
+		rel, err := filepath.Rel(dataDir, source)
+		if err != nil {
+			return err
+		}
+		stage := filepath.Base(filepath.Dir(target))
+		writable := source == dataDir && len(blocks) > 0
+		if err := runner.CreateSnapshot(ctx, stage, rel, filepath.Base(target), writable); err != nil {
+			return fmt.Errorf("create snapshot of %s: %w", rel, err)
+		}
+		if writable {
+			id, err := snapshotUUID(ctx, target)
+			if err != nil {
+				return err
+			}
+			for _, name := range blocks {
+				if err := a.provisioner.MaterializeSnapshotVolumes(ctx, target, name); err != nil {
+					return err
+				}
+			}
+			// Seal the original root in place: a second snapshot would have
+			// the staging UUID as its parent, breaking host backup lineage.
+			if err := runner.SealSnapshot(ctx, stage, id); err != nil {
+				return fmt.Errorf("seal snapshot root: %w", err)
+			}
+			current, err := snapshotUUID(ctx, target)
+			if err != nil {
+				return err
+			}
+			if current != id {
+				return errors.New("snapshot root identity changed while sealing")
+			}
+		}
+		return storage.RequireReadonly(ctx, target)
+	}
+	// With rollback journaling, drained commits are already in app.db.
+	return createSnapshotBundle(ctx, dataDir, archive, paths, snapshotNow(), snapshot, syncPathFilesystem, snapshotUUID)
 }
 
 type snapshotComponent = hostbackup.Component
@@ -277,11 +340,70 @@ func snapshotDiskImage(dir string, allowLegacy bool, isSubvolume func(string) (b
 	return image, nil
 }
 
+func snapshotJailer(root string) string {
+	if base := os.Getenv("SRV_JAILER_BASE_DIR"); base != "" {
+		if rel, err := filepath.Rel(root, base); err == nil && filepath.IsLocal(rel) && rel != "." {
+			return rel
+		}
+		return ""
+	}
+	return "jailer"
+}
+
+// BTRFS_IOC_GET_SUBVOL_ROOTREF lists direct child subvolumes even beneath
+// directories srv cannot read. The archive's own children are not returned.
+func checkSnapshotRootRefs(root string, disks []string) error {
+	expected := make(map[string]bool, len(disks)+1)
+	for _, path := range append(disks, ".snapshots") {
+		id, err := storage.InspectSubvolume(context.Background(), filepath.Join(root, path))
+		if err != nil {
+			return err
+		}
+		expected[id.ID] = true
+	}
+	f, err := storage.OpenNoSymlinks(root, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// linux/btrfs.h: btrfs_ioctl_get_subvol_rootref_args. On EOVERFLOW
+	// the kernel fills the page and advances MinTreeID for the next call.
+	var refs struct {
+		MinTreeID uint64
+		Items     [255]struct{ TreeID, DirID uint64 }
+		Count     uint8
+		_         [7]byte
+	}
+	const getRefs = 0xc0000000 | (unsafe.Sizeof(refs) << 16) | (0x94 << 8) | 61
+	for {
+		_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), getRefs, uintptr(unsafe.Pointer(&refs)))
+		if errno != 0 && errno != unix.EOVERFLOW {
+			return errno
+		}
+		for _, ref := range refs.Items[:refs.Count] {
+			id := strconv.FormatUint(ref.TreeID, 10)
+			if !expected[id] {
+				return fmt.Errorf("unsupported nested subvolume ID %s", id)
+			}
+			delete(expected, id)
+		}
+		if errno == 0 {
+			break
+		}
+	}
+	if len(expected) != 0 {
+		return errors.New("missing nested subvolume reference")
+	}
+	return nil
+}
+
 // Inventory the live tree, never the archive. Unknown subvolumes, mounts,
 // symlinked managed paths and missing disks fail closed rather than silently
 // producing an incomplete disaster-recovery bundle.
 func inventorySnapshotDisks(root string, isSubvolume func(string) (bool, error)) ([]string, error) {
 	var paths []string
+	jailer := snapshotJailer(root)
+	var skippedRuntime bool
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -291,6 +413,13 @@ func inventorySnapshotDisks(root string, isSubvolume func(string) (bool, error))
 			return err
 		}
 		parts := strings.Split(rel, string(filepath.Separator))
+		if len(parts) == 3 && parts[0] == "instances" {
+			for _, prefix := range []string{".srv-volumes-", ".copy-", ".binding-", ".block-intent-", ".policy-", ".offsite-"} {
+				if strings.HasPrefix(parts[2], prefix) {
+					return fmt.Errorf("snapshot inventory: unresolved volume stage at %s", rel)
+				}
+			}
+		}
 		managed := parts[0] == "instances" || parts[0] == "templates" || parts[0] == "backups" || parts[0] == "image-bases"
 		depth := 3
 		if parts[0] == "instances" || parts[0] == "image-bases" {
@@ -343,8 +472,19 @@ func inventorySnapshotDisks(root string, isSubvolume func(string) (bool, error))
 			}
 			paths = append(paths, rel)
 		}
+		// The runner creates its receipts directory (and, if absent, its
+		// parent) as root:0700. Check the filesystem inventory instead.
+		if !managed && jailer != "" && (rel == jailer || rel == jailer+"/.start-receipts") && st.Uid == 0 && st.Mode&0777 == 0700 {
+			skippedRuntime = true
+			return filepath.SkipDir
+		}
 		return nil // also inspect disk interiors for unsupported nested subvolumes
 	})
+	if err == nil && skippedRuntime {
+		if err := checkSnapshotRootRefs(root, paths); err != nil {
+			return nil, fmt.Errorf("snapshot inventory: check nested subvolumes under %s: %w", jailer, err)
+		}
+	}
 	return paths, err
 }
 
@@ -364,7 +504,7 @@ func createSnapshotBundle(ctx context.Context, dataDir, archive string, disks []
 	}
 	// Leave failures identifiable for operator cleanup; RemoveAll cannot safely
 	// remove readonly subvolumes, and must never be used for archive retention.
-	m := snapshotManifest{Version: 1, ID: id, CreatedAt: createdAt,
+	m := snapshotManifest{Version: 1, ID: id, CreatedAt: createdAt, Jailer: snapshotJailer(dataDir),
 		Components: []snapshotComponent{{Source: ".", Path: "root"}}}
 	for i, disk := range disks {
 		m.Components = append(m.Components, snapshotComponent{Source: disk, Path: fmt.Sprintf("disk-%06d", i)})

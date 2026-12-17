@@ -61,7 +61,6 @@ type App struct {
 	gatewayMu          sync.Mutex // Covers inventory reads through reconciliation and cleanup.
 	commandMu          sync.Mutex
 	commandCond        *sync.Cond
-	commandOnce        sync.Once
 	snapshotOn         bool
 	inFlight           int
 	recoveryTransfers  sync.WaitGroup
@@ -867,7 +866,7 @@ func (a *App) handleSession(sess gssh.Session) {
 			audit.ErrorText = err.Error()
 		}
 		lease.Release()
-		a.waitForSnapshotBarrierToLift()
+		defer a.beginAudit().Release()
 		if derr := a.store.RecordCommand(context.Background(), audit); derr != nil {
 			a.log.Error("record command audit", "err", derr)
 		}
@@ -1051,7 +1050,7 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 		return func() {}
 	}
 	switch args[0] {
-	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "external-backup", "restore", "export", "migration", "project-template":
+	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "snapshot", "external-backup", "restore", "export", "migration", "project-template":
 	case "orb":
 		if len(args) < 2 || args[1] != "bootstrap" {
 			return func() {}
@@ -2901,7 +2900,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"pool inspect <name>", "Show memory pool details and member VMs."},
 				{"pool delete <name>", "Delete an empty memory pool."},
 				{"status", "Show host capacity and allocation summary."},
-				{"snapshot create", "Create a read-only btrfs data snapshot."},
+				{"snapshot create", "Create a read-only btrfs data snapshot. Stop VMs with offline volumes or non-excluded raw disks first."},
 				{"external-backup run", "Back up the host and wait for the vault receipt."},
 				{"external-backup status", "Show the last acknowledged checkpoint."},
 				{"external-backup list", "List generation IDs and receipts."},

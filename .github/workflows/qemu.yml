@@ -38,10 +38,6 @@ jobs:
           python3 test/qemu/run.py ${{ matrix.suite }} --kernel "$kernel" \
             --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs
 
-      - name: Report missing nested KVM coverage
-        if: always() && matrix.suite == 'front' && vars.SRV_NESTED_KVM != 'true'
-        run: echo '::warning::Nested KVM suites disabled. See docs/reference/testing.md for runner setup.'
-
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -90,3 +86,39 @@ jobs:
         with:
           name: qemu-${{ matrix.suite }}-serial-logs
           path: logs/
+
+  release-gate:
+    needs: [qemu, nested]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both QEMU matrices for this commit
+        env:
+          QEMU: ${{ needs.qemu.result }}
+          NESTED: ${{ needs.nested.result }}
+        run: |
+          if [[ $QEMU != success || $NESTED != success ]]; then
+            echo "::error::QEMU=$QEMU, nested=$NESTED. Nested KVM requires SRV_NESTED_KVM=true and the default branch."
+            exit 1
+          fi
+          echo "All ten QEMU suites passed for $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+
+  release-candidate:
+    needs: release-gate
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: |
+          make build VERSION="$GITHUB_SHA"
+          tar czf srv-linux-amd64.tar.gz srv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: srv-linux-amd64-${{ github.sha }}
+          path: srv-linux-amd64.tar.gz
+          if-no-files-found: error

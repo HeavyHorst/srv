@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,6 +33,7 @@ type coldFixture struct {
 	objects                      map[string][]byte
 	bases                        map[string]storage.ImageBase
 	manifests                    map[string]coldstore.Object
+	getParent                    string
 	failPut, failGet, failDelete bool
 	putWait                      func(context.Context) error
 }
@@ -167,6 +169,7 @@ func (f *coldFixture) Put(ctx context.Context, o coldstore.Object, path, parent 
 	return nil
 }
 func (f *coldFixture) Get(ctx context.Context, o coldstore.Object, dest, parent string) (string, error) {
+	f.getParent = parent
 	if f.failGet {
 		return "", errors.New("remote unavailable")
 	}
@@ -283,6 +286,37 @@ func TestPayloadWaitDoesNotBlockRunnerDrain(t *testing.T) {
 				t.Fatal("unadmitted storage operation changed the disk")
 			}
 		})
+	}
+}
+
+func TestColdHydrateReclaimsPartialDiskBeforeSpaceCheck(t *testing.T) {
+	f := newColdFixture(t)
+	want := f.contents()
+	f.must("offload", "cold")
+	r, err := f.s.readCold(f.q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash during receive, before a candidate is journaled.
+	partial := filepath.Join(f.s.coldStageDir(f.q.Name), "receive", r.Object.ID, "disk")
+	f.volume(partial, []byte("incomplete"), "", "")
+	r.Phase, r.Object.Size = "restoring", math.MaxInt64
+	if err := f.s.writeCold(f.q, r); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.call("hydrate"); err == nil || !strings.Contains(err.Error(), "available disk space") {
+		t.Fatalf("expected insufficient space: %v", err)
+	}
+	if _, err := os.Stat(partial); !os.IsNotExist(err) {
+		t.Fatalf("partial disk still consumes space: %v", err)
+	}
+	r.Object.Size = int64(len(want))
+	if err := f.s.writeCold(f.q, r); err != nil {
+		t.Fatal(err)
+	}
+	f.must("hydrate", "hot")
+	if f.contents() != want {
+		t.Fatal("restored partial disk")
 	}
 }
 
@@ -794,6 +828,9 @@ func TestColdOffloadOriginalImageBase(t *testing.T) {
 					t.Fatal("guest object not published")
 				}
 				f.must("hydrate", "hot")
+				if f.getParent != wantParent {
+					t.Fatalf("round %d: hydration parent %q, want %q", round, f.getParent, wantParent)
+				}
 				if f.contents() != "prepared template plus guest changes" {
 					t.Fatal("roundtrip lost template or guest changes")
 				}

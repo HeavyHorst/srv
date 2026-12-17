@@ -184,7 +184,22 @@ func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(request.Context(), timeout)
 	defer cancel()
-	if q.Action == "hydrate" {
+	s.withDiskAdmission(ctx, w, q.Name, q.Action == "hydrate", func(ctx context.Context) {
+		result, err := s.coldDiskLocked(ctx, q)
+		if err != nil {
+			respondError(w, http.StatusConflict, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(result)
+	})
+}
+
+// Hold the locks through the response, including any migration stream.
+func (s *Server) withDiskAdmission(ctx context.Context, w http.ResponseWriter, name string, needPayload bool, serve func(context.Context)) {
+	// Payload waiters must not block drain: deletion can own payload while it
+	// still needs runner admission.
+	if needPayload {
 		var release func()
 		var err error
 		ctx, release, err = storage.AcquirePayload(ctx, filepath.Dir(s.config.InstancesDir))
@@ -194,27 +209,19 @@ func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
 		}
 		defer release()
 	}
-	// Payload waiters are not admitted: deletion can own payload while it
-	// still needs runner admission, so they must not hold up drain.
 	s.startAdmission.RLock()
 	defer s.startAdmission.RUnlock()
 	if s.draining {
 		respondError(w, http.StatusServiceUnavailable, errors.New("runner is draining"))
 		return
 	}
-	ctx, unlock, err := s.lockNameInherited(ctx, q.Name)
+	ctx, unlock, err := s.lockNameInherited(ctx, name)
 	if err != nil {
 		respondError(w, http.StatusConflict, err)
 		return
 	}
 	defer unlock()
-	result, err := s.coldDiskLocked(ctx, q)
-	if err != nil {
-		respondError(w, http.StatusConflict, err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(result)
+	serve(ctx)
 }
 
 func canonicalColdUUID(value string) bool {
@@ -683,14 +690,16 @@ func (s *Server) hydrateCold(ctx context.Context, q ColdRequest, r *coldDiskReco
 			return errors.New("cold restore candidate identity mismatch")
 		}
 	} else {
+		// Reclaim interrupted receives before budgeting another disk. A
+		// journaled candidate above is already verified and must survive retries.
+		if err := s.cleanColdStages(ctx, q); err != nil {
+			return err
+		}
 		if err := storage.CheckDiskSpace(s.coldStageDir(q.Name), r.Object.Size); err != nil {
 			return err
 		}
 		r.Phase = "restoring"
 		if err := s.writeCold(q, r); err != nil {
-			return err
-		}
-		if err := s.cleanColdStages(ctx, q); err != nil {
 			return err
 		}
 		receive := filepath.Join(s.coldStageDir(q.Name), "receive")

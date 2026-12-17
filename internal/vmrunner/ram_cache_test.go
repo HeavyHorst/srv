@@ -564,6 +564,9 @@ func TestBoundCacheStopRetriesAcknowledgedShutdownWithoutExit(t *testing.T) {
 		t.Fatalf("runner must not force-kill after the timeout: %+v, %v", start, err)
 	}
 	f.restartRunner()
+	// Only the deliberately stuck first attempt needs a short deadline.
+	// The race runtime itself waits one second before the helper exits.
+	acceptedShutdownExitTimeout = oldExitTimeout
 	if err := f.stop(q, bound); err != nil {
 		t.Fatal("retry did not reissue shutdown to the live VM:", err)
 	}

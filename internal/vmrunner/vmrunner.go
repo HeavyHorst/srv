@@ -446,6 +446,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/storage-idle-v1", s.handleStorageIdle)
 	mux.HandleFunc(blockEndpoint, s.handleBlockVolume)
 	mux.HandleFunc(snapshotBlocksEndpoint, s.handleSnapshotBlocks)
+	mux.HandleFunc(volumeTargetEndpoint, s.handleVolumeTarget)
 	mux.HandleFunc("/vm/cold-disk-v1", s.handleColdDisk)
 	mux.HandleFunc("/vm/migration-disk-v1", s.handleMigrationDisk)
 	mux.HandleFunc("/vm/drain", s.handleDrain)

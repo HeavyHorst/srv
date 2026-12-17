@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -121,6 +122,13 @@ type replacedRestoreFile struct {
 	hadFile  bool
 }
 
+func (p *Provisioner) backupLayout(ctx context.Context, inst *model.Instance) (bool, error) {
+	if inst.RootFSPath == filepath.Join(p.cfg.InstancesDir(), inst.Name, backupRootFSName) {
+		return true, storage.ValidatePath(inst.RootFSPath)
+	}
+	return false, p.ensureDiskLayout(ctx, inst)
+}
+
 func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo, error) {
 	if _, err := p.requireBackupVM(ctx, name); err != nil {
 		return BackupInfo{}, err
@@ -132,18 +140,12 @@ func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo
 	if err != nil {
 		return BackupInfo{}, err
 	}
-	legacy := inst.RootFSPath == filepath.Join(p.cfg.InstancesDir(), inst.Name, "rootfs.img")
-	if !legacy {
-		if err := p.ensureDiskLayout(ctx, &inst); err != nil {
-			return BackupInfo{}, err
-		}
-	} else if err := storage.ValidatePath(inst.RootFSPath); err != nil {
+	legacy, err := p.backupLayout(ctx, &inst)
+	if err != nil {
 		return BackupInfo{}, err
 	}
-	if inst.FirecrackerPID > 0 {
-		if p.log != nil {
-			p.log.Warn("creating crash-consistent backup of running VM; stop the VM first for a fully safe backup", "name", name, "pid", inst.FirecrackerPID)
-		}
+	if inst.FirecrackerPID > 0 && p.log != nil {
+		p.log.Warn("creating crash-consistent backup of running VM; stop the VM first for a fully safe backup", "name", name, "pid", inst.FirecrackerPID)
 	}
 
 	createdAt := time.Now().UTC()
@@ -300,6 +302,15 @@ func (p *Provisioner) DeleteBackup(ctx context.Context, name, backupID string) (
 		return BackupInfo{}, fmt.Errorf("backup directory %q contains manifest for backup %q", backupID, manifest.ID)
 	}
 
+	root, err := p.volumesDir(name)
+	if err != nil {
+		return BackupInfo{}, err
+	}
+	if op, err := readBlockOperation(root, name); err != nil {
+		return BackupInfo{}, err
+	} else if op != nil && op.Request.Action == "restore-vm" && op.Request.ID == backupID {
+		return BackupInfo{}, errors.New("backup is needed by a pending VM restore")
+	}
 	info := backupInfoFromManifest(backupDir, manifest)
 	if err := removePathAll(backupDir); err != nil {
 		return BackupInfo{}, fmt.Errorf("delete backup %q for %q: %w", backupID, name, err)
@@ -309,6 +320,20 @@ func (p *Provisioner) DeleteBackup(ctx context.Context, name, backupID string) (
 }
 
 func (p *Provisioner) RestoreBackup(ctx context.Context, name, backupID string) (model.Instance, BackupInfo, error) {
+	return p.RestoreBackupWithTargets(ctx, name, backupID, nil)
+}
+
+func (p *Provisioner) RestoreBackupWithTargets(ctx context.Context, name, backupID string, targets map[string]string) (model.Instance, BackupInfo, error) {
+	inst, info, err := p.restoreImages(ctx, name, backupID, targets)
+	if err == nil && len(targets) > 0 {
+		if e := p.ApplyVolumeTargets(ctx, name, targets); e != nil {
+			err = fmt.Errorf("VM restored and stopped; finish storage placement with volume move: %w", e)
+		}
+	}
+	return inst, info, err
+}
+
+func (p *Provisioner) restoreImages(ctx context.Context, name, backupID string, targets map[string]string) (model.Instance, BackupInfo, error) {
 	if _, err := p.requireBackupVM(ctx, name); err != nil {
 		return model.Instance{}, BackupInfo{}, err
 	}
@@ -322,10 +347,6 @@ func (p *Provisioner) RestoreBackup(ctx context.Context, name, backupID string) 
 	if err != nil {
 		return model.Instance{}, BackupInfo{}, err
 	}
-	if err := p.ensureDiskLayout(ctx, &inst); err != nil {
-		return model.Instance{}, BackupInfo{}, err
-	}
-
 	manifest, backupDir, err := p.readBackupManifest(name, backupID)
 	if err != nil {
 		return model.Instance{}, BackupInfo{}, err
@@ -339,25 +360,30 @@ func (p *Provisioner) RestoreBackup(ctx context.Context, name, backupID string) 
 	if manifest.ID != backupID {
 		return model.Instance{}, BackupInfo{}, fmt.Errorf("backup directory %q contains manifest for backup %q", backupID, manifest.ID)
 	}
-	volumes, err := p.stageVolumeRestore(ctx, name, backupDir, manifest.Volumes)
+	for id := range targets {
+		if !slices.ContainsFunc(manifest.Volumes, func(v VolumeInfo) bool { return v.ID == id }) {
+			return model.Instance{}, BackupInfo{}, fmt.Errorf("volume %q is not in backup %q", id, backupID)
+		}
+	}
+	root, err := p.volumesDir(name)
 	if err != nil {
-		return model.Instance{}, BackupInfo{}, fmt.Errorf("stage volumes for %q: %w", name, err)
+		return model.Instance{}, BackupInfo{}, err
 	}
-	defer func() {
-		if err := volumes.cleanup(); err != nil && p.log != nil {
-			p.log.Warn("cleanup volume restore stage", "name", name, "err", err)
+	if op, err := readBlockOperation(root, name); err != nil {
+		return model.Instance{}, BackupInfo{}, err
+	} else if op != nil {
+		if err := p.volumeFence(ctx, name); err != nil {
+			return model.Instance{}, BackupInfo{}, err
 		}
-	}()
-
-	staged := make([]stagedRestoreFile, 0, 3)
-	cleanupStaged := func() {
-		for _, file := range staged {
-			_ = os.Remove(file.tmp)
+		if done, err := p.recoverBlock(ctx, root, *op, vmrunner.BlockRequest{Action: "restore-vm", ID: backupID}); done || err != nil {
+			return inst, backupInfoFromManifest(backupDir, manifest), err
 		}
 	}
-	defer cleanupStaged()
-
-	for _, target := range []struct {
+	if err := p.ensureDiskLayout(ctx, &inst); err != nil {
+		return model.Instance{}, BackupInfo{}, err
+	}
+	op := blockOperation{Request: vmrunner.BlockRequest{Action: "restore-vm", Name: name, ID: backupID, OperationID: uuid.NewString()}}
+	files := []struct {
 		backupPath string
 		dest       string
 		label      string
@@ -365,18 +391,43 @@ func (p *Provisioner) RestoreBackup(ctx context.Context, name, backupID string) 
 		{backupPath: manifest.Files.SerialLog, dest: inst.SerialLogPath, label: "serial log"},
 		{backupPath: manifest.Files.FirecrackerLog, dest: inst.LogPath, label: "firecracker log"},
 		{backupPath: manifest.Files.RootFS, dest: inst.RootFSPath, label: "rootfs"},
-	} {
+	}
+	var destinations []string
+	for _, target := range files {
+		if target.backupPath != "" {
+			destinations = append(destinations, target.dest)
+		}
+	}
+	if err := op.beginRestore(root, inst, destinations); err != nil {
+		return model.Instance{}, BackupInfo{}, err
+	}
+	abort := func(cause error) (model.Instance, BackupInfo, error) {
+		pending, err := readBlockOperation(root, name)
+		if err == nil && pending != nil {
+			_, err = p.reconcileVMRestore(context.WithoutCancel(ctx), root, *pending)
+		}
+		return model.Instance{}, BackupInfo{}, errors.Join(cause, err)
+	}
+	volumes, err := p.stageVolumeRestore(ctx, name, backupDir, manifest.Volumes, op)
+	if err != nil {
+		return abort(fmt.Errorf("stage volumes for %q: %w", name, err))
+	}
+	for _, target := range files {
 		if target.backupPath == "" {
 			continue
 		}
-		if err := storage.ValidatePath(filepath.Join(backupDir, target.backupPath)); err != nil {
-			return model.Instance{}, BackupInfo{}, err
+		src := filepath.Join(backupDir, target.backupPath)
+		if err := storage.ValidatePath(src); err != nil {
+			return abort(err)
 		}
-		stagedFile, err := prepareStagedRestoreFile(ctx, filepath.Join(backupDir, target.backupPath), target.dest, 0o660)
-		if err != nil {
-			return model.Instance{}, BackupInfo{}, fmt.Errorf("restore %s for %q from backup %q: %w", target.label, name, backupID, err)
+		tmp := (restoreEntry{Dest: target.dest}).stage(op.Request.OperationID)
+		if err := reflinkCloneFile(ctx, src, tmp); err != nil {
+			return abort(fmt.Errorf("restore %s for %q from backup %q: %w", target.label, name, backupID, err))
 		}
-		staged = append(staged, stagedFile)
+		if err := os.Chmod(tmp, 0660); err != nil {
+			return abort(err)
+		}
+		restoreCheckpoint("cloning")
 	}
 
 	restored := inst
@@ -394,34 +445,28 @@ func (p *Provisioner) RestoreBackup(ctx context.Context, name, backupID string) 
 	restored.LastError = ""
 	restored.DeletedAt = nil
 	restored.UpdatedAt = time.Now().UTC()
+	if volumes.stage != "" {
+		op.Releases = make(map[string]vmrunner.BlockVolume)
+		op.ImageSizes = make(map[string]int64)
+		for _, v := range volumes.replaced {
+			op.Releases[v.ID] = v.Block
+		}
+		for _, v := range manifest.Volumes {
+			if _, replaced := op.Releases[v.ID]; replaced {
+				op.ImageSizes[v.ID] = v.SizeBytes
+			}
+		}
+	}
 	if err := ctx.Err(); err != nil {
-		return model.Instance{}, BackupInfo{}, err
+		return abort(err)
 	}
-	replaced, err := commitStagedRestoreFiles(staged)
-	if err != nil {
-		return model.Instance{}, BackupInfo{}, fmt.Errorf("restore files for %q from backup %q: %w", name, backupID, err)
+	if err := op.prepareRestore(root, volumes.stage); err != nil {
+		return abort(err)
 	}
-	if err = volumes.publish(); err != nil {
-		err = fmt.Errorf("publish restored volumes: %w", err)
-	} else if err = p.store.UpdateInstance(ctx, restored); err != nil {
-		err = fmt.Errorf("update instance after restore: %w", err)
-	}
-	if err != nil {
-		rollbackErr := errors.Join(volumes.rollback(), rollbackCommittedRestoreFiles(replaced))
-		var cleanupErr error
-		if rollbackErr == nil {
-			cleanupErr = cleanupReplacedRestoreFiles(replaced)
-		}
-		if rollbackErr != nil || cleanupErr != nil {
-			return model.Instance{}, BackupInfo{}, fmt.Errorf("%w (file rollback failed: %v)", err, errors.Join(rollbackErr, cleanupErr))
-		}
-		return model.Instance{}, BackupInfo{}, err
-	}
-	if cleanupErr := cleanupReplacedRestoreFiles(replaced); cleanupErr != nil && p.log != nil {
-		p.log.Warn("cleanup restore rollback files", "name", name, "backup_id", backupID, "err", cleanupErr)
-	}
-
 	info := backupInfoFromManifest(backupDir, manifest)
+	if err := p.commitVMRestore(ctx, root, restored, op); err != nil {
+		return restored, info, err
+	}
 	p.recordEvent(restored.ID, "backup", "instance restored from backup", map[string]any{"backup_id": info.ID, "path": info.Path})
 	return restored, info, nil
 }
@@ -1431,27 +1476,35 @@ func prepareStagedRestoreFile(ctx context.Context, src, dest string, mode os.Fil
 
 // A tar stream expands holes into zeros. Avoid allocating empty stretches of
 // large disks on the destination, including a hole at the end of the image.
-func copySparse(dst *os.File, src io.Reader) error {
-	buf := make([]byte, 128<<10)
-	zeros := make([]byte, len(buf))
-	var size int64
-	for {
-		n, err := src.Read(buf)
-		if n > 0 {
-			if !bytes.Equal(buf[:n], zeros[:n]) {
-				if _, writeErr := dst.WriteAt(buf[:n], size); writeErr != nil {
-					return writeErr
-				}
+// Both tar and raw block streams expand holes into zeros. The destination
+// must be a new file; finish with Truncate to preserve a trailing hole.
+type sparseImage struct {
+	file *os.File
+	size int64
+}
+
+// Store parts can span 16 MiB. Keep the same hole granularity as tar imports.
+var zeroBlock [128 << 10]byte
+
+func (s *sparseImage) Write(data []byte) (int, error) {
+	for off := 0; off < len(data); off += len(zeroBlock) {
+		b := data[off:min(off+len(zeroBlock), len(data))]
+		if !bytes.Equal(b, zeroBlock[:len(b)]) {
+			if n, err := s.file.WriteAt(b, s.size); err != nil {
+				return off + n, err
 			}
-			size += int64(n)
 		}
-		if err == io.EOF {
-			return dst.Truncate(size)
-		}
-		if err != nil {
-			return err
-		}
+		s.size += int64(len(b))
 	}
+	return len(data), nil
+}
+
+func copySparse(dst *os.File, src io.Reader) error {
+	s := &sparseImage{file: dst}
+	if _, err := io.CopyBuffer(s, src, make([]byte, len(zeroBlock))); err != nil {
+		return err
+	}
+	return dst.Truncate(s.size)
 }
 
 func prepareStagedRestoreFileFromReader(src io.Reader, dest string, mode os.FileMode) (stagedRestoreFile, error) {

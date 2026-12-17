@@ -628,6 +628,15 @@ func (p *Provisioner) RestoreInstance(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
+	if inst.KindName() == model.KindVM && inst.State != model.StateDeleted {
+		dir, err := p.instanceDir(name)
+		if err != nil {
+			return err
+		}
+		if err := cleanupBackupScratch(dir); err != nil {
+			return err
+		}
+	}
 	return p.restoreInstance(ctx, inst)
 }
 
@@ -635,6 +644,22 @@ func (p *Provisioner) restoreInstance(ctx context.Context, inst model.Instance) 
 	if err := p.migrationFence(ctx, inst.Name); err != nil {
 		// Even a preparing transfer must not resurrect a previous runtime.
 		return err
+	}
+	if inst.KindName() == model.KindVM && inst.State == model.StateStopped && inst.FirecrackerPID == 0 {
+		root, err := p.volumesDir(inst.Name)
+		if err != nil {
+			return err
+		}
+		if op, err := readBlockOperation(root, inst.Name); err != nil {
+			return err
+		} else if op != nil {
+			if err := p.volumeFence(ctx, inst.Name); err != nil {
+				return err
+			}
+			if _, err := p.recoverBlock(ctx, root, *op, vmrunner.BlockRequest{}); err != nil {
+				return err
+			}
+		}
 	}
 	if pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID); err != nil || pending {
 		return err
@@ -909,6 +934,19 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	if opts.SaveState && inst.State == model.StateStopped && inst.FirecrackerPID == 0 {
 		return inst, fmt.Errorf("instance %q is already stopped", name)
 	}
+	// A persisted stop is retried as a plain shutdown by reconciliation.
+	// Reject unsupported strict saves before recording any stop intent.
+	if opts.SaveState && inst.KindName() == model.KindVM {
+		volumes, err := p.ListVolumes(name)
+		if err != nil {
+			return inst, err
+		}
+		for _, v := range volumes {
+			if v.Attached && v.Block.Token != "" {
+				return inst, fmt.Errorf("stop --save-state is not supported with attached block volume %q", v.ID)
+			}
+		}
+	}
 	if !opts.reconciling && inst.KindName() == model.KindVM {
 		cancelled, err := p.store.CancelRestart(ctx, inst.ID)
 		if err != nil {
@@ -1138,6 +1176,16 @@ type StartOptions struct{ DiscardState bool }
 func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts StartOptions) (inst model.Instance, err error) {
 	if err := p.migrationFence(ctx, name); err != nil {
 		return inst, err
+	}
+	// Fence before reconciliation, hydration or recording a start attempt.
+	root, err := p.volumesDir(name)
+	if err != nil {
+		return inst, err
+	}
+	if op, err := readBlockOperation(root, name); err != nil {
+		return inst, err
+	} else if op != nil {
+		return inst, fmt.Errorf("%w: pending block operation %s %s", ErrStartRejected, op.Request.Action, op.Request.ID)
 	}
 	inst, err = p.ReconcileInstanceRuntime(ctx, name)
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 	"srv/internal/model"
 	"srv/internal/nethelper"
 	"srv/internal/storage"
@@ -183,6 +184,34 @@ func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, 
 	if err := runtimeProof.VerifyInstanceAbsent(ctx, vmrunner.StartResultRequest{Name: inst.Name, InstanceID: inst.ID, RequestID: inst.StartRequestID, HostBootID: inst.StartBootID}); err != nil {
 		return r, err
 	}
+	if moved {
+		root, err := p.volumesDir(inst.Name)
+		if err != nil {
+			return r, err
+		}
+		if op, err := readBlockOperation(root, inst.Name); err != nil {
+			return r, err
+		} else if op != nil {
+			if op.Request.Action != "delete" {
+				return r, errors.New("unexpected pending operation on migrated source")
+			}
+			if err := p.finishDelete(ctx, root, *op); err != nil {
+				return r, err
+			}
+		}
+		volumes, err := p.ListVolumes(inst.Name)
+		if err != nil {
+			return r, err
+		}
+		for _, v := range volumes {
+			if v.Block.Token == "" {
+				continue
+			}
+			if err := p.deleteBlock(ctx, root, inst.Name, v); err != nil {
+				return r, err
+			}
+		}
+	}
 	// No runner admission while holding payload: hydration/drain can otherwise
 	// form a lock cycle. Match import's payload -> admission order. Surviving
 	// Btrfs children retain it until their destructive work ends.
@@ -218,6 +247,19 @@ func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, 
 				}
 			}
 			tailnetDisposition = "removed"
+		}
+	}
+	if moved {
+		// All block releases are durable. Atomically retire the remaining
+		// image inventory before recursive removal can leave a half-deleted
+		// volume. Retries still validate any live inventory and pending op.
+		root := filepath.Join(dir, "volumes")
+		retired := filepath.Join(dir, ".released-volumes")
+		if err := unix.Renameat2(unix.AT_FDCWD, root, unix.AT_FDCWD, retired, unix.RENAME_NOREPLACE); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return r, err
+		}
+		if err := storage.SyncPath(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return r, err
 		}
 	}
 	if err := removeTree(ctx, dir); err != nil {

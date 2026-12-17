@@ -15,12 +15,31 @@ $bb mount -t proc proc /proc
 $bb ip route add 169.254.169.254/32 dev eth0
 nonce=$($bb wget -qO- http://169.254.169.254/srv/boot_nonce)
 echo "$nonce" >/attempt
-$bb mount /dev/vdb /db
+dirs='/ /db /log'
+if $bb grep -qw mixed /proc/cmdline; then
+    $bb mount -t sysfs sysfs /sys
+    $bb mount -t xfs /dev/vdb /db
+    $bb mount -t ext4 /dev/vdd /raw
+    $bb mount -t ext4 /dev/vde /thin
+    dirs="$dirs /raw /thin"
+    # Grow changes the block capacity, not the guest filesystem.
+    if $bb grep -qw seed /proc/cmdline; then
+        [ "$($bb cat /sys/block/vdb/size)" = 655360 ]
+    else
+        [ "$($bb cat /sys/block/vdb/size)" = 786432 ]
+    fi
+else
+    $bb mount /dev/vdb /db
+fi
 $bb mount /dev/vdc /log
-for dir in / /db /log; do
+for dir in $dirs; do
     case " $($bb cat /proc/cmdline) " in
         *' seed '*) echo "$dir-before" >"$dir/value"; echo stale >"$dir/deleted" ;;
-        *' update '*) echo "$dir-after" >"$dir/value"; echo created >"$dir/added"; $bb rm "$dir/deleted" ;;
+        *' update '*)
+            [ "$($bb cat "$dir/value")" = "$dir-before" ]
+            echo "$dir-after" >"$dir/value"; echo created >"$dir/added"; $bb rm "$dir/deleted" ;;
+        *' overwrite-blocks '*)
+            case "$dir" in /raw|/thin) echo overwritten >"$dir/value" ;; esac ;;
         *' mutate '*) echo overwritten >"$dir/value" ;;
         *)
             [ "$($bb cat "$dir/value")" = "$dir-after" ]
@@ -29,6 +48,9 @@ for dir in / /db /log; do
     esac
 done
 $bb sync
+if $bb grep -qw mixed /proc/cmdline && $bb grep -qw update /proc/cmdline; then
+    $bb nc -l -p 7001 -e /freeze /db /thin /log / &
+fi
 echo "kernel=$($bb uname -r) generation=$($bb cat /usr/lib/modules/generation.ko)"
 if $bb grep -qw failboot /proc/cmdline; then
     echo "srv-boot: {\"nonce\":\"$nonce\",\"error\":\"fixture failure\"}"

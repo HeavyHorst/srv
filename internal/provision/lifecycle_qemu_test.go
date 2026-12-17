@@ -3,8 +3,10 @@
 package provision
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,6 +23,7 @@ import (
 	"time"
 
 	"srv/internal/model"
+	"srv/internal/offsite"
 	"srv/internal/storage"
 	"srv/internal/store"
 	"srv/internal/vmrunner"
@@ -50,6 +53,23 @@ func TestQEMULifecycle(t *testing.T) {
 	p.networkHelper = noopNetworkHelper{}
 	const name = "demo"
 	const id = "01d5dbaf-90a3-43c5-a3c3-431590e772fd"
+	createVM := func(name, id string) model.Instance {
+		t.Helper()
+		vm := provisionTestInstance(cfg, name, model.StateStopped, time.Now())
+		vm.ID = id
+		vm.GuestNetwork = model.GuestNetworkHost
+		vm.MemoryMiB, vm.VCPUCount, vm.RootFSSizeBytes = 128, 1, 32<<20
+		if *phase == "volumes" {
+			vm.MemoryMiB = 256
+		}
+		vm.KernelPath, vm.InitrdPath = filepath.Join(cfg.ImagesDir(), "old"), ""
+		must(os.MkdirAll(filepath.Dir(vm.SerialLogPath), 0770))
+		must(storage.CreateSubvolume(ctx, filepath.Dir(vm.RootFSPath)))
+		must(exec.Command("cp", "/old.img", vm.RootFSPath).Run())
+		must(os.Chmod(vm.RootFSPath, 0660))
+		must(st.CreateInstance(ctx, vm))
+		return vm
+	}
 	start := func(mode string) model.Instance {
 		t.Helper()
 		p.cfg.ExtraKernelArgs = "quiet " + mode
@@ -78,10 +98,16 @@ func TestQEMULifecycle(t *testing.T) {
 	volumeDigest := func() []byte {
 		t.Helper()
 		digest := sha256.New()
-		for _, vol := range []string{"db", "log"} {
-			data, err := os.ReadFile(filepath.Join(cfg.InstancesDir(), name, "volumes", vol, "data.img"))
+		for _, vol := range []string{"db", "log", "raw"} {
+			path := filepath.Join(cfg.InstancesDir(), name, "volumes", vol, "data.img")
+			if vol == "raw" && *phase == "a" {
+				path = "/dev/vdb"
+			}
+			f, err := os.Open(path)
 			must(err)
-			digest.Write(data)
+			_, err = io.Copy(digest, f)
+			must(err)
+			must(f.Close())
 		}
 		return digest.Sum(nil)
 	}
@@ -152,17 +178,95 @@ func TestQEMULifecycle(t *testing.T) {
 		_, err = os.Stat(filepath.Join(cfg.InstancesDir(), name, "ram-state", "state.json"))
 		must(err)
 		fmt.Println("RAM-CACHED")
-	case "first":
-		vm := provisionTestInstance(cfg, name, model.StateStopped, time.Now())
-		vm.ID = id
-		vm.GuestNetwork = model.GuestNetworkHost
-		vm.MemoryMiB, vm.VCPUCount, vm.RootFSSizeBytes = 128, 1, 32<<20
-		vm.KernelPath, vm.InitrdPath = filepath.Join(cfg.ImagesDir(), "old"), ""
-		must(os.MkdirAll(filepath.Dir(vm.SerialLogPath), 0770))
-		must(storage.CreateSubvolume(ctx, filepath.Dir(vm.RootFSPath)))
-		must(exec.Command("cp", "/old.img", vm.RootFSPath).Run())
-		must(os.Chmod(vm.RootFSPath, 0660))
-		must(st.CreateInstance(ctx, vm))
+	case "interrupt-db", "interrupt-thin":
+		interruptSnapshot(t, p, name, strings.TrimPrefix(*phase, "interrupt-"))
+	case "recovered":
+		start("mixed verify")
+		stop()
+	case "import":
+		archive, err := os.Open("/disk/mixed.zst")
+		must(err)
+		defer archive.Close()
+		vm, _, err := p.ImportInstance(ctx, model.Actor{}, archive)
+		must(err)
+		volumes, err := p.ListVolumes(name)
+		must(err)
+		if len(volumes) != 4 {
+			t.Fatal("missing imported volumes", volumes)
+		}
+		for _, v := range volumes {
+			if v.Block != (vmrunner.BlockVolume{}) || !v.Attached {
+				t.Fatal("expected attached portable image", v.ID)
+			}
+		}
+		must(exec.Command("ip", "tuntap", "add", "dev", vm.TapDevice, "mode", "tap", "user", "101").Run())
+		must(exec.Command("ip", "link", "set", vm.TapDevice, "up").Run())
+		start("mixed verify")
+		stop()
+		// The frozen generation survived a host reboot. Check the restored
+		// files against verified store bytes, including sparse regions.
+		vault, err := offsite.Open(offsite.Config{Directory: "/disk/chunk-store"})
+		must(err)
+		backups, err := vault.List(ctx, name)
+		must(err)
+		if len(backups) != 1 {
+			t.Fatal("unexpected frozen generations", backups)
+		}
+		want := map[string]string{}
+		must(vault.Restore(ctx, backups[0].ID, func(meta json.RawMessage, load func(string, int64, io.Writer) error) error {
+			_, err := p.RestoreOffsite(ctx, model.Actor{}, "copy", meta, func(id string, size int64, dst io.Writer) error {
+				h := sha256.New()
+				err := load(id, size, io.MultiWriter(dst, h))
+				want[id] = fmt.Sprintf("%x", h.Sum(nil))
+				return err
+			})
+			return err
+		}))
+		for id, path := range map[string]string{"rootfs": "disk/rootfs.img", "volume-db": "volumes/db/data.img", "volume-thin": "volumes/thin/data.img", "volume-log": "volumes/log/data.img"} {
+			got, err := diskDigest(ctx, filepath.Join(cfg.InstancesDir(), "copy", path))
+			must(err)
+			if got != want[id] {
+				t.Fatal("offsite restore mismatch", id)
+			}
+		}
+		t.Log("verified direct restore of frozen generation", backups[0].ID)
+	case "first", "volumes":
+		createVM(name, id)
+		if *phase == "volumes" {
+			testMixedVolumes(t, p, name, func(mode string) {
+				vm := start("mixed " + mode)
+				if mode == "update" {
+					if _, err := p.StopWithOptions(ctx, name, StopOptions{SaveState: true}); err == nil || !strings.Contains(err.Error(), "attached block volume") {
+						t.Fatal("expected strict RAM save rejection", err)
+					}
+					if after := reconcile(); after.State != model.StateReady || after.FirecrackerPID != vm.FirecrackerPID {
+						t.Fatal("rejected RAM save interrupted the guest")
+					}
+					store, err := offsite.Open(offsite.Config{Directory: "/disk/chunk-store"})
+					must(err)
+					generation, err := store.Create(ctx, name, func(save offsite.SaveDisk) (json.RawMessage, error) {
+						return p.CaptureOffsite(ctx, name, []string{"/bin/nc", "10.0.0.2", "7001"}, save)
+					})
+					must(err)
+					if generation.SizeBytes != (32+384+16+32)<<20 {
+						t.Fatal("incorrect frozen inventory", generation)
+					}
+					must(store.Verify(ctx, generation.ID, ValidateOffsite))
+					t.Log("verified frozen XFS, thin LV and image disks", generation.ID)
+					must(p.ChangeVolume(ctx, name, "backup", "thin", 0))
+					live, err := p.CreateBackup(ctx, name)
+					must(err)
+					if len(live.Volumes) != 3 || live.Volumes[0].ID != "db" || live.Volumes[1].ID != "log" || live.Volumes[2].ID != "thin" {
+						t.Fatal("wrong online backup inventory", live.Volumes)
+					}
+					if after := reconcile(); after.State != model.StateReady || after.FirecrackerPID != vm.FirecrackerPID {
+						t.Fatal("backup interrupted the guest")
+					}
+				}
+				stop()
+			})
+			return
+		}
 		for _, id := range []string{"log", "db"} {
 			must(p.ChangeVolume(ctx, name, "create", id, 16<<20))
 		}
@@ -337,6 +441,11 @@ func TestQEMULifecycle(t *testing.T) {
 		start("verify")
 		stop()
 		t.Log("guest verified both volumes after live backup and restore")
+		// Include a detached device from the mixed guest. Only the source
+		// has the physical disk; the destination must receive its bytes.
+		original := rawDigest(t)
+		must(p.ChangeVolume(ctx, name, "attach", "raw", 0, VolumeOptions{Device: "db"}))
+		must(p.ChangeVolume(ctx, name, "detach", "raw", 0))
 		for _, token := range []string{"interrupted", "retry"} {
 			_, err = p.PrepareMigration(ctx, name, "target", token)
 			must(err)
@@ -384,6 +493,18 @@ func TestQEMULifecycle(t *testing.T) {
 		if _, err = p.Start(ctx, name); err == nil || !strings.Contains(err.Error(), "fenced by migration") {
 			t.Fatal("completed source not fenced", err)
 		}
+		p.SetCleanup("source", func(context.Context, model.Instance) error { return nil })
+		deleted, err := p.Delete(ctx, name)
+		must(err)
+		if deleted.State != model.StateDeleted {
+			t.Fatal("completed source not deleted", deleted.State)
+		}
+		// A different VM must be able to claim the same physical device.
+		next := createVM("reclaim", "dc96af4f-bf3d-4d1f-8baf-656adf60bbcd")
+		must(p.ChangeVolume(ctx, next.Name, "attach", "raw", 0, VolumeOptions{Device: "db"}))
+		if rawDigest(t) != original {
+			t.Fatal("migration, source deletion or reclaim modified RAW")
+		}
 	case "b":
 		listener, err := net.Listen("tcp", "192.0.2.2:8888")
 		must(err)
@@ -416,6 +537,11 @@ func TestQEMULifecycle(t *testing.T) {
 		}
 		if string(volumeDigest()) != string(want) {
 			t.Fatal("volume checksum mismatch")
+		}
+		vols, err := p.ListVolumes(name)
+		must(err)
+		if len(vols) != 3 || vols[2].ID != "raw" || vols[2].Attached || vols[2].Block.Token != "" {
+			t.Fatal("lost detached raw image", vols)
 		}
 		must(exec.Command("ip", "tuntap", "add", "dev", imported.TapDevice, "mode", "tap", "user", "101").Run())
 		must(exec.Command("ip", "link", "set", imported.TapDevice, "up").Run())

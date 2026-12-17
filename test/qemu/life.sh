@@ -7,7 +7,7 @@ mkdir /sys/fs/cgroup/runner
 mount -t btrfs /dev/vda /disk
 chmod 755 /
 ip link set lo up
-if [ "$1" = first ]; then
+if [ "$1" = first ] || [ "$1" = volumes ] || [ "$1" = import ]; then
     modprobe dummy numdummies=1
     ip addr add 192.0.2.1/24 dev dummy0
     ip link set dummy0 up
@@ -25,14 +25,39 @@ if [ "$1" = vault ]; then
     /sbin/sshd -e -f /dev/null -h /server -p 2222 -o AuthorizedKeysFile=/allowed -o PasswordAuthentication=no -o AllowUsers=root
     exec /front.test -test.v -test.run '^TestColdVault$' -test.timeout=180s
 fi
-if [ -f /cold-store ]; then
+if [ "$1" = orb ] || [ "$1" = wake ]; then
     export SRV_COLD_STORAGE_HOST=192.0.2.2 SRV_COLD_STORAGE_KEY=/client SRV_COLD_STORAGE_KNOWN_HOSTS=/known_hosts SRV_RAM_CACHE_SIZE=512M
 fi
 # Enable capture but force the disk fallback for both 128 and 256 MiB guests.
 if [ "$1" = first ] || [ "$1" = wake ]; then export SRV_RAM_CACHE_SIZE=64M; fi
 export SRV_DATA_DIR=/disk/data SRV_VM_RUNNER_SOCKET=/run/runner.sock
 export SRV_BASE_KERNEL=/disk/data/images/new SRV_BASE_ROOTFS=/disk/data/images/new.img
+if [ "$1" = volumes ]; then
+    grep -qw srv.mode=life-volumes /proc/cmdline
+    [ "$(cat /sys/block/vdb/serial)" = srv-test-raw ]
+    [ "$(cat /sys/block/vdc/serial)" = srv-test-pv ]
+    modprobe dm_thin_pool
+    modprobe dm_snapshot
+    mkdir -p /etc/lvm /etc/srv /run/lock/lvm /usr /var/lib
+    ln -s /sbin /usr/sbin
+    # The initramfs has devtmpfs but no udev or dmeventd.
+    cat >/etc/lvm/lvm.conf <<'EOF'
+activation { udev_sync=0 udev_rules=0 monitoring=0 }
+backup { backup=0 archive=0 }
+EOF
+    vgcreate vg /dev/vdc
+    lvcreate --type thin-pool -L 256M -n pool vg
+    mkfs.ext4 -q /dev/vdb
+    /vmrunner.test -test.v -test.run '^TestBlockJailIntegration$'
+    TMPDIR=/disk /life.test -test.v -test.run '^TestRestoreCrashRecovery$'
+    echo '{"pools":{"fast":"vg","thin":"vg/pool","missing":"absent","badthin":"vg/missing"},"devices":{"db":"/dev/vdb","child":"/dev/vdb1"}}' >/etc/srv/volumes.json
+elif [ "$1" = import ]; then
+    mv /disk/data /disk/original
+fi
 if [ "$1" = a ]; then
+    [ "$(cat /sys/block/vdb/serial)" = srv-test-raw ]
+    mkdir -p /etc/srv /var/lib
+    echo '{"devices":{"db":"/dev/vdb"}}' >/etc/srv/volumes.json
     /snapshot.test -test.v -test.run '^TestLifecycleSnapshot$'
     mv /disk/data /disk/original
     # Reassemble the root and its one nested disk before starting the runner.
@@ -51,8 +76,9 @@ touch "$SRV_DATA_DIR/.host-locks/payload.lock"
 chmod 660 "$SRV_DATA_DIR/.host-locks/payload.lock"
 /sbin/ip tuntap add dev tap-1234567890 mode tap user 101
 ip link set tap-1234567890 up
+if [ "$1" = volumes ]; then ip addr add 10.0.0.1/30 dev tap-1234567890; fi
 runner() {
-    /runner -client-group root -firecracker-bin /firecracker -jailer-bin /jailer -cgroup-root /runner &
+    /runner -client-group srv -firecracker-bin /firecracker -jailer-bin /jailer -cgroup-root /runner &
     pid=$!
     timeout 5 sh -c 'until [ -S /run/runner.sock ]; do sleep .1; done'
 }
@@ -70,7 +96,50 @@ test_phase() {
 }
 runner
 test_phase "$1"
-if [ "$1" = orb ]; then
+if [ "$1" = volumes ]; then
+    for id in db thin; do
+        export RUNNER_PID="$pid"
+        test_phase "interrupt-$id"
+        wait "$pid" || true
+        test "$(lvs --noheadings -o lv_name vg | wc -l)" -eq 4
+        rm -f /run/runner.sock
+        runner
+        test "$(lvs --noheadings -o lv_name vg | wc -l)" -eq 3
+    done
+    # Match install.sh: a distinct control-plane UID, shared srv group,
+    # root-owned data root and lock. Never chown the readonly backup disks.
+    echo 'srv:x:102:101:srv:/:/bin/sh' >>/etc/passwd
+    chmod 1777 /tmp
+    btrfs subvolume create "$SRV_DATA_DIR/.snapshots"
+    chown 102:101 "$SRV_DATA_DIR/.snapshots"
+    chown -R 102:101 "$SRV_DATA_DIR/state" "$SRV_DATA_DIR/instances"
+    chown 0:101 "$SRV_DATA_DIR/.host-locks/payload.lock"
+    # The raw test disk is no longer used as a filesystem. Seed a non-sparse
+    # region, change one block and check both independent snapshot images.
+    dd if=/dev/urandom of=/dev/vdb bs=1M count=12
+    before=$(sha256sum /dev/vdb | cut -d' ' -f1)
+    /snapshot.test -test.v -test.run '^TestLifecycleSnapshot$'
+    dd if=/dev/zero of=/dev/vdb bs=4096 seek=513 count=1
+    /snapshot.test -test.v -test.run '^TestLifecycleSnapshot$'
+    set -- "$SRV_DATA_DIR"/.snapshots/*/root
+    test "$#" = 2
+    raw=instances/demo/volumes/raw-source
+    test ! -e "$SRV_DATA_DIR/$raw/.backup-mirror"
+    test ! -e "$SRV_DATA_DIR/$raw/data.img"
+    test "$(sha256sum "$1/$raw/data.img" | cut -d' ' -f1)" = "$before"
+    test "$(sha256sum /dev/vdb | cut -d' ' -f1)" != "$before"
+    cmp "$2/$raw/data.img" /dev/vdb
+    test "$(lvs --noheadings -o lv_name vg | wc -l)" -eq 3
+    latest=$(basename "$(dirname "$2")")
+    mv /disk/data /disk/prior
+    snap=/disk/prior/.snapshots/$latest
+    btrfs subvolume snapshot "$snap/root" /disk/data
+    rmdir /disk/data/instances/demo/disk
+    btrfs subvolume snapshot "$snap/disk-000000" /disk/data/instances/demo/disk
+    restart_runner
+    test_phase recovered
+    set -- volumes
+elif [ "$1" = orb ]; then
     /snapshot.test -test.v -test.run '^TestOrbColdRetention$' -test.timeout=120s
 elif [ "$1" = wake ]; then
     /snapshot.test -test.v -test.run '^TestOrbSlowCacheStop$' -test.timeout=135s

@@ -56,7 +56,8 @@ mode 0600). `TS_AUTHKEY`, `TS_CLIENT_ID`, `TS_CLIENT_SECRET`, `TS_CONTROL_URL`, 
 `SRV_ADVERTISE_TAGS` are supported. Use a dedicated frontend node identity; it
 does not need credentials for creating guest nodes. Restrict tailnet access so
 the frontend can reach the configured backend SSH ports and intended users can
-reach the frontend.
+reach the frontend. For cold migration, each source backend must also be able
+to resolve and reach the destination's configured SSH address and port.
 
 ```bash
 sudo systemctl daemon-reload
@@ -112,6 +113,13 @@ a `hosts` array with `host`, `data`, and optional `error`. Partial failures reta
 successful results, print errors, and exit nonzero. Host-local operations such
 as pools, integrations, snapshots, and raw imports require `--host`.
 
+For [offsite backups](../tasks/offsite-backups.md), `backup create NAME --store STORE`
+runs on the VM's host. Use `--host` for `backup status` and `backup watch` on the
+host that started the job. Select a backend with `--host` for `backup verify`,
+`backup restore-test`, `backup vacuum` and `backup restore` (the destination).
+For `backup list NAME --store STORE`, specify `--host` or use `HOST/NAME` so the
+frontend can find the store even after the VM has been deleted.
+
 Short VM names resolve only when all hosts answer and exactly one active source
 matches. Use `host/name` or `--host` when ambiguous or when another host is down.
 Completed migration sources remain visible but are excluded from short-name
@@ -138,11 +146,15 @@ admission checks.
 ssh srv migrate a/demo --to b
 ```
 
-The frontend checks destination placement and both native-transfer runners before
-stopping the source, records the existing durable source start fence, and asks
-the source runner for a readonly disk snapshot. The runners reuse coldstore's
-validated Btrfs send/receive, with streams relayed through the frontend's pinned
-SSH connections and bounded pipes. No additional host-to-host SSH key is needed.
+Before stopping or fencing the source, the frontend checks destination placement,
+both runners and the direct SSH route from source to destination. The source
+uses the destination address and host key pinned in the frontend configuration.
+If the route check fails, correct DNS, tailnet access or the host key and retry.
+
+After preparation, the source runner takes a readonly disk snapshot. The source
+sends the Btrfs streams and VM metadata directly to the destination. The frontend
+passes a one-use ticket for each connection, not the disk contents. No additional
+host-to-host SSH key is needed.
 
 An offloaded source disk is automatically hydrated on the source host during
 preparation, before taking the transfer snapshot. Allow local space for the full
@@ -164,19 +176,20 @@ The destination verifies the received UUID, rootfs size and SHA256 before
 publication, creates a writable snapshot for the VM, and imports its metadata
 and logs using the existing archive framing (without rootfs bytes). This stream
 also carries attached and detached [volumes](../tasks/volumes.md) and their local
-backup copies in full. Upgrade both hosts before migrating a VM with volumes.
-A root-owned
-receipt binds this writable incarnation to its retained original base so onward
+backup copies in full. RAW and LVM devices arrive as images, not device bindings.
+
+A root-owned receipt binds this writable incarnation to its retained original base so onward
 and return migrations can remain incremental. The existing SQLite import receipt
 still fences incomplete imports. Only after the destination commits does the
 frontend complete the source, clean up its export snapshot, and start the
 destination if the source was previously running. An already stopped VM stays
-stopped. `migrate`
-currently reports text and progress, and rejects `--json` before doing any work. The
-frontend needs no disk-sized buffer, but all transfer traffic crosses its network
-connection. This is cold migration: downtime includes hashing, transfer and startup.
+stopped. `migrate` reports text and progress, and rejects `--json` before doing
+any work. Downtime includes hashing, transfer and startup.
 
 ### Enable native transfer
+
+Upgrade `srv-front`, `srv` and `srv-vm-runner` on the participating hosts before
+migrating any VM. Direct transfers do not fall back to the old frontend relay.
 
 Set `SRV_MIGRATION_STORE` in each backend's `/etc/srv/srv.env`, then restart its
 runner. The directory must already exist on the **same Btrfs filesystem as that
@@ -196,7 +209,7 @@ subvolumes. The capability check verifies filesystem identity, not compatibility
 of mount aliases with incremental send. Do not relocate existing instances by
 changing `SRV_DATA_DIR`: their stored paths are absolute.
 
-This is an explicit trust grant: a configured trusted frontend can relay native
+This is an explicit trust grant: a configured trusted frontend can authorize native
 streams to a privileged receiver. Btrfs receive is **not** safe for malicious
 streams. Trust the frontend and every participating source host; isolate them
 from untrusted users and machines. Public `import` still accepts portable

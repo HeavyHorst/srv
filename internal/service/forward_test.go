@@ -116,6 +116,33 @@ func TestForwardedCommandsPreserveUserIsolation(t *testing.T) {
 	}
 }
 
+func TestMigrationStreamTicketIsSingleUse(t *testing.T) {
+	app := &App{}
+	ticket := migrationTicket{peer: make(chan gssh.Session), done: make(chan struct{})}
+	var key [32]byte
+	copy(key[:], uuid.NewString())
+	app.migrationTickets.Store(key, ticket)
+	attempt := func(key string) int {
+		sess := newServiceTestSession(t.Context(), key+"payload", false, []string{"migration-stream"})
+		app.handleSession(sess)
+		return sess.exitCode
+	}
+	if attempt(strings.Repeat("x", 32)) == 0 {
+		t.Fatal("accepted unknown ticket")
+	}
+	done := make(chan int, 1)
+	go func() { done <- attempt(string(key[:])) }()
+	peer := <-ticket.peer
+	if attempt(string(key[:])) == 0 {
+		t.Fatal("reused live ticket")
+	}
+	data, err := io.ReadAll(peer)
+	close(ticket.done)
+	if code := <-done; err != nil || code != 0 || string(data) != "payload" {
+		t.Fatalf("direct stream: %d %q %v", code, data, err)
+	}
+}
+
 // Exercise the real frontend protocol against two SSH backends, SQLite stores,
 // and native disk/metadata streams. Tailnet identity and the privileged runner
 // are substituted; no hypervisor is needed to migrate an already stopped VM.
@@ -186,7 +213,7 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 				http.Error(w, err.Error(), 400)
 				return
 			}
-			result := vmrunner.MigrationDiskResult{SerializedPayload: true}
+			result := vmrunner.MigrationDiskResult{SerializedPayload: true, DirectBtrfs: true}
 			switch q.Action {
 			case "check", "cleanup", "discard":
 			case "prepare":
@@ -267,6 +294,7 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 			t.Fatal(err)
 		}
 		app := &App{cfg: cfg, store: st, provisioner: p, log: logger, localAPI: localAPI}
+		app.migrationDial = (&net.Dialer{}).DialContext
 		app.backendID = "fixture-" + name
 		p.SetCleanup(app.backendID, app.closeInstanceGateways)
 		apps = append(apps, app)
@@ -277,6 +305,15 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
+		}
+		if name == "a" {
+			// Only the first direct dial reaches the wrong SSH server. Both
+			// frontend control connections still reach the correct hosts.
+			var first sync.Once
+			app.migrationDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				first.Do(func() { addr = listener.Addr().String() })
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			}
 		}
 		server := &gssh.Server{HostSigners: []gssh.Signer{signer}, Handler: app.handleSession}
 		done := make(chan error, 1)
@@ -347,6 +384,14 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 	}
 	if err := json.Unmarshal(out.Bytes(), &nodes); err != nil || len(nodes.Hosts) != 2 || nodes.Hosts[0].Host != "a" || nodes.Hosts[0].Data.Instances.Total != 1 || nodes.Hosts[1].Data.Instances.Total != 0 || len(nodes.Hosts[0].Data.Capacity) != 3 {
 		t.Fatalf("wrong per-host stats: %s %v", &out, err)
+	}
+	out.Reset()
+	stderr.Reset()
+	if err := router.Run(ctx, actor, []string{"migrate", "a/demo", "--to", "b"}, nil, &out, &stderr); err == nil || !strings.Contains(err.Error(), "source not prepared") || !strings.Contains(stderr.String(), "host key pin mismatch") {
+		t.Fatalf("expected pinned direct route failure: %v %s", err, &stderr)
+	}
+	if _, err := apps[0].store.GetMigration(ctx, source.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("failed preflight created a migration fence: %v", err)
 	}
 	out.Reset()
 	stderr.Reset()

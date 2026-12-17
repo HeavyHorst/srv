@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 	"srv/internal/coldstore"
 	"srv/internal/storage"
 )
@@ -204,8 +205,13 @@ func TestPayloadBtrfsRunnerIntegration(t *testing.T) {
 	stop()
 	check := q
 	check.Action = "check"
+	legacy := invoke(ctx, check, bytes.NewReader(nil))
+	check.DirectBtrfs = true
 	capability := invoke(ctx, check, bytes.NewReader(nil))
 	release()
+	if legacy.Code != 409 {
+		t.Fatalf("legacy migration check: %d %s", legacy.Code, legacy.Body.String())
+	}
 	if w.Code == 200 || payload.Len() != stream.Len() || capability.Code != 200 {
 		t.Fatalf("serialization/capability: receive=%d unread=%d/%d check=%d", w.Code, payload.Len(), stream.Len(), capability.Code)
 	}
@@ -215,8 +221,64 @@ func TestPayloadBtrfsRunnerIntegration(t *testing.T) {
 	if w := invoke(ctx, tooBig, payload); w.Code == 200 || payload.Len() != stream.Len() || !strings.Contains(w.Body.String(), "available disk") {
 		t.Fatalf("native admission consumed rejected payload: %d %s", w.Code, w.Body.String())
 	}
+	incoming := filepath.Join(s.config.MigrationStoreDir, ".incoming-"+token)
+	if w := invoke(ctx, q, bytes.NewReader(stream.Bytes()[:8])); w.Code != 409 {
+		t.Fatalf("truncated receive: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(incoming + ".intent"); err != nil {
+		t.Fatal("missing receive intent", err)
+	}
 	if w := invoke(ctx, q, bytes.NewReader(stream.Bytes())); w.Code != 200 {
-		t.Fatalf("native receive: %d %s", w.Code, w.Body.String())
+		t.Fatalf("native receive after interruption: %d %s", w.Code, w.Body.String())
+	}
+	// Recreate the crash boundary after coldstore publication but before
+	// intent promotion. Even a valid immutable disk is not yet ready.
+	if err := os.Rename(incoming, incoming+".intent"); err != nil {
+		t.Fatal(err)
+	}
+	// Reserve space only on the disposable 2 GiB guest disk. Prove a fresh
+	// copy would be denied while the published object's retry still succeeds.
+	if cmdline, _ := os.ReadFile("/proc/cmdline"); bytes.Contains(cmdline, []byte("srv.mode=btrfs")) {
+		filler, err := os.Create(filepath.Join(data, "filler"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer filler.Close()
+		const chunk = 64 << 20
+		for offset := int64(0); offset < 1<<30 && storage.CheckDiskSpace(data, object.Size) == nil; offset += chunk {
+			if err := unix.Fallocate(int(filler.Fd()), 0, offset, chunk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fresh := q
+		fresh.Token = uuid.NewString()
+		fresh.Transfer.Disk.ID = fresh.Token
+		payload = bytes.NewReader(stream.Bytes())
+		if w := invoke(ctx, fresh, payload); w.Code != 409 || payload.Len() != stream.Len() || !strings.Contains(w.Body.String(), "available disk") {
+			t.Fatalf("second copy not denied before receive: %d %s", w.Code, w.Body.String())
+		}
+	}
+	for _, action := range []string{"publish", "discard"} {
+		pending := q
+		pending.Action, pending.SourceID, pending.InstanceID = action, q.InstanceID, uuid.NewString()
+		if w := invoke(ctx, pending, bytes.NewReader(nil)); w.Code != 409 || !strings.Contains(w.Body.String(), "receipt mismatch") {
+			t.Fatalf("pending %s: %d %s", action, w.Code, w.Body.String())
+		}
+	}
+	other := q
+	other.InstanceID = uuid.NewString()
+	payload = bytes.NewReader(stream.Bytes())
+	if w := invoke(ctx, other, payload); w.Code != 409 || payload.Len() != stream.Len() {
+		t.Fatalf("mismatched retry: %d unread=%d %s", w.Code, payload.Len(), w.Body.String())
+	}
+	if w := invoke(ctx, tooBig, payload); w.Code != 409 || payload.Len() != stream.Len() || !strings.Contains(w.Body.String(), "differs from source") {
+		t.Fatalf("mismatched object: %d %s", w.Code, w.Body.String())
+	}
+	if w := invoke(ctx, q, payload); w.Code != 200 || payload.Len() != 0 {
+		t.Fatalf("native receive retry: %d unread=%d %s", w.Code, payload.Len(), w.Body.String())
+	}
+	if _, err := os.Stat(incoming); err != nil {
+		t.Fatal("retry did not publish receipt", err)
 	}
 	stored, err := coldstore.LocalStat(ctx, s.config.MigrationStoreDir, token)
 	if err != nil || stored != object {
@@ -226,4 +288,40 @@ func TestPayloadBtrfsRunnerIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("real native receive serialized; capability stayed available; denied body untouched; stored identity/hash verified")
+}
+
+func TestNativeMigrationReceiveBinding(t *testing.T) {
+	root := t.TempDir()
+	token := uuid.NewString()
+	incoming := filepath.Join(root, ".incoming-"+token)
+	want := migrationDiskReceipt{Name: "demo", InstanceID: uuid.NewString(), Transfer: MigrationDisk{Disk: coldstore.Object{ID: token}}}
+	if complete, err := beginMigrationReceive(root, incoming, want); err != nil || complete {
+		t.Fatalf("new intent: complete=%v err=%v", complete, err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "objects", token), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, ready := range []bool{false, true} {
+		if ready {
+			if err := os.Rename(incoming+".intent", incoming); err != nil {
+				t.Fatal(err)
+			}
+		}
+		name, source, disk := want, want, want
+		name.Name, source.InstanceID, disk.Transfer.Disk.UUID = "different", uuid.NewString(), uuid.NewString()
+		for _, mismatch := range []migrationDiskReceipt{name, source, disk} {
+			if _, err := beginMigrationReceive(root, incoming, mismatch); err == nil {
+				t.Fatalf("rebound stage: ready=%v transfer=%+v", ready, mismatch)
+			}
+		}
+		if complete, err := beginMigrationReceive(root, incoming, want); err != nil || complete != ready {
+			t.Fatalf("exact retry: ready=%v complete=%v err=%v", ready, complete, err)
+		}
+	}
+	if err := os.Remove(incoming); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := beginMigrationReceive(root, incoming, want); err == nil {
+		t.Fatal("adopted a pre-upgrade orphan")
+	}
 }

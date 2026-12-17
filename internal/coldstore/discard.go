@@ -94,6 +94,13 @@ func DiscardObjects(ctx context.Context, root string, ids []string) error {
 				return err
 			}
 		}
+		// A failed migration can leave a receipt even if the object was
+		// already removed. recoverStages syncs the root before returning.
+		for _, id := range ids {
+			if err := unix.Unlink(filepath.Join(root, ".incoming-"+id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
 		return s.recoverStages(ctx)
 	})
 }

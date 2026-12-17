@@ -50,6 +50,8 @@ type App struct {
 	store              *store.Store
 	provisioner        *provision.Provisioner
 	tailscale          *tsnet.Server
+	migrationTickets   sync.Map // one-shot direct streams, owned by trusted frontend commands
+	migrationDial      func(context.Context, string, string) (net.Conn, error)
 	localAPI           *local.Client
 	sshServer          *gssh.Server
 	zenGateway         *zenGatewayManager
@@ -569,6 +571,7 @@ func (a *App) Run(ctx context.Context) error {
 		return fmt.Errorf("wazuh monitoring: %w", err)
 	}
 
+	a.migrationDial = a.tailscale.Dial
 	listener, err := a.tailscale.Listen("tcp", a.cfg.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", a.cfg.ListenAddr, err)
@@ -823,6 +826,12 @@ func (a *App) handleSession(sess gssh.Session) {
 	command := ""
 	if len(rawArgs) > 0 {
 		command = rawArgs[0]
+	}
+	// Data only: the already-authorized receiving command holds the lease,
+	// owns the operation and supplies all metadata, never this connection.
+	if command == "migration-stream" && len(rawArgs) == 1 {
+		a.acceptMigrationStream(sess)
+		return
 	}
 	lease, err := a.beginCommand()
 	if err != nil {

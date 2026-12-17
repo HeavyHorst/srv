@@ -7,19 +7,42 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"tailscale.com/types/key"
+
+	"srv/internal/front"
+	"srv/internal/model"
 )
+
+// Stop the real router after receipt validation, before the completion RPC
+// can leave the guest. Observing SSH progress alone would race that RPC.
+type cutBeforeComplete struct{ front.SSHTransport }
+
+func (tr cutBeforeComplete) Run(ctx context.Context, h front.Host, a model.Actor, args []string, in io.Reader, out, stderr io.Writer) error {
+	if h.Name == "a" && len(args) == 5 && strings.Join(args[:3], " ") == "--json migration complete" {
+		fmt.Println("BEFORE-COMPLETE", args[3], args[4])
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return tr.SSHTransport.Run(ctx, h, a, args, in, out, stderr)
+}
 
 // Only the serial console controls the client. Every request, including direct
 // backend recovery, goes through tsnet and a pinned SSH server.
 func TestClusterClient(t *testing.T) {
 	control, client, login := testTailnet(t, "cluster-store")
-	fmt.Println("CONTROL", control.HTTPTestServer.URL, login)
+	status, err := client.Up(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The client doubles as a second trusted frontend for the completion cut.
+	fmt.Println("CONTROL", control.HTTPTestServer.URL, login, status.Self.ID)
 	scanner := bufio.NewScanner(os.Stdin)
 	run := func(host, cmd string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
@@ -91,6 +114,38 @@ func TestClusterClient(t *testing.T) {
 		return s.CombinedOutput(cmd)
 	}
 	for scanner.Scan() {
+		if action := scanner.Text(); action == "block-direct" || action == "allow-direct" {
+			// Deny new connections from A at B, including over DERP, without
+			// interrupting either frontend control connection.
+			var a, b key.NodePublic
+			for _, node := range control.AllNodes() {
+				switch node.Hostinfo.Hostname() {
+				case "node-a":
+					a = node.Key
+				case "node-b":
+					b = node.Key
+				}
+			}
+			if a.IsZero() || b.IsZero() {
+				t.Fatal("missing cluster backend")
+			}
+			control.SetJailed(b, a, action == "block-direct")
+			fmt.Println("DONE", action)
+			continue
+		}
+		if command, cut := strings.CutPrefix(scanner.Text(), "cut-complete "); cut {
+			data, err := os.ReadFile("/front.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg front.Config
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			router := front.Router{Hosts: cfg.Hosts, Transport: cutBeforeComplete{front.SSHTransport{Dial: client.Dial}}}
+			err = router.Run(t.Context(), model.Actor{UserLogin: login}, strings.Fields(command), nil, os.Stdout, os.Stderr)
+			t.Fatalf("migration returned before crash: %v", err)
+		}
 		host, cmd, ok := strings.Cut(scanner.Text(), " ")
 		if !ok || (host != "front" && host != "node-a" && host != "node-b") {
 			t.Fatal("unexpected command", host)

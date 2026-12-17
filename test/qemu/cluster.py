@@ -69,7 +69,7 @@ def run(base, guest, args, archive):
 
         def start_cluster():
             client = boot('store')
-            control = client.until('CONTROL ').split(' ', 1)[1]
+            control, router = client.until('CONTROL ').split(' ', 1)[1].rsplit(' ', 1)
             front = boot('front')
             for host in ('a', 'b'):
                 boot(host)
@@ -78,7 +78,7 @@ def run(base, guest, args, archive):
             stable = front.until('srv-front stable node ID:').split()[4]
             for host in ('a', 'b'):
                 nodes[host].until('WAIT-CONTROL')
-                nodes[host].advance(f'{control} {stable}')
+                nodes[host].advance(f'{control} {stable},{router}')
                 nodes[host].until('NODE-UP')
             return client
 
@@ -136,8 +136,13 @@ def run(base, guest, args, archive):
 
         def migrate(src, dst, name, policy=''):
             before = action(src, 'bytes')
+            front_before = action('front', 'bytes')
             result = ssh(f'migrate {src}/{name} --to {dst} {policy}'.strip())
             sent = action(src, 'bytes') - before
+            relayed = action('front', 'bytes') - front_before
+            require('directly with Btrfs' in result and relayed < 1 << 20, (result, sent, relayed))
+            action(src, 'clean')
+            action(dst, 'clean')
             status = json.loads(ssh(f'migration status {name} --host {src}'))
             receipt = json.loads(ssh(f'migration receipt {name} --host {dst}'))
             require(status['phase'] == 'completed' and receipt['phase'] == 'imported' and
@@ -147,11 +152,18 @@ def run(base, guest, args, archive):
             return sent, 'transferring shared base' in result
 
         shape = '--guest-network host --ram 128M --cpus 1'
+        action('store', 'block-direct')
         ssh(f'new demo {shape} --host a')
         expected = proof('a/demo')
         ssh(f'new placement {shape}')
         inspect('b/placement')
         ssh('delete b/placement')
+        error = ssh('migrate a/demo --to b', fail=True)
+        require('direct migration check a -> b failed (source not prepared)' in error, error)
+        action('store', 'allow-direct')
+        source = inspect('a/demo')
+        require(not source.get('migration_phase') and proof('a/demo') == expected, source)
+        require('does not exist' in ssh('inspect b/demo', fail=True), 'unexpected target')
         first, shared = migrate('a', 'b', 'demo')
         require(shared, 'first migration must send base')
         inspect('demo')
@@ -214,12 +226,51 @@ def run(base, guest, args, archive):
         action('b', 'low')
         require('disk capacity' in ssh(f'new crowded {shape} --host b', fail=True), 'disk admission')
         action('b', 'free')
+
+        print('FAULT before-complete', flush=True)
+        ssh(f'new durable {shape} --host a')
+        ssh('stop a/durable')
+        ssh('volume create a/durable db --size 16M')
+        ssh('start a/durable')
+        expected = proof('a/durable', volume=True)
+        source_id = inspect('a/durable')['id']
+        client.advance('cut-complete migrate a/durable --to b')
+        token = client.until('BEFORE-COMPLETE durable ').split()[2]
+        for host in ('b', 'a', 'front', 'store'):
+            crash(host)
+        client = start_cluster()
+        ready()
+
+        status = json.loads(ssh('migration status durable --host a'))
+        receipt = json.loads(ssh('migration receipt durable --host b'))
+        target = inspect('b/durable', 'stopped')
+        require(status['phase'] == 'prepared' and status['target'] == 'b' and status['was_running'] and
+                receipt['phase'] == 'imported' and receipt['instance_id'] == target['id'] and
+                status['token'] == receipt['token'] == token and
+                status['instance_id'] == receipt['source_instance_id'] == source_id, (status, receipt))
+        require('fenced' in ssh('start a/durable', fail=True), status)
+        require(json.loads(ssh(f'migration prepare durable b {token}', 'node-a')) == status, status)
+        completed = dict(status, phase='completed')
+        for _ in range(2):
+            result = json.loads(ssh(f'migration complete durable {token}', 'node-a'))
+            require(result == completed, result)
+        require(json.loads(ssh('migration status durable --host a')) == completed, completed)
+        require('fenced' in ssh('start a/durable', fail=True), completed)
+        ssh('start b/durable')
+        proof('b/durable', expected, volume=True)
+        ssh('delete a/durable')
+        ssh('stop b/durable')
+        ssh('volume detach b/durable db')
+        ssh('volume delete b/durable db --confirm')
+        ssh('delete b/durable')
+        print('RECOVERED before-complete', flush=True)
+
         ssh(f'new risk {shape} --host a')
         expected = proof('risk')
-        for fault in ('full', 'network', 'front', 'a', 'b'):
+        for fault in ('full', 'import', 'network', 'front', 'a', 'b'):
             print('FAULT', fault, flush=True)
             action('b', 'hold')
-            prefix = '' if fault in ('full', 'network') else 'interrupt '
+            prefix = '' if fault in ('full', 'import', 'network') else 'interrupt '
             client.advance(f'front {prefix}migrate a/risk --to b')
             nodes['b'].until('RECEIVING')
             if fault == 'full':
@@ -227,6 +278,10 @@ def run(base, guest, args, archive):
                 error = response(fault, True)
                 require('no space left on device' in error.lower(), error)
                 action('b', 'free')
+            elif fault == 'import':
+                # Occupy the destination name after placement but before import.
+                action('b', 'block-import')
+                response(fault, True)
             else:
                 if fault == 'network':
                     action('b', 'disconnect')
@@ -250,6 +305,8 @@ def run(base, guest, args, archive):
                 ready()
             status = json.loads(ssh('migration status risk --host a'))
             require(status['phase'] == 'prepared', status)
+            if fault == 'import':
+                action('b', 'check-incoming ' + status['token'])
             require('fenced' in ssh('start a/risk', fail=True), status)
             require('does not exist' in ssh('inspect b/risk', fail=True), 'unexpected target')
             action('b', 'discard ' + status['token'])

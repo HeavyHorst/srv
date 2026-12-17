@@ -11,7 +11,7 @@ require (
 	github.com/yuin/goldmark v1.8.2
 	golang.org/x/crypto v0.57.0
 	golang.org/x/sync v0.23.0
-	golang.org/x/sys v0.48.0
+	golang.org/x/sys v0.50.0
 	hegel.dev/go/hegel v0.9.25
 	modernc.org/sqlite v1.48.0
 	tailscale.com v1.104.1

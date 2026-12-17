@@ -154,8 +154,12 @@ exec curl --fail --silent --show-error --unix-socket "$2" -X POST http://runner/
 	if err := child.Wait(); err != nil {
 		t.Fatalf("remote drain: %v %s", err, &stderr)
 	}
-	if err := client.VerifyInstanceAbsent(context.Background(), resultRequest(r)); err != nil {
-		t.Fatalf("drain did not close cleaned receipt: %v", err)
+	// Drain closes the attempt without deleting the instance or its disk.
+	if receipt, err := s.readReceipt(resultRequest(r)); err != nil || receipt == nil || receipt.State != "closed" {
+		t.Fatalf("drain did not close the start receipt: %+v, %v", receipt, err)
+	}
+	if err := client.VerifyInstanceIdle(t.Context(), r.Name); err != nil {
+		t.Fatalf("drain left runtime artifacts: %v", err)
 	}
 	info, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil || strings.Contains(string(info), jail.RootDir+"/disk") {

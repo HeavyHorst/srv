@@ -1,0 +1,217 @@
+package vmrunner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
+)
+
+// A full Content-Length is the client's commit signal. Keep the last byte
+// until all reads, the final LVM status check and removal have succeeded.
+func streamSnapshot(w io.Writer, f io.ReadCloser, size int64, finish func() error) error {
+	var last [1]byte
+	err := func() (err error) {
+		defer func() { err = errors.Join(err, f.Close(), finish()) }()
+		if _, err = io.CopyN(w, f, size-1); err != nil {
+			return err
+		}
+		_, err = io.ReadFull(f, last[:])
+		return err
+	}()
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(last[:])
+	return err
+}
+
+func (c blockClaim) snapshotLV() blockClaim {
+	b := c.Block
+	b.Token = c.SnapshotToken
+	return blockClaim{Target: c.Target, Block: b}
+}
+
+func (claims blockClaims) createSnapshot(ctx context.Context, c blockClaim, registry string) (_ *os.File, err error) {
+	if c.Block.Device != "" || c.Block.Storage == "" || c.Partition || !strings.HasPrefix(c.Identity, "dm/uuid:LVM-") {
+		return nil, errors.New("snapshot requires a managed LV")
+	}
+	origin, err := os.Open("/dev/" + c.lv())
+	if err != nil {
+		return nil, err
+	}
+	defer origin.Close()
+	// The live origin may already be open in Firecracker. Verify the same
+	// geometry and ownership without requiring the device to be idle.
+	if err := c.inspect(ctx, int(origin.Fd()), 0, false); err != nil {
+		return nil, err
+	}
+
+	// Journal a fresh runner-generated name/tag before even attempting
+	// lvcreate: a killed or unsuccessful tool can leave an allocation.
+	c.SnapshotToken = uuid.NewString()
+	claims[c.Block.Token] = c
+	if err = atomicColdJSON(registry, claims, 0600); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, claims.removeSnapshot(context.WithoutCancel(ctx), &c, registry, false))
+		}
+	}()
+	snap := c.snapshotLV()
+	args := []string{"-y", "-s", "-p", "r", "-a", "y", "--addtag", "srv." + c.SnapshotToken, "-n", filepath.Base(snap.lv())}
+	if strings.Contains(c.Target, "/") {
+		// Thin snapshots default to activation skip. Supplying a size
+		// would create a classic COW snapshot instead.
+		args = append(args, "-K")
+	} else {
+		// Reserve a quarter of the origin, rounded up to whole sectors.
+		args = append(args, "-L", fmt.Sprintf("%ds", (c.Block.SizeBytes/512+3)/4))
+	}
+	if _, err = blockCommand(ctx, "lvcreate", append(args, c.lv())...); err != nil {
+		return nil, err
+	}
+	status, err := c.snapshotStatus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err = status.healthy(); err != nil {
+		return nil, err
+	}
+	snap.Identity = status.identity
+	return snap.open(ctx, false)
+}
+
+type lvSnapshotStatus struct {
+	identity, attr, percent string
+}
+
+// Ownership must be provable independently of health: even inactive or
+// overflowed snapshots need to be removed after a crash.
+func (c blockClaim) snapshotStatus(ctx context.Context) (lvSnapshotStatus, error) {
+	var empty lvSnapshotStatus
+	report, err := blockCommand(ctx, "lvs", "--noheadings", "--separator", ":", "-o",
+		"vg_uuid,lv_uuid,origin_uuid,origin,lv_tags,pool_lv,lv_attr,data_percent", c.snapshotLV().lv())
+	if err != nil {
+		return empty, err
+	}
+	f := strings.Split(report, ":")
+	_, pool, thin := strings.Cut(c.Target, "/")
+	kind := "s"
+	if thin {
+		kind = "V"
+	}
+	if len(f) != 8 || strings.Contains(report, "\n") || f[0] == "" || f[1] == "" || f[2] == "" || f[1] == f[2] ||
+		"dm/uuid:LVM-"+strings.ReplaceAll(f[0]+f[2], "-", "") != c.Identity || f[3] != filepath.Base(c.lv()) ||
+		!slices.Contains(strings.Split(f[4], ","), "srv."+c.SnapshotToken) || f[5] != pool || !strings.HasPrefix(f[6], kind) {
+		return empty, errors.New("unexpected LVM snapshot ownership or origin")
+	}
+	return lvSnapshotStatus{"dm/uuid:LVM-" + strings.ReplaceAll(f[0]+f[1], "-", ""), f[6], f[7]}, nil
+}
+
+func (s lvSnapshotStatus) healthy() error {
+	// lv_attr: read-only, active (not I/S for invalid/suspended), healthy.
+	if len(s.attr) != 10 || s.attr[1] != 'r' || s.attr[4] != 'a' || s.attr[8] != '-' {
+		return errors.New("LVM snapshot not active, healthy and read-only")
+	}
+	if s.attr[0] == 's' {
+		used, err := strconv.ParseFloat(s.percent, 64)
+		if err != nil || !(used >= 0 && used < 100) {
+			return errors.New("LVM snapshot full or missing valid COW usage")
+		}
+	}
+	return nil
+}
+
+func finishSnapshot(ctx context.Context, q BlockRequest) error {
+	// Still holding the VM lock, but reload under the registry lock so
+	// concurrent updates for other VMs survive this stream.
+	return withBlockRegistry(ctx, unix.LOCK_EX, false, func(ctx context.Context, _ blockPolicy, claims blockClaims) error {
+		c := claims[q.Block.Token]
+		if c.Name != q.Name || c.ID != q.ID || c.Block != q.Block || c.SnapshotToken == "" {
+			return errors.New("snapshot claim changed during stream")
+		}
+		return claims.removeSnapshot(ctx, &c, blockDir+"/claims.json", true)
+	})
+}
+
+// Run before publishing the socket. The initial atomic registry read is only
+// for discovery: don't create a registry on non-block hosts, require current
+// pool configuration, or hold the registry lock while waiting for a VM.
+func (s *Server) recoverBlockSnapshots(ctx context.Context) {
+	_, pending, err := loadBlockState(false)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			s.log.Warn("read block snapshot intents", "err", err)
+		}
+		return
+	}
+	for token, old := range pending {
+		if old.SnapshotToken == "" {
+			continue
+		}
+		locked, unlock, err := s.lockNameInherited(ctx, old.Name)
+		if err == nil {
+			err = withBlockRegistry(locked, unix.LOCK_EX, false, func(ctx context.Context, _ blockPolicy, claims blockClaims) error {
+				return claims.recoverSnapshot(ctx, token, old, blockDir+"/claims.json")
+			})
+			unlock()
+		}
+		if err != nil {
+			s.log.Warn("recover block snapshot", "name", old.Name, "volume", old.ID, "err", err)
+		}
+	}
+}
+
+func (claims blockClaims) recoverSnapshot(ctx context.Context, token string, old blockClaim, registry string) error {
+	// Another runner may have finished or replaced the stream while we waited.
+	if claims[token] != old {
+		return nil
+	}
+	if token == "" || token != old.Block.Token || old.State != "" || old.Identity == "" {
+		return errors.New("invalid snapshot origin claim")
+	}
+	return claims.removeSnapshot(ctx, &old, registry, false)
+}
+
+func (claims blockClaims) removeSnapshot(ctx context.Context, c *blockClaim, registry string, checkHealth bool) error {
+	id, err := uuid.Parse(c.SnapshotToken)
+	if err != nil || id == uuid.Nil || id.String() != c.SnapshotToken || c.Block.Device != "" || c.Block.Storage == "" || !poolNameRE.MatchString(c.Target) {
+		return errors.New("invalid LV snapshot intent")
+	}
+	if _, claimed := claims[c.SnapshotToken]; claimed {
+		return errors.New("snapshot token is claimed")
+	}
+	snap := c.snapshotLV()
+	present, err := snap.lvPresent(ctx, claims)
+	if err != nil {
+		return err
+	}
+	var health error
+	if present {
+		status, err := c.snapshotStatus(ctx)
+		if err != nil {
+			return err
+		}
+		if checkHealth {
+			health = status.healthy()
+		}
+		if err := snap.removeLV(ctx); err != nil {
+			return errors.Join(health, err)
+		}
+	} else if checkHealth {
+		health = errors.New("snapshot disappeared during backup")
+	}
+	c.SnapshotToken = ""
+	claims[c.Block.Token] = *c
+	return errors.Join(health, atomicColdJSON(registry, claims, 0600))
+}

@@ -175,27 +175,31 @@ func (s *Server) lockNameInherited(ctx context.Context, name string) (context.Co
 	if err != nil {
 		return ctx, nil, err
 	}
+	if err := flockContext(ctx, f, unix.LOCK_EX); err != nil {
+		f.Close()
+		return ctx, nil, err
+	}
+	return storage.WithInheritedLock(ctx, f), func() { _ = f.Close() }, nil
+}
+
+func flockContext(ctx context.Context, f *os.File, mode int) error {
 	for {
 		if err := ctx.Err(); err != nil {
-			f.Close()
-			return ctx, nil, err
+			return err
 		}
-		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		err := unix.Flock(int(f.Fd()), mode|unix.LOCK_NB)
 		if err == nil {
-			break
+			return nil
 		}
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
-			f.Close()
-			return ctx, nil, err
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			f.Close()
-			return ctx, nil, ctx.Err()
+			return ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	return storage.WithInheritedLock(ctx, f), func() { _ = f.Close() }, nil
 }
 
 func syncDirectory(path string) error {

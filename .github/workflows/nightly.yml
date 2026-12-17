@@ -34,25 +34,38 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Exercise both lifecycle models
+      - name: Exercise lifecycle and storage models
         shell: bash
         run: |
-          go test -v -count=1 -timeout=55m ./internal/store ./internal/service \
-            -run '^(TestLifecycleStateMachine|TestConcurrentCacheStopLifecycle)$' | tee lifecycle.log
-          for model in TestLifecycleStateMachine TestConcurrentCacheStopLifecycle; do
+          models=(TestLifecycleStateMachine TestConcurrentCacheStopLifecycle TestRestoreStateMachine
+                  TestVolumeStateMachine TestMigrationStateMachine TestBackupGCStateMachine)
+          pattern=$(IFS='|'; echo "${models[*]}")
+          go test -v -count=1 -timeout=55m ./internal/{store,service,provision,offsite} \
+            -run "^($pattern)$" | tee lifecycle.log
+          for model in "${models[@]}"; do
             grep -q "^--- PASS: $model (" lifecycle.log || {
               echo "::error::$model did not run to completion"
               exit 1
             }
           done
-      - name: Report event frequencies
+      - name: Require critical events in the full nightly profile
+        shell: bash
         run: |
           grep -E 'Statistics |% of test cases|SRV_LIFECYCLE_SEED=' lifecycle.log >> "$GITHUB_STEP_SUMMARY"
-          for event in begin-request-succeeded begin-cache-stop-succeeded commit-succeeded finalize-succeeded interrupt reserve-collision contender/foreign-resume; do
-            if ! grep -Fq "* $event:" lifecycle.log; then
-              echo "::warning::No lifecycle cases exercised $event"
+          status=0
+          if [[ $(grep -Fc 'Statistics (over 500 test cases):' lifecycle.log) != 6 ]]; then
+            echo '::error::Expected 500 cases for each of the six lifecycle models'
+            status=1
+          fi
+          for event in begin-request-succeeded begin-cache-stop-succeeded commit-succeeded finalize-succeeded interrupt reserve-collision contender/foreign-resume \
+                       restore-cut/{intent,copy,prepared,root,exchange,commit,cleanup} restore-retry restore-interrupted-rollback \
+                       volume-retry volume-lost-ack migration-retry gc-shared-purge; do
+            if ! grep -Eq "^[[:space:]]+\\* $event: [0-9.]*[1-9][0-9.]*% of test cases$" lifecycle.log; then
+              echo "::error::No lifecycle cases exercised $event"
+              status=1
             fi
           done
+          exit "$status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

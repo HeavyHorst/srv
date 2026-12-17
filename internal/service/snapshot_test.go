@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"srv/internal/config"
@@ -134,10 +135,33 @@ func TestSnapshotBundleBtrfsIntegration(t *testing.T) {
 			}
 		}
 	}
+	if err := checkSnapshotRootRefs(root, disks); err != nil {
+		t.Fatalf("archive children must not count as live disks: %v", err)
+	}
+	create(filepath.Join(root, "jailer/.start-receipts/unknown"))
+	if err := checkSnapshotRootRefs(root, disks); err == nil || !strings.Contains(err.Error(), "unsupported nested subvolume") {
+		t.Fatalf("unexpected hidden subvolume result: %v", err)
+	}
+}
+
+func TestSnapshotJailerOutsideData(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SRV_JAILER_BASE_DIR", t.TempDir())
+	if got := snapshotJailer(root); got != "" {
+		t.Fatalf("external jailer selected in-tree directory %q", got)
+	}
+	hidden := filepath.Join(root, "jailer/.start-receipts/unknown")
+	if err := os.MkdirAll(hidden, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := inventorySnapshotDisks(root, func(path string) (bool, error) { return path == hidden, nil })
+	if err == nil || !strings.Contains(err.Error(), "unsupported nested subvolume jailer/") {
+		t.Fatalf("expected normal walk of unrelated jailer directory, got %v", err)
+	}
 }
 
 func TestSnapshotInventory(t *testing.T) {
-	for _, scenario := range []string{"complete", "missing-disk", "plain-disk", "missing-image", "unknown", "nested", "symlink", "volume-link", "archive-plain", "base-stage", "base-legacy"} {
+	for _, scenario := range []string{"complete", "missing-disk", "plain-disk", "missing-image", "unknown", "nested", "symlink", "volume-link", "volume-stage", ".copy-", ".binding-", ".block-intent-", ".policy-", "archive-plain", "base-stage", "base-legacy"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			disks := []string{"backups/vm/backup/disk", "image-bases/" + strings.Repeat("a", 64) + "/disk", "instances/orb/disk", "instances/vm/disk", "templates/owner/template/disk"}
@@ -160,9 +184,18 @@ func TestSnapshotInventory(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch scenario {
-			case "complete":
+			case "complete", "volume-stage", ".copy-", ".binding-", ".block-intent-", ".policy-":
 				if err := os.WriteFile(filepath.Join(volume, "data.img"), make([]byte, 512), 0660); err != nil {
 					t.Fatal(err)
+				}
+				if scenario == "volume-stage" {
+					if err := os.Mkdir(filepath.Join(root, "instances/vm/.srv-volumes-123"), 0700); err != nil {
+						t.Fatal(err)
+					}
+				} else if scenario != "complete" {
+					if err := os.WriteFile(filepath.Join(root, "instances/vm", scenario+"123"), []byte("partial"), 0600); err != nil {
+						t.Fatal(err)
+					}
 				}
 			case "volume-link":
 				if err := os.Symlink("/outside", filepath.Join(volume, "data.img")); err != nil {
@@ -313,6 +346,7 @@ func TestSnapshotBundlePublication(t *testing.T) {
 	for _, fail := range []string{"", "root", "disk-000000", "sync-before", "sync-stage", "sync-published", "identity", "source-changed"} {
 		t.Run("failure="+fail, func(t *testing.T) {
 			root, archive := t.TempDir(), t.TempDir()
+			t.Setenv("SRV_JAILER_BASE_DIR", filepath.Join(root, "j"))
 			created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 			final := filepath.Join(archive, created.Format("20060102T150405.000000000Z"))
 			var calls []string
@@ -375,7 +409,7 @@ func TestSnapshotBundlePublication(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := []snapshotComponent{{Source: ".", Path: "root", SourceUUID: "source-" + filepath.Base(root), SnapshotUUID: "snapshot-root"}, {Source: "instances/vm/disk", Path: "disk-000000", SourceUUID: "source-disk", SnapshotUUID: "snapshot-disk-000000"}}
-			if manifest.Version != 1 || manifest.ID != info.ID || !reflect.DeepEqual(manifest.Components, want) {
+			if manifest.Version != 1 || manifest.ID != info.ID || manifest.Jailer != "j" || !reflect.DeepEqual(manifest.Components, want) {
 				t.Fatalf("manifest: %+v", manifest)
 			}
 			for _, c := range manifest.Components {
@@ -476,6 +510,44 @@ func TestCommandGateBlocksNewCommandsDuringSnapshotBarrier(t *testing.T) {
 		t.Fatalf("beginCommand() after snapshot release: %v", err)
 	}
 	next.Release()
+}
+
+func TestAuditWaitsForSnapshotAndBlocksNextSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var app App
+		first, err := app.beginCommand()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := first.PromoteToSnapshot(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var audit *commandGateLease
+		go func() { audit = app.beginAudit() }()
+		synctest.Wait()
+		if audit != nil {
+			t.Fatal("audit started during snapshot")
+		}
+		first.Release()
+		synctest.Wait()
+		next, err := app.beginCommand()
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- next.PromoteToSnapshot(t.Context()) }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("snapshot did not drain audit: %v", err)
+		default:
+		}
+		audit.Release()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		next.Release()
+	})
 }
 
 func TestPromoteToSnapshotContextCancelRestoresGate(t *testing.T) {

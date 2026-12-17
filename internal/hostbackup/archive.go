@@ -36,6 +36,7 @@ type Manifest struct {
 	ID         string      `json:"id"`
 	CreatedAt  time.Time   `json:"created_at"`
 	Components []Component `json:"components"`
+	Jailer     string      `json:"jailer,omitempty"`
 }
 
 type generation struct {

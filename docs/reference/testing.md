@@ -71,17 +71,29 @@ Use `HEGEL_STATISTICS=1` and `go test -v` to see the percentage of cases that
 exercised each event. The fast profile runs 40 store cases and 20 service
 cases with up to four contenders and four duplicate retries.
 
-The Nightly Go tests workflow uses its run ID as the seed. Both models run
-500 cases, with up to 50 store steps or ten contenders and ten duplicate
-retries. The job fails if either model does not pass and warns about missing
-critical events. Its `lifecycle-replay`
+Four storage models check each generated step against expected data or ownership:
+
+| Model | What must hold |
+| --- | --- |
+| `TestRestoreStateMachine` | An interrupted restore blocks start. Recovery keeps the generation chosen by SQLite, even after a second interruption. Retrying cleanup preserves newer writes. |
+| `TestVolumeStateMachine` | Attach, detach, backup, restore and delete preserve volume contents and runner claims across release failures. |
+| `TestMigrationStateMachine` | At most one host can start the guest, including after reopening both databases, retrying or presenting a stale token. |
+| `TestBackupGCStateMachine` | Purging one VM or expiring a generation keeps every referenced object readable. A successful sweep removes unreachable objects. |
+
+The models use small local files, SQLite and a simulated block runner. They
+exercise operation order. QEMU covers real device access, process death and
+network failures separately.
+
+The Nightly Go tests workflow uses its run ID as the seed. Each model runs
+500 cases. The job fails if a model fails, runs fewer cases or misses a
+required event, including any of the seven restore cuts. Its `lifecycle-replay`
 artifact records the seed, event frequencies and Hegel's minimized example
 on failure. To repeat the inputs, use the same revision and seed:
 
 ```bash
 SRV_LIFECYCLE_SEED=20261211 go test -v -count=1 -timeout=55m \
-  ./internal/store ./internal/service \
-  -run '^(TestLifecycleStateMachine|TestConcurrentCacheStopLifecycle)$'
+  ./internal/{store,service,provision,offsite} \
+  -run '^Test((Lifecycle|Restore|Volume|Migration|BackupGC)StateMachine|ConcurrentCacheStopLifecycle)$'
 ```
 
 The seed controls generated inputs, not goroutine scheduling. The workflow
@@ -115,7 +127,11 @@ skipped.
 - `internal/nethelper`: setup/cleanup failures at every command, retry
   idempotence, missing-state tolerance, and existing-rule skipping.
 - `internal/provision`: import staging/commit-failure, cleanup admission window,
-  restore retry after a partial replacement, and missing-rootfs start refusal.
+  and missing-rootfs start refusal. Seven subprocesses run `RestoreBackup` and
+  die by SIGKILL during cloning (with and without volumes), after preparation,
+  after publishing just the serial log or all files, after exchanging volume trees and after SQLite
+  commits. Recovery runs twice and checks the disk, both logs, data volume,
+  instance metadata and cleanup. The lifecycle guest repeats this on Btrfs.
 
 These cover process crashes, not power-loss durability or fsync ordering.
 
@@ -146,11 +162,23 @@ At 02:17 UTC, `Nightly QEMU` runs `net`, `durability`, `btrfs`, `front` and
 `drbd` on GitHub-hosted runners using software emulation.
 Failed jobs upload the guest serial logs. The Btrfs job runs the coldstore
 tests as root in its Debian container, then runs `TestBtrfsTwoFilesystems`
-inside QEMU so only the guest needs to mount disks.
+inside QEMU so only the guest needs to mount disks. `TestSQLiteFullBtrfs`
+fills a disposable guest disk, checks that an audit write returns `SQLITE_FULL`,
+then frees space and verifies that the same store can write again. It also
+checks recovery of a committed WAL transaction after a process crash.
+The guest tests payload locks and migration snapshots as root, volume transfers
+across filesystems, metrics, snapshot bundles, subvolume operations as UID 1000
+and jail cleanup in isolated mount namespaces. The harness requires a PASS
+line for each test and each unsafe lock path case.
 
 The same workflow runs `backup`, `lifecycle`, `orb-cold`, `cluster` and
 `drbd-vm` one at a time on a dedicated runner, only on the default branch.
-Without the runner setting, CI warns and skips these five suites. To enable them:
+The `release-gate` job fails if either matrix fails or skips. A manual run on
+the default branch builds a Linux amd64 `srv` archive for the tested SHA only
+after the gate passes. Scheduled runs check the gate without building an
+archive. The workflow does not publish releases or restrict manual Git tags.
+
+To enable nested tests:
 
 1. Provision isolated, disposable Linux x64 GitHub Actions runners with label
    `srv-kvm`, Docker, nested KVM and enough RAM for four 1536 MiB guests plus
@@ -176,7 +204,9 @@ The harness uses x86-64 QEMU with TCG, a matching Linux kernel and module tree, 
 Go, `kmod`, and Python 3. Durability also needs `mke2fs`; networking copies
 `ip`, `iptables-nft` (with Debian's amd64 xtables library layout), and `nft`
 into the initramfs with their libraries. The Btrfs suite needs `zstd`, GNU `cp`,
-a guest kernel with Btrfs support, and `btrfs-progs` 6.10.1 or newer (or a
+`losetup`, `mkfs.ext4`, `setpriv`, `unshare`, `mountpoint`, `curl`,
+OpenSSH (`ssh`, `sshd` and `ssh-keygen`), a guest kernel with
+Btrfs and loop-device support, and `btrfs-progs` 6.10.1 or newer (or a
 backport of the [reverse-receive fix](operations.md)). The harness copies
 `btrfs` from `PATH`. Use `--logs DIR` to keep the guest console output. The host
 needs neither root nor KVM. QEMU has no external NIC.
@@ -246,11 +276,12 @@ needs neither root nor KVM. QEMU has no external NIC.
 
 Run `lifecycle` separately from `all`. QEMU needs access to `/dev/kvm` and
 nested virtualization. Use the Firecracker and jailer pair from `make firecracker`
-and two guest kernels with different releases, virtio PCI, IP autoconfiguration
-and ext4 built in. The test ran with the Firecracker CI kernels 6.1.141 and
-6.1.155. The outer kernel needs cgroup v2, Btrfs, KVM, TAP, dummy and loop
+and two guest kernels with different releases. Both need virtio PCI, IP
+autoconfiguration, ext4 and XFS built in. The test ran with the Firecracker CI
+kernels 6.1.141 and 6.1.155. The outer kernel needs cgroup v2, Btrfs, KVM, TAP, dummy and loop
 support. Install `iproute2`, `e2fsprogs`, `losetup`, GNU `cp` and the Btrfs
-tools described above.
+tools described above. For the mixed-volume phases install `lvm2`,
+`thin-provisioning-tools` and `xfsprogs`. The outer kernel needs `dm_thin_pool` and `dm_snapshot`.
 
 ```bash
 python3 test/qemu/run.py lifecycle --kernel "$QEMU_KERNEL" --modules "$MODULE_DIR" \
@@ -258,7 +289,18 @@ python3 test/qemu/run.py lifecycle --kernel "$QEMU_KERNEL" --modules "$MODULE_DI
     --guest-kernel "$VMLINUX_A" --upgrade-kernel "$VMLINUX_B" --logs /tmp/srv-life-logs
 ```
 
-The guest checks files on the root disk and two data volumes before reporting
+The mixed-volume host uses two disposable virtual disks for RAW and LVM.
+Its Firecracker guest mounts an XFS LV, an ext4 thin LV, a raw device and a
+Btrfs-backed image. It checks persistence and growth, then boots after volume
+and VM restores. The test releases a RAW claim with the alias configuration
+offline, then restores the VM over a managed LV and a new RAW claim. It checks
+that the LV is gone and the RAW disk can be claimed again without changing its
+bytes. It takes live thick and thin snapshots, checks exclusions, boots a VM
+restored onto new LVs and an explicitly selected RAW disk, and compares both
+snapshots after changing one 4 KiB block without a mirror. It also boots the
+exported VM on a host without the block devices.
+
+The next guest checks files on the root disk and two data volumes before reporting
 ready. The test switches kernels, fails guest bootstrap and rolls back. It kills
 Firecracker, restarts `srv` during backoff and restarts the runner before draining
 the host. A 20-second guest flush distinguishes forced stops from clean shutdowns.
@@ -267,8 +309,11 @@ The source host boots again from the same Btrfs disk. It takes a snapshot,
 reassembles writable copies of its components and starts the VM. After a live
 backup and restore, the test interrupts a portable migration, boots the source
 again and retries. The second host checks the migration receipt and volume
-checksums before booting. The hosts use an isolated TCP link and preconfigured
-TAPs. This suite skips frontend SSH routing, NAT and systemd unit ordering.
+checksums, including a detached RAW device, before booting. After migration
+completes, the test deletes the source VM and checks that another VM can claim
+the RAW device with its contents unchanged. The hosts use an isolated TCP link
+and preconfigured TAPs. This suite skips frontend SSH routing, NAT and systemd
+unit ordering.
 
 ### Native migration through the frontend
 
@@ -299,8 +344,12 @@ The receiver pauses after 256 KiB so the harness can fill the target, cut
 connectivity or kill the frontend, source or target. After each host crash
 the harness restarts all four hosts from disk. It checks the source fence,
 discards the incomplete transfer on the destination and explicitly aborts
-before restarting the source. A separate client disconnect after import tests
-recovery with a matching receipt. These are operator recovery steps, not
+before restarting the source. Another test stops the router after it validates
+the import receipt, before it sends `migration complete`. The harness kills
+all four hosts and reboots them from disk. It matches the receipt to the source
+fence, replays preparation and completion, checks that the source cannot start
+and compares the root and volume digests after booting the target. A separate
+client disconnect tests loss of the reply. These are operator recovery steps, not
 automatic retries. See [migration recovery](../getting-started/multi-host.md#interrupted-migrations).
 
 For a replicated disk rather than a migration, run the separate
@@ -393,8 +442,9 @@ python3 test/mutation_audit.py
 ```
 
 The audit copies the worktree, verifies the unmodified focused tests pass, then
-disables one durable guard at a time. Each mutant must fail with a focused test
-assertion; a surviving mutant, missing anchor, build/setup failure, or timeout
+disables one durable guard at a time. Each mutant must trigger its expected
+assertion in the named test. An unrelated failure, surviving mutant, missing
+anchor, build/setup failure or timeout
 fails the audit. Store checks cover pool resize request IDs, cache-stop commands,
 cleanup fences and TAP identity, deleting-state commits, request rebinding,
 begin-phase gating, import collisions, and the phase and publication of import

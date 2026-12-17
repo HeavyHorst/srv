@@ -1,9 +1,27 @@
 package model
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
+
+const VolumeIDPattern = `[a-z][a-z0-9-]{0,30}`
+
+var VolumeID = regexp.MustCompile(`^` + VolumeIDPattern + `$`)
+
+// DiskInventory uses distinct keys for the root disk and a volume named rootfs.
+type DiskInventory map[string]int64
+
+func (d DiskInventory) AddVolume(id string, size int64) error {
+	key := "volume-" + id
+	if !VolumeID.MatchString(id) || d[key] != 0 || size <= 0 || size%512 != 0 {
+		return fmt.Errorf("invalid or duplicate volume %q", id)
+	}
+	d[key] = size
+	return nil
+}
 
 const (
 	KindVM  = "vm"

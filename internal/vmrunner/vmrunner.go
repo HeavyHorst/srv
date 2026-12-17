@@ -444,6 +444,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/cleanup-proof-v1", s.handleCleanupProof)
 	mux.HandleFunc("/vm/cleanup-proof-v2", s.handleCleanupProof)
 	mux.HandleFunc("/vm/storage-idle-v1", s.handleStorageIdle)
+	mux.HandleFunc(blockEndpoint, s.handleBlockVolume)
+	mux.HandleFunc(snapshotBlocksEndpoint, s.handleSnapshotBlocks)
 	mux.HandleFunc("/vm/cold-disk-v1", s.handleColdDisk)
 	mux.HandleFunc("/vm/migration-disk-v1", s.handleMigrationDisk)
 	mux.HandleFunc("/vm/drain", s.handleDrain)
@@ -454,6 +456,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) ServeUnix(ctx context.Context, socketPath, clientGroup string) error {
+	s.recoverBlockSnapshots(ctx)
 	listener, err := listenUnixSocket(socketPath, clientGroup)
 	if err != nil {
 		return err
@@ -962,6 +965,20 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 	if err != nil {
 		return StartResponse{}, err
 	}
+	blocks, err := s.blockDrives(req)
+	if err != nil {
+		return StartResponse{}, err
+	}
+	if resume != nil && len(blocks) > 0 {
+		return StartResponse{}, errors.New("cannot resume RAM with block drives")
+	}
+	defer func() {
+		for _, drive := range blocks {
+			if drive.pin != nil {
+				drive.pin.Close()
+			}
+		}
+	}()
 	if err := os.MkdirAll(s.config.JailerBaseDir, 0o755); err != nil {
 		return StartResponse{}, fmt.Errorf("create jailer base dir: %w", err)
 	}
@@ -1029,7 +1046,7 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 			ExecFile:       s.config.FirecrackerBinary,
 			JailerBinary:   s.config.JailerBinary,
 			ChrootBaseDir:  s.config.JailerBaseDir,
-			ChrootStrategy: bindChrootStrategy{},
+			ChrootStrategy: bindChrootStrategy{blocks: blocks},
 			CgroupVersion:  detectJailerCgroupVersion(),
 			Stdout:         serialLog,
 			Stderr:         serialLog,
@@ -1056,7 +1073,24 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 	// Mounts must exist before the jailer creates its private mount namespace.
 	machine.Handlers.FcInit = machine.Handlers.FcInit.Remove(firecracker.CreateLogFilesHandlerName).
 		Prepend(prepareJailedRuntimeHandler(paths, jailerPaths, s.config.JailerGID))
-	machine.Handlers.FcInit = machine.Handlers.FcInit.Swap(s.attachDrivesHandler(paths.SocketPath))
+	machine.Handlers.FcInit = machine.Handlers.FcInit.Swap(s.attachDrivesHandler(paths.SocketPath, blocks))
+	if len(blocks) != 0 {
+		machine.Handlers.FcInit = machine.Handlers.FcInit.Append(firecracker.Handler{
+			Name: "srv.VerifyBlockDrives",
+			Fn: func(ctx context.Context, m *firecracker.Machine) error {
+				pid, err := m.PID()
+				if err != nil {
+					return err
+				}
+				for _, drive := range blocks {
+					if err := drive.verifyAttached(ctx, pid); err != nil {
+						return fmt.Errorf("verify attached volume %s: %w", drive.ID, err)
+					}
+				}
+				return nil
+			},
+		})
+	}
 	if resume != nil {
 		if err := s.configureRAMRestore(machine, req, jailerPaths); err != nil {
 			return StartResponse{}, err
@@ -1104,7 +1138,7 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 // The SDK's Drive model predates discard and num_queues. Keep its jail-adjusted
 // paths and send both fields ourselves. Retain the handler name so RAM
 // restore removes it along with the other cold-boot device setup.
-func (s *Server) attachDrivesHandler(socketPath string) firecracker.Handler {
+func (s *Server) attachDrivesHandler(socketPath string, blocks map[int]*blockDrive) firecracker.Handler {
 	return firecracker.Handler{
 		Name: firecracker.AttachDrivesHandlerName,
 		Fn: func(ctx context.Context, m *firecracker.Machine) error {
@@ -1117,12 +1151,13 @@ func (s *Server) attachDrivesHandler(socketPath string) firecracker.Handler {
 			case cpus >= 2:
 				queues = 2
 			}
-			for _, drive := range m.Cfg.Drives {
+			for i, drive := range m.Cfg.Drives {
+				_, block := blocks[i]
 				payload := struct {
 					models.Drive
 					Discard   bool `json:"discard"`
 					NumQueues int  `json:"num_queues,omitempty"`
-				}{Drive: drive, Discard: true, NumQueues: queues}
+				}{Drive: drive, Discard: !block, NumQueues: queues}
 				if err := s.doFirecrackerAPIRequest(ctx, socketPath, http.MethodPut, "/drives/"+firecracker.StringValue(drive.DriveID), payload, http.StatusNoContent, nil); err != nil {
 					return fmt.Errorf("attach drive with discard: %w", err)
 				}
@@ -1412,7 +1447,7 @@ func liveProcessPIDs(pids []int) []int {
 	return live
 }
 
-var dataVolumeID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
+var dataVolumeID = model.VolumeID
 
 func (r StartRequest) Validate() error {
 	if len(r.Volumes) > 8 || (len(r.Volumes) > 0 && (r.Kind != "vm" || r.RequestID == "")) {

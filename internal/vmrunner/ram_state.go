@@ -83,6 +83,11 @@ func (s *Server) stampVolumes(name string, ids []string, jailRoot string) (map[s
 			return nil, errors.New("invalid or unordered data volume IDs")
 		}
 		path := filepath.Join(s.config.InstancesDir, name, "volumes", id, "data.img")
+		if block, err := readBlockBinding(filepath.Dir(path)); err != nil {
+			return nil, err
+		} else if block != nil {
+			return nil, fmt.Errorf("RAM snapshots are unsupported for block volume %q", id)
+		}
 		var mounted string
 		if jailRoot != "" {
 			mounted = filepath.Join(jailRoot, fmt.Sprintf("drive-%d", i+1))

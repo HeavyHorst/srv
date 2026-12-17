@@ -102,6 +102,7 @@ func TestDriveAttachmentWithDiscard(t *testing.T) {
 		{"seven-cpus", 7, 2},
 		{"eight-cpus", 8, 4},
 		{"large", 32, 4},
+		{"block", 4, 2},
 		{"rejected", 4, 2},
 		{"ram-restore", 4, 2},
 	} {
@@ -154,7 +155,11 @@ func TestDriveAttachmentWithDiscard(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m.Handlers.FcInit = firecracker.HandlerList{}.Append(s.attachDrivesHandler(socket))
+			var blocks map[int]*blockDrive
+			if mode == "block" {
+				blocks = map[int]*blockDrive{1: {blockClaim: blockClaim{ID: "db-1"}}}
+			}
+			m.Handlers.FcInit = firecracker.HandlerList{}.Append(s.attachDrivesHandler(socket, blocks))
 			// The jail setup rewrites this after handler construction. Attachment
 			// must use the current machine config, not a captured host path.
 			m.Cfg.Drives[0].PathOnHost = firecracker.String("drive-0")
@@ -201,6 +206,7 @@ func TestDriveAttachmentWithDiscard(t *testing.T) {
 					return
 				}
 				want["drive_id"], want["path_on_host"], want["is_root_device"] = "data_db_1", "drive-1", false
+				want["discard"] = mode != "block"
 				select {
 				case data := <-bodies:
 					if !reflect.DeepEqual(data, want) {

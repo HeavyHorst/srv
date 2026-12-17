@@ -2,10 +2,14 @@ package vmrunner
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	firecracker "github.com/firecracker-microvm/firecracker-go-sdk"
@@ -15,15 +19,15 @@ import (
 
 // Hard links cannot cross btrfs subvolumes. Expose pinned files before the
 // jailer starts, so its private mount namespace inherits all guest artifacts.
-type bindChrootStrategy struct{}
+type bindChrootStrategy struct{ blocks map[int]*blockDrive }
 
-func (bindChrootStrategy) AdaptHandlers(handlers *firecracker.Handlers) error {
+func (b bindChrootStrategy) AdaptHandlers(handlers *firecracker.Handlers) error {
 	if !handlers.FcInit.Has(firecracker.CreateLogFilesHandlerName) {
 		return firecracker.ErrRequiredHandlerMissing
 	}
 	handlers.FcInit = handlers.FcInit.Prepend(firecracker.Handler{
 		Name: firecracker.LinkFilesToRootFSHandlerName,
-		Fn: func(_ context.Context, m *firecracker.Machine) error {
+		Fn: func(ctx context.Context, m *firecracker.Machine) error {
 			j := m.Cfg.JailerCfg
 			if j == nil {
 				return firecracker.ErrMissingJailerConfig
@@ -47,7 +51,11 @@ func (bindChrootStrategy) AdaptHandlers(handlers *firecracker.Handlers) error {
 			for i := range m.Cfg.Drives {
 				drive := &m.Cfg.Drives[i]
 				name := fmt.Sprintf("drive-%d", i)
-				if err := bindFileIntoJail(firecracker.StringValue(drive.PathOnHost), filepath.Join(paths.RootDir, name), firecracker.BoolValue(drive.IsReadOnly)); err != nil {
+				if c, ok := b.blocks[i]; ok {
+					if err := c.jail(ctx, paths.RootDir, name, *j.UID, *j.GID); err != nil {
+						return fmt.Errorf("jail volume %s: %w", c.ID, err)
+					}
+				} else if err := bindFileIntoJail(firecracker.StringValue(drive.PathOnHost), filepath.Join(paths.RootDir, name), firecracker.BoolValue(drive.IsReadOnly)); err != nil {
 					return err
 				}
 				drive.PathOnHost = firecracker.String(name)
@@ -56,6 +64,148 @@ func (bindChrootStrategy) AdaptHandlers(handlers *firecracker.Handlers) error {
 		},
 	})
 	return nil
+}
+
+func readBlockBinding(dir string) (*BlockVolume, error) {
+	f, err := storage.OpenNoSymlinks(filepath.Join(dir, "device.json"), unix.O_PATH)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Size() > 4096 {
+		return nil, errors.New("invalid device.json")
+	}
+	reader, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", f.Fd()))
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	data, err := io.ReadAll(io.LimitReader(reader, 4097))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > 4096 {
+		return nil, errors.New("oversized device.json")
+	}
+	var b BlockVolume
+	if err := json.Unmarshal(data, &b); err != nil {
+		return nil, err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "data.img")); !errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New("ambiguous block and file volume")
+	}
+	return &b, nil
+}
+
+type blockDrive struct {
+	blockClaim
+	pin *os.File
+	seq uint64
+}
+
+func (s *Server) blockDrives(req StartRequest) (map[int]*blockDrive, error) {
+	blocks := make(map[int]*blockDrive)
+	var p blockPolicy
+	var claims blockClaims
+	for i, id := range req.Volumes {
+		b, err := readBlockBinding(filepath.Join(s.config.InstancesDir, req.Name, "volumes", id))
+		if err != nil {
+			return nil, err
+		}
+		if b == nil {
+			continue
+		}
+		if claims == nil {
+			p, claims, err = readBlockState()
+			if err != nil {
+				return nil, err
+			}
+		}
+		c, err := claims.lookup(p, BlockRequest{Name: req.Name, ID: id, Block: *b})
+		if err != nil {
+			return nil, err
+		}
+		blocks[i+1] = &blockDrive{blockClaim: c}
+	}
+	return blocks, nil
+}
+
+func (c *blockDrive) jail(ctx context.Context, root, name string, uid, gid int) error {
+	// A block-device O_EXCL holder excludes mounts, not Firecracker's
+	// ordinary read/write opens. startVM releases all pins on every exit.
+	f, err := c.open(ctx, true)
+	if err != nil {
+		return err
+	}
+	c.pin = f
+	c.seq, err = unix.IoctlGetUint64(int(f.Fd()), unix.BLKGETDISKSEQ)
+	if err != nil {
+		return err
+	}
+	dir, err := storage.OpenNoSymlinks(root, unix.O_PATH|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	fd := int(dir.Fd())
+	if err := unix.Mknodat(fd, name, unix.S_IFBLK|0600, int(c.Rdev)); err != nil {
+		return err
+	}
+	return unix.Fchownat(fd, name, uid, gid, unix.AT_SYMLINK_NOFOLLOW)
+}
+
+// Check the actual open file description before InstanceStart. Reopening
+// the jail node or /proc/PID/fd/N by path could resolve a recycled dev_t.
+func (c *blockDrive) verifyAttached(ctx context.Context, pid int) error {
+	if c.pin == nil || c.seq == 0 {
+		return errors.New("missing block device pin")
+	}
+	pidfd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(pidfd)
+	dir := fmt.Sprintf("/proc/%d/fd", pid)
+	fds, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range fds {
+		var st unix.Stat_t
+		if err := unix.Stat(filepath.Join(dir, entry.Name()), &st); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFBLK || st.Rdev != c.Rdev {
+			continue
+		}
+		n, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			return err
+		}
+		fd, err := unix.PidfdGetfd(pidfd, n, 0)
+		if err != nil {
+			return err
+		}
+		defer unix.Close(fd)
+		seq, err := unix.IoctlGetUint64(fd, unix.BLKGETDISKSEQ)
+		if err != nil {
+			return err
+		}
+		if seq != c.seq {
+			return errors.New("disk changed during Firecracker attachment")
+		}
+		return c.inspect(ctx, fd, c.Rdev, false)
+	}
+	return errors.New("Firecracker has not opened the block device")
 }
 
 func bindFileIntoJail(source, target string, readonly bool) error {

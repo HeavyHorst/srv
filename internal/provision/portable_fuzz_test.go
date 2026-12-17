@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"srv/internal/model"
+	"srv/internal/vmrunner"
 )
 
 // validPortableManifest mirrors what ExportInstance writes for a fixed-memory VM.
@@ -133,6 +134,23 @@ func FuzzPortableManifestValidate(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Add(seed)
+	native := validPortableManifest()
+	native.Version = 7
+	native.NativeDisk = &vmrunner.MigrationDisk{}
+	native.NativeDisk.Disk.ID, native.NativeDisk.Disk.Size = "transfer", native.Instance.RootFSSizeBytes
+	native.Volumes = []VolumeInfo{{ID: "db", SizeBytes: 512, Attached: true}, {ID: "files", SizeBytes: 1024}}
+	native.NativeBlocks = map[string]bool{"db": true}
+	if err := native.validate(); err != nil {
+		f.Fatalf("mixed native migration: %v", err)
+	}
+	for _, blocks := range []map[string]bool{native.NativeBlocks, {"missing": true}, {"db": false}, nil} {
+		native.NativeBlocks = blocks
+		payload, err := json.Marshal(native)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(payload)
+	}
 	f.Add([]byte(`{}`))
 	f.Add([]byte(`{"version":4,"instance":{"kind":"orb","name":"x","created_at":"2026-01-01T00:00:00Z"},"files":{"rootfs":"rootfs.img"}}`))
 
@@ -146,7 +164,7 @@ func FuzzPortableManifestValidate(f *testing.F) {
 		{"wrong-serial", func(m *portableManifest) { m.Files.SerialLog = "other.log" }},
 		{"wrong-firecracker", func(m *portableManifest) { m.Files.FirecrackerLog = "other.log" }},
 		{"missing-exported", func(m *portableManifest) { m.ExportedAt = time.Time{} }},
-		{"unsupported", func(m *portableManifest) { m.Version = 7 }},
+		{"unsupported", func(m *portableManifest) { m.Version = 8 }},
 		{"volume", func(m *portableManifest) {
 			m.Version = 6
 			m.Volumes = []VolumeInfo{{ID: "db", SizeBytes: 512, Attached: true}}
@@ -182,9 +200,31 @@ func FuzzPortableManifestValidate(f *testing.F) {
 		// Independent model of the accepted contract: weakening validate must
 		// not silently admit a manifest the importer cannot use.
 		switch manifest.Version {
-		case 1, portableManifestVersion, 3, 4, 5, 6:
+		case 1, portableManifestVersion, 3, 4, 5, 6, 7:
 		default:
 			t.Fatalf("accepted version %d", manifest.Version)
+		}
+		if len(manifest.Volumes) > 0 && (manifest.Version < 6 || manifest.Instance.Kind == model.KindOrb) {
+			t.Fatal("accepted volumes on a legacy artifact or Orb")
+		}
+		seen := map[string]bool{}
+		attached := 0
+		for _, v := range manifest.Volumes {
+			if seen[v.ID] || !model.VolumeID.MatchString(v.ID) || v.SizeBytes <= 0 || v.SizeBytes%512 != 0 {
+				t.Fatalf("accepted invalid volume %+v", v)
+			}
+			seen[v.ID] = true
+			if v.Attached {
+				attached++
+			}
+		}
+		if attached > 8 || (manifest.Version == 7) != (len(manifest.NativeBlocks) != 0) {
+			t.Fatal("accepted invalid disk inventory")
+		}
+		for id, native := range manifest.NativeBlocks {
+			if !native || !seen[id] || manifest.NativeDisk == nil {
+				t.Fatalf("accepted invalid native volume %q", id)
+			}
 		}
 		if manifest.ExportedAt.IsZero() || manifest.Instance.CreatedAt.IsZero() {
 			t.Fatalf("accepted manifest without timestamps: %+v", manifest)

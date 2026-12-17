@@ -3,6 +3,8 @@ package provision
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -13,11 +15,59 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"srv/internal/host"
 	"srv/internal/model"
 	"srv/internal/vmrunner"
 	"tailscale.com/client/tailscale/v2"
 )
+
+func TestNativeMigrationRejectsCorruptTrailerAfterVolume(t *testing.T) {
+	ctx := t.Context()
+	dst := volumeDestination(t)
+	m := validPortableManifest()
+	m.Version = 6
+	m.MigrationToken = "transfer"
+	m.NativeDisk = &vmrunner.MigrationDisk{}
+	m.NativeDisk.Disk.ID, m.NativeDisk.Disk.Size = m.MigrationToken, m.Instance.RootFSSizeBytes
+	m.Volumes = []VolumeInfo{{ID: "db", SizeBytes: 512}}
+	payload, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stream bytes.Buffer
+	tw, zw, err := newPortableArtifactTarWriter(&stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTarBytes(tw, backupManifestName, payload, 0640, m.ExportedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTarBytes(tw, "volumes/db/data.img", make([]byte, 512), 0660, m.ExportedAt); err != nil {
+		t.Fatal(err)
+	}
+	// Flush even the tar EOF blocks before the final zstd block and checksum.
+	if err := errors.Join(tw.Close(), zw.Flush(), zw.Close()); err != nil {
+		t.Fatal(err)
+	}
+	stream.Bytes()[stream.Len()-1] ^= 1
+	var id string
+	_, _, err = dst.ImportInstanceWithOptions(ctx, model.Actor{}, bytes.NewReader(stream.Bytes()), ImportOptions{nativeMigration: true}, func(p ImportProgress) {
+		if p.CompletedBytes == 512 {
+			inst, err := dst.store.GetInstance(ctx, m.Instance.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id = inst.ID
+		}
+	})
+	if id == "" || !errors.Is(err, zstd.ErrCRCMismatch) {
+		t.Fatalf("expected checksum failure after staging volume, reservation=%q err=%v", id, err)
+	}
+	if receipt, err := dst.store.GetImportReceipt(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unexpected migration receipt: %+v, %v", receipt, err)
+	}
+}
 
 func TestUnknownMigrationPhaseRetainsSourceFence(t *testing.T) {
 	ctx := context.Background()

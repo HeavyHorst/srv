@@ -15,7 +15,7 @@ The command writes a zstd-compressed tar stream to stdout. The artifact contains
 
 - A versioned manifest
 - The writable `rootfs.img`
-- All [data volumes](volumes.md), their attachment state and any independent volume backups. Archives with volumes require a reader that supports manifest version 6.
+- All [data volumes](volumes.md), their attachment state and any independent volume backups. Export copies LVs and raw devices as images. Import uses those images without binding host devices. Archives with volumes require a reader that supports manifest version 6.
 - Serial and Firecracker logs when present (each capped to the newest 256 MiB)
 
 ## Import

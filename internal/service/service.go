@@ -64,6 +64,7 @@ type App struct {
 	snapshotOn         bool
 	inFlight           int
 	recoveryTransfers  sync.WaitGroup
+	backupJobs         backupJobs
 	mu                 sync.Mutex
 	lockMu             sync.Mutex
 	locks              map[string]*instanceLockEntry
@@ -633,6 +634,11 @@ func (a *App) Run(ctx context.Context) error {
 	})
 	g.Go(func() error {
 		<-groupCtx.Done()
+		a.backupJobs.shutdown()
+		return nil
+	})
+	g.Go(func() error {
+		<-groupCtx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if a.integrationGateway != nil {
@@ -899,6 +905,9 @@ func (a *App) handleSession(sess gssh.Session) {
 	audit.Command = command
 
 	allowed, reason := a.authorize(actor, command)
+	if command == "backup" && isOffsiteBackup(req.args) && !a.isAdmin(actor) {
+		allowed, reason = false, "offsite backup requires admin access"
+	}
 	if command == "migration-disk" && via == "" {
 		allowed, reason = false, "native migration requires an authenticated trusted frontend"
 	}
@@ -1323,6 +1332,9 @@ func (a *App) cmdWazuh(ctx context.Context, actor model.Actor, args []string, ou
 }
 
 func (a *App) cmdBackup(ctx context.Context, actor model.Actor, args []string, outFormat outputFormat) (commandResult, error) {
+	if isOffsiteBackup(args) {
+		return a.cmdOffsiteBackup(ctx, actor, args, outFormat, "/etc/srv/backup-stores.json")
+	}
 	action, name, backupID, err := parseBackupArgs(args)
 	if err != nil {
 		return commandResult{stderr: err.Error() + "\n", exitCode: 2}, err
@@ -2901,6 +2913,15 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"pool delete <name>", "Delete an empty memory pool."},
 				{"status", "Show host capacity and allocation summary."},
 				{"snapshot create", "Create a read-only btrfs data snapshot. Stop VMs with offline volumes or non-excluded raw disks first."},
+				{"backup create NAME --store STORE [--freeze] [--wait]", "Start an offsite backup job. Use --wait to return the result instead of a job ID. --freeze fails without guaranteed guest thaw."},
+				{"backup list NAME --store STORE", "List offsite backups and instance UUIDs even if the VM no longer exists."},
+				{"backup restore ID NEWNAME --store STORE" + volumeTargetUsage + " [--wait]", "Restore a new stopped VM. A raw:ALIAS target requires --confirm-raw-overwrite."},
+				{"backup verify ID --store STORE [--wait]", "Verify an offsite backup."},
+				{"backup restore-test ID --store STORE [--wait]", "Test recovery without creating a VM."},
+				{"backup vacuum --store STORE --keep-days N [--dry-run] [--wait]", "Reclaim expired backups. Keep 7 to 365000 days; --dry-run previews changes."},
+				{"backup purge --store STORE --instance-id UUID (--dry-run | --confirm) [--wait]", "Preview or permanently delete all offsite generations for one instance UUID, including the last. Local backups are untouched."},
+				{"backup status JOB", "Show the current state or result of a recent offsite job on this server."},
+				{"backup watch JOB", "Wait for an offsite job and return its result or failure."},
 				{"external-backup run", "Back up the host and wait for the vault receipt."},
 				{"external-backup status", "Show the last acknowledged checkpoint."},
 				{"external-backup list", "List generation IDs and receipts."},

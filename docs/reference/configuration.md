@@ -256,6 +256,8 @@ The Orb dispatcher generates 60-character names; srv accepts names up to 63
 characters. Check the complete paths, not only the data directory or VM name.
 The VM runner rejects overlong socket paths before launching anything.
 
+Set `SRV_JAILER_BASE_DIR` in the shared environment for both `srv` and the runner. Reserve this directory for the jailer and include its `.start-receipts` directory in recovery plans.
+
 One verified layout for a data root at `/var/lib/srvorb` is:
 
 ```ini

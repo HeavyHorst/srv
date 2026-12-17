@@ -43,10 +43,12 @@ ssh srv start demo
 ```
 
 Mount the new ext4 filesystem by UUID inside the guest. A [data volume](docs/tasks/volumes.md)
-has its own backup and restore. VM backups, exports and migrations include
-both attached and detached volumes. Stop the VM for a consistent multi-disk backup.
+has its own backup and restore. VM backups include attached and detached volumes
+unless excluded by policy. Exports and migrations carry all volumes as images.
+Stop the VM for a consistent multi-disk backup.
 See [restart and shutdown policies](docs/getting-started/running-as-daemon.md#vm-policies),
-[Prometheus](docs/tasks/prometheus.md) and [off-host backups and restore drills](docs/tasks/external-backups.md).
+[Prometheus](docs/tasks/prometheus.md), [VM backups over SSH, to S3 or to a directory](docs/tasks/offsite-backups.md)
+and [Btrfs host backups and restore drills](docs/tasks/external-backups.md).
 Monitoring and scheduled transfers are off by default.
 
 ## Upgrade a VM's kernel and modules
@@ -223,7 +225,7 @@ ssh srv resize demo --cpus 4 --ram 8G --rootfs-size 20G
 ssh srv start demo
 ```
 
-Per-VM backup and restore is currently an in-place stopped-instance workflow: create a backup from a stopped VM, then restore that backup back onto the same VM later. Backups are tied to the original VM record and are not restored onto a newly recreated VM that happens to reuse the same name.
+Local backups restore in place on the original stopped VM, not a new VM with the same name. An admin can instead use [backup create and restore with `--store`](docs/tasks/offsite-backups.md) to recover a generation as a new stopped VM.
 
 `export | import` is the portable stopped-VM path. It streams a tar artifact with a versioned manifest, the writable `rootfs.img`, and any present serial or Firecracker logs. When a log is larger than `256 MiB`, export sends only its newest `256 MiB`. Import recreates the VM under the same name on the destination host, creates destination-local runtime paths and network allocation, leaves the VM stopped, and keeps the source guest's last-known Tailscale metadata as cached state.
 

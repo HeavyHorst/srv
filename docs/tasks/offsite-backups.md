@@ -1,0 +1,169 @@
+# Back up individual VMs over SSH, to S3 or to a directory
+
+Use `ssh srv backup create NAME --store STORE` as an admin. Without `--store`, `backup create` makes a [local backup](backup-and-restore.md). Give each VM backup store a dedicated directory or bucket prefix. Keep it separate from [whole-host archives](external-backups.md) and [cold disks](../reference/operations.md#optional-cold-disks-over-ssh), which use Btrfs send/receive and different SSH commands.
+
+One generation covers the root disk, included data volumes and any database dump. Recovery needs its manifest and every object it references, but no earlier generation. A directory on the same host does not protect against host loss.
+
+- srv captures Btrfs images by reflink. The manifest lists the root disk, image volumes and dumps as ordered sequences of parts, each up to 16 MiB before zstd compression. srv reuses parts with the same SHA-256 and checks each part and the complete payload during recovery.
+- Only native RAW and LVM volumes use desync. srv reads each device or snapshot in full, writes a `volume-ID.caibx` index per volume and uploads missing 1 MiB chunks. Multiple generations and VMs can share those chunks.
+
+## Configure the store on the srv host
+
+Create `/etc/srv/backup-stores.json` as a regular file owned by the service user with mode `0600`. The SSH client selects an alias and never supplies storage credentials. Replace the placeholders before use:
+
+```json
+{
+  "remote": {
+    "endpoint": "https://s3.example.org",
+    "region": "us-east-1",
+    "bucket": "vm-backups",
+    "prefix": "production",
+    "access_key": "REPLACE_ME",
+    "secret_key": "REPLACE_ME",
+    "encryption_key": "REPLACE_WITH_BASE64_KEY"
+  },
+  "local": {"directory": "/mnt/backup/srv"}
+}
+```
+
+Generate a separate key per store with `openssl rand -base64 32`. Keep a copy outside the host and bucket. **Losing the key loses the backups.** To change keys, start a new store. Encryption is optional for directories and required for S3 and SSH. srv encrypts parts, chunks and manifests with XChaCha20-Poly1305. Indexes and object names can expose sizes, volume IDs, hashes and repeated content. Share a store only within one trust boundary.
+
+Create the bucket first. Grant list, read, write and delete access for a dedicated prefix. Use a strongly consistent endpoint that honors conditional PUT (`If-None-Match: *`, HTTP 412 on conflict). Supply `session_token` for temporary credentials. Do not expire current objects by age: a new backup can reference an old chunk. For directories, use a private filesystem with reliable `flock` and check that any external mount is present before starting the job.
+
+## Use an SSH store
+
+On the storage host, use an unprivileged `vault` account with OpenSSH and a dedicated directory on durable storage. Build the helper from the same checkout as srv. For example:
+
+```sh
+CGO_ENABLED=0 go build -o srv-store ./cmd/srv-store
+install -m 0755 srv-store /usr/local/bin/srv-store
+install -d -o vault -m 0700 /storage/srv-vms
+```
+
+Keep the helper and `authorized_keys` outside the store. Use a separate SSH key for each directory and role. Add this line to the account's `authorized_keys`, replacing the public key:
+
+```text
+restrict,command="/usr/local/bin/srv-store vms /storage/srv-vms full" ssh-ed25519 REPLACE
+```
+
+The server chooses the directory and permissions. `read` can list and retrieve objects. `append` adds permission to create new objects, but cannot replace or delete existing ones. `full` also permits replacement, deletion and maintenance. Use `full` for automatic vacuum. Keep a protected copy outside the reach of any key with `full` access.
+
+On the client, replace the `remote` entry in `/etc/srv/backup-stores.json` with this object:
+
+```json
+{
+  "ssh": "vault@srv-cold-01",
+  "store": "vms",
+  "identity_file": "/etc/srv/vms_ed25519",
+  "known_hosts": "/etc/srv/vault_known_hosts",
+  "encryption_key": "REPLACE_WITH_BASE64_KEY"
+}
+```
+
+Use absolute paths, mode 0600 and an SSH private key without a passphrase. Verify the host key independently and pin it in OpenSSH `known_hosts` format. The Go client connects directly to `user@host` or `user@host:port` (bracket IPv6 addresses). It does not use `ssh_config` or an agent. The `store` value must match the forced command. The local alias for `--store remote` can differ.
+
+Each operation holds an exclusive directory lock over one SSH connection. Local maintenance uses the same lock. A busy store rejects the second operation. After a disconnect, let the server process exit and retry the operation. Configure `ClientAliveInterval` and `ClientAliveCountMax` in sshd to detect unreachable clients. Never remove individual chunks to free space.
+
+## Create and check a backup
+
+```sh
+ssh srv backup create mysql01 --store remote --wait
+ssh srv backup list mysql01 --store remote
+ssh srv backup verify ID --store remote --wait
+ssh srv backup restore-test ID --store remote --wait
+```
+
+Replace `ID` with the `backup-id` from create. Without `--wait`, long operations return a job ID. Run `ssh srv backup status JOB` or `ssh srv backup watch JOB`. The server keeps up to 128 jobs in memory. After a restart, use `list` even if the VM has been deleted. Use `ssh srv -- --json backup list mysql01 --store remote` for automation.
+
+Create publishes the manifest last. It checks for existing parts and chunks without downloading them. `verify` reads the entire backup and validates hashes. `restore-test` also reconstructs each payload, syncs it and reads it back. Allow space for the largest disk or dump in the srv daemon's temporary directory (`TMPDIR`). Neither command boots the VM or tests a database. Each desync index is limited to 256 MiB (about 6.4 TiB of disk data).
+
+## Choose the consistency level
+
+The default live capture uses Btrfs reflinks and [LVM snapshots](volumes.md). Disks can reflect different instants. Stop the VM for RAW devices or volumes with the `offline` policy. `exclude` omits the volume entirely. Block devices stream directly without a local image copy.
+
+For a running VM, add `"freeze_command": ["/usr/local/libexec/freeze-vm"]` to its store and request `--freeze`. Build `CGO_ENABLED=0 go build ./cmd/srv-backup-freeze` for the guest architecture and install the binary in the guest under `/usr/local/bin`. The host hook runs as the srv user. For example, with a trusted SSH alias for the guest and a restricted guest account allowed to freeze the listed filesystems:
+
+```sh
+#!/bin/sh
+set -eu
+case "$SRV_BACKUP_VM" in
+  mysql01) exec ssh -T -o BatchMode=yes mysql01-freeze /usr/local/bin/srv-backup-freeze /data / ;;
+  *) exit 1 ;;
+esac
+```
+
+List each filesystem once, with root last. The helper needs `CAP_SYS_ADMIN`. Preserve stdin and stdout for the `FROZEN` / `THAW` / `THAWED` handshake. srv pins the disk views before thawing and transfers data after thaw. The guest watchdog starts thawing after 15 seconds; the host limits the hook to 25 seconds. Missing acknowledgements fail the backup. If the helper is killed with SIGKILL or a kernel operation hangs, check the guest and thaw affected mounts manually.
+
+Filesystem freeze does not flush application buffers. For a logical database backup, configure `"dump_command": ["/usr/local/libexec/dump-vm"]`. This host command receives `SRV_BACKUP_VM` and must write a nonempty dump to stdout and exit successfully. It runs before disk capture, so the dump has its own recovery point. VM restore does not replay it.
+
+## Restore to a new VM
+
+Configure the same store and key on the recovery host. Choose an unused name:
+
+```sh
+ssh srv backup restore ID mysql-recovery --store remote --wait
+```
+
+srv imports a stopped VM with image volumes by default. To move a restored disk to a pool, add `--volume-storage db=fast`. Allow space for the staged images. [RAW targets](volumes.md#restore-to-a-specific-disk) require `--confirm-raw-overwrite` and destroy existing target contents. If placement fails after import, inspect the stopped VM and finish with `volume move`.
+
+A renamed Tailnet VM uses host networking. Guest disks still contain the original credentials and application identities. Isolate the clone before booting it and check the recovered service before directing traffic to it.
+
+`backup restore` restores disks only. To recover the dump, copy the store to a private directory on the recovery host. For encrypted stores, set `SRV_STORE_ENCRYPTION_KEY` to the original base64 `encryption_key` on that host. Leave it unset for plaintext stores.
+
+```sh
+umask 077
+srv-store --extract-dump /recovery "$ID" > database.dump.tmp && mv database.dump.tmp database.dump
+```
+
+Wait for the command to succeed before importing the dump. A failed check can leave a partial file.
+
+## Schedule backups and retention
+
+Set up a noninteractive SSH admin alias with a pinned host key for the timer user (root by default). Point `SRV_ADMIN` **directly at the srv backend** that hosts every VM in `BACKUP_VMS`. The example script does not pass `--host`, which `srv-front` requires for `restore-test` and `vacuum`. List at least one VM in `/etc/srv/offsite.env`:
+
+```ini
+SRV_ADMIN=srv
+BACKUP_STORE=remote
+BACKUP_VMS="mysql01 web01"
+KEEP_DAYS=30
+```
+
+Add `FREEZE=--freeze` only if every listed VM supports it. From the repository root:
+
+```sh
+install -Dm755 contrib/backup/srv-offsite.sh /usr/local/libexec/srv-offsite.sh
+install -m644 contrib/backup/srv-offsite.service contrib/backup/srv-offsite.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl start srv-offsite.service
+systemctl enable --now srv-offsite.timer
+```
+
+The timer runs daily at 04:00 UTC with up to 15 minutes of jitter. It creates and restore-tests each backup in sequence, then runs vacuum. Any failure stops the run. Monitor `journalctl -u srv-offsite.service` and alert on failed runs.
+
+**Retention applies to the whole store**, including VMs absent from the timer. Preview it with `ssh srv backup vacuum --store remote --keep-days 30 --dry-run --wait`. The minimum is seven days. Vacuum retains the newest generation per VM UUID even after deletion or name reuse, verifies the replacement before expiring older generations and removes unreferenced parts, indexes and chunks. Remove `--dry-run` to apply it.
+
+**On versioned S3 buckets, `vacuum` and `purge` perform logical deletion.** S3 adds delete markers. srv does not delete version history. Previous versions remain recoverable through S3 and can still incur storage charges. To reclaim space, set a lifecycle rule on the backup prefix to expire **noncurrent versions** after your recovery window and clean up expired delete markers. Never apply age-based expiration to current objects.
+
+## Delete all offsite backups for one VM
+
+Unlike `vacuum`, `backup purge` can remove **the last generation** from srv. Treat this as irreversible: srv cannot restore a purged generation. It affects only the selected store and instance UUID. Local backups and backups of other VMs with the same name stay intact. Through the frontend, add `--host HOST` to each command.
+
+As an admin, run `ssh srv backup list mysql01 --store remote`. If the name was reused, check which VM you intend to purge. Copy the **Instance UUID** from the last column (`instance_id` in JSON), not the backup ID from the first column. Replace `UUID` below and preview the deletion:
+
+```sh
+ssh srv backup purge --store remote --instance-id UUID --dry-run --wait
+```
+
+Check the backup IDs in `expired`. The object counts cover unreferenced objects in the store. Chunks still in use by other backups remain. The preview does not reserve the list: confirmation also deletes matching generations created since the preview.
+
+If a purge stops after removing the manifests, retry it with the same UUID. Even when `expired` is empty, the command checks the whole store for unreferenced parts, indexes and chunks.
+
+To proceed, replace `--dry-run` with `--confirm`:
+
+```sh
+ssh srv backup purge --store remote --instance-id UUID --confirm --wait
+```
+
+## Recover an interrupted operation
+
+Retry a busy VM or store later. After a crash or uncertain S3 write, the prefix may retain `.lock`. Stop all clients and timers sharing the prefix, confirm no requests are still in flight, then remove only that stale S3 object. Never remove a directory lock file while it may be held. List and verify the latest generation before retrying: an unlock error can follow a successful upload or import. Check for an existing stopped destination before repeating a restore.

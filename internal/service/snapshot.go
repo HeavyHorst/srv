@@ -210,9 +210,6 @@ func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) 
 			return dataSnapshotInfo{}, fmt.Errorf("snapshot inventory: instance %q disk is missing or noncanonical", inst.Name)
 		}
 	}
-	if err := a.store.Checkpoint(ctx); err != nil {
-		return dataSnapshotInfo{}, fmt.Errorf("checkpoint sqlite before snapshot: %w", err)
-	}
 	return createSnapshotBundle(ctx, dataDir, archive, paths, snapshotNow(), createReadonlyBtrfsSnapshot, syncPathFilesystem, snapshotUUID)
 }
 

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -19,11 +20,23 @@ type Store struct {
 }
 
 func Open(path string) (*Store, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create db directory: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", path)
+	// Rollback-journal commits briefly exclude readers in other processes.
+	// Bound the wait both at startup and on replacement connections.
+	dsn := (&url.URL{Scheme: "file", Path: path}).String() + "?_pragma=busy_timeout(1000)"
+	if err := useRollbackJournal(dsn); err != nil {
+		return nil, fmt.Errorf("switch sqlite to rollback journal: %w", err)
+	}
+	// EXTRA also syncs the directory after deleting a committed rollback
+	// journal. Apply it to every connection database/sql opens.
+	db, err := sql.Open("sqlite", dsn+"&_pragma=synchronous(EXTRA)")
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -38,18 +51,30 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
+// Even a WAL read mark can SIGBUS on a full CoW filesystem. Request exclusive
+// locking before SQLite reads the schema so it recovers legacy WAL records
+// with a heap index. Close this connection before resuming normal locking.
+func useRollbackJournal(dsn string) error {
+	db, err := sql.Open("sqlite", dsn+"&_pragma=locking_mode(EXCLUSIVE)")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var mode string
+	if err := db.QueryRow(`PRAGMA journal_mode = DELETE`).Scan(&mode); err != nil {
+		return err
+	}
+	if mode != "delete" {
+		return fmt.Errorf("expected sqlite rollback journal, got %q", mode)
+	}
+	return nil
+}
+
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
 	return s.db.Close()
-}
-
-func (s *Store) Checkpoint(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
-		return fmt.Errorf("checkpoint sqlite wal: %w", err)
-	}
-	return nil
 }
 
 func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
@@ -675,8 +700,6 @@ func (s *Store) ListInstanceIntegrations(ctx context.Context, instanceID string)
 
 func (s *Store) migrate(ctx context.Context) error {
 	stmts := []string{
-		`PRAGMA journal_mode = WAL;`,
-		`PRAGMA synchronous = FULL;`,
 		`CREATE TABLE IF NOT EXISTS lifecycle_requests (id TEXT PRIMARY KEY, actor TEXT NOT NULL, command TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, phase TEXT NOT NULL, exit_code INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);`,
 		`CREATE TABLE IF NOT EXISTS orb_cache_stops (request_id TEXT PRIMARY KEY REFERENCES lifecycle_requests(id), start_request_id TEXT NOT NULL, host_boot_id TEXT NOT NULL);`,
 		`CREATE TABLE IF NOT EXISTS enrollment_keys (instance_id TEXT PRIMARY KEY, key_id TEXT NOT NULL);`,

@@ -242,6 +242,16 @@ func TestCrashChild(t *testing.T) {
 		t.Fatalf("open crash database: %v", err)
 	}
 	defer s.Close()
+	if script == "legacy-wal" {
+		var mode string
+		if err := s.db.QueryRow(`PRAGMA journal_mode=WAL`).Scan(&mode); err != nil || mode != "wal" {
+			t.Fatalf("enable WAL: %q (%v)", mode, err)
+		}
+		if err := s.RecordCommand(t.Context(), model.CommandAudit{Command: "legacy"}); err != nil {
+			t.Fatal(err)
+		}
+		killSelf(t)
+	}
 	plan, err := crashPlanFor(script, s)
 	if err != nil {
 		t.Fatal(err)
@@ -268,6 +278,39 @@ func killSelf(t *testing.T) {
 		t.Fatalf("kill self: %v", err)
 	}
 	time.Sleep(time.Minute)
+}
+
+func TestOpenRecoversLegacyWAL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.db")
+	runCrashChild(t, "legacy-wal", 1, path)
+	// The writer is dead. Make a file-backed WAL index impossible during recovery.
+	if err := os.Remove(path + "-shm"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+"-shm", 0700); err != nil {
+		t.Fatal(err)
+	}
+	checkLegacyWAL(t, path)
+}
+
+func checkLegacyWAL(t *testing.T, path string) {
+	t.Helper()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var command, journal, locking string
+	var sync int
+	err = s.db.QueryRow(`SELECT command, journal_mode, locking_mode, synchronous FROM commands, pragma_journal_mode, pragma_locking_mode, pragma_synchronous`).Scan(&command, &journal, &locking, &sync)
+	if err != nil || command != "legacy" || journal != "delete" || locking != "normal" || sync != 3 {
+		t.Fatalf("recovered command=%q journal=%q locking=%q synchronous=%d: %v", command, journal, locking, sync, err)
+	}
+	s.db.SetMaxIdleConns(0)
+	var timeout int
+	if err := s.db.QueryRow(`PRAGMA busy_timeout`).Scan(&timeout); err != nil || timeout != 1000 {
+		t.Fatalf("replacement connection busy_timeout=%d: %v", timeout, err)
+	}
 }
 
 func TestCrashConsistency(t *testing.T) {

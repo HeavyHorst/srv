@@ -27,7 +27,13 @@ export TS_CONTROL_URL
 if [ "$1" = front ]; then
     cp /front /disk/ssh_host_ed25519_key
     sed "s/LOGIN/$login/" /front.json >/run/config
-    exec /srv-front -config /run/config
+    /srv-front -config /run/config &
+    while read -r action; do
+        test "$action" = bytes
+        echo BYTES "$(cat /sys/class/net/eth0/statistics/tx_bytes)"
+        echo DONE bytes
+    done
+    exit 1
 fi
 for module in $(cat /drivers) loop "$(cat /module)"; do modprobe "$module"; done
 mount -t cgroup2 none /sys/fs/cgroup
@@ -60,12 +66,22 @@ while read -r action; do
         local-disk) test -f /disk/data/instances/cold/disk/rootfs.img ;;
         evicted) test ! -e /disk/data/instances/cold/disk/rootfs.img ;;
         bytes) echo BYTES "$(cat /sys/class/net/eth0/statistics/tx_bytes)" ;;
+        clean) test -z "$(find /disk/transfer -name '.stage-*')" ;;
         lose-create)
             timeout 20 sh -c 'until grep -q "starting Firecracker" /disk/data/instances/uncertain/serial.log 2>/dev/null; do sleep .05; done'
             kill -9 "$daemon"
             wait "$daemon" || : ;;
-        disconnect) ip link set eth0 down ;;
-        reconnect) ip link set eth0 up ;;
+        disconnect)
+            # Keep draining virtio RX. A down link can stall the shared QEMU
+            # hub, including the independent client-to-frontend connection.
+            /sbin/nft -f - <<'EOF'
+table ip outage {
+    chain input { type filter hook input priority -300; iifname "eth0" drop; }
+    chain output { type filter hook output priority -300; oifname "eth0" drop; }
+}
+EOF
+            ;;
+        reconnect) /sbin/nft delete table ip outage ;;
         low) /sbin/fallocate -l 2G /disk/filler; sync ;;
         full)
             /sbin/fallocate -l 2G /disk/filler
@@ -76,9 +92,19 @@ while read -r action; do
         free) rm -f /disk/filler /disk/tail; sync ;;
         hold) touch /run/hold ;;
         release) rm /run/hold ;;
+        block-import)
+            mkdir /disk/data/instances/risk
+            rm /run/hold ;;
+        check-incoming\ *)
+            test -f "/disk/transfer/.incoming-${action#check-incoming }"
+            test -d "/disk/transfer/objects/${action#check-incoming }"
+            rmdir /disk/data/instances/risk ;;
         discard\ *)
             test ! -e /disk/data/instances/risk
-            /cold-store --root /disk/transfer --discard "${action#discard }" ;;
+            /cold-store --root /disk/transfer --discard "${action#discard }"
+            test ! -e "/disk/transfer/objects/${action#discard }"
+            test ! -e "/disk/transfer/.incoming-${action#discard }"
+            test -f "/disk/transfer/deleted/${action#discard }" ;;
         *) exit 1 ;;
     esac
     echo "DONE $action"

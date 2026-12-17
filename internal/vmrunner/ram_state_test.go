@@ -28,6 +28,173 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func ramTestCgroups(t *testing.T) string {
+	root, err := currentCgroupPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, read := removePath, readTextFile
+	readTextFile = func(path string) ([]byte, error) {
+		b, err := read(path)
+		if err == nil && filepath.Base(path) == "cgroup.procs" {
+			// Kernel cgroups drop exited processes even before Wait reaps them.
+			var pid int
+			if _, err := fmt.Sscan(string(b), &pid); err == nil {
+				if _, err := processTicks(pid); os.IsNotExist(err) {
+					return nil, nil
+				}
+			}
+		}
+		return b, err
+	}
+	removePath = func(path string) error {
+		// cgroupfs pseudo-files do not prevent rmdir.
+		if strings.HasPrefix(path, cgroupFSRoot+"/") {
+			_ = os.Remove(filepath.Join(path, "memory.max"))
+			_ = os.Remove(filepath.Join(path, "cgroup.procs"))
+		}
+		return old(path)
+	}
+	t.Cleanup(func() { removePath, readTextFile = old, read })
+	return filepath.Join(cgroupPathOnHost(root), firecrackerVMRootCgroupName)
+}
+
+func ramTestCgroup(t *testing.T, root, name string, pid int) {
+	writeRunningVMCgroup(t, root, name, pid)
+	if err := os.WriteFile(filepath.Join(root, name, "memory.max"), []byte("268435456"), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *ramCacheFixture) poolGuest(name string) string {
+	f.t.Helper()
+	root, err := f.s.delegatedCgroupRoot()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	pool := filepath.Join(cgroupPathOnHost(root), firecrackerPoolRootCgroupName, "shared")
+	if err := os.MkdirAll(pool, 0700); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(cgroupPathOnHost(root), firecrackerVMRootCgroupName, name), filepath.Join(pool, name)); err != nil {
+		f.t.Fatal(err)
+	}
+	for file, value := range map[string]string{"memory.current": "1048577", "memory.max": "2097152", name + "/memory.max": "max"} {
+		if err := os.WriteFile(filepath.Join(pool, file), []byte(value), 0600); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return pool
+}
+
+func TestPooledSnapshotAdmission(t *testing.T) {
+	f := newRAMCacheFixture(t, 64*miBBytes)
+	q := f.boot("demo")
+	pool := f.poolGuest(q.Name)
+	strict := func(r *StopRequest) { r.SaveState, r.CacheState = true, false }
+	if err := f.stop(q, strict); err == nil || !strings.Contains(err.Error(), "pool headroom") || f.read(q.Name, "vm-state") != "" {
+		t.Fatal("insufficient pool space must refuse before pause", err)
+	}
+	if err := os.WriteFile(filepath.Join(pool, "memory.current"), []byte("1048576"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := f.s.lockPoolMemory(pool, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	f.restartRunner()
+	if err := f.stop(q, strict); err == nil || !strings.Contains(err.Error(), "lock memory pool") || f.read(q.Name, "vm-state") != "" {
+		t.Fatal("second capture admitted", err)
+	}
+	if err := f.s.resizeMemoryPoolCgroup(ResizeMemoryPoolRequest{Name: "shared", SizeBytes: miBBytes}); err == nil || !strings.Contains(err.Error(), "lock memory pool") {
+		t.Fatal("pool shrink bypassed snapshot lock", err)
+	}
+	lock.Close()
+	// A dead runner left a partial image. Siblings must stay out, but the
+	// owner must reclaim its page cache before measuring pool headroom.
+	jail, err := resolveJailerRuntimePaths(f.s.config.JailerBaseDir, f.s.config.FirecrackerBinary, q.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(jail.RootDir, "ram-save")
+	if err := os.Mkdir(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if sibling, err := f.s.lockPoolMemory(pool, "other"); err == nil {
+		sibling.Close()
+		t.Fatal("sibling bypassed interrupted snapshot")
+	}
+	read := readTextFile
+	t.Cleanup(func() { readTextFile = read })
+	readTextFile = func(path string) ([]byte, error) {
+		if path == filepath.Join(pool, "memory.current") {
+			if _, err := os.Stat(stage); err == nil {
+				return []byte("1572864"), nil
+			}
+		}
+		return read(path)
+	}
+	if err := f.stop(q, strict); err != nil || f.cached(q.Name) == nil {
+		t.Fatal("retry with room for one image failed", err)
+	}
+	if limit, err := readInt64File(filepath.Join(pool, "memory.max")); err != nil || limit != 2*miBBytes {
+		t.Fatal("changed shared pool limit", limit, err)
+	}
+}
+
+func TestSnapshotMemoryLimitReplay(t *testing.T) {
+	for _, mode := range []string{"strict-retry", "raise-refused", "restore-refused"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newRAMCacheFixture(t, 64*miBBytes)
+			f.vmEnv = []string{"SRV_RECEIPT_SNAPSHOT_FAIL=1"}
+			q := f.boot("demo")
+			write := writeTextFile
+			t.Cleanup(func() { writeTextFile = write })
+			writeTextFile = func(path string, data []byte, perm os.FileMode) error {
+				if filepath.Base(path) == "memory.max" {
+					if f.read(q.Name, "vm-state") != "Paused" {
+						t.Error("changed limit on running guest")
+					}
+					if mode == "raise-refused" || mode == "restore-refused" && string(data) == "268435456" {
+						return os.ErrPermission
+					}
+				}
+				return write(path, data, perm)
+			}
+			if mode == "raise-refused" {
+				if err := f.stop(q, nil); err != nil {
+					t.Fatal(err)
+				}
+				f.mustBeDiskOnlyStop(q)
+				return
+			}
+			for range 2 {
+				err := f.stop(q, func(r *StopRequest) { r.SaveState = mode == "strict-retry"; r.CacheState = !r.SaveState })
+				if err == nil || f.read(q.Name, "vm-state") != "Paused" || f.cached(q.Name) != nil {
+					t.Fatal("failed save resumed or published", err)
+				}
+				f.restartRunner()
+				root, err := f.s.delegatedCgroupRoot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				limit, err := readInt64File(filepath.Join(cgroupPathOnHost(root), firecrackerVMRootCgroupName, q.Name, "memory.max"))
+				if err != nil || limit != 257*miBBytes {
+					t.Fatal("expected exactly one image of headroom", limit, err)
+				}
+			}
+			if mode == "restore-refused" {
+				writeTextFile = write
+				if err := f.stop(q, nil); err != nil {
+					t.Fatal(err)
+				}
+				f.mustBeDiskOnlyStop(q)
+			}
+		})
+	}
+}
+
 // Exercise the runner RPC and real process ownership/stop, with only the
 // Firecracker device API replaced by the subprocess fixture.
 func TestRAMStateLifecycle(t *testing.T) {
@@ -39,6 +206,7 @@ func TestRAMStateLifecycle(t *testing.T) {
 	} {
 		t.Run(mode, func(t *testing.T) {
 			s, _, _ := newRunnerShutdownTestServer(t)
+			groups := ramTestCgroups(t)
 			var logs bytes.Buffer
 			s.log = slog.New(slog.NewTextHandler(&logs, nil))
 			if mode == "cross-filesystem" {
@@ -77,6 +245,7 @@ func TestRAMStateLifecycle(t *testing.T) {
 				pid, done := startReceiptSocketProcess(t, s.config, q.Name,
 					"SRV_RECEIPT_RAM_STAGE="+filepath.Join(jail.RootDir, "ram-save"),
 					"SRV_RECEIPT_PAUSE_MARKER="+filepath.Join(root, "paused"))
+				ramTestCgroup(t, groups, q.Name, pid)
 				process, _ = os.FindProcess(pid)
 				exited = done
 				return StartResponse{PID: pid}, nil

@@ -14,6 +14,8 @@ export LD_LIBRARY_PATH=/lib PYTHONHOME=/usr
 /usr/bin/python3 -BS /agent.py --initialize
 if $bb grep -qw seed /proc/cmdline; then
     $bb dd if=/dev/urandom of=/proof bs=1M count=8
+    # Keep anonymous guest pages resident while Firecracker writes its RAM image.
+    $bb dd if=/dev/zero of=/run/resident bs=1M count=96
 fi
 if [ -f /flushed ]; then echo "flushed $($bb cat /flushed)"; fi
 echo "orb-proof $($bb sha256sum /proof | $bb cut -d' ' -f1) $($bb cat /proc/sys/kernel/random/boot_id)"

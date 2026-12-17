@@ -79,6 +79,8 @@ type startReceipt struct {
 	SaveState    bool     `json:",omitempty"`
 	// With SaveState: the save is best-effort and falls back to a plain stop.
 	RAMCache bool `json:",omitempty"`
+	// Written before raising memory.max. A retry must not add the allowance twice.
+	PreSaveMemoryMax int64 `json:",omitempty"`
 	// CacheStopPhase records the point after which a guest might be frozen,
 	// and keeps retries on the fallback path once a save has been abandoned.
 	CacheStopPhase cacheStopPhase `json:",omitempty"`

@@ -173,10 +173,34 @@ func TestQEMULifecycle(t *testing.T) {
 			return
 		}
 		fmt.Println("ORB-WROTE", last[1], last[2])
+		// Compress the production OOM case into this 256 MiB guest. The guest
+		// fits, but charging a second copy as dirty Btrfs pages hits memory.max.
+		const group = "/sys/fs/cgroup/runner/firecracker-vms"
+		limit := filepath.Join(group, name, "memory.max")
+		must(os.WriteFile(limit, []byte("293601280"), 0600)) // 280 MiB
+		_, err = p.StopWithOptions(ctx, name, StopOptions{SaveState: true})
+		must(err)
+		vm = start("seed")
+		maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", vm.FirecrackerPID))
+		must(err)
+		if !strings.Contains(string(maps), "/ram-resume/memory") {
+			t.Fatal("strict save cold-booted instead of resuming RAM")
+		}
+		maxBytes, err := os.ReadFile(limit)
+		must(err)
+		if strings.TrimSpace(string(maxBytes)) != "536870912" {
+			t.Fatal("unexpected resumed memory limit", string(maxBytes))
+		}
+		must(os.WriteFile(limit, []byte("293601280"), 0600))
 		_, err = p.StopWithOptions(ctx, name, StopOptions{CacheState: true})
 		must(err)
 		_, err = os.Stat(filepath.Join(cfg.InstancesDir(), name, "ram-state", "state.json"))
 		must(err)
+		events, err := os.ReadFile(filepath.Join(group, "memory.events"))
+		must(err)
+		if !strings.Contains(string(events), "\nmax 0\n") || !strings.Contains(string(events), "\noom_kill 0\n") {
+			t.Fatal("RAM capture hit the cgroup limit", string(events))
+		}
 		fmt.Println("RAM-CACHED")
 	case "interrupt-db", "interrupt-thin":
 		interruptSnapshot(t, p, name, strings.TrimPrefix(*phase, "interrupt-"))

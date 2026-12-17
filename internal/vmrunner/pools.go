@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 	"srv/internal/storage"
 )
 
@@ -126,6 +127,40 @@ func (s *Server) resizeMemoryPool(req ResizeMemoryPoolRequest) (memoryPoolResize
 	return result, nil
 }
 
+// Serialize full RAM writes with pool limit changes, including a separate
+// drain process. A runner can die while Firecracker is still writing: the
+// unpublished stage fences siblings until the original stop is resolved.
+func (s *Server) lockPoolMemory(pool, owner string) (*os.File, error) {
+	f, err := os.Open(pool)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("lock memory pool %s: %w", pool, err)
+	}
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || entry.Name() == owner {
+			continue
+		}
+		jail, err := resolveJailerRuntimePaths(s.config.JailerBaseDir, s.config.FirecrackerBinary, entry.Name())
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		if _, err := os.Lstat(filepath.Join(jail.RootDir, "ram-save")); !os.IsNotExist(err) {
+			f.Close()
+			return nil, fmt.Errorf("cannot exclude an unfinished RAM snapshot for %s", entry.Name())
+		}
+	}
+	return f, nil
+}
+
 func (s *Server) resizeMemoryPoolCgroup(req ResizeMemoryPoolRequest) error {
 	rootRel, err := s.delegatedCgroupRoot()
 	if err != nil {
@@ -150,6 +185,11 @@ func (s *Server) resizeMemoryPoolCgroup(req ResizeMemoryPoolRequest) error {
 		return nil
 	}
 	if limit == 0 || req.SizeBytes < limit {
+		lock, err := s.lockPoolMemory(poolPath, "")
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
 		usage, err := readTextFile(filepath.Join(poolPath, "memory.current"))
 		if err != nil {
 			return err

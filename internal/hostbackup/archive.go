@@ -129,32 +129,43 @@ func readJSON(path string, v any) error {
 	return json.Unmarshal(b, v)
 }
 
-func load(dir, id string) (generation, error) {
+func (a archive) load(id string) (generation, error) {
 	var g generation
 	if !validID(id) {
 		return g, errors.New("invalid backup ID")
 	}
-	if err := readJSON(filepath.Join(dir, id, "backup.json"), &g); err != nil {
+	if a.store != nil {
+		saved, err := a.store.Read(id)
+		if err != nil {
+			return g, err
+		}
+		return decodeGeneration(saved)
+	}
+	if err := readJSON(filepath.Join(a.dir, id, "backup.json"), &g); err != nil {
 		return g, err
 	}
+	return g, g.validateInventory(id)
+}
+
+func (g generation) validateInventory(id string) error {
 	if err := g.validate(); err != nil {
-		return g, err
+		return err
 	}
 	if g.ID != id || len(g.Hashes) != len(g.files()) {
-		return g, errors.New("invalid archive inventory")
+		return errors.New("invalid archive inventory")
 	}
 	for _, h := range g.Hashes {
 		if !digest.MatchString(h) {
-			return g, errors.New("invalid digest")
+			return errors.New("invalid digest")
 		}
 	}
-	return g, nil
+	return nil
 }
 
-func chainFor(dir, id, receipt string) ([]generation, error) {
+func (a archive) chainFor(id, receipt string) ([]generation, error) {
 	var chain []generation
 	for id != "" {
-		g, err := load(dir, id)
+		g, err := a.load(id)
 		if err != nil {
 			return nil, err
 		}

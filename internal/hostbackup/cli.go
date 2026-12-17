@@ -12,22 +12,26 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"srv/internal/offsite"
 	"srv/internal/storage"
 )
 
 const usage = `usage: srv backup
-  run [--full-every 7] [--hook PATH] STATE_DIR DATA_DIR ADMIN_ALIAS VAULT_ALIAS
+  run [--full-every 7] [--hook PATH] STATE_DIR DATA_DIR ADMIN_ALIAS VAULT_ALIAS_OR_ARCHIVE
   status STATE_DIR
-  store ARCHIVE
+  store DIRECTORY
+  import-bundle STORE_JSON BUNDLE MANIFEST
+  prune-orphans STORE_JSON
   list ARCHIVE
   verify ARCHIVE ID RECEIPT
   restore ARCHIVE ID RECEIPT NEW_TARGET
   export-vm ARCHIVE ID RECEIPT SCRATCH NAME > vm.tar.zst
   restore-test ARCHIVE ID RECEIPT SCRATCH
   maintain [--keep-daily 7 --keep-weekly 4 --keep-monthly 12] [--apply] ARCHIVE SCRATCH
-  admin-source [run options] STATE_DIR DATA_DIR ADMIN_ALIAS VAULT_ALIAS
+  admin-source [run options] STATE_DIR DATA_DIR ADMIN_ALIAS VAULT_ALIAS_OR_ARCHIVE
   admin-recovery ARCHIVE SCRATCH
-  admin-maintenance [retention options] ARCHIVE SCRATCH`
+  admin-maintenance [retention options] ARCHIVE SCRATCH
+ARCHIVE is an absolute directory or private store JSON file.`
 
 // Run is a local administrative command. The daemon stays unprivileged and
 // retains its existing SSH authorization and snapshot barrier.
@@ -64,11 +68,29 @@ func Run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return err
 	}
 	a := fs.Args()
-	n := map[string]int{"run": 4, "status": 1, "store": 1, "list": 1, "verify": 3, "restore": 4, "restore-test": 4, "export-vm": 5, "maintain": 2}[action]
+	n := map[string]int{"run": 4, "status": 1, "store": 1, "list": 1, "verify": 3, "restore": 4, "restore-test": 4, "export-vm": 5, "maintain": 2, "import-bundle": 3, "prune-orphans": 1}[action]
 	if n == 0 || len(a) != n || a[n-1] == "" {
 		return errors.New(usage)
 	}
 	dir := a[0]
+	if action == "import-bundle" {
+		return importBundle(ctx, dir, a[1], a[2], out)
+	}
+	if action != "run" && action != "status" && action != "store" {
+		st, err := os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if !st.IsDir() {
+			s, err := openArchive(dir)
+			if err != nil {
+				return err
+			}
+			return s.WithHost(ctx, false, func(store *offsite.HostArchive) error {
+				return (archive{store: store}).command(ctx, action, a, r, apply, out)
+			})
+		}
+	}
 	lock, err := storage.OpenNoSymlinks(dir, unix.O_DIRECTORY|unix.O_RDONLY)
 	if err != nil {
 		return err
@@ -89,12 +111,34 @@ func Run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		if err := readJSON(filepath.Join(dir, "last.json"), &cp); err != nil {
 			return err
 		}
+		if err := cp.Last.validateInventory(cp.Last.ID); err != nil {
+			return err
+		}
 		fmt.Fprintln(out, cp.Host, cp.Last.ID, cp.Last.receipt())
 		return nil
-	case "store":
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "srv-store-v1")); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("use a private JSON file for an object store")
+	}
+	if action == "store" {
 		return store(ctx, dir, in, out)
+	}
+	return (archive{dir: dir}).command(ctx, action, a, r, apply, out)
+}
+
+func (ar archive) command(ctx context.Context, action string, a []string, r retention, apply bool, out io.Writer) error {
+	switch action {
+	case "prune-orphans":
+		if ar.store == nil {
+			return errors.New("prune-orphans requires an object store")
+		}
+		all, err := ar.inventory()
+		if err != nil {
+			return err
+		}
+		return ar.prune(all, nil)
 	case "list":
-		all, err := inventory(dir)
+		all, err := ar.inventory()
 		if err != nil {
 			return err
 		}
@@ -103,19 +147,19 @@ func Run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		}
 		return nil
 	case "maintain":
-		return maintain(ctx, dir, a[1], r, apply, out)
+		return ar.maintain(ctx, a[1], r, apply, out)
 	case "export-vm":
 		if !alias.MatchString(a[4]) || a[3] == "" {
 			return errors.New(usage)
 		}
-		return recoverBackup(ctx, dir, a[1], a[2], restoreTarget{path: a[3], vm: a[4], out: out})
+		return ar.recoverBackup(ctx, a[1], a[2], restoreTarget{path: a[3], vm: a[4], out: out})
 	default:
 		var target restoreTarget
 		if action != "verify" {
 			target.path = a[3]
 			target.drill = action == "restore-test"
 		}
-		if err := recoverBackup(ctx, dir, a[1], a[2], target); err != nil {
+		if err := ar.recoverBackup(ctx, a[1], a[2], target); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, action, "ok", a[1])

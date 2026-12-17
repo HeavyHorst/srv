@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"srv/internal/offsite"
 	"srv/internal/storage"
 )
 
@@ -52,6 +53,25 @@ func send(ctx context.Context, out io.Writer, dir string, g *generation, parent 
 	if _, err := out.Write(header); err != nil {
 		return err
 	}
+	produce := func(name string, args ...string) error {
+		cmd := exec.Command(name, args...)
+		h := sha256.New()
+		cmd.Stdout = io.MultiWriter(blocks{out}, h)
+		cmd.Stderr = os.Stderr
+		if err := offsite.RunProducer(ctx, cmd); err != nil {
+			return err
+		}
+		g.Hashes = append(g.Hashes, hex.EncodeToString(h.Sum(nil)))
+		return binary.Write(out, binary.BigEndian, uint32(0))
+	}
+	if err := g.produce(dir, parent, hook, produce); err != nil {
+		return err
+	}
+	_, err = io.WriteString(out, g.receipt())
+	return err
+}
+
+func (g generation) produce(dir string, parent generation, hook string, produce func(string, ...string) error) error {
 	// Ordinals can shift when a VM is deleted. A replacement at the same
 	// path is a new disk and must be sent in full.
 	bases := map[string]string{}
@@ -60,18 +80,8 @@ func send(ctx context.Context, out io.Writer, dir string, g *generation, parent 
 			bases[c.SourceUUID] = filepath.Join(dir, parent.ID, c.Path)
 		}
 	}
-	produce := func(cmd *exec.Cmd) error {
-		h := sha256.New()
-		cmd.Stdout = io.MultiWriter(blocks{out}, h)
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			return err
-		}
-		g.Hashes = append(g.Hashes, hex.EncodeToString(h.Sum(nil)))
-		return binary.Write(out, binary.BigEndian, uint32(0))
-	}
 	if hook != "" {
-		if err := produce(exec.CommandContext(ctx, hook)); err != nil {
+		if err := produce(hook); err != nil {
 			return fmt.Errorf("database dump: %w", err)
 		}
 	}
@@ -81,12 +91,11 @@ func send(ctx context.Context, out io.Writer, dir string, g *generation, parent 
 			args = append(args, "-p", base)
 		}
 		args = append(args, filepath.Join(dir, g.ID, c.Path))
-		if err := produce(exec.CommandContext(ctx, "btrfs", args...)); err != nil {
+		if err := produce("btrfs", args...); err != nil {
 			return fmt.Errorf("send %s: %w", c.Source, err)
 		}
 	}
-	_, err = io.WriteString(out, g.receipt())
-	return err
+	return nil
 }
 
 func receiveFile(in io.Reader, path string) (string, error) {
@@ -147,7 +156,7 @@ func store(ctx context.Context, dir string, in io.Reader, out io.Writer) error {
 	}
 	var parent generation
 	if g.Parent != "" {
-		chain, err := chainFor(dir, g.Parent, g.ParentReceipt)
+		chain, err := (archive{dir: dir}).chainFor(g.Parent, g.ParentReceipt)
 		if err != nil {
 			return err
 		}

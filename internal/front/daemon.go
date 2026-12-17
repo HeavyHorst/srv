@@ -61,6 +61,24 @@ type SSHTransport struct {
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 func (t SSHTransport) Run(ctx context.Context, h Host, a model.Actor, args []string, in io.Reader, out, stderr io.Writer) error {
+	payload, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	argv := append([]string{"forward", base64.RawURLEncoding.EncodeToString(payload)}, args...)
+	for i := range argv {
+		argv[i] = quote(argv[i])
+	}
+	return t.runSSH(ctx, h, strings.Join(argv, " "), in, out, stderr)
+}
+
+// SendMigration connects a source backend to a pinned destination. The one-use
+// capability travels on stdin, never in command arguments or audit records.
+func (t SSHTransport) SendMigration(ctx context.Context, h Host, in io.Reader) error {
+	return t.runSSH(ctx, h, "migration-stream", in, io.Discard, io.Discard)
+}
+
+func (t SSHTransport) runSSH(ctx context.Context, h Host, command string, in io.Reader, out, stderr io.Writer) error {
 	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(h.HostKey))
 	if err != nil {
 		return err
@@ -126,14 +144,6 @@ func (t SSHTransport) Run(ctx context.Context, h Host, a model.Actor, args []str
 		return err
 	}
 	defer session.Close()
-	payload, err := json.Marshal(a)
-	if err != nil {
-		return err
-	}
-	argv := append([]string{"forward", base64.RawURLEncoding.EncodeToString(payload)}, args...)
-	for i := range argv {
-		argv[i] = quote(argv[i])
-	}
 	// Do not give ssh.Session an arbitrary Reader: its internal copier can hang
 	// Wait forever on idle inbound stdin. Own that copier and close stdin at EOF.
 	stdin, err := session.StdinPipe()
@@ -142,7 +152,7 @@ func (t SSHTransport) Run(ctx context.Context, h Host, a model.Actor, args []str
 	}
 	session.Stdout = out
 	session.Stderr = stderr
-	if err = session.Start(strings.Join(argv, " ")); err != nil {
+	if err = session.Start(command); err != nil {
 		return err
 	}
 	if in == nil {

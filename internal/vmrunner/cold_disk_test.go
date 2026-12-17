@@ -714,6 +714,7 @@ func TestNativeMigrationSnapshotAndIncarnation(t *testing.T) {
 	q := MigrationDiskRequest{Action: "prepare", Name: f.q.Name, InstanceID: f.q.InstanceID, Token: uuid.NewString(), ExpectedDisk: id}
 	check := q
 	check.Action = "check"
+	check.DirectBtrfs = true
 	// An incoming transfer owns this namespace flock until its stream ends.
 	// The real runner's sender/preflight path must not wait for that stream.
 	receiveLock, err := os.OpenFile(filepath.Join(root, ".lock"), os.O_CREATE|os.O_RDWR, 0600)
@@ -849,6 +850,22 @@ func TestColdOffloadOriginalImageBase(t *testing.T) {
 	}
 }
 
+func TestNativeMigrationRejectsLegacyCheck(t *testing.T) {
+	s := NewServer(nil, ServerConfig{})
+	q := MigrationDiskRequest{Action: "check", Name: "legacy", InstanceID: uuid.NewString(), Token: uuid.NewString()}
+	metadata, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/vm/migration-disk-v1", nil)
+	req.Header.Set("X-Srv-Migration", string(metadata))
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "upgrade backend") {
+		t.Fatalf("legacy check: HTTP %d: %s", w.Code, w.Body.String())
+	}
+}
+
 func TestNativeMigrationFilesystemIntegration(t *testing.T) {
 	source, other := os.Getenv("COLDSTORE_TEST_SOURCE"), os.Getenv("COLDSTORE_TEST_REMOTE")
 	if source == "" || other == "" || os.Geteuid() != 0 {
@@ -876,7 +893,7 @@ func TestNativeMigrationFilesystemIntegration(t *testing.T) {
 		code  int
 	}{{source, http.StatusOK}, {other, http.StatusConflict}} {
 		s.config.MigrationStoreDir = tc.store
-		q := MigrationDiskRequest{Action: "check", Name: "filesystem-check", InstanceID: uuid.NewString(), Token: uuid.NewString()}
+		q := MigrationDiskRequest{Action: "check", DirectBtrfs: true, Name: "filesystem-check", InstanceID: uuid.NewString(), Token: uuid.NewString()}
 		metadata, err := json.Marshal(q)
 		if err != nil {
 			t.Fatal(err)

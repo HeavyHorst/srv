@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -57,6 +59,15 @@ func TestMigrationFenceSurvivesReopenAndRejectsRestart(t *testing.T) {
 	}
 	if _, err := a.cmdIntegration(ctx, actor, []string{"integration", "disable", inst.Name, "api"}, outputFormatJSON); err != nil {
 		t.Fatal(err)
+	}
+	for _, expectation := range [][]string{{"--expect"}, {"--expect", ""}, {"--expect", "previous-instance"}} {
+		args := append([]string{"migration", "prepare", inst.Name, "destination", "token"}, expectation...)
+		if _, err := a.cmdMigration(ctx, actor, args, outputFormatJSON); err == nil || !strings.Contains(err.Error(), "source not prepared") {
+			t.Fatalf("prepare with %q: %v", expectation, err)
+		}
+		if _, err := st.GetMigration(ctx, inst.ID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("prepare with %q fenced replacement: %v", expectation, err)
+		}
 	}
 	r, err := a.cmdMigration(ctx, actor, []string{"migration", "prepare", inst.Name, "destination", "token"}, outputFormatJSON)
 	if err != nil {

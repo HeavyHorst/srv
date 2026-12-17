@@ -1062,7 +1062,7 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 	}
 
 	if manifest.NativeDisk != nil {
-		if _, err := p.migrationDiskRPC(ctx, vmrunner.MigrationDiskRequest{Action: "publish", Name: imported.Name, InstanceID: imported.ID, Token: manifest.MigrationToken, Transfer: *manifest.NativeDisk}, nil, nil); err != nil {
+		if _, err := p.migrationDiskRPC(ctx, vmrunner.MigrationDiskRequest{Action: "publish", Name: imported.Name, InstanceID: imported.ID, SourceID: manifest.Instance.ID, Token: manifest.MigrationToken, Transfer: *manifest.NativeDisk}, nil, nil); err != nil {
 			return model.Instance{}, PortableArtifactInfo{}, err
 		}
 	}
@@ -1118,7 +1118,7 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 	if manifest.NativeDisk != nil {
 		// Publication and the SQLite receipt are durable. Cleanup failure must
 		// not turn the committed import into an uncommitted result.
-		if _, err := p.migrationDiskRPC(ctx, vmrunner.MigrationDiskRequest{Action: "discard", Name: imported.Name, InstanceID: imported.ID, Token: manifest.MigrationToken, Transfer: *manifest.NativeDisk}, nil, nil); err != nil {
+		if _, err := p.migrationDiskRPC(ctx, vmrunner.MigrationDiskRequest{Action: "discard", Name: imported.Name, InstanceID: imported.ID, SourceID: manifest.Instance.ID, Token: manifest.MigrationToken, Transfer: *manifest.NativeDisk}, nil, nil); err != nil {
 			p.log.Warn("committed migration retains transfer object; administrator cleanup required", "name", imported.Name, "token", manifest.MigrationToken, "err", err)
 		}
 	}

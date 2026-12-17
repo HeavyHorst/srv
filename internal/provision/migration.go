@@ -37,10 +37,9 @@ func (p *Provisioner) TransferMigrationDisk(ctx context.Context, q vmrunner.Migr
 		if err != nil {
 			return vmrunner.MigrationDiskResult{}, err
 		}
-		if m.Token != q.Token || (m.Phase != "prepared" && !(q.Action == "cleanup" && m.Phase == "completed")) {
+		if inst.ID != q.InstanceID || m.Token != q.Token || (m.Phase != "prepared" && !(q.Action == "cleanup" && m.Phase == "completed")) {
 			return vmrunner.MigrationDiskResult{}, errors.New("native transfer requires the matching prepared migration")
 		}
-		q.InstanceID = inst.ID
 		if q.Action == "prepare" {
 			q.ExpectedDisk, err = storage.ValidateDiskSubvolume(ctx, filepath.Dir(inst.RootFSPath))
 			if err != nil {

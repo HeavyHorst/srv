@@ -128,7 +128,7 @@ func TestPlacementEligibilityAndNoRetry(t *testing.T) {
 }
 func TestMigrationCompletionOrdering(t *testing.T) {
 	for _, policy := range [][]string{nil, {"--fixed-memory"}, {"--pool", "destination"}} {
-		for _, failure := range []string{"send-base", "receive-base", "send-disk", "receive-disk", "metadata", "import", "complete", "wrong-token", "success"} {
+		for _, failure := range []string{"base-present", "send-base", "receive-base", "send-disk", "receive-disk", "metadata", "import", "complete", "wrong-token", "success"} {
 			t.Run(failure, func(t *testing.T) {
 				backend := newMigrationBackend(t, policy, failure)
 				r := router(backend.run)
@@ -152,7 +152,7 @@ func TestMigrationCompletionOrdering(t *testing.T) {
 				}
 				if failure != "wrong-token" {
 					host := "a"
-					if strings.HasPrefix(failure, "receive-") || failure == "import" {
+					if strings.HasPrefix(failure, "receive-") || failure == "import" || failure == "base-present" {
 						host = "b"
 					}
 					if err == nil || !strings.Contains(err.Error(), failure+" failed") || backend.count(host+"/"+failure) != 1 {
@@ -185,24 +185,24 @@ func TestMigrationLostCommitReplies(t *testing.T) {
 	}
 }
 
-// The fake retains shared bases across Router calls, but every disk and import
+// The fake retains a shared base across calls, but every disk and import
 // is scoped to the newly prepared token. Stream producers and consumers run
 // concurrently, so only the event log is shared between their goroutines.
 type migrationBackend struct {
-	t         *testing.T
-	policy    []string
-	failure   string
-	mu        sync.Mutex
-	events    []string
-	tokens    map[string]string
-	completed map[string]bool
-	bases     map[string]bool
-	disks     map[string]bool
-	imported  map[string]bool
+	t           *testing.T
+	policy      []string
+	failure     string
+	mu          sync.Mutex
+	events      []string
+	tokens      map[string]string
+	completed   map[string]bool
+	basePresent bool
+	disks       map[string]bool
+	imported    map[string]bool
 }
 
 func newMigrationBackend(t *testing.T, policy []string, failure string) *migrationBackend {
-	return &migrationBackend{t: t, policy: policy, failure: failure, tokens: map[string]string{}, completed: map[string]bool{}, bases: map[string]bool{}, disks: map[string]bool{}, imported: map[string]bool{}}
+	return &migrationBackend{t: t, policy: policy, failure: failure, tokens: map[string]string{}, completed: map[string]bool{}, disks: map[string]bool{}, imported: map[string]bool{}}
 }
 
 func (b *migrationBackend) count(event string) int {
@@ -245,7 +245,7 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 			if q.InstanceID != "source-id" || q.Name == "" || q.Token == "" {
 				return fmt.Errorf("incomplete native request: %+v", q)
 			}
-			if action != "check" && q.Token != b.tokens[q.Name] {
+			if action != "check" && action != "send-probe" && action != "receive-probe" && q.Token != b.tokens[q.Name] {
 				return errors.New("native request token differs from prepare")
 			}
 		}
@@ -287,11 +287,14 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 		name := args[3]
 		switch action {
 		case "prepare":
-			if h.Name != "a" || args[4] != "b" || strings.Join(args[6:], " ") != strings.Join(b.policy, " ") {
+			if h.Name != "a" || args[4] != "b" || !reflect.DeepEqual(args[6:], append([]string{"--expect", "source-id"}, b.policy...)) {
 				return fmt.Errorf("unexpected prepare: %s %v", h.Name, args)
 			}
 			if b.count("a/check") == 0 || b.count("b/check") == 0 {
 				b.t.Error("source fenced before both hosts passed native capability checks")
+			}
+			if b.count("a/send-probe") == 0 || b.count("b/receive-probe") == 0 {
+				b.t.Error("source fenced before direct route check")
 			}
 			b.tokens[name] = args[5]
 			return json.NewEncoder(out).Encode(map[string]any{"instance_id": "source-id", "token": args[5], "target": args[4], "was_running": true, "phase": "prepared"})
@@ -317,7 +320,7 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 		}
 	case "migration-disk":
 		wantHost := "a"
-		if action == "base-present" || action == "receive-base" || action == "receive-disk" || action == "import" {
+		if action == "base-present" || action == "receive-probe" || action == "receive-base" || action == "receive-disk" || action == "import" {
 			wantHost = "b"
 		}
 		if action != "check" && h.Name != wantHost {
@@ -325,46 +328,64 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 		}
 		switch action {
 		case "check":
-			_, err := io.WriteString(out, `{}`)
+			if !q.DirectBtrfs {
+				return errors.New("missing direct migration capability request")
+			}
+			if b.failure == "legacy-"+h.Name {
+				return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{SerializedPayload: true})
+			}
+			return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{DirectBtrfs: true, SerializedPayload: true})
+		case "receive-probe":
+			_, err := io.WriteString(out, "probe-ticket")
 			return err
+		case "send-probe":
+			data, err := io.ReadAll(in)
+			if err != nil || !bytes.HasSuffix(data, []byte("\nprobe-ticket")) {
+				return errors.New("missing probe ticket")
+			}
+			return nil
 		case "prepare":
 			return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{Transfer: vmrunner.MigrationDisk{
 				Disk: coldstore.Object{ID: q.Token, Parent: "shared-base"}, Base: &coldstore.Object{ID: "shared-base"},
 			}})
 		case "base-present":
-			if q.Transfer.Base == nil || q.Transfer.Disk.ID != q.Token || q.Transfer.Disk.Parent != q.Transfer.Base.ID {
+			if q.Transfer.Base == nil || q.Transfer.Disk.Parent != q.Transfer.Base.ID || q.Transfer.Disk.ID != q.Token {
 				return errors.New("source transfer objects not forwarded to destination")
 			}
-			return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{BasePresent: b.bases[q.Transfer.Base.ID]})
+			return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{BasePresent: b.basePresent})
 		case "send-base", "send-disk", "metadata":
-			_, err := io.WriteString(out, q.Token)
-			return err
-		case "receive-base", "receive-disk":
 			data, err := io.ReadAll(in)
 			if err != nil {
 				return err
 			}
-			if string(data) != q.Token || q.Transfer.Disk.ID != q.Token || q.Transfer.Base == nil {
+			if !strings.HasSuffix(string(data), "\n"+action+"-ticket") || q.Transfer.Disk.ID != q.Token || q.Transfer.Base == nil {
 				return errors.New("transfer stream or objects mismatch")
 			}
-			if action == "receive-base" {
-				b.bases[q.Transfer.Base.ID] = true
-			} else {
-				if !b.bases[q.Transfer.Base.ID] {
-					return errors.New("disk received before shared base")
-				}
-				b.disks[q.Token] = true
-			}
 			return nil
+		case "receive-base":
+			b.basePresent = true
+			_, err := io.WriteString(out, "send-base-ticket")
+			return err
+		case "receive-disk":
+			if !b.basePresent {
+				return errors.New("disk received before shared base")
+			}
+			b.disks[q.Token] = true
+			_, err := io.WriteString(out, "send-disk-ticket")
+			return err
 		case "import":
 			if !reflect.DeepEqual(args, append([]string{"migration-disk", "import"}, b.policy...)) {
 				return errors.New("import policy mismatch")
 			}
-			data, err := io.ReadAll(in)
-			if err != nil {
+			if _, err := io.WriteString(out, "metadata-ticket"); err != nil {
 				return err
 			}
-			token := string(data)
+			var token string
+			for id := range b.disks {
+				if !b.imported[id] {
+					token = id
+				}
+			}
 			if !b.disks[token] {
 				return errors.New("metadata imported before disk transfer")
 			}
@@ -424,12 +445,32 @@ func TestMigrationRequiresNativeCapabilityBeforePrepare(t *testing.T) {
 	}
 }
 
+func TestMigrationRequiresDirectRouteBeforePrepare(t *testing.T) {
+	for _, failure := range []string{"send-probe", "receive-probe"} {
+		backend := newMigrationBackend(t, nil, failure)
+		_, _, err := run(router(backend.run), "migrate", "a/vm", "--to", "b")
+		if err == nil || !strings.Contains(err.Error(), "source not prepared") || backend.count("a/prepare") != 0 {
+			t.Fatalf("%s: %v, %v", failure, err, backend.events)
+		}
+	}
+}
+
+func TestLegacyMigrationRunnerRejectedBeforePrepare(t *testing.T) {
+	for _, host := range []string{"a", "b"} {
+		backend := newMigrationBackend(t, nil, "legacy-"+host)
+		_, _, err := run(router(backend.run), "migrate", "a/vm", "--to", "b")
+		if err == nil || !strings.Contains(err.Error(), "direct Btrfs") || backend.count("a/prepare") != 0 {
+			t.Fatalf("legacy host %s: %v, %v", host, err, backend.events)
+		}
+	}
+}
+
 func TestReservedIdentityWrapper(t *testing.T) {
 	r := router(func(front.Host, []string, io.Reader, io.Writer) error {
 		t.Fatal("must not contact backend")
 		return nil
 	})
-	for _, args := range [][]string{{"forward", "fake"}, {"--json", "--host", "a", "forward", "fake"}} {
+	for _, args := range [][]string{{"forward", "fake"}, {"--json", "--host", "a", "forward", "fake"}, {"migration-stream"}, {"migration-disk", "import"}} {
 		if _, _, err := run(r, args...); err == nil || !strings.Contains(err.Error(), "reserved") {
 			t.Fatal(err)
 		}

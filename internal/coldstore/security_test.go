@@ -112,8 +112,23 @@ func TestDiscardAbsentFencesAndRejectsUnsafeObjects(t *testing.T) {
 			t.Fatalf("accepted invalid discard set %v", ids)
 		}
 	}
-	if err := DiscardObjects(ctx, dir, []string{testID}); err != nil {
-		t.Fatal(err)
+	receipt := filepath.Join(dir, ".incoming-"+testID)
+	other := filepath.Join(dir, ".incoming-0e4071d6-9e11-4d1a-b827-e5dbd305ef3c")
+	for _, path := range []string{receipt, other} {
+		if err := os.WriteFile(path, []byte("receipt"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := DiscardObjects(ctx, dir, []string{testID}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(receipt); !os.IsNotExist(err) {
+			t.Fatalf("discard left migration receipt: %v", err)
+		}
+		if _, err := os.Stat(other); err != nil {
+			t.Fatalf("unrelated migration receipt: %v", err)
+		}
 	}
 	put, _ := encodeRequest(request{Operation: "put", Object: testObject()})
 	if err := Serve(ctx, dir, put, strings.NewReader(""), io.Discard); err != errObjectDeleted {

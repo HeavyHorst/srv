@@ -256,7 +256,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 `)
 		return err
 	}
-	if cmd == "forward" || cmd == "migration-disk" {
+	if cmd == "forward" || cmd == "migration-disk" || cmd == "migration-stream" {
 		return fmt.Errorf("reserved command")
 	}
 	if cmd == "migration" && (len(args) != 3 || (args[1] != "status" && args[1] != "receipt") || hostName == "") {
@@ -460,7 +460,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if (v.Pool != "" || v.Mode == "pool") && pool == "" && !fixed {
 		return fmt.Errorf("pooled source requires --pool TARGET_POOL or --fixed-memory")
 	}
-	if v.Image == "" || v.CPUs <= 0 || v.RAM <= 0 || v.Disk <= 0 {
+	if v.ID == "" || v.Image == "" || v.CPUs <= 0 || v.RAM <= 0 || v.Disk <= 0 {
 		return fmt.Errorf("source inspect lacks migration shape")
 	}
 	preflight := []string{"--json", "import-placement", name, "--image", v.Image, "--cpus", fmt.Sprint(v.CPUs), "--ram", fmt.Sprintf("%dMiB", v.RAM), "--rootfs-size", fmt.Sprintf("%dB", v.Disk)}
@@ -479,11 +479,23 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		return fmt.Errorf("target ineligible: %s", p.Reason)
 	}
 	token := uuid.NewString()
-	q := vmrunner.MigrationDiskRequest{Action: "check", Name: name, InstanceID: v.ID, Token: token}
+	q := vmrunner.MigrationDiskRequest{Action: "check", DirectBtrfs: true, Name: name, InstanceID: v.ID, Token: token}
 	for _, h := range []Host{source, target} {
-		if _, err := r.commandJSON(ctx, h, a, migrationDiskArgs(q)); err != nil {
+		capabilities, err := r.commandJSON(ctx, h, a, migrationDiskArgs(q))
+		if err != nil {
 			return fmt.Errorf("host %s native migration unavailable (source not prepared): %w", h.Name, err)
 		}
+		var result vmrunner.MigrationDiskResult
+		if json.Unmarshal(capabilities, &result) != nil || !result.DirectBtrfs || !result.SerializedPayload {
+			return fmt.Errorf("host %s requires direct Btrfs migration support (source not prepared)", h.Name)
+		}
+	}
+	// Frontend reachability does not imply the source can dial the destination.
+	// Exercise the same pinned SSH path and one-use ticket as a real transfer.
+	probeSend, probeReceive := q, q
+	probeSend.Action, probeReceive.Action = "send-probe", "receive-probe"
+	if err := r.migrationStream(ctx, a, source, target, migrationDiskArgs(probeSend), migrationDiskArgs(probeReceive), stderr); err != nil {
+		return fmt.Errorf("direct migration check %s -> %s failed (source not prepared): %w", source.Name, target.Name, err)
 	}
 	defer func() {
 		if err != nil {
@@ -491,7 +503,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		}
 	}()
 	fmt.Fprintf(stderr, "migration %s/%s -> %s token=%s: prepare\n", source.Name, name, target.Name, token)
-	data, err = r.commandJSON(ctx, source, a, append([]string{"--json", "migration", "prepare", name, target.Name, token}, policy...))
+	data, err = r.commandJSON(ctx, source, a, append([]string{"--json", "migration", "prepare", name, target.Name, token, "--expect", v.ID}, policy...))
 	if err != nil {
 		return err
 	}
@@ -505,7 +517,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if err = json.Unmarshal(data, &prepared); err != nil {
 		return err
 	}
-	if prepared.Token != token || prepared.Target != target.Name || prepared.Phase != "prepared" {
+	if prepared.InstanceID != v.ID || prepared.Token != token || prepared.Target != target.Name || prepared.Phase != "prepared" {
 		return fmt.Errorf("prepare response mismatch")
 	}
 	q.Action, q.InstanceID = "prepare", prepared.InstanceID
@@ -539,7 +551,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 			return err
 		}
 	}
-	fmt.Fprintln(stderr, "migration: transferring disk snapshot")
+	fmt.Fprintln(stderr, "migration: transferring disk snapshot directly with Btrfs")
 	q.Action = "send-disk"
 	receive := q
 	receive.Action = "receive-disk"
@@ -597,24 +609,23 @@ func (r *Router) migrationStream(ctx context.Context, actor model.Actor, source,
 	defer rd.Close()
 	defer wr.Close()
 	done := make(chan error, 1)
+	// Only a random one-use ticket flows from target to source via the
+	// frontend. The source uses the same pinned target as this router.
+	peer, _ := json.Marshal(target)
 	go func() {
-		err := r.Transport.Run(ctx, source, actor, send, nil, wr, streamErrors)
+		err := r.Transport.Run(ctx, target, actor, receive, nil, wr, streamErrors)
 		wr.CloseWithError(err)
 		if err != nil {
 			cancel()
 		}
 		done <- err
 	}()
-	err := r.Transport.Run(ctx, target, actor, receive, rd, io.Discard, streamErrors)
+	err := r.Transport.Run(ctx, source, actor, send, io.MultiReader(bytes.NewReader(append(peer, '\n')), rd), io.Discard, streamErrors)
 	rd.CloseWithError(err)
 	if err != nil {
 		cancel()
 	}
-	exportErr := <-done
-	if err != nil {
-		return err
-	}
-	return exportErr
+	return errors.Join(<-done, err)
 }
 
 type lockedWriter struct {

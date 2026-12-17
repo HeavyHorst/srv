@@ -1,0 +1,202 @@
+package offsite
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"srv/internal/storage"
+)
+
+const sshCommand = "srv-store-v1 "
+const sshBatch = 16
+
+var storeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+
+func validSSHRole(role string) bool {
+	return role == "full" || role == "read" || role == "append"
+}
+
+func sshObjectSize(field string) (int64, bool) {
+	n, err := strconv.ParseInt(field, 10, 64)
+	return n, err == nil && n >= 0 && n <= maxIndex
+}
+
+const sshGeneration = `([0-9a-f-]{36}|` + hostIDPattern + `)`
+
+var storeKey = regexp.MustCompile(`^(srv-store-v1|` + partPattern + `|manifests/` + sshGeneration + `\.json|indexes/` + sshGeneration + `/[a-z0-9-]{1,38}\.caibx|chunks/[0-9a-f]{4}/[0-9a-f]{64}\.cacnk\.xchacha20-poly1305-[0-9a-f]{8})$`)
+
+// Headers are bounded ASCII lines. Only put and get carry a binary body.
+func readLine(r *bufio.Reader) (string, error) {
+	b, err := r.ReadSlice('\n')
+	if err != nil {
+		return "", err
+	}
+	return string(b[:len(b)-1]), nil
+}
+
+// ServeSSH binds a key to one existing directory. Only the version and name
+// come from the client. Hold the same flock as local maintenance until exit.
+func ServeSSH(name, dir, role, command string, in io.Reader, out io.Writer) (err error) {
+	if !storeName.MatchString(name) || command != sshCommand+name || !validSSHRole(role) {
+		return errors.New("invalid SSH store command or role")
+	}
+	if err := storage.ValidatePath(dir); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	st, err := root.Stat(".")
+	if err != nil || dir == "/" || st.Mode().Perm()&0077 != 0 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return errors.New("SSH store requires a private directory owned by the store user")
+	}
+	d := &directoryObjects{root: root}
+	ctx := context.Background()
+	unlock, err := d.Lock(ctx)
+	if err != nil {
+		fmt.Fprintln(out, "error lock")
+		return err
+	}
+	defer func() { err = errors.Join(err, unlock()) }()
+	r, w := bufio.NewReader(in), bufio.NewWriter(out)
+	fmt.Fprintln(w, sshCommand+name, role)
+	var dirtyChunks bool
+	for {
+		if err := w.Flush(); err != nil {
+			return err
+		}
+		line, err := readLine(r)
+		if err != nil {
+			return err
+		}
+		// A full batch has no pending files, but its renames still need a
+		// fence. Also cover older clients that publish without an explicit sync.
+		if dirtyChunks && (line == "end" || strings.HasPrefix(line, "put manifests/")) {
+			if err := d.syncFiles(); err != nil {
+				return err
+			}
+			dirtyChunks = false
+		}
+		if line == "end" {
+			return nil
+		}
+		if strings.HasPrefix(line, "put chunks/") {
+			dirtyChunks = true
+		} else if line == "sync" {
+			dirtyChunks = false
+		}
+		if err := d.serveRequest(ctx, role, strings.Split(line, " "), r, w); err != nil {
+			// Never try to parse a second frame after an incomplete transfer.
+			if errors.Is(err, syscall.ENOSPC) {
+				fmt.Fprintln(w, "error no space left on device")
+			} else {
+				fmt.Fprintln(w, "error request rejected")
+			}
+			w.Flush()
+			return err
+		}
+	}
+}
+
+func (d *directoryObjects) serveRequest(ctx context.Context, role string, a []string, r *bufio.Reader, w *bufio.Writer) error {
+	op := a[0]
+	if op == "list" && len(a) == 2 {
+		keys, err := d.List(ctx, a[1])
+		if err != nil {
+			return err
+		}
+		for _, k := range keys {
+			if !storeKey.MatchString(k) {
+				return fs.ErrInvalid
+			}
+			if _, err := fmt.Fprintln(w, k); err != nil {
+				return err
+			}
+		}
+		_, err = fmt.Fprintln(w, "ok")
+		return err
+	}
+	if op == "has" && len(a) >= 2 && len(a) <= sshBatch+1 {
+		bits := make([]byte, len(a)-1)
+		for i, k := range a[1:] {
+			if !storeKey.MatchString(k) {
+				return fs.ErrInvalid
+			}
+			ok, err := d.Has(ctx, k)
+			if err != nil {
+				return err
+			}
+			bits[i] = '0'
+			if ok {
+				bits[i] = '1'
+			}
+		}
+		_, err := fmt.Fprintf(w, "has %s\n", bits)
+		return err
+	}
+	var err error
+	switch {
+	case len(a) == 3 && (op == "get" || op == "put") && storeKey.MatchString(a[1]):
+		k := a[1]
+		n, ok := sshObjectSize(a[2])
+		if !ok {
+			return fs.ErrInvalid
+		}
+		if op == "get" {
+			b, err := d.Get(ctx, k, n)
+			if errors.Is(err, fs.ErrNotExist) {
+				_, err = fmt.Fprintln(w, "missing")
+				return err
+			}
+			if errors.Is(err, errOversize) {
+				_, err = fmt.Fprintln(w, "oversize")
+				return err
+			}
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(w, "data", len(b))
+			_, err = w.Write(b)
+			return err
+		}
+		if role == "read" {
+			return fs.ErrPermission
+		}
+		if role == "append" {
+			if exists, err := d.Has(ctx, k); err != nil || exists {
+				return fs.ErrPermission
+			}
+		}
+		b := make([]byte, n)
+		if _, err := io.ReadFull(r, b); err != nil {
+			return err
+		}
+		err = d.Put(ctx, k, b)
+	case role == "full" && op == "delete" && len(a) == 2 && storeKey.MatchString(a[1]):
+		err = d.Delete(ctx, a[1])
+	case role == "full" && op == "clean" && len(a) == 1:
+		err = d.cleanUploads()
+	case role == "full" && op == "fence" && len(a) == 1:
+		err = d.fenceManifests()
+	case role != "read" && op == "sync" && len(a) == 1:
+		err = d.syncFiles()
+	default:
+		return fs.ErrPermission
+	}
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(w, "ok")
+	return err
+}

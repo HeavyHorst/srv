@@ -52,7 +52,10 @@ func checkLocal(ctx context.Context, root string, m Manifest) error {
 	if err := checkLocalIdentity(ctx, root, m); err != nil {
 		return err
 	}
-	dir := filepath.Join(root, m.ID)
+	return checkBundleLayout(ctx, filepath.Join(root, m.ID), m)
+}
+
+func checkBundleLayout(ctx context.Context, dir string, m Manifest) error {
 	data := filepath.Join(dir, "root")
 	disks := make(map[string]bool)
 	for _, c := range m.Components[1:] {
@@ -76,13 +79,19 @@ func checkLocalIdentity(ctx context.Context, root string, m Manifest) error {
 	if len(entries) != len(m.Components)+1 {
 		return fmt.Errorf("snapshot inventory mismatch: %s", dir)
 	}
+	return checkComponents(ctx, dir, m, false)
+}
+
+// Only offline imports may use received copies, never local retirement.
+func checkComponents(ctx context.Context, dir string, m Manifest, allowReceived bool) error {
 	for _, c := range m.Components {
 		path := filepath.Join(dir, c.Path)
 		id, err := storage.InspectSubvolume(ctx, path)
 		if err != nil {
 			return err
 		}
-		if id.UUID != c.SnapshotUUID || id.ParentUUID != c.SourceUUID {
+		original := id.UUID == c.SnapshotUUID && id.ParentUUID == c.SourceUUID
+		if !original && !(allowReceived && id.ReceivedUUID == c.SnapshotUUID) {
 			return fmt.Errorf("snapshot identity changed: %s", path)
 		}
 		if err := storage.RequireReadonly(ctx, path); err != nil {
@@ -126,9 +135,12 @@ type checkpoint struct {
 	Last generation
 }
 
-func upload(ctx context.Context, host, root, hook string, g *generation, prev generation) error {
-	cmd := ssh(ctx, host, "store")
+func upload(ctx context.Context, host, root, hook string, g *generation, prev generation, out io.Writer) error {
 	var ack bytes.Buffer
+	if filepath.IsAbs(host) {
+		return direct(ctx, host, root, hook, g, prev, out)
+	}
+	cmd := ssh(ctx, host, "store")
 	cmd.Stdout = &ack
 	w, err := cmd.StdinPipe()
 	if err != nil {
@@ -148,8 +160,8 @@ func upload(ctx context.Context, host, root, hook string, g *generation, prev ge
 }
 
 func run(ctx context.Context, state, data, admin, host, hook string, fullEvery int, out io.Writer) error {
-	if !alias.MatchString(admin) || !alias.MatchString(host) || fullEvery < 1 || (hook != "" && !filepath.IsAbs(hook)) {
-		return errors.New("require SSH aliases, positive full interval and absolute hook path")
+	if !alias.MatchString(admin) || (!alias.MatchString(host) && !filepath.IsAbs(host)) || fullEvery < 1 || (hook != "" && !filepath.IsAbs(hook)) {
+		return errors.New("require admin SSH alias, destination alias or absolute path, positive full interval and absolute hook path")
 	}
 	if err := storage.ValidatePath(data); err != nil {
 		return err
@@ -161,12 +173,14 @@ func run(ctx context.Context, state, data, admin, host, hook string, fullEvery i
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if err == nil {
+		if err := before.Last.validateInventory(before.Last.ID); err != nil {
+			return err
+		}
+	}
 	var prev generation
 	if err == nil && before.Host == host && before.Root == root {
 		prev = before.Last
-		if err := prev.validate(); err != nil {
-			return err
-		}
 		var local Manifest
 		err = readJSON(filepath.Join(root, prev.ID, "manifest.json"), &local)
 		if errors.Is(err, os.ErrNotExist) {
@@ -183,23 +197,22 @@ func run(ctx context.Context, state, data, admin, host, hook string, fullEvery i
 	}
 	fmt.Fprintln(out, "local snapshot:", m.ID)
 	g := generation{Manifest: m, Dump: hook != ""}
-	if prev.ID != "" {
-		if prev.ID >= g.ID {
-			return errors.New("snapshot timestamp did not advance")
-		}
-		if prev.Depth < fullEvery-1 && prev.Components[0].SourceUUID == g.Components[0].SourceUUID {
-			if err := checkLocal(ctx, root, prev.Manifest); err != nil {
-				return err
-			}
-			g.Parent, g.ParentReceipt, g.Depth = prev.ID, prev.receipt(), prev.Depth+1
-		}
+	if prev.ID >= g.ID {
+		return errors.New("snapshot timestamp did not advance")
 	}
-	if err := upload(ctx, host, root, hook, &g, prev); err != nil {
-		// The checkpoint still refers to the old base. Only retire this
+	if prev.ID != "" && prev.Depth < fullEvery-1 && prev.Components[0].SourceUUID == g.Components[0].SourceUUID {
+		if err := checkLocal(ctx, root, prev.Manifest); err != nil {
+			return err
+		}
+		g.Parent, g.ParentReceipt, g.Depth = prev.ID, prev.receipt(), prev.Depth+1
+	}
+	if err := upload(ctx, host, root, hook, &g, prev, out); err != nil {
+		// The checkpoint still refers to the old snapshot. Only retire this
 		// attempt before publication, never after an ambiguous state sync.
 		return errors.Join(err, retire(context.WithoutCancel(ctx), root, m))
 	}
-	fmt.Fprintln(out, "stored", g.ID, g.receipt())
+	receipt := g.receipt()
+	fmt.Fprintln(out, "stored", g.ID, receipt)
 	if err := writeJSON(path, checkpoint{root, host, g}); err != nil {
 		return err
 	}

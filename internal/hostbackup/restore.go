@@ -151,6 +151,21 @@ func restore(ctx context.Context, archive string, chain []generation, dst restor
 	if err := checkStorageLayout(root, disks); err != nil {
 		return err
 	}
+	if last.Dump {
+		in, err := storage.OpenNoSymlinks(filepath.Join(archive, last.ID, "database.dump"), unix.O_RDONLY|unix.O_NONBLOCK)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(filepath.Join(stage, "database.dump"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(out, in)
+		if err = errors.Join(err, out.Close()); err != nil {
+			return err
+		}
+	}
 	if err := unix.Syncfs(int(dir.Fd())); err != nil {
 		return err
 	}

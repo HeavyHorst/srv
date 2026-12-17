@@ -102,16 +102,21 @@ esac
 		return out.String()
 	}
 	var gens []generation
+	config := filepath.Join(t.TempDir(), "store.json")
+	objects := t.TempDir()
+	must(writeJSON(config, map[string]string{"directory": objects}))
+	var imported struct{ Metadata generation }
 	for attempt := 0; len(gens) < 4; attempt++ {
 		i := len(gens)
 		must(os.WriteFile(volume, bytes.Repeat([]byte{byte(i + 1)}, 4096), 0600))
+		must(os.Truncate(volume, 1<<20)) // sparse image materialized in the root
 		f, err := os.OpenFile(disk, os.O_WRONLY, 0)
 		must(err)
 		_, err = f.WriteAt([]byte{byte(i + 1)}, 8192)
 		must(err)
 		must(f.Close())
 		now := time.Date(2026, 1, 1+i, 0, 0, attempt, 0, time.UTC)
-		m := Manifest{Version: 1, ID: now.Format(layout), CreatedAt: now}
+		m := Manifest{Version: 1, ID: now.Format(layout), CreatedAt: now, Jailer: "runtime/jailer"}
 		var invalid, wantError string
 		switch attempt {
 		case 2:
@@ -163,9 +168,25 @@ esac
 			t.Setenv("NO_ACK", "")
 			continue
 		}
+		if i == 0 {
+			result := strings.Fields(cli("import-bundle", config, bundle, filepath.Join(bundle, "manifest.json")))
+			if len(result) != 3 || result[0] != "stored" || result[1] != m.ID {
+				t.Fatal("unexpected bundle import receipt", result)
+			}
+			must(readJSON(filepath.Join(objects, "manifests", m.ID+".json"), &imported))
+			if imported.Metadata.receipt() != result[2] {
+				t.Fatal("import receipt mismatch")
+			}
+		} else if i == 1 {
+			directBase := imported.Metadata
+			child := generation{Manifest: m, Parent: directBase.ID, ParentReceipt: directBase.receipt(), Depth: 1}
+			must(direct(ctx, config, snapshots, "", &child, directBase, io.Discard))
+			checkIncompleteInventory(t, config, objects, child.ID)
+			cli("restore-test", config, child.ID, child.receipt(), remote)
+		}
 		result := cli("run", "--full-every", "2", state, data, "admin", "vault")
-		g, err := load(archive, m.ID)
-		must(err)
+		var g generation
+		must(readJSON(filepath.Join(archive, m.ID, "backup.json"), &g))
 		gens = append(gens, g)
 		if g.Depth != i%2 || !strings.Contains(result, "stored "+m.ID+" "+g.receipt()) {
 			t.Fatal(result, g.Depth)

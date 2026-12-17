@@ -2680,6 +2680,9 @@ func TestWarmStartReadinessAndRecovery(t *testing.T) {
 				recover = true
 				client.ping = nil
 				client.status = nil
+				// Recovery also commits and rereads SQLite state. Only the failed
+				// probe needs the short deadline, not the successful retry.
+				p.cfg.GuestReadyTimeout = time.Second
 				var recovered model.Instance
 				if scenario == "cancel-node-only-reconcile" {
 					recovered, err = p.ReconcileInstance(context.Background(), inst.Name)

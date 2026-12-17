@@ -69,6 +69,8 @@ func TestCommandKeepAliveOverSSH(t *testing.T) {
 					}
 					select {
 					case <-sess.Context().Done():
+						// gliderlabs sends Exit(0) on return if the channel is still writable.
+						_ = sess.Exit(1)
 						return
 					case <-time.After(1200 * time.Millisecond):
 					}

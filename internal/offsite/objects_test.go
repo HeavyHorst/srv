@@ -1,0 +1,323 @@
+package offsite
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func checkObjectLock(t *testing.T, c Config) {
+	t.Helper()
+	a, err := openObjects(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := openObjects(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	unlock, err := a.Lock(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Lock(ctx); err == nil {
+		t.Fatal("second client acquired a live lock")
+	}
+	cancel()
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	release, err := b.Lock(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDirectoryObjects(t *testing.T) {
+	c := Config{Directory: filepath.Join(t.TempDir(), "store")}
+	checkObjectLock(t, c)
+	o, err := openObjects(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	const k = "chunks/aa/abc"
+	if keys, err := o.List(ctx, "chunks/"); err != nil || len(keys) != 0 {
+		t.Fatalf("list empty: %v, %v", keys, err)
+	}
+	for _, key := range []string{k, "chunks-other/a", "manifest"} {
+		if err := o.Put(ctx, key, []byte("abc")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if keys, err := o.List(ctx, "chunks/"); err != nil || !slices.Equal(keys, []string{k}) {
+		t.Fatalf("list: %v, %v", keys, err)
+	}
+	if b, err := o.Get(ctx, k, 2); err == nil || b != nil {
+		t.Fatalf("oversized object: %q, %v", b, err)
+	}
+	f, err := os.Open(filepath.Join(c.Directory, k))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := o.Put(ctx, k, []byte("xyz")); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := io.ReadAll(f); err != nil || string(b) != "abc" {
+		t.Fatalf("replacement changed open file: %q, %v", b, err)
+	}
+	if b, err := o.Get(ctx, k, 3); err != nil || string(b) != "xyz" {
+		t.Fatalf("get: %q, %v", b, err)
+	}
+	if err := o.Delete(ctx, k); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := o.Has(ctx, k); err != nil || ok {
+		t.Fatalf("has after delete: %v, %v", ok, err)
+	}
+	if _, err := o.Get(ctx, k, 3); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing: %v", err)
+	}
+}
+
+func TestObjectPaths(t *testing.T) {
+	dir := t.TempDir()
+	o, err := openObjects(Config{Directory: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "file"), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	for _, k := range []string{"", ".", ".lock", "../file", "x/../file", "x//file", "/file", `x\file`, "link/file"} {
+		if err := o.Put(ctx, k, nil); err == nil {
+			t.Errorf("put accepted %q", k)
+		}
+		if _, err := o.Get(ctx, k, 10); err == nil || errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("get %q: %v", k, err)
+		}
+		if err := o.Delete(ctx, k); err == nil {
+			t.Errorf("delete accepted %q", k)
+		}
+	}
+	for _, p := range []string{"../", "/", "chunks", "link/"} {
+		if _, err := o.List(ctx, p); err == nil {
+			t.Errorf("list accepted %q", p)
+		}
+	}
+}
+
+func TestS3Objects(t *testing.T) {
+	var locked atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" || r.Header.Get("X-Amz-Security-Token") != "session" {
+			t.Error("missing signed session credentials")
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "PUT /bucket/repo/.lock":
+			if r.Header.Get("If-None-Match") != "*" {
+				t.Error("unconditional lock write")
+			}
+			if locked.Swap(true) {
+				w.WriteHeader(412)
+				fmt.Fprint(w, "<Error><Code>PreconditionFailed</Code></Error>")
+			}
+		case "DELETE /bucket/repo/.lock":
+			locked.Store(false)
+			w.WriteHeader(204)
+		case "GET /bucket/":
+			if r.URL.Query().Get("prefix") != "repo/chunks/" {
+				t.Errorf("wrong prefix: %s", r.URL)
+			}
+			fmt.Fprint(w, "<ListBucketResult><Contents><Key>repo/chunks/ab/c</Key></Contents></ListBucketResult>")
+		case "GET /bucket/repo/chunks/ab/c":
+			w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+			fmt.Fprint(w, "abc")
+		case "GET /bucket/repo/missing", "HEAD /bucket/repo/missing":
+			w.WriteHeader(404)
+			fmt.Fprint(w, "<Error><Code>NoSuchKey</Code></Error>")
+		case "HEAD /bucket/repo/denied":
+			w.WriteHeader(403)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	c := Config{Endpoint: server.URL, Region: "us-east-1", Bucket: "bucket", Prefix: "repo/", AccessKey: "access", SecretKey: "secret", SessionToken: "session"}
+	checkObjectLock(t, c)
+	o, err := openObjects(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if keys, err := o.List(ctx, "chunks/"); err != nil || !slices.Equal(keys, []string{"chunks/ab/c"}) {
+		t.Fatalf("list: %v, %v", keys, err)
+	}
+	if b, err := o.Get(ctx, "chunks/ab/c", 3); err != nil || string(b) != "abc" {
+		t.Fatalf("get: %q, %v", b, err)
+	}
+	if _, err := o.Get(ctx, "missing", 3); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing: %v", err)
+	}
+	if ok, err := o.Has(ctx, "missing"); err != nil || ok {
+		t.Fatalf("missing: %v, %v", ok, err)
+	}
+	if _, err := o.Has(ctx, "denied"); err == nil {
+		t.Fatal("permission failure treated as missing")
+	}
+	c.Endpoint = "storage.example.org"
+	tlsStore, err := openObjects(c)
+	if err != nil || tlsStore.(*s3Objects).client.EndpointURL().Scheme != "https" {
+		t.Fatalf("expected TLS by default: %v", err)
+	}
+	c.Prefix = "../other"
+	if _, err := openObjects(c); err == nil {
+		t.Fatal("accepted invalid prefix")
+	}
+}
+
+func TestS3MutationOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		status       int
+	}{
+		{"late manifest", "PUT", 0},
+		{"late delete", "DELETE", 0},
+		{"server error", "PUT", 503},
+		{"cancelled", "DELETE", 499},
+		{"access denied", "PUT", 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var locked atomic.Bool
+			var exists atomic.Bool
+			exists.Store(tc.method == "DELETE")
+			commit := make(chan struct{})
+			settled := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "PUT /bucket/.lock":
+					if locked.Swap(true) {
+						w.WriteHeader(412)
+						fmt.Fprint(w, "<Error><Code>PreconditionFailed</Code></Error>")
+					}
+				case "DELETE /bucket/.lock":
+					locked.Store(false)
+					w.WriteHeader(204)
+				case tc.method + " /bucket/manifests/test":
+					if _, err := io.Copy(io.Discard, r.Body); err != nil {
+						t.Error(err)
+					}
+					switch tc.status {
+					case 0:
+						// The server accepted the request but loses the connection
+						// before committing it. Hold the commit until after unlock.
+						defer close(settled)
+						conn, _, err := http.NewResponseController(w).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						conn.Close()
+						select {
+						case <-commit:
+							exists.Store(r.Method == "PUT")
+						case <-ctx.Done():
+						}
+					case 499:
+						cancel()
+						<-r.Context().Done()
+					default:
+						w.WriteHeader(tc.status)
+						fmt.Fprint(w, "<Error><Code>Rejected</Code></Error>")
+					}
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(400)
+				}
+			}))
+			defer server.Close()
+			c := Config{Endpoint: server.URL, Region: "us-east-1", Bucket: "bucket", AccessKey: "access", SecretKey: "secret"}
+			o, err := openObjects(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock, err := o.Lock(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.method == "PUT" {
+				err = o.Put(ctx, "manifests/test", []byte("data"))
+			} else {
+				err = o.Delete(ctx, "manifests/test")
+			}
+			if err == nil {
+				t.Fatal("expected mutation failure")
+			}
+			err = unlock()
+			if tc.status == 403 {
+				if err != nil || locked.Load() {
+					t.Fatalf("definite rejection held the lock: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "manual recovery") || !locked.Load() {
+				t.Fatalf("expected retained lock and recovery instructions: %v", err)
+			}
+			other, err := openObjects(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := other.Lock(t.Context()); err == nil {
+				t.Fatal("another client acquired the lock before the mutation settled")
+			}
+			if tc.status == 0 {
+				close(commit)
+				<-settled
+				if exists.Load() != (tc.method == "PUT") || !locked.Load() {
+					t.Fatal("late mutation did not commit under the retained lock")
+				}
+			}
+		})
+	}
+}
+
+func TestS3LockRequiresConditionalWrites(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PUT" || r.URL.Path != "/bucket/.lock" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		w.WriteHeader(200) // Ignore If-None-Match even when the key exists.
+	}))
+	defer server.Close()
+	o, err := openObjects(Config{Endpoint: server.URL, Region: "us-east-1", Bucket: "bucket", AccessKey: "access", SecretKey: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Lock(t.Context()); err == nil || !strings.Contains(err.Error(), "ignored If-None-Match") {
+		t.Fatalf("expected conditional write enforcement failure, got %v", err)
+	}
+}

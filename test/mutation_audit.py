@@ -9,6 +9,8 @@ surviving mutant also fails the audit. The original worktree is never modified.
 
 from __future__ import annotations
 
+import json
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +26,11 @@ MUTANTS = [
         "old": "DELETE FROM memory_pool_resizes WHERE pool_id = ? AND request_id = ?",
         "new": "DELETE FROM memory_pool_resizes WHERE pool_id = ? AND ? IS NOT NULL",
         "package": "./internal/store",
-        "run": "TestFinishMemoryPoolResizeRejectsStaleRequest",
+        "test": "TestFinishMemoryPoolResizeRejectsStaleRequest",
+        "assertion": (
+            r"accepted stale finish with pending \{RequestID:current .+\}"
+            r"(?:\nstale finish changed pool: \{.+\}, <nil>)?"
+        ),
     },
     {
         "name": "cache-stop-command",
@@ -32,7 +38,8 @@ MUTANTS = [
         "old": "AND command='stop' AND phase='admitted'",
         "new": "AND phase='admitted'",
         "package": "./internal/store",
-        "run": "TestBeginOrbCacheStopRejectsWrongBinding",
+        "test": "TestBeginOrbCacheStopRejectsWrongBinding",
+        "assertion": "accepted start as alice",
     },
     {
         "name": "cleanup-tap-identity",
@@ -40,7 +47,8 @@ MUTANTS = [
         "old": "AND tap_device=? AND network_cidr=?",
         "new": "AND ? IS NOT NULL AND network_cidr=?",
         "package": "./internal/store",
-        "run": "TestCleanupRejectsChangedIdentityAndPartialProof",
+        "test": "TestCleanupRejectsChangedIdentityAndPartialProof/tap",
+        "assertion": "invalid proof committed",
     },
     {
         "name": "finalize-importing-only",
@@ -48,7 +56,8 @@ MUTANTS = [
         "old": "WHERE instance_id = ? AND phase = 'importing'",
         "new": "WHERE instance_id = ?",
         "package": "./internal/store",
-        "run": "TestFinalizeImportRejectsAlreadyImportedReceipt",
+        "test": "TestFinalizeImportRejectsAlreadyImportedReceipt",
+        "assertion": "finalized without an importing receipt",
     },
     {
         "name": "cleanup-fence-delete",
@@ -56,7 +65,13 @@ MUTANTS = [
         "old": "DELETE FROM cleanup_fences WHERE instance_id=? AND request_id=?",
         "new": "SELECT 1 WHERE 0",
         "package": "./internal/store",
-        "run": "TestLifecycleStateMachine|TestCrashConsistency",
+        "test": "TestCrashConsistency/cleanup/clean-close",
+        "assertion": (
+            r"cleanup fence = true, want false"
+            r"(?:\ncleanup receipt \S+ coexists with a fence on \S+)?"
+            r'(?:\ncleanup fence exists but instance \S+ is "deleted")?'
+            r"(?:\ncleanup fence \S+ lacks an interrupted request: \{.+ Phase:done ExitCode:0\})?"
+        ),
     },
     {
         "name": "cleanup-deleting-state",
@@ -64,7 +79,8 @@ MUTANTS = [
         "old": "AND state='deleting' AND (kind='vm' OR NOT EXISTS",
         "new": "AND state IN ('deleting','ready') AND (kind='vm' OR NOT EXISTS",
         "package": "./internal/store",
-        "run": "TestLifecycleStateMachine|TestCrashConsistency|TestCleanupCommitRejectsReadyInstanceWithFence",
+        "test": "TestCleanupCommitRejectsReadyInstanceWithFence",
+        "assertion": "commit accepted a ready instance with a fence",
     },
     {
         "name": "admit-rebinding",
@@ -72,7 +88,8 @@ MUTANTS = [
         "old": "if old.Command != r.Command || old.Name != r.Name || old.Arguments != r.Arguments {",
         "new": "if false && (old.Command != r.Command || old.Name != r.Name || old.Arguments != r.Arguments) {",
         "package": "./internal/store",
-        "run": "TestLifecycleStateMachine",
+        "test": "TestLifecycleStateMachine",
+        "assertion": r"request \S+ accepted a changed binding: admitted=false",
     },
     {
         "name": "begin-request-phase",
@@ -80,7 +97,8 @@ MUTANTS = [
         "old": "UPDATE lifecycle_requests SET phase='executing' WHERE id=? AND actor=? AND phase='admitted'",
         "new": "UPDATE lifecycle_requests SET phase='executing' WHERE id=? AND actor=?",
         "package": "./internal/store",
-        "run": "TestLifecycleStateMachine",
+        "test": "TestLifecycleStateMachine",
+        "assertion": r'terminal request \S+ began execution|begin request \S+ succeeded in phase "\w+"',
     },
     {
         "name": "reserve-collision-guard",
@@ -92,7 +110,8 @@ MUTANTS = [
 		return fmt.Errorf("import instance ID %q already exists", r.InstanceID)
 	}''',
         "package": "./internal/store",
-        "run": "TestLifecycleStateMachine",
+        "test": "TestLifecycleStateMachine",
+        "assertion": r"reserve import \S+ succeeded with an existing instance",
     },
     {
         "name": "finalize-receipt-phase",
@@ -107,7 +126,8 @@ MUTANTS = [
 ''',
         "new": "",
         "package": "./internal/store",
-        "run": "TestLifecycleStateMachine",
+        "test": "TestLifecycleStateMachine",
+        "assertion": r"import receipt \S+ = \{.+ Phase:importing\}, want \{.+ Phase:imported\}",
     },
     {
         "name": "policy-delete-migration",
@@ -115,7 +135,8 @@ MUTANTS = [
         "old": 'if err == nil && !moved && migration.Phase != "aborted" {',
         "new": 'if false && err == nil && !moved && migration.Phase != "aborted" {',
         "package": "./internal/provision",
-        "run": "TestProvisionPolicyMatrix",
+        "test": "TestProvisionPolicyMatrix/policy-preparing-none-none",
+        "assertion": r'DeleteWithProof\(\) succeeded in migration="preparing" import="" fence=""',
     },
     {
         "name": "policy-prepare-import-fence",
@@ -129,7 +150,8 @@ MUTANTS = [
 	}
 ''',
         "package": "./internal/provision",
-        "run": "TestProvisionPolicyMatrix",
+        "test": "TestProvisionPolicyMatrix/policy-none-importing-none",
+        "assertion": r'PrepareMigration\(\) succeeded in fence="" import="importing"',
     },
     {
         "name": "dispatch-create-refusal-only",
@@ -137,7 +159,8 @@ MUTANTS = [
         "old": "if errors.As(err, &exit) && exit.ExitCode() == model.ExitCreateRejected {",
         "new": "if errors.As(err, &exit) {",
         "package": "./cmd/srv-orb-dispatch",
-        "run": "^(TestDispatchUncertainOutcomes|TestFreshComputeRecovery)$",
+        "test": "TestFreshComputeRecovery/rejected-create",
+        "assertion": "uncertain successor creation was adopted or retried",
     },
 ]
 
@@ -150,14 +173,63 @@ def copy_worktree(destination: Path) -> None:
     )
 
 
-def run_focused(worktree: Path, package: str, run: str) -> subprocess.CompletedProcess[str]:
+def run_focused(worktree: Path, package: str, test: str) -> subprocess.CompletedProcess[str]:
+    run = "/".join(f"^{re.escape(part)}$" for part in test.split("/"))
     return subprocess.run(
-        ["go", "test", "-count=1", "-timeout=180s", package, "-run", run],
+        ["go", "test", "-json", "-count=1", "-timeout=180s", package, "-run", run],
         cwd=worktree,
         capture_output=True,
         text=True,
         timeout=240,
     )
+
+
+def check_result(
+    result: subprocess.CompletedProcess[str], package: str, test: str, assertion: str | None = None
+) -> str | None:
+    """Require the entire selected test path to pass, or fail for this assertion."""
+    if any(not line.startswith("go: downloading ") for line in result.stderr.splitlines()):
+        return f"unexpected go test stderr: {result.stderr[-1000:]}"
+    if result.returncode != (0 if assertion is None else 1):
+        return "survived" if result.returncode == 0 else f"go test exited {result.returncode}"
+
+    # An exact -run still runs parents when the selected subtest doesn't exist.
+    # Require run and terminal events for every component and the package.
+    parts = test.split("/")
+    path = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    status = "pass" if assertion is None else "fail"
+    started = [("start", None)] + [("run", name) for name in path]
+    expected = started + [(status, name) for name in reversed(path)] + [(status, None)]
+    events = []
+    diagnostics = []
+    for line in result.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return "invalid go test JSON"
+        if not isinstance(event, dict) or event.get("Package") != "srv/" + package.removeprefix("./"):
+            return "unexpected package or build event"
+        action, name = event.get("Action"), event.get("Test")
+        if action != "output":
+            events.append((action, name))
+            continue
+        output = event.get("Output")
+        if not isinstance(output, str):
+            return "invalid go test output event"
+        if re.search(r"panic:|fatal error:|signal:|test timed out|build failed|setup failed|WARNING: DATA RACE", output):
+            return f"abnormal test failure: {output.strip()}"
+        # Match all Go and Hegel diagnostics, not a substring in a trace or
+        # one expected message mixed with an unrelated setup/cleanup failure.
+        diagnostic = re.fullmatch(r"(?:\S+\.go:\d+|failure(?: in worker \d+)?): (.+)", output.strip())
+        if assertion is not None and diagnostic:
+            if name != test or events != started:
+                return f"unexpected diagnostic outside {test}: {output.strip()}"
+            diagnostics.append(diagnostic[1])
+    if events != expected:
+        return f"expected {test} to {status}, got {events}"
+    if assertion is not None and not re.fullmatch(assertion, "\n".join(diagnostics)):
+        return f"{test} expected assertion {assertion}, got {diagnostics}"
+    return None
 
 
 def main() -> int:
@@ -167,21 +239,14 @@ def main() -> int:
         copy_worktree(worktree)
 
         # A failing baseline would make every mutant look detected.
-        baselines: dict[tuple[str, str], bool] = {}
-        for mutant in MUTANTS:
-            key = (mutant["package"], mutant["run"])
-            if key in baselines:
-                continue
+        for package, test in dict.fromkeys((m["package"], m["test"]) for m in MUTANTS):
             try:
-                result = run_focused(worktree, *key)
+                result = run_focused(worktree, package, test)
             except subprocess.TimeoutExpired:
-                failures.append(f"baseline {key[0]} -run {key[1]}: timed out")
-                baselines[key] = False
+                failures.append(f"baseline {package} {test}: timed out")
                 continue
-            output = result.stdout + result.stderr
-            baselines[key] = result.returncode == 0
-            if not baselines[key]:
-                failures.append(f"baseline {key[0]} -run {key[1]} failed:\n{output[-2000:]}")
+            if error := check_result(result, package, test):
+                failures.append(f"baseline {package} {test}: {error}\n{result.stdout[-2000:]}")
         if failures:
             print("\nMutation audit failed:", file=sys.stderr)
             for failure in failures:
@@ -196,25 +261,14 @@ def main() -> int:
                 continue
             path.write_text(original.replace(mutant["old"], mutant["new"], 1))
             try:
-                result = run_focused(worktree, mutant["package"], mutant["run"])
+                result = run_focused(worktree, mutant["package"], mutant["test"])
             except subprocess.TimeoutExpired:
                 failures.append(f"{mutant['name']}: timed out")
                 continue
             finally:
                 path.write_text(original)
-            output = result.stdout + result.stderr
-            if result.returncode == 0:
-                failures.append(f"{mutant['name']}: survived")
-            elif result.returncode < 0:
-                failures.append(f"{mutant['name']}: terminated by signal {-result.returncode}")
-            elif "build failed" in output:
-                failures.append(f"{mutant['name']}: build failed")
-            elif "setup failed" in output:
-                failures.append(f"{mutant['name']}: test setup failed")
-            elif "test timed out" in output:
-                failures.append(f"{mutant['name']}: test timed out")
-            elif "--- FAIL:" not in output:
-                failures.append(f"{mutant['name']}: failed without a focused test failure:\n{output[-2000:]}")
+            if error := check_result(result, mutant["package"], mutant["test"], mutant["assertion"]):
+                failures.append(f"{mutant['name']}: {error}\n{result.stdout[-2000:]}")
             else:
                 print(f"detected: {mutant['name']}")
 

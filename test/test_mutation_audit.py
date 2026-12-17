@@ -1,0 +1,47 @@
+import json
+import subprocess
+import unittest
+
+from mutation_audit import check_result
+
+
+class MutationAuditTest(unittest.TestCase):
+    def check(self, events, baseline=False, code=None, stderr=""):
+        output = "\n".join(json.dumps({"Package": "srv/p", "Action": action, "Test": name,
+                                      "Output": message}) for action, name, message in events)
+        if code is None:
+            code = 0 if baseline else 1
+        result = subprocess.CompletedProcess([], code, output, stderr)
+        return check_result(result, "./p", "TestGuard/tap", None if baseline else "invalid proof committed")
+
+    start = [("start", None, ""), ("run", "TestGuard", ""), ("run", "TestGuard/tap", "")]
+    passed = [("pass", name, "") for name in ("TestGuard/tap", "TestGuard", None)]
+    failed = [("fail", name, "") for name in ("TestGuard/tap", "TestGuard", None)]
+    assertion = ("output", "TestGuard/tap", "    cleanup_test.go:183: invalid proof committed\n")
+
+    def test_baseline_requires_executed_leaf(self):
+        self.assertIsNone(self.check(self.start + self.passed, baseline=True))
+        self.assertIsNotNone(self.check(self.start[:-1] + self.passed[1:], baseline=True))
+        skipped = [("skip", "TestGuard/tap", "")] + self.passed[1:]
+        self.assertIsNotNone(self.check(self.start + skipped, baseline=True))
+
+    def test_failure_requires_only_the_target_assertion(self):
+        self.assertIsNone(self.check(self.start + [self.assertion] + self.failed))
+        unrelated = ("output", "TestGuard/tap", "cleanup_test.go:42: database unavailable")
+        for outputs in ([], [unrelated], [self.assertion, unrelated],
+                        [self.assertion, ("output", "TestGuard/tap", "helper.go:42: cleanup failed")],
+                        [("output", "TestGuard", self.assertion[2])],
+                        [("output", "TestGuard/other", self.assertion[2])]):
+            with self.subTest(outputs=outputs):
+                self.assertIsNotNone(self.check(self.start + outputs + self.failed))
+
+    def test_abnormal_exit_overrides_matching_assertion(self):
+        events = self.start + [self.assertion] + self.failed
+        for reason in ("panic: unexpected", "fatal error: deadlock", "signal: killed",
+                       "test timed out", "build failed", "setup failed"):
+            with self.subTest(reason=reason):
+                self.assertIsNotNone(self.check(events + [("output", None, reason)]))
+        self.assertIsNotNone(self.check(events[:-1]))
+        self.assertIsNotNone(self.check(events, stderr="go: failed"))
+        for code in (0, -9, 2):
+            self.assertIsNotNone(self.check(events, code=code))

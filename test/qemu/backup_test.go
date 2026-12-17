@@ -30,7 +30,7 @@ func TestBackupSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	err = db.CreateInstance(ctx, model.Instance{ID: "demo-id", Name: "demo", Kind: model.KindVM, State: model.StateStopped, CreatedByUser: login, CreatedAt: now, UpdatedAt: now, VCPUCount: 1, MemoryMiB: 128, RootFSSizeBytes: 32 << 20, RootFSPath: "/disk/data/instances/demo/disk/rootfs.img", KernelPath: "/vmlinux"})
+	err = db.CreateInstance(ctx, model.Instance{ID: "01d5dbaf-90a3-43c5-a3c3-431590e772fd", Name: "demo", Kind: model.KindVM, State: model.StateStopped, CreatedByUser: login, CreatedAt: now, UpdatedAt: now, VCPUCount: 1, MemoryMiB: 128, RootFSSizeBytes: 32 << 20, RootFSPath: "/disk/data/instances/demo/disk/rootfs.img", KernelPath: "/vmlinux"})
 	if err != nil {
 		t.Fatal(err)
 	}

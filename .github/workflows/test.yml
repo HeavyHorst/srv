@@ -33,9 +33,14 @@ jobs:
           go vet ./...
           go vet -tags srv_qemu_guest ./test/qemu
           go vet -tags srv_qemu_front ./test/qemu
+          go vet -tags srv_qemu_offsite ./test/qemu
+          go vet -tags srv_qemu_btrfs ./internal/store
           go vet -tags srv_qemu_lifecycle ./internal/provision ./internal/service
           python3 -m compileall -q test/qemu
           bash -n test/qemu/ci-setup.sh
+
+      - name: Test mutation audit checks
+        run: python3 -m unittest discover -s test -p test_mutation_audit.py
 
       - name: Build
         run: go build ./...

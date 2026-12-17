@@ -6,11 +6,22 @@ echo 'deb http://deb.debian.org/debian bookworm-backports main' > /etc/apt/sourc
 apt-get update -qq
 apt-get install -y --no-install-recommends \
     ca-certificates git python3 qemu-system-x86 busybox-static kmod linux-image-amd64 \
-    e2fsprogs iproute2 iptables nftables btrfs-progs/bookworm-backports zstd
+    e2fsprogs iproute2 iptables nftables btrfs-progs/bookworm-backports zstd util-linux
 
 case "$1" in
-    backup|lifecycle|orb-cold|cluster)
-        apt-get install -y --no-install-recommends openssh-client openssh-server util-linux
+    backup|lifecycle|orb-cold|cluster|btrfs|all)
+        apt-get install -y --no-install-recommends openssh-client openssh-server
+        if [[ $1 == backup || $1 == btrfs || $1 == all ]]; then
+            apt-get install -y --no-install-recommends curl
+        fi
+        if [[ $1 == backup ]]; then
+            curl -fsSL -o /tmp/versitygw.tgz https://github.com/versity/versitygw/releases/download/v1.12.0/versitygw_v1.12.0_Linux_x86_64.tar.gz
+            echo '15b44981a0e50e3c96eaa44c416b396a12122fe3f625e71f2db1c26cf36d508e  /tmp/versitygw.tgz' | sha256sum -c -
+            tar -xzf /tmp/versitygw.tgz -C /usr/local/bin --strip-components=1 versitygw_v1.12.0_Linux_x86_64/versitygw
+        fi
+        if [[ $1 == lifecycle ]]; then
+            apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools xfsprogs
+        fi
         ;;
     drbd|drbd-vm)
         apt-get install -y --no-install-recommends curl linux-headers-amd64 build-essential \

@@ -86,16 +86,45 @@ elif [ "$mode" = front ]; then
     export HOME=/tmp TS_NO_LOGS_NO_SUPPORT=true
     /front.test -test.v -test.timeout=150s
     echo SRV-PASS front
+elif [ "$mode" = offsite ]; then
+    for module in virtio_pci virtio_blk btrfs; do /sbin/modprobe "$module"; done
+    echo 0 >/proc/sys/vm/dirty_writeback_centisecs
+    mount -t btrfs -o commit=600 /dev/vda /disk
+    /offsite "$stop" "$original"
 elif [ "$mode" = btrfs ]; then
     chmod 0755 /  # Cold-store checks every storage ancestor, including initramfs root.
-    for module in virtio_pci virtio_blk btrfs; do /sbin/modprobe "$module"; done
+    for module in virtio_pci virtio_blk btrfs loop; do /sbin/modprobe "$module"; done
     mkdir /source /remote
-    mount -t btrfs /dev/vda /source
+    mount -t btrfs -o user_subvol_rm_allowed /dev/vda /source
     mount -t btrfs /dev/vdb /remote
+    mkdir -p -m 700 /root
+    # The migration fixture reads image-base xattrs, unsupported on initramfs.
+    mount -o bind /source /root
+    /storage.test -test.v -test.run '^TestPayload(SerializationAndCancellation|RejectsUnsafeNamespace)$'
+    TMPDIR=/root /vmrunner.test -test.v -test.run '^TestNativeMigrationSnapshotAndIncarnation$'
+    umount /root
+    /store.test -test.v -test.run '^TestSQLiteFullBtrfs$'
     export COLDSTORE_TEST_SOURCE=/source COLDSTORE_TEST_REMOTE=/remote
+    /provision.test -test.v -test.run '^TestVolumeBtrfsIntegration$'
+    SRV_TEST_BTRFS_DIR=/source /service.test -test.v -test.run '^Test(Metrics|SnapshotBundle)BtrfsIntegration$'
+    mkdir -m 700 /source/unprivileged
+    chown 1000:1000 /source/unprivileged
+    SRV_TEST_BTRFS_DIR=/source/unprivileged /sbin/setpriv --reuid=1000 --regid=1000 --clear-groups /storage.test -test.v -test.run '^TestSubvolumeUnprivilegedIntegration$'
+    rmdir /source/unprivileged
+    SRV_TEST_JAIL_MOUNTS=1 /sbin/unshare -m /vmrunner.test -test.v -test.run '^Test(JailMountLifecycle|DrainFromSeparateMountNamespace)$'
     /coldstore.test -test.v -test.run '^TestBtrfsTwoFilesystems$'
     /vmrunner.test -test.v -test.run '^TestNativeMigrationFilesystemIntegration$'
+    mount -o bind /remote /disk
+    mkdir /run/sshd
+    mkdir -m 700 /disk/store
+    ip link set lo up
+    ip addr add 192.0.2.2/32 dev lo
+    /sbin/sshd -e -f /dev/null -h /server -o AuthorizedKeysFile=/allowed -o PasswordAuthentication=no -o AllowUsers=root
+    export SRV_TEST_COLD_HOST=192.0.2.2 SRV_TEST_COLD_KEY=/client SRV_TEST_COLD_KNOWN_HOSTS=/known_hosts
+    SRV_TEST_DATA_ROOT=/source /vmrunner.test -test.v -test.run '^TestPayloadBtrfsRunnerIntegration$'
     /hostbackup.test -test.v -test.run '^TestHostBackupBtrfs$'
+    TMPDIR=/source /hostbackup.test -test.v -test.run '^TestCancelHostDump$'
+    TMPDIR=/source /offsite.test -test.v -test.run '^TestCancel(DumpProcessGroup|RestoreReadback)$'
     echo SRV-PASS btrfs
 else
     for module in @DISK_MODULES@; do /sbin/modprobe "$module"; done
@@ -156,10 +185,10 @@ def initramfs(args, base, mode):
         from lifecycle import prepare
         prepare(args, base, root)
         binaries.update({name: tool(name) for name in ('ip', 'btrfs', 'cp', 'mkfs.ext4', 'debugfs', 'losetup', 'e2fsck')})
-        if args.mode in ('orb-cold', 'cluster'):
-            from orb_cold import prepare_vault
-            prepare_vault(root)
-            binaries.update({name: tool(name) for name in ('ssh', 'sshd', 'zstd')})
+        if args.mode == 'lifecycle':
+            binaries.update({name: tool(name) for name in ('lvm', 'thin_check', 'mkfs.xfs')})
+            for name in ('vgcreate', 'lvs', 'lvcreate', 'lvextend', 'lvremove'):
+                (root / 'sbin' / name).symlink_to('lvm')
         if args.mode == 'orb-cold':
             from orb_cold import prepare_orb
             prepare_orb(base, root, libraries)
@@ -168,10 +197,15 @@ def initramfs(args, base, mode):
             prepare_cluster(base, root)
             (root / 'drivers').write_text(' '.join(NET_MODULES))
             binaries.update({name: tool(name) for name in ('setpriv', 'resize2fs', 'fallocate')})
+    if mode_btrfs or args.mode in ('orb-cold', 'cluster'):
+        from orb_cold import prepare_vault
+        prepare_vault(root)
+        binaries.update({name: tool(name) for name in ('ssh', 'sshd', 'zstd')})
     if mode == 'backup':
         from backup import prepare
         prepare(args, base, root)
-        binaries.update({name: tool(name) for name in ('btrfs', 'ssh', 'sshd')})
+        copy(tool('versitygw'), root / 'sbin/versitygw')
+        binaries.update({name: tool(name) for name in ('btrfs', 'ssh', 'sshd', 'zstd', 'losetup')})
     if mode == 'drbd':
         copy(REPO / 'test/qemu/drbd-guest.sh', root / 'drbd-guest.sh')
         binaries.update({name: tool(name) for name in ('drbdadm', 'drbdmeta', 'drbdsetup', 'mkfs.btrfs', 'sqlite3')})
@@ -181,7 +215,8 @@ def initramfs(args, base, mode):
     if mode_front:
         binaries['btrfs'] = tool('btrfs')
     if mode_btrfs:
-        binaries.update({name: tool(name) for name in ('btrfs', 'zstd', 'cp')})
+        binaries.update({name: tool(name) for name in (
+            'btrfs', 'cp', 'losetup', 'mkfs.ext4', 'setpriv', 'unshare', 'mountpoint', 'curl')})
     if mode_net:
         binaries.update(ip=tool('ip'), nft=args.nft or tool('nft'),
                         **{'xtables-nft-multi': tool('xtables-nft-multi')})
@@ -203,10 +238,14 @@ def initramfs(args, base, mode):
     drivers = (NET_MODULES if mode_net else ()) + (DISK_MODULES if mode_disk else ())
     if mode_btrfs or mode_front or mode in ('drbd', 'backup', 'lifecycle'):
         drivers += ('virtio_pci', 'virtio_blk', 'btrfs')
+    if mode_btrfs or mode == 'backup':
+        drivers += ('loop',)
     if mode in ('backup', 'lifecycle') or args.mode == 'drbd-vm':
         drivers += ('virtio_net', args.kvm_module)
     if mode == 'lifecycle':
         drivers += ('tun', 'loop')
+    if args.mode == 'lifecycle':
+        drivers += ('dm_thin_pool', 'dm_snapshot')
     if mode == 'drbd':
         drivers += ('virtio_net', 'drbd_transport_tcp', 'crc32c_generic')
     if mode_front or mode == 'lifecycle':
@@ -223,13 +262,15 @@ def initramfs(args, base, mode):
     (root / 'init').write_text(init)
     (root / 'init').chmod(0o755)
     env = {**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'}
-    if mode == 'lifecycle':
-        if args.mode in ('orb-cold', 'cluster'):
-            command('go', 'build', '-o', root / 'cold-store', './cmd/srv-cold-store', cwd=REPO, env=env)
+    if mode_btrfs or args.mode in ('orb-cold', 'cluster', 'backup'):
+        command('go', 'build', '-o', root / 'cold-store', './cmd/srv-cold-store', cwd=REPO, env=env)
+    if mode in ('backup', 'lifecycle'):
         if args.mode == 'cluster':
             command('go', 'build', '-o', str(root) + '/', './cmd/srv-front', './cmd/srv-net-helper', cwd=REPO, env=env)
         command('go', 'build', '-o', root / 'runner', './cmd/srv-vm-runner', cwd=REPO, env=env)
     if mode == 'lifecycle' and args.mode != 'cluster':
+        if args.mode == 'lifecycle':
+            command('go', 'test', '-c', '-o', root / 'vmrunner.test', './internal/vmrunner', cwd=REPO, env=env)
         command('go', 'test', '-c', '-tags', 'srv_qemu_lifecycle', '-o', root / 'life.test', './internal/provision', cwd=REPO, env=env)
         command('go', 'test', '-c', '-tags', 'srv_qemu_lifecycle', '-o', root / 'snapshot.test', './internal/service', cwd=REPO, env=env)
         libraries(root / 'life.test', root)
@@ -239,10 +280,15 @@ def initramfs(args, base, mode):
         command('go', 'build', '-o', str(root) + '/', './cmd/srv', './cmd/srv-front', cwd=REPO, env=env)
     if mode in ('backup', 'lifecycle'):
         command('go', 'build', '-o', root / 'srv', './cmd/srv', cwd=REPO, env=env)
+    if mode == 'backup':
+        command('go', 'build', '-o', root / 'srv-store', './cmd/srv-store', cwd=REPO, env=env)
     if mode_front or mode in ('backup', 'lifecycle'):
         command('go', 'test', '-c', '-tags', 'srv_qemu_front', '-o', root / 'front.test', './test/qemu', cwd=REPO, env=env)
     if mode_btrfs:
-        for pkg in ('coldstore', 'vmrunner', 'hostbackup'):
+        command('go', 'build', '-tags', 'srv_qemu_offsite', '-o', root / 'offsite', './test/qemu', cwd=REPO, env=env)
+        command('go', 'test', '-c', '-tags', 'srv_qemu_btrfs', '-o', root / 'store.test', './internal/store', cwd=REPO, env=env)
+        libraries(root / 'store.test', root)
+        for pkg in ('provision', 'service', 'storage', 'coldstore', 'vmrunner', 'hostbackup', 'offsite'):
             command('go', 'test', '-c', '-o', root / f'{pkg}.test', f'./internal/{pkg}', cwd=REPO, env=env)
     archive = base / 'initramfs.gz'
     with gzip.open(archive, 'wb', compresslevel=3) as stream:
@@ -304,13 +350,14 @@ class Console:
 
 
 @contextmanager
-def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=None, boot=None, link=None):
+def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=None, boot=None, link=None, extra_disks=()):
     cmdline = f'console=ttyS0 quiet panic=1 srv.mode={mode}'
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
     nested = mode.startswith(('backup-', 'life-', 'cluster-')) or args.mode == 'drbd-vm'
     accel = ['-accel', 'kvm', '-cpu', 'host'] if nested else ['-accel', 'tcg']
-    cmd = ['qemu-system-x86_64', *accel, '-m', '1536M' if mode == 'front' or nested else '384M', '-smp', '2',
+    memory = '768M' if args.mode in ('btrfs', 'all') else '384M'
+    cmd = ['qemu-system-x86_64', *accel, '-m', '1536M' if mode == 'front' or nested else memory, '-smp', '2',
            '-nic', 'none', '-nodefaults', '-display', 'none', '-monitor', 'none',
            '-serial', 'stdio', '-no-reboot', '-kernel', str(args.kernel),
            '-initrd', str(archive), '-append', cmdline]
@@ -319,6 +366,9 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
         cmd += ['-drive', f'if=virtio,format=raw,cache=writeback,file={source}']
     if remote:
         cmd += ['-drive', f'if=virtio,format=raw,file={remote}']
+    for path in extra_disks:
+        cmd += ['-drive', f'if=none,id={path.name},format=raw,file={path}',
+                '-device', f'virtio-blk-pci,drive={path.name},serial=srv-test-{path.name}']
     if mode.startswith('cluster-'):
         from cluster import network
         cmd += network(mode.removeprefix('cluster-'), link)
@@ -332,6 +382,11 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
         try:
             console = Console(p, log)
             yield console
+            if mode == 'offsite' and cut != 'retry':
+                p.kill()
+                if p.wait() != -signal.SIGKILL:
+                    raise RuntimeError('offsite guest exited before crash')
+                return
             if not mode.startswith('cluster-') and mode not in ('record', 'drbd-a') and p.wait(timeout=15) != 0:
                 raise RuntimeError(f'QEMU exited with {p.returncode}')
         finally:
@@ -398,14 +453,33 @@ def btrfs(args, archive, base):
     source, remote = base / 'source.raw', base / 'remote.raw'
     for path in (source, remote):
         with path.open('xb') as f:
-            f.truncate(256 << 20)
+            # Volume creation and import both reserve a 1 GiB runtime floor.
+            f.truncate(2 << 30)
         command('mkfs.btrfs', '-q', path)
     with guest(args, archive, base / 'btrfs.log', 'btrfs', disk=source, remote=remote) as console:
         # Go can report a parent PASS even if its subtests skipped.
-        for name in ('TestBtrfsTwoFilesystems/compression=', 'TestBtrfsTwoFilesystems/compression=zstd',
-                     'TestNativeMigrationFilesystemIntegration', 'TestHostBackupBtrfs'):
+        console.until('--- PASS: TestPayloadSerializationAndCancellation (')
+        for case in ('missing', 'symlink', 'hardlink', 'fifo', 'directory', 'file-mode', 'file-owner',
+                     'file-group', 'lock-directory-mode', 'data-directory-mode', 'data-directory-owner',
+                     'lock-directory-symlink', 'ancestor-symlink'):
+            console.until(f'--- PASS: TestPayloadRejectsUnsafeNamespace/{case} (')
+        for name in ('TestNativeMigrationSnapshotAndIncarnation', 'TestSQLiteFullBtrfs',
+                     'TestVolumeBtrfsIntegration', 'TestMetricsBtrfsIntegration',
+                     'TestSnapshotBundleBtrfsIntegration', 'TestSubvolumeUnprivilegedIntegration',
+                     'TestJailMountLifecycle', 'TestDrainFromSeparateMountNamespace',
+                     'TestBtrfsTwoFilesystems/compression=', 'TestBtrfsTwoFilesystems/compression=zstd',
+                     'TestNativeMigrationFilesystemIntegration', 'TestPayloadBtrfsRunnerIntegration', 'TestHostBackupBtrfs',
+                     'TestCancelHostDump', 'TestCancelDumpProcessGroup', 'TestCancelRestoreReadback'):
             console.until(f'--- PASS: {name} (')
         console.until('SRV-PASS btrfs')
+
+    # Carry the acknowledged ID over serial, never by writing the guest disk.
+    with guest(args, archive, base / 'offsite-create.log', 'offsite', disk=source, cut='create') as console:
+        original = console.until('SRV-CUT created ').split()[-1]
+    with guest(args, archive, base / 'offsite-upload.log', 'offsite', disk=source, cut='upload', boot=original) as console:
+        console.until('SRV-CUT upload ')
+    with guest(args, archive, base / 'offsite-retry.log', 'offsite', disk=source, cut='retry', boot=original) as console:
+        console.until('SRV-PASS offsite')
 
 
 def drbd(args, archive, base, case):
@@ -535,7 +609,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'drbd-vm', 'backup', 'lifecycle', 'orb-cold', 'cluster', 'all'))
     parser.add_argument('--upgrade-kernel', type=Path, help='lifecycle: second PCI-capable Firecracker vmlinux')
-    parser.add_argument('--firecracker', type=Path, help='patched Firecracker binary (lifecycle also needs jailer alongside it)')
+    parser.add_argument('--firecracker', type=Path, help='patched Firecracker binary (lifecycle and backup need a matching jailer alongside it)')
     parser.add_argument('--guest-kernel', type=Path, help='Firecracker vmlinux with ext4 and virtio-mmio (backup) or virtio-pci (lifecycle)')
     parser.add_argument('--kernel', required=True, type=Path)
     parser.add_argument('--modules', required=True, type=Path, help='matching /lib/modules/<release> directory')

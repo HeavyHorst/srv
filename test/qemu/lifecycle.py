@@ -1,6 +1,7 @@
 """Run the production jailer/runner in disposable Btrfs hosts with nested KVM."""
 
 from pathlib import Path
+import os
 import shutil
 import subprocess
 
@@ -16,7 +17,7 @@ def prepare(args, base, root):
     with (root / 'etc/group').open('a') as f:
         f.write('srv:x:101:\n')
     inner = base / 'inner'
-    for d in ('bin', 'sbin', 'etc', 'dev', 'proc', 'db', 'log', 'usr/lib/modules'):
+    for d in ('bin', 'sbin', 'etc', 'dev', 'proc', 'db', 'log', 'thin', 'raw', 'sys', 'usr/lib/modules'):
         (inner / d).mkdir(parents=True)
     shutil.copy2(args.busybox, inner / 'bin/busybox')
     (inner / 'sbin/init').symlink_to('/bin/busybox')
@@ -25,6 +26,9 @@ def prepare(args, base, root):
     if args.mode in ('orb-cold', 'cluster'):
         shutil.copy2(args.guest_kernel, root / 'new')
         return
+    subprocess.run(['go', 'build', '-o', inner / 'freeze', './cmd/srv-backup-freeze'],
+                   cwd=Path(__file__).resolve().parents[2], check=True,
+                   env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'})
     for tag, kernel in [('old', args.guest_kernel), ('new', args.upgrade_kernel)]:
         shutil.copy2(kernel, root / tag)
         # Both kernels have built-in drivers. Track replacement of the module tree independently.
@@ -33,6 +37,20 @@ def prepare(args, base, root):
 
 
 def run(base, guest, args, archive):
+    # Only this disposable host sees the RAW disk and LVM physical volume.
+    data, raw, pv = base / 'data', base / 'raw', base / 'pv'
+    for disk, mib in ((data, 4096), (raw, 32), (pv, 1024)):
+        with disk.open('xb') as f:
+            f.truncate(mib << 20)
+    subprocess.run(['mkfs.btrfs', '-q', data], check=True)
+    with guest(args, archive, base / 'volumes.log', 'life-volumes', extra_disks=(data, raw, pv)) as a:
+        a.until('--- PASS: TestBlockJailIntegration (')
+        a.until('--- PASS: TestRestoreCrashRecovery (')
+        for cut in ('root-only', 'cloning', 'prepared', 'partial', 'root', 'exchange', 'committed'):
+            a.until(f'--- PASS: TestRestoreCrashRecovery/{cut} (')
+        a.until('SRV-PASS volumes')
+    with guest(args, archive, base / 'import.log', 'life-import', disk=data) as b:
+        b.until('SRV-PASS import')
     source, target = base / 'source', base / 'target'
     for disk in (source, target):
         with disk.open('xb') as f:
@@ -49,6 +67,6 @@ def run(base, guest, args, archive):
     link = base / 'life.sock'
     with guest(args, archive, base / 'target.log', 'life-b', disk=target, link=link) as b:
         b.until('LISTENING')
-        with guest(args, archive, base / 'source.log', 'life-a', disk=source, link=link) as a:
+        with guest(args, archive, base / 'source.log', 'life-a', extra_disks=(source, raw), link=link) as a:
             a.until('SRV-PASS a')
         b.until('SRV-PASS b')

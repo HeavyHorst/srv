@@ -1475,6 +1475,8 @@ func TestHelpResultIncludesLifecycleCommands(t *testing.T) {
 		"backup create <name>",
 		"backup list <name>",
 		"backup delete <name> <backup-id>",
+		"List generation IDs and receipts.",
+		"Verify all file hashes in the selected generation.",
 		"export <name>",
 		"import",
 		"logs <name> [serial|firecracker]",
@@ -1564,6 +1566,8 @@ func TestDispatchHelpPermissions(t *testing.T) {
 		topic       string
 		admin, json bool
 	}{
+		{"volume grow", true, true}, {"volume create", false, true}, {"volume attach", false, true},
+		{"volume policy", true, true}, {"volume move", true, true},
 		{"volume delete", false, true}, {"migration abort", true, true}, {"integration list", true, true}, {"orb bootstrap", false, false}, {"external-backup restore-vm", true, false}, {"help", false, true},
 	} {
 		for _, login := range []string{"ops", "owner"} {
@@ -3051,7 +3055,7 @@ func TestParseRestoreArgs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotName, gotBackupID, err := parseRestoreArgs(tt.args)
+			gotName, gotBackupID, _, err := parseRestoreArgs(tt.args)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("parseRestoreArgs() error = %v, want substring %q", err, tt.wantErr)

@@ -22,13 +22,18 @@ func (a *App) externalBackup(sess gssh.Session, actor model.Actor, args []string
 		lease.Release()
 		return hostbackup.Remote(sess.Context(), args, sess, sess.Stderr())
 	}
-	opts, err := parseImportOptions(append([]string{"import"}, args[4:]...))
+	targets, rest, err := parseVolumeTargets(args[4:], "")
+	if err != nil {
+		return err
+	}
+	opts, err := parseImportOptions(append([]string{"import"}, rest...))
 	if err != nil {
 		return err
 	}
 	opts.RestoreVM = args[3]
 	unlock := a.lockInstance(opts.RestoreVM)
-	defer func() { unlock(); a.syncManagedGatewaysBestEffort() }()
+	defer a.syncManagedGatewaysBestEffort()
+	defer unlock()
 	if existing, found, err := a.store.FindInstance(sess.Context(), opts.RestoreVM); err != nil {
 		return err
 	} else if found && existing.State != model.StateDeleted {
@@ -48,6 +53,22 @@ func (a *App) externalBackup(sess gssh.Session, actor model.Actor, args []string
 	if err != nil {
 		return fmt.Errorf("restore-vm: %w", err)
 	}
+	if err := a.applyRestoredVolumeTargets(ctx, inst, targets, "restore-vm: imported "+inst.Name, "restore-vm: restored "+inst.Name); err != nil {
+		return err
+	}
 	_, err = fmt.Fprintf(sess, "restored: %s\nstate: %s\n", inst.Name, inst.State)
 	return err
+}
+
+func (a *App) applyRestoredVolumeTargets(ctx context.Context, inst model.Instance, targets map[string]string, stateLabel, retryLabel string) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	if inst.State != model.StateStopped {
+		return fmt.Errorf("%s is not stopped; volume targets not applied", stateLabel)
+	}
+	if err := a.provisioner.ApplyVolumeTargets(ctx, inst.Name, targets); err != nil {
+		return fmt.Errorf("%s stopped; retry remaining conversions with volume move: %w", retryLabel, err)
+	}
+	return nil
 }

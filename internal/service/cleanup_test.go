@@ -801,6 +801,64 @@ func TestOrbBootstrapTerminalReceiptRequiresGenerationAck(t *testing.T) {
 	}
 }
 
+func TestOwnerDeletesInterruptedVolumeImport(t *testing.T) {
+	ctx := t.Context()
+	cfg := loadServiceTestConfig(t, nil)
+	st := newServiceTestStore(t)
+	acquire := storage.AcquirePayload
+	t.Cleanup(func() { storage.AcquirePayload = acquire })
+	storage.AcquirePayload = func(ctx context.Context, _ string) (context.Context, func(), error) {
+		return ctx, func() {}, nil
+	}
+	socket := filepath.Join(t.TempDir(), "helpers.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vm/cold-disk-v1":
+			_, _ = io.WriteString(w, `{"phase":"hot","remote":false,"journal_present":false}`)
+		case "/vm/stop", "/vm/cleanup-proof-v2", "/network/finalize-v1":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected helper request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})}
+	go server.Serve(ln)
+	defer server.Close()
+	cfg.VMRunnerSocketPath, cfg.NetHelperSocketPath, cfg.OutboundInterface = socket, socket, "fixture0"
+	a := &App{cfg: cfg, store: st, backendID: "backend"}
+	a.provisioner, err = provision.New(cfg, nil, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.provisioner.SetCleanup(a.backendID, a.closeInstanceGateways)
+	for _, name := range []string{"ordinary", "bound"} {
+		i := serviceTestInstance(name, model.StateProvisioning, time.Now().UTC())
+		i.ID = uuid.NewString()
+		dir := filepath.Join(cfg.InstancesDir(), name)
+		i.RootFSPath = filepath.Join(dir, "disk", "rootfs.img")
+		writeSparseServiceTestFile(t, filepath.Join(dir, "volumes", "db", ".srv-restore-123"), 512)
+		if err := st.CreateInstance(ctx, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutImportReceipt(ctx, model.ImportReceipt{InstanceID: i.ID, SourceInstanceID: uuid.NewString(), Phase: "importing"}); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"delete", name}
+		if name == "bound" {
+			args = append(args, "--expect", uuid.NewString(), i.ID, i.CreatedAt.Format(time.RFC3339Nano), a.backendID, i.ImageName())
+		}
+		if _, err := a.dispatch(ctx, model.Actor{UserLogin: i.CreatedByUser}, commandRequest{args: args}); err != nil {
+			t.Errorf("%v: %v", args, err)
+		} else if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("partial destination remains: %v", err)
+		}
+	}
+}
+
 func TestDeleteProofQuiescesGatewaysBeforeReceipt(t *testing.T) {
 	acquirePayload := storage.AcquirePayload
 	t.Cleanup(func() { storage.AcquirePayload = acquirePayload })

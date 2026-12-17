@@ -141,15 +141,32 @@ func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
 }
 
 func (s *Store) UpdateInstance(ctx context.Context, inst model.Instance) error {
+	return s.updateInstance(ctx, inst, nil)
+}
+
+// CommitRestore records the operation with the restored metadata in one SQLite
+// statement. Ordinary lifecycle updates must preserve this recovery evidence.
+func (s *Store) CommitRestore(ctx context.Context, inst model.Instance, operation string) error {
+	return s.updateInstance(ctx, inst, &operation)
+}
+
+func (s *Store) RestoreCommitted(ctx context.Context, name, operation string) (bool, error) {
+	var committed bool
+	err := s.db.QueryRowContext(ctx, `SELECT restore_operation = ? AND restore_operation <> '' FROM instances WHERE name = ?`, operation, name).Scan(&committed)
+	return committed, err
+}
+
+func (s *Store) updateInstance(ctx context.Context, inst model.Instance, restore *string) error {
 	normalizeInstanceMemory(&inst)
-	_, err := s.db.ExecContext(ctx, `
+	result, err := s.db.ExecContext(ctx, `
 		UPDATE instances
 		SET state = ?, updated_at = ?, vcpu_count = ?, memory_mib = ?, memory_mode = ?, memory_pool_id = ?, rootfs_size_bytes = ?,
 			rootfs_path = ?, kernel_path = ?, initrd_path = ?, socket_path = ?, log_path = ?,
 			serial_log_path = ?, tap_device = ?, guest_mac = ?, network_cidr = ?, host_addr = ?,
 			guest_addr = ?, gateway_addr = ?, firecracker_pid = ?, tailscale_name = ?,
-			tailscale_ip = ?, last_error = ?, deleted_at = ?, start_request_id = ?, start_boot_id = ?, tailnet_node_id = ?, image = ?, kind = ?
-		WHERE name = ?
+			tailscale_ip = ?, last_error = ?, deleted_at = ?, start_request_id = ?, start_boot_id = ?, tailnet_node_id = ?, image = ?, kind = ?,
+			restore_operation = COALESCE(?, restore_operation)
+		WHERE name = ? AND (? IS NULL OR id = ?)
 	`,
 		inst.State,
 		timeString(inst.UpdatedAt),
@@ -176,10 +193,19 @@ func (s *Store) UpdateInstance(ctx context.Context, inst model.Instance) error {
 		inst.LastError,
 		nullableTime(inst.DeletedAt),
 		inst.StartRequestID, inst.StartBootID, inst.TailnetNodeID, inst.Image, inst.KindName(),
-		inst.Name,
+		restore, inst.Name, restore, inst.ID,
 	)
 	if err != nil {
 		return fmt.Errorf("update instance %s: %w", inst.Name, err)
+	}
+	if restore != nil {
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("instance %q changed during restore", inst.Name)
+		}
 	}
 	return nil
 }
@@ -834,6 +860,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{name: "rootfs_size_bytes", decl: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "start_request_id", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "start_boot_id", decl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "restore_operation", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "tailnet_node_id", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "image", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "kind", decl: "TEXT NOT NULL DEFAULT 'vm' CHECK (kind IN ('vm', 'orb'))"},

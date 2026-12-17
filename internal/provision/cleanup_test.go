@@ -169,6 +169,52 @@ func TestAuthoritativeOrbCleanup(t *testing.T) {
 	}
 }
 
+func TestMigratedCleanupResumesPartialVolumeRemoval(t *testing.T) {
+	ctx := t.Context()
+	p, dir := volumeFixture(t)
+	runner := &volumeTestRunner{cleanupRunner: p.vmRunner.(cleanupRunner), releaseErr: errors.New("release interrupted")}
+	p.vmRunner, p.networkHelper = runner, noopNetworkHelper{}
+	p.SetCleanup("backend", func(context.Context, model.Instance) error { return nil })
+	writeVolumeFixture(t, dir, "volumes/image/data.img", "D")
+	if err := p.ChangeVolume(ctx, "demo", "attach", "db", 0, VolumeOptions{Device: "db"}); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := p.store.GetInstance(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.store.PutMigration(ctx, model.Migration{InstanceID: inst.ID, Token: "move", Phase: "completed"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Delete(ctx, inst.Name); !errors.Is(err, runner.releaseErr) {
+		t.Fatalf("expected failed block release: %v", err)
+	}
+	checkVolumeFixture(t, dir, "volumes/image/data.img", "D")
+	runner.releaseErr = nil
+	original := removeTree
+	t.Cleanup(func() { removeTree = original })
+	interrupted := errors.New("crash after data.img unlink")
+	removeTree = func(_ context.Context, path string) error {
+		if err := os.Remove(filepath.Join(path, ".released-volumes/image/data.img")); err != nil {
+			return err
+		}
+		return interrupted
+	}
+	if _, err := p.Delete(ctx, inst.Name); !errors.Is(err, interrupted) {
+		t.Fatal(err)
+	}
+	removeTree = original
+	if err := p.store.CheckCleanupFence(ctx, inst.ID); err == nil {
+		t.Fatal("partial removal released cleanup fence")
+	}
+	if got, err := p.Delete(ctx, inst.Name); err != nil || got.State != model.StateDeleted {
+		t.Fatalf("retry: %+v %v", got, err)
+	}
+	if len(runner.released) != 1 || runner.released[0] != "db" || absentPath(dir) != nil {
+		t.Fatalf("expected one release and no remaining directory: %v", runner.released)
+	}
+}
+
 func TestOrbCleanupResumesPartialStorageRemoval(t *testing.T) {
 	for _, failure := range []string{"partial-disk", "after-disk"} {
 		t.Run(failure, func(t *testing.T) {

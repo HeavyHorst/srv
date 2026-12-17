@@ -2126,6 +2126,11 @@ func (s *Server) prepareMemoryPoolCgroupParent(poolName string, poolSizeBytes in
 	if err := enableCgroupControllers(poolPath, "cpu", "memory", "pids"); err != nil {
 		return "", err
 	}
+	lock, err := s.lockPoolMemory(poolPath, "")
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
 	if err := writeCgroupValue(poolPath, "memory.max", strconv.FormatInt(poolSizeBytes, 10)); err != nil {
 		return "", err
 	}

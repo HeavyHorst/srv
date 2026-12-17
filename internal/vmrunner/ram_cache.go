@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"time"
 
 	"srv/internal/orbguest"
@@ -165,6 +166,36 @@ func (s *Server) abandonRAMCache(r *startReceipt) error {
 		defer cancel()
 		dir := filepath.Join(s.config.InstancesDir, r.Name)
 		socket := filepath.Join(dir, "firecracker.sock")
+		if r.PreSaveMemoryMax != 0 {
+			// A timed-out create may still be writing. Fence it with a synchronous
+			// request and drop its partial file before lowering the hard limit.
+			if err := s.doFirecrackerAPIRequest(ctx, socket, http.MethodGet, "/machine-config", nil, http.StatusOK, nil); err != nil {
+				return err
+			}
+			if err := os.RemoveAll(filepath.Join(jail.RootDir, "ram-save")); err != nil {
+				return err
+			}
+			group, pool, err := s.snapshotCgroup(r)
+			if err != nil {
+				return err
+			}
+			if pool != "" {
+				return errors.New("fixed VM changed memory pools during RAM save")
+			}
+			limit, err := readInt64File(filepath.Join(group, "memory.max"))
+			if err != nil {
+				return err
+			}
+			if limit != r.PreSaveMemoryMax {
+				if err := writeCgroupValue(group, "memory.max", strconv.FormatInt(r.PreSaveMemoryMax, 10)); err != nil {
+					return err
+				}
+			}
+			r.PreSaveMemoryMax = 0
+			if err := s.writeReceipt(*r); err != nil {
+				return err
+			}
+		}
 		if err := s.doFirecrackerAPIRequest(ctx, socket, http.MethodPatch, "/vm", map[string]string{"state": "Resumed"}, http.StatusNoContent, nil); err != nil {
 			// Freeze or pause may have failed before pausing the guest, or a
 			// previous resume may have succeeded without a reply.

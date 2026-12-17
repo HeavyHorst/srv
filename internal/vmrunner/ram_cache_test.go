@@ -36,6 +36,7 @@ type ramCacheFixture struct {
 func newRAMCacheFixture(t *testing.T, budget int64) *ramCacheFixture {
 	t.Helper()
 	s, _, _ := newRunnerShutdownTestServer(t)
+	groups := ramTestCgroups(t)
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -62,6 +63,7 @@ func newRAMCacheFixture(t *testing.T, budget int64) *ramCacheFixture {
 		env := append([]string{"SRV_RECEIPT_RAM_STAGE=" + filepath.Join(jail.RootDir, "ram-save"),
 			"SRV_RECEIPT_PAUSE_MARKER=" + filepath.Join(f.dir(req.Name), "vm-state")}, f.vmEnv...)
 		pid, done := startReceiptSocketProcess(t, s.config, req.Name, env...)
+		ramTestCgroup(t, groups, req.Name, pid)
 		f.exited[req.Name] = done
 		return StartResponse{PID: pid}, nil
 	}
@@ -614,9 +616,10 @@ func TestBoundCacheStopRecoveryAfterAcceptedShutdown(t *testing.T) {
 			}
 			serviceCgroup := cgroupPathOnHost(root)
 			cgroup := filepath.Join(firecrackerVMRootCgroupName, q.Name)
-			// An empty fake cgroup has a real cgroup.procs file, so unlinking
-			// the directory fails after the shutdown action and PID exit.
-			writeRunningVMCgroup(t, serviceCgroup, cgroup)
+			// Prevent rmdir after the shutdown action and PID exit.
+			if err := os.WriteFile(filepath.Join(serviceCgroup, cgroup, "busy"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
 			if err := f.stop(q, bound); err == nil || !strings.Contains(err.Error(), "cleanup firecracker cgroup") {
 				t.Fatalf("expected failure after guest exit: %v", err)
 			}
@@ -655,7 +658,7 @@ const fixtureImageBytes = 37
 // Admission deletes other VMs' images, so a save that cannot succeed must be
 // refused before it.
 func TestFailedCacheStopEvictsNothing(t *testing.T) {
-	for _, mode := range []string{"old-guest-agent", "no-guest-agent", "snapshot-format-unknown", "disk-full"} {
+	for _, mode := range []string{"old-guest-agent", "no-guest-agent", "snapshot-format-unknown", "disk-full", "pool-full"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newRAMCacheFixture(t, miBBytes+35)
 			other := f.boot("other")
@@ -676,6 +679,8 @@ func TestFailedCacheStopEvictsNothing(t *testing.T) {
 				}
 			case "snapshot-format-unknown":
 				t.Setenv("SRV_RAM_QUERY_FAIL", "1")
+			case "pool-full":
+				f.poolGuest(q.Name)
 			case "disk-full":
 				// Evicting the other image would not free enough either.
 				f.s.diskFree = func(string) (int64, error) { return miBBytes + ramStateHeadroom - fixtureImageBytes - 1, nil }

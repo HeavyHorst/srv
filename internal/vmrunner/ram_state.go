@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -249,6 +250,25 @@ func ramSnapshotVersion(ctx context.Context, binary *os.File) (string, error) {
 	return version, nil
 }
 
+func (s *Server) snapshotCgroup(r *startReceipt) (string, string, error) {
+	root, err := s.delegatedCgroupRoot()
+	if err != nil {
+		return "", "", err
+	}
+	group, pool, err := resolveFirecrackerCgroupPath(root, r.Name)
+	if err != nil {
+		return "", "", err
+	}
+	pids, err := readCgroupPIDs(filepath.Join(group, "cgroup.procs"))
+	if err != nil {
+		return "", "", err
+	}
+	if !slices.Contains(pids, r.PID) {
+		return "", "", fmt.Errorf("snapshot cgroup %s does not contain VMM pid %d", group, r.PID)
+	}
+	return group, pool, nil
+}
+
 // Called while holding the lifecycle lock and a verified pidfd. Persist the
 // complete image before killing the paused VM; retries never resume the source.
 func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopAction) error {
@@ -308,8 +328,38 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopA
 	if r.RAMCache && need > s.config.RAMCacheBytes {
 		return fmt.Errorf("guest RAM of %d bytes exceeds the %d byte RAM cache", need, s.config.RAMCacheBytes)
 	}
+	group, pool, err := s.snapshotCgroup(r)
+	if err != nil {
+		return err
+	}
+	limit, err := readInt64File(filepath.Join(group, "memory.max"))
+	if err != nil {
+		return err
+	}
+	if pool != "" {
+		lock, err := s.lockPoolMemory(pool, r.Name)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	}
+	// The synchronous API fence above excludes a writer from a prior attempt.
+	// Drop its dirty pages before counting available pool or disk space.
 	if err := os.RemoveAll(stage); err != nil {
 		return err
+	}
+	if pool != "" {
+		poolLimit, err := readInt64File(filepath.Join(pool, "memory.max"))
+		if err != nil {
+			return err
+		}
+		used, err := readInt64File(filepath.Join(pool, "memory.current"))
+		if err != nil {
+			return err
+		}
+		if poolLimit > 0 && poolLimit-used < need {
+			return errors.New("insufficient memory pool headroom for RAM snapshot")
+		}
 	}
 	if err := os.Mkdir(stage, 0700); err != nil {
 		return err
@@ -360,6 +410,20 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopA
 	}
 	if err := s.doFirecrackerAPIRequest(ctx, socket, http.MethodPatch, "/vm", map[string]string{"state": "Paused"}, http.StatusNoContent, nil); err != nil {
 		return err
+	}
+	// Firecracker writes the full guest in a buffered write. Dirty and writeback
+	// pages count against the VMM until Btrfs can flush them. Only the paused
+	// producer may borrow one image worth of cache, until its cgroup is removed.
+	if pool == "" && limit > 0 {
+		if r.PreSaveMemoryMax == 0 {
+			r.PreSaveMemoryMax = limit
+			if err := s.writeReceipt(*r); err != nil {
+				return err
+			}
+		}
+		if err := writeCgroupValue(group, "memory.max", strconv.FormatInt(r.PreSaveMemoryMax+need, 10)); err != nil {
+			return fmt.Errorf("VM remains paused; retry stop after fixing RAM snapshot headroom: %w", err)
+		}
 	}
 	if err := s.doFirecrackerAPIRequest(ctx, socket, http.MethodPut, "/snapshot/create", map[string]string{
 		"snapshot_type": "Full", "snapshot_path": "ram-save/vmstate", "mem_file_path": "ram-save/memory",

@@ -1,6 +1,6 @@
 # VM data volumes
 
-A volume is an extra writable disk owned by one VM. The VM owner or an admin can list volumes while the VM runs. Stop the VM before any change. The runner must confirm that the VM is idle. Saved RAM, unfinished migrations and pending recovery can block changes. Native Orbs do not support volumes.
+A volume is an extra writable disk owned by one VM. The VM owner or an admin can list volumes while the VM runs. Stop the VM before changing disks or policies. Saved RAM, unfinished migrations and pending recovery can block changes. Native Orbs do not support volumes.
 
 ## Add a disk
 
@@ -11,9 +11,72 @@ ssh srv volume list demo
 ssh srv start demo
 ```
 
-`create` formats a sparse file with `mkfs.ext4` and attaches it for the next boot. A bare size means MiB. The minimum is 16 MiB and the size must be a multiple of 512 bytes. IDs match `^[a-z][a-z0-9-]{0,30}$`. You can attach up to eight volumes per VM.
+By default, `create` formats a sparse image on btrfs as ext4 and attaches it for the next boot. Use `--fs xfs` for XFS. You can write `20GiB` instead of `--size 20GiB`. A bare number means MiB. The minimum is 16 MiB and the size must be a multiple of 512 bytes. The filesystem tools may require more space, especially for XFS. IDs match `^[a-z][a-z0-9-]{0,30}$`. You can attach up to eight volumes per VM.
 
-Inside the guest, run `lsblk -f` to identify the new ext4 filesystem. Mount it by UUID, for example with `mount UUID=<uuid> /mnt/projects` after creating the mount point. Don't format it again. The host never mounts the guest filesystem. The runner orders volumes by ID, so device names can change when you attach or detach another disk. Use `nofail` for optional entries in `/etc/fstab`.
+Inside the guest, run `lsblk -f` to identify the new filesystem. Mount it by UUID, for example with `mount UUID=<uuid> /mnt/projects` after creating the mount point. Don't format it again. The host never mounts the guest filesystem. The runner orders volumes by ID, so device names can change when you attach or detach another disk. Use `nofail` for optional entries in `/etc/fstab`.
+
+## Configure block storage (host admin)
+
+The host still needs a btrfs data root. To offer logical volumes (LVs), install LVM2 and prepare a volume group or thin pool. Install the host filesystem tools for the formats you offer (`mkfs.ext4` or `mkfs.xfs`). Configure only the pools and raw devices you intend to make available in `/etc/srv/volumes.json`:
+
+```json
+{
+  "pools": {"fast": "vg", "thin": "vg/pool"},
+  "devices": {"db": "/dev/vdb"}
+}
+```
+
+`fast` allocates a regular LV in volume group `vg`. `thin` uses its existing thin pool `pool`. Monitor thin-pool data and metadata usage on the host. The `db` alias grants a guest **read/write access to the whole device**. Verify the device identity first. Use a dedicated unmounted disk, never a host system disk or storage shared with another workload. The SSH command accepts aliases, not host paths.
+
+**Thin pools must zero newly allocated chunks.** Run `lvs -o lv_name,lv_attr vg/pool` and check that the eighth character of `Attr` is `z`. Keep zeroing enabled. Without it, a partial write can leave data from a previous allocation visible to a guest and its backups.
+
+`lvchange --zero y vg/pool` affects future allocations only. It **does not sanitize existing chunks**. If the pool previously ran without zeroing, review the affected volumes and backups before use. For a clean start, copy only trusted files to fresh volumes on a zeroing pool, not whole disk images.
+
+`btrfs` is reserved for image targets and cannot be an LVM pool alias. Omit `--storage` when creating an image. Use `btrfs` as the target for restore or to cancel a pending move.
+
+Keep the policy and its parent directory root-owned and not writable by group or others. The runner keeps trusted claims in `/var/lib/srv-block`, outside the VM data tree. Keep that directory private to root. Don't edit claims, repoint an alias or reuse a claimed disk, even while detached. If a claim no longer matches its device, stop the VM and reconcile the host inventory before proceeding.
+
+For production, use a persistent path such as `/dev/disk/by-id/...` and a device with a stable serial number, WWID or device-mapper UUID. For a partition, srv also checks the starting sector and length. If the disk has no stable identifier, srv only recognizes it until the host reboots or the disk is reconnected. The jail filesystem must allow device nodes. The guest kernel needs the driver for the chosen filesystem.
+
+To attach a whole RAW disk for the first time, use a disk without partitions. The guest can partition it after attachment. Keep host automount disabled for those partitions. srv refuses to open the whole disk while the host is using a partition, and you cannot assign a partition of a claimed disk to another VM.
+
+## Attach or grow a block volume
+
+Only admins can change block volumes. Owners can still manage ordinary images on the same VM. With `demo` stopped:
+
+```bash
+ssh srv volume create demo logs 20GiB --storage fast --fs xfs
+ssh srv volume attach demo database --device db
+ssh srv volume list demo
+ssh srv volume grow demo logs --size 40GiB
+```
+
+`--device` binds a **new** ID to the existing disk without formatting it. To reattach a detached disk, omit `--device`. `grow` accepts a larger total size, not an increment. It works only on an LV with no `volume backup` copy. Take a VM backup before growing it. After boot, verify the disk with `lsblk -f` and grow the filesystem inside the guest: `xfs_growfs /mnt/logs` for mounted XFS, or `resize2fs /dev/<guest-disk>` for ext4.
+
+## Choose what to back up
+
+An admin can set `--backup` when creating a disk or binding a raw device, or change it later with the VM stopped:
+
+```bash
+ssh srv volume create demo data 500GiB --storage fast --fs xfs --backup snapshot
+ssh srv volume attach demo scratch --device db --backup exclude
+ssh srv volume policy demo data --backup offline
+ssh srv volume policy demo data --backup default
+ssh srv volume list demo
+```
+
+| Policy | VM backup, host snapshot and external backup |
+| --- | --- |
+| `snapshot` | Capture a running VM using Btrfs or a temporary LVM snapshot. Unsupported on RAW. |
+| `offline` | Require a stopped VM even for a detached disk. Read block devices directly. |
+| `exclude` | Omit this disk and its local backup slot. Arrange separate recovery before using this option. |
+| `default` | Use `snapshot` for images and LVM, `offline` for RAW. |
+
+Exclusion does not erase older backups or prevent an explicit `volume backup`, export or migration. A local VM restore keeps volumes absent from that backup. A fresh restore cannot recreate excluded disks. Check guest mount dependencies before booting. Policies stay local: set them again after import or migration.
+
+LVM snapshots require `dm_snapshot` for thick LVs and `dm_thin_pool` for thin LVs. Leave free VG space for a thick snapshot (25% of the origin, rounded by LVM). Monitor thin pool capacity and metadata. A failed snapshot aborts the backup. Each disk has its own capture time. Stop the guest for consistency across disks, or use a database-aware backup.
+
+For [offsite VM backups](offsite-backups.md), srv reads the device or its snapshot directly and uploads missing chunks. It keeps no persistent Btrfs mirror. Local backup slots and host snapshot bundles each contain their own sparse image of every included block device. Budget for the nonzero data in **each** retained copy and for staging a replacement. The host snapshot barrier stays active during the copy; running guests continue writing.
 
 ## Back up and restore
 
@@ -25,17 +88,33 @@ ssh srv volume list demo
 ssh srv volume restore demo projects
 ```
 
-Each volume has **one local backup**. Another `backup` replaces that copy. `restore` replaces the current disk contents and keeps the backup. Neither command changes the attachment state. Both stage a reflink before replacing the destination. If a sync error occurs after replacement, check the result before retrying.
+Each volume has **one local backup**. Another `backup` replaces that copy. An admin can also run `volume backup` on a running VM's LV unless its policy is `offline`. `restore` replaces the current disk contents and keeps the backup. Neither command changes the attachment state.
 
-A [VM backup](backup-and-restore.md) saves the system disk and all attached and detached volumes. Restoring it replaces the contents and attachment state of each saved ID, even if you deleted and reused that ID. It recreates missing volumes and keeps volumes added under new IDs. It leaves each independent `volume backup` copy alone. A kernel rollback does not rewind the data volumes.
+Restoring a block volume replaces the binding with an ordinary image. The runner removes the managed LV or releases the raw device without writing to it. This also applies to disks replaced by a VM restore. Restoring a VM with any block volumes, even detached ones, requires an admin.
 
-A [host snapshot](host-snapshots.md) captures the volume images, their local backups and attachment markers in the data-root snapshot. Both kinds of backup capture disks separately. Stop the VM first if the data must match the rootfs at the same point in time.
+A [VM backup](backup-and-restore.md) saves the system disk and all included attached and detached volumes. Restoring replaces the contents and attachment state of each saved ID, even if you deleted and reused that ID. It recreates missing volumes and keeps volumes added under new IDs. It leaves each independent `volume backup` copy alone. A kernel rollback does not rewind the data volumes.
+
+## Restore to a specific disk
+
+By default, restore produces Btrfs images. An admin can select destinations for individual saved IDs. Repeat `--volume-storage ID=POOL` for each disk. `btrfs` leaves an image in place. The host must have space for the restored images before conversion.
+
+```bash
+ssh srv restore demo "$BACKUP" --volume-storage data=fast --volume-storage logs=thin
+ssh srv external-backup restore-vm "$ID" "$RECEIPT" demo --volume-storage data=fast
+ssh srv volume move demo data --storage fast
+```
+
+The last command moves an existing image, for example after `volume restore` or a failed conversion. It does not copy from an existing block binding. The target must match the image size exactly, including any LV extent rounding. srv verifies each write by reading it back before removing the image. Placements commit separately. If one fails, keep the VM stopped and retry that ID with `volume move` and the original target.
+
+**`--volume-storage data=raw:db --confirm-raw-overwrite` destroys the old contents of the configured device.** The same confirmation is required for `volume move demo data --storage raw:db`. Verify the host alias first. An interrupted write may leave partial data on RAW. srv keeps the source image and never resumes an overwrite on startup.
+
+To cancel an interrupted conversion while srv still has the original image, run `ssh srv volume move demo data --storage btrfs`. This keeps the image even if the RAW device is offline. It cannot undo writes to the device. Once srv removes the image, retry the original target to finish the move.
 
 ## Move or suspend a VM
 
-[Export and import](export-import-vm.md) and [offline migration](../getting-started/multi-host.md) carry all volumes, including detached disks and their local backup copies. Upgrade the destination first. Older readers reject the new archive version. Historical VM backups stay on the source host.
+[Export and import](export-import-vm.md) and [offline migration](../getting-started/multi-host.md) carry all volumes, including detached disks and their local backup copies. Block volumes arrive as images, not host device bindings. Upgrade the destination first. Older readers reject the new archive version. Historical VM backups stay on the source host.
 
-You can save RAM with volumes attached. Resume requires the same attached disks in the same order. If a disk changed while the VM was suspended, srv refuses to load the saved RAM.
+Saving RAM requires image-backed disks. With an LV or raw device attached, use a normal shutdown. For images, resume requires the same attached disks in the same order. If a disk changed while the VM was suspended, srv refuses to load the saved RAM.
 
 ## Detach or delete
 
@@ -49,6 +128,8 @@ ssh srv volume detach demo projects
 ssh srv volume delete demo projects --confirm
 ```
 
-Detaching leaves the disk with its VM. Ordinary VM deletion still requires you to remove all volumes explicitly. After a completed migration you can delete the fenced source VM and its volume copies together.
+Detaching leaves the disk with its VM. `volume delete` removes the image or managed LV and the local backup. For a raw device it removes the backup and releases the binding, **not the data on the device**. Ordinary VM deletion still requires you to remove all volumes explicitly. After a completed migration you can delete the fenced source VM and its volume copies together. An admin must do this if the source has block volumes.
 
-If a host crash leaves an unexpected staging file or directory, srv refuses to use the volume tree. Have an administrator inspect the instance directory offline and preserve both images before resolving incomplete operations.
+You can detach and delete a raw binding even if the device is offline or its alias has been removed from the host configuration.
+
+If the runner stops responding during a block operation, keep the VM stopped and repeat the same command with the same arguments. On startup, srv cancels unpublished allocations and retries pending releases. It blocks boot and snapshots while cleanup is pending. If srv cannot confirm a VM restore or reports an unexpected staging entry, preserve the operation marker and both disk copies for offline inspection. Do not remove the LV by hand.

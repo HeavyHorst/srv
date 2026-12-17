@@ -320,6 +320,10 @@ func parseCommandRequest(args []string) (commandRequest, error) {
 	return req, nil
 }
 
+func commandFailure(code int, err error) (commandResult, error) {
+	return commandResult{stderr: err.Error() + "\n", exitCode: code}, err
+}
+
 func jsonResult(payload any) (commandResult, error) {
 	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -506,13 +510,16 @@ func (a *App) acquireInstance(name string, wait bool) func() {
 		return nil
 	}
 	if entry == nil {
-		entry = &instanceLockEntry{}
+		entry = &instanceLockEntry{refs: 1}
+		// Own the new lock before a blocking caller can race a nonblocking one.
+		entry.mu.Lock()
 		a.locks[name] = entry
+		a.lockMu.Unlock()
+	} else {
+		entry.refs++
+		a.lockMu.Unlock()
+		entry.mu.Lock()
 	}
-	entry.refs++
-	a.lockMu.Unlock()
-
-	entry.mu.Lock()
 	return func() {
 		entry.mu.Unlock()
 		a.lockMu.Lock()
@@ -2821,13 +2828,16 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"stop <name> [--save-state | --cache-state]", "Stop a running instance; --save-state must save RAM for one resume, --cache-state saves it only if the host RAM cache has room."},
 				{"restart <name>", "Restart an instance."},
 				{"policy <name> [--restart always|on-failure|no|startup-only] [--shutdown-timeout DURATION]", "Show or set restart policy. Change timeout only while stopped (1s to 300s)."},
-				{"volume list NAME", "List attached and detached volumes and backup slots."},
-				{"volume create NAME ID --size SIZE", "Create a data volume on a stopped VM."},
-				{"volume attach NAME ID", "Attach a volume to a stopped VM."},
-				{"volume detach NAME ID", "Detach a volume from a stopped VM without deleting it."},
-				{"volume backup NAME ID", "Replace this volume's local backup while stopped."},
-				{"volume restore NAME ID", "Overwrite this stopped VM's volume from its backup."},
-				{"volume delete NAME ID --confirm", "Permanently delete the detached volume and backup while stopped."},
+				{"volume list NAME", "List attached and detached volumes, backup slots and backup policies."},
+				{"volume create NAME ID [--size] SIZE [--storage POOL] [--fs ext4|xfs] [--backup snapshot|offline|exclude]", "Create and attach a disk (default ext4) on a stopped VM. Only admins can select an LVM pool or backup policy."},
+				{"volume attach NAME ID [--device ALIAS [--backup offline|exclude]]", "Reattach a disk while stopped. Block volumes require admin access; --device binds a new ID to a raw disk without formatting it."},
+				{"volume policy NAME ID --backup snapshot|offline|exclude|default", "Set a stopped VM's volume backup policy or reset it to the storage default. Raw disks do not support snapshot."},
+				{"volume move NAME ID --storage POOL [--confirm-raw-overwrite]", "Move a stopped VM's image to a pool or raw:ALIAS. Raw overwrite requires confirmation. Retry with the same target or use btrfs to cancel while the original image exists. Cancellation cannot undo raw writes."},
+				{"volume grow NAME ID --size SIZE", "Grow a stopped VM's LV without a local backup slot. Expand the filesystem inside the guest."},
+				{"volume detach NAME ID", "Detach while stopped without releasing the disk. Block volumes require admin access."},
+				{"volume backup NAME ID", "Replace the local backup. Stop first except for LVM with online snapshots. Block volumes require admin access."},
+				{"volume restore NAME ID", "Restore as an image while stopped. Block volumes require admin access; raw devices are not overwritten."},
+				{"volume delete NAME ID --confirm", "Delete the detached image or LV and backup while stopped. Block volumes require admin access; raw disks are only released."},
 				{"resize <name> [--cpus N] [--ram SIZE] [--pool NAME | --fixed-memory] [--rootfs-size SIZE]", "Change instance resources (must be stopped)."},
 				{"upgrade <name> [--rollback | --finalize]", "Upgrade/rollback a stopped VM; finalize permanently discards its rollback disk, even while running."},
 				{"fsck <name>", "Force-check and repair a stopped instance's rootfs."},
@@ -2835,7 +2845,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"disk offload NAME", "Move a stopped instance's disk to cold storage (admin required for Orbs)."},
 				{"disk hydrate NAME", "Retrieve a stopped instance's disk (admin required for Orbs)."},
 				{"disk purge NAME", "Delete the remote copy after hydration (admin required for Orbs)."},
-				{"delete <name>", "Delete an instance."},
+				{"delete <name>", "Delete an instance. Migration cleanup with block volumes requires admin access."},
 				{"delete <name> --expect REQUEST_ID UUID CREATED_AT BACKEND_ID IMAGE", "Delete an exact incarnation with a replayable cleanup receipt."},
 				{"cleanup-receipt REQUEST_ID | cleanup-receipt --instance UUID", "Read a deletion receipt."},
 				{"operation-result REQUEST_ID", "Read an Orb lifecycle result."},
@@ -2852,7 +2862,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"backup create <name>", "Back up a normal VM, not an Orb (stop the VM first for safety)."},
 				{"backup list <name>", "List backups for a normal VM, not an Orb."},
 				{"backup delete <name> <backup-id>", "Delete a backup of a normal VM, not an Orb."},
-				{"restore <name> <backup-id>", "Restore a normal VM from a backup; not supported for Orbs."},
+				{"restore <name> <backup-id>" + volumeTargetUsage, "Restore a normal VM, not an Orb. Block volumes and --volume-storage require admin access. POOL is a pool alias, btrfs or raw:ALIAS (requires --confirm-raw-overwrite)."},
 				{"export <name>", "Export instance as a portable archive to stdout."},
 				{"import [--pool POOL | --fixed-memory]", "Import a portable archive from stdin as a stopped instance."},
 				{"migration status NAME", "Inspect source migration state."},
@@ -2894,11 +2904,11 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"snapshot create", "Create a read-only btrfs data snapshot."},
 				{"external-backup run", "Back up the host and wait for the vault receipt."},
 				{"external-backup status", "Show the last acknowledged checkpoint."},
-				{"external-backup list", "List generations, receipts and parents."},
-				{"external-backup verify ID RECEIPT", "Verify all hashes back to the full backup."},
+				{"external-backup list", "List generation IDs and receipts."},
+				{"external-backup verify ID RECEIPT", "Verify all file hashes in the selected generation."},
 				{"external-backup restore-test ID RECEIPT", "Reconstruct and check a disposable copy."},
 				{"external-backup export-vm ID RECEIPT NAME", "Write a portable VM archive to stdout."},
-				{"external-backup restore-vm ID RECEIPT NAME [--pool POOL | --fixed-memory]", "Recover a VM and its volumes stopped. Refuses an existing VM."},
+				{"external-backup restore-vm ID RECEIPT NAME [--pool POOL | --fixed-memory]" + volumeTargetUsage, "Recover a VM stopped. Refuses an existing VM. Volume targets accept a pool alias, btrfs or raw:ALIAS (requires --confirm-raw-overwrite)."},
 				{"external-backup maintain [--apply]", "Preview expiration. --apply tests recovery and prunes expired backups."},
 				{"wazuh enable <name>", "Opt a VM in to Wazuh enrollment; VMs are opted out by default."},
 				{"wazuh disable <name>", "Opt a VM out of Wazuh enrollment again."},
@@ -2916,7 +2926,8 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				continue
 			}
 			allowed, _ := a.authorize(actor, cmd)
-			admin := adminCommand(cmd) || strings.HasPrefix(e.synopsis, "migration abort ")
+			admin := group.header == "ADMIN COMMANDS" || adminCommand(cmd) || strings.HasPrefix(e.synopsis, "migration abort ") ||
+				strings.HasPrefix(e.synopsis, "volume grow ") || strings.HasPrefix(e.synopsis, "volume policy ") || strings.HasPrefix(e.synopsis, "volume move ")
 			_, _, unsupported := maybeUnsupportedJSONCommand(cmd, outputFormatJSON)
 			entry := commandHelp{Command: cmd, Synopsis: e.synopsis, Description: e.description, AdminOnly: admin, Allowed: allowed && (!admin || a.isAdmin(actor)), SupportsJSON: !unsupported && !strings.HasPrefix(e.synopsis, "orb bootstrap ")}
 			commands = append(commands, entry)
@@ -3280,9 +3291,12 @@ func (w *terminalSafeWriter) Write(p []byte) (int, error) {
 }
 
 func (a *App) cmdRestore(ctx context.Context, actor model.Actor, args []string, outFormat outputFormat) (commandResult, error) {
-	name, backupID, err := parseRestoreArgs(args)
+	name, backupID, targets, err := parseRestoreArgs(args)
 	if err != nil {
-		return commandResult{stderr: err.Error() + "\n", exitCode: 2}, err
+		return commandFailure(2, err)
+	}
+	if len(targets) > 0 && !a.isAdmin(actor) {
+		return commandFailure(1, errors.New("restore with --volume-storage requires admin access"))
 	}
 
 	unlock := a.lockInstance(name)
@@ -3294,8 +3308,11 @@ func (a *App) cmdRestore(ctx context.Context, actor model.Actor, args []string, 
 	if _, err := a.lookupVisibleInstance(ctx, actor, name); err != nil {
 		return missingInstanceResult("restore", name, err)
 	}
+	if err := a.checkRestoreAccess(actor, name, backupID); err != nil {
+		return commandFailure(1, err)
+	}
 
-	inst, info, err := a.provisioner.RestoreBackup(ctx, name, backupID)
+	inst, info, err := a.provisioner.RestoreBackupWithTargets(ctx, name, backupID, targets)
 	if err != nil {
 		stderr := fmt.Sprintf("restore %s: %v\n", name, err)
 		if inst.Name != "" {
@@ -3518,11 +3535,15 @@ func (a *App) cmdDelete(ctx context.Context, actor model.Actor, args []string, o
 		a.syncManagedGatewaysBestEffort()
 	}()
 
-	if _, err := a.lookupVisibleInstance(ctx, actor, args[1]); err != nil {
+	inst, err := a.lookupVisibleInstance(ctx, actor, args[1])
+	if err != nil {
 		return missingInstanceResult("delete", args[1], err)
 	}
+	if err := a.checkDeleteVolumeAccess(ctx, actor, inst); err != nil {
+		return commandResult{stderr: err.Error() + "\n", exitCode: 1}, err
+	}
 
-	inst, err := a.provisioner.Delete(ctx, args[1])
+	inst, err = a.provisioner.Delete(ctx, args[1])
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = fmt.Errorf("instance %q does not exist", args[1])
@@ -3658,14 +3679,18 @@ func parseBackupArgs(args []string) (string, string, string, error) {
 	}
 }
 
-func parseRestoreArgs(args []string) (string, string, error) {
-	if len(args) != 3 {
-		return "", "", errors.New(restoreUsage())
+func parseRestoreArgs(args []string) (string, string, map[string]string, error) {
+	if len(args) < 3 || strings.TrimSpace(args[2]) == "" || strings.HasPrefix(args[2], "--") {
+		return "", "", nil, errors.New(restoreUsage())
 	}
-	if strings.TrimSpace(args[2]) == "" {
-		return "", "", errors.New(restoreUsage())
+	targets, rest, err := parseVolumeTargets(args[3:], "")
+	if err != nil {
+		return "", "", nil, err
 	}
-	return args[1], args[2], nil
+	if len(rest) != 0 {
+		return "", "", nil, errors.New(restoreUsage())
+	}
+	return args[1], args[2], targets, nil
 }
 
 func parseExportArgs(args []string) (string, error) {
@@ -3795,7 +3820,7 @@ func backupUsage() string {
 }
 
 func restoreUsage() string {
-	return "usage: restore <name> <backup-id>"
+	return "usage: restore <name> <backup-id>" + volumeTargetUsage
 }
 
 var parseSize = format.ParseSize

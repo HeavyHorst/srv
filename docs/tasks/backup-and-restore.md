@@ -2,6 +2,7 @@
 
 srv provides in-place backup and restore for VMs. This is useful for checkpointing VMs before risky changes and rolling them back when something goes wrong.
 
+For individual VMs over SSH, in an S3 bucket or in a directory, see [VM backups with `--store`](offsite-backups.md).
 For scheduled replication of all VMs and volumes to a separate host, see
 [incremental host backups and restore tests](external-backups.md).
 
@@ -11,9 +12,9 @@ For scheduled replication of all VMs and volumes to a separate host, see
 ssh srv backup create demo
 ```
 
-This saves the rootfs and all [data volumes](volumes.md), including detached disks, under `SRV_DATA_DIR/backups/demo/<backup-id>/`.
+This saves the rootfs and all [included data volumes](volumes.md#choose-what-to-back-up), including detached disks, under `SRV_DATA_DIR/backups/demo/<backup-id>/`.
 
-**Stop the VM first for a consistent multi-disk backup.** On a running VM, each disk is crash-consistent and may need journal replay. Writes can occur between the individual snapshots.
+Stop the VM if any included disk uses `offline` or RAW. Images and LVM support online snapshots by default. Each disk is crash-consistent and may need journal replay. Writes can occur between the individual snapshots.
 
 ## List backups
 
@@ -38,6 +39,8 @@ ssh srv restore demo <backup-id>
 ```
 
 Stop the VM first. Restore replaces the rootfs and every saved volume by ID, including its attachment state. Disks added under other IDs and independent volume backup copies survive. Older rootfs-only backups leave all volumes untouched.
+
+If the VM has any block volumes, even detached ones, an admin must run `restore`. Replacing a binding removes its managed LV or releases its raw device. Restored disks stay on Btrfs unless an admin [selects storage targets](volumes.md#restore-to-a-specific-disk).
 
 ## Full workflow
 

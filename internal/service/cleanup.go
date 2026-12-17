@@ -16,6 +16,19 @@ func cleanupError(err error) (commandResult, error) {
 	return commandResult{stderr: err.Error() + "\n", exitCode: 75}, err
 }
 
+func (a *App) checkDeleteVolumeAccess(ctx context.Context, actor model.Actor, inst model.Instance) error {
+	// An unfinished import can contain partial images, never block claims.
+	// Match DeleteWithProof's exception only for this exact incarnation.
+	receipt, err := a.store.GetImportReceipt(ctx, inst.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil && receipt.Phase == "importing" {
+		return nil
+	}
+	return a.checkVolumeAccess(actor, inst.Name, "")
+}
+
 // delete NAME --expect REQUEST_ID UUID CREATED_AT BACKEND_ID IMAGE.
 // The service owns identity, admission, and receipt publication under its locks.
 func (a *App) cmdDeleteExpected(ctx context.Context, actor model.Actor, args []string) (commandResult, error) {
@@ -57,6 +70,9 @@ func (a *App) cmdDeleteExpected(ctx context.Context, actor model.Actor, args []s
 		return cleanupError(err)
 	}
 	if err := a.checkInstanceBinding(inst, args[3:]); err != nil {
+		return cleanupError(err)
+	}
+	if err := a.checkDeleteVolumeAccess(ctx, actor, inst); err != nil {
 		return cleanupError(err)
 	}
 	if _, err := a.store.AdmitLifecycleRequest(ctx, request); err != nil {

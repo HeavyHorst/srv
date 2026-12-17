@@ -2,6 +2,7 @@ package offsite
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -45,6 +46,74 @@ func checkObjectLock(t *testing.T, c Config) {
 	}
 	if err := release(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type interruptedUnlink struct{ *failedShardSync }
+
+func (d interruptedUnlink) Delete(ctx context.Context, key string) error {
+	if !strings.HasPrefix(key, "parts/") {
+		return d.directoryObjects.Delete(ctx, key)
+	}
+	// Interrupt the final unlink before its shard directory is synced.
+	if err := d.root.Remove(key); err != nil {
+		return err
+	}
+	return d.writeErr
+}
+
+func TestEmptyPurgeRetryFencesInterruptedUnlink(t *testing.T) {
+	s, err := Open(Config{Directory: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm := generation(t, s, "vm", make([]byte, 512))
+	d := &failedShardSync{s.objects.(*directoryObjects), errors.New("unlink sync"), errors.New("filesystem sync")}
+	s.objects = interruptedUnlink{d}
+	if _, err := s.Purge(t.Context(), vm.InstanceID, false); !errors.Is(err, d.writeErr) {
+		t.Fatalf("expected interrupted unlink: %v", err)
+	}
+	if _, err := s.Purge(t.Context(), vm.InstanceID, true); err != nil {
+		t.Fatalf("dry run attempted a sync: %v", err)
+	}
+	r, err := s.Purge(t.Context(), vm.InstanceID, false)
+	if !errors.Is(err, d.fenceErr) || len(r.Expired) != 0 || r.Indexes != 0 || r.Chunks != 0 {
+		t.Fatalf("empty retry did not fence prior deletion: %+v, %v", r, err)
+	}
+	s.objects = d.directoryObjects
+	if _, err := s.Purge(t.Context(), vm.InstanceID, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVacuumInterruptedDirectoryUpload(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(Config{Directory: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	generation(t, s, "demo", make([]byte, 512))
+	tmp := filepath.Join(dir, tempPrefix+rand.Text())
+	keep := filepath.Join(dir, tempPrefix+"other")
+	link := filepath.Join(dir, tempPrefix+rand.Text())
+	for _, name := range []string{tmp, keep} {
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(keep, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []bool{true, false} {
+		if _, err := s.Vacuum(t.Context(), 7, dry, validateFixture); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(tmp); dry && err != nil || !dry && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("dry run %t: %v", dry, err)
+		}
+		if _, err := os.Stat(link); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -93,6 +162,61 @@ func TestDirectoryObjects(t *testing.T) {
 	}
 	if _, err := o.Get(ctx, k, 3); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing: %v", err)
+	}
+}
+
+func TestChunkBatchWritebackFailure(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(Config{Directory: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := s.objects.(*directoryObjects)
+	ctx := t.Context()
+	unlock, err := d.Lock(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := unlock(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for i := range chunkBatch + 1 {
+		if err := d.Put(ctx, fmt.Sprintf("chunks/ab/%d", i), []byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := fmt.Sprintf("chunks/ab/%d", chunkBatch)
+	if b, err := d.Get(ctx, key, 1); err != nil || len(b) != 1 || b[0] != chunkBatch {
+		t.Fatalf("pending chunk: %x %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, key)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("unsynced chunk visible by digest: %v", err)
+	}
+	// Force syncfs to fail without dropping the real flock.
+	closed, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lock := d.lock
+	d.lock = closed
+	err = d.syncFiles()
+	d.lock = lock
+	if err == nil {
+		t.Fatal("ignored writeback failure")
+	}
+	if err := d.syncFiles(); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := d.Has(ctx, key); err != nil || ok {
+		t.Fatalf("failed chunk reused on retry: %v %v", ok, err)
+	}
+	if keys, err := d.List(ctx, "chunks/"); err != nil || len(keys) != chunkBatch {
+		t.Fatalf("lost successful batch: %d %v", len(keys), err)
 	}
 }
 

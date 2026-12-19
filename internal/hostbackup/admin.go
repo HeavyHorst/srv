@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"slices"
+
+	"srv/internal/transfer"
 )
 
 // OpenSSH joins remote arguments with spaces. Validate the exact wire grammar
@@ -84,6 +86,14 @@ func Remote(ctx context.Context, args []string, out, stderr io.Writer) error {
 	host := os.Getenv(key)
 	if !alias.MatchString(host) {
 		return fmt.Errorf("configure %s with a restricted SSH alias", key)
+	}
+	if args[0] == "export-vm" {
+		// This suffix is internal to the authenticated recovery hop. Validate
+		// the public command above before adding it for restore-vm only.
+		if _, p := transfer.Identity(ctx); p == transfer.Restore {
+			args = append(slices.Clip(args), "--restore")
+		}
+		out = transfer.Writer(ctx, out, transfer.Receive, "")
 	}
 	cmd := ssh(ctx, host, args...)
 	cmd.Stdout, cmd.Stderr = out, stderr

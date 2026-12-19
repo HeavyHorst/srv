@@ -18,6 +18,7 @@ import (
 	"srv/internal/provision"
 	"srv/internal/storage"
 	state "srv/internal/store"
+	"srv/internal/transfer"
 )
 
 type restoreTarget struct {
@@ -135,7 +136,7 @@ func restore(ctx context.Context, archive string, chain []generation, dst restor
 		if err != nil {
 			return fmt.Errorf("VM %q in backup: %w", dst.vm, err)
 		}
-		return provision.ExportRecoveredVM(dst.out, inst, filepath.Join(root, "instances", dst.vm), last.CreatedAt)
+		return provision.ExportRecoveredVM(ctx, dst.out, inst, filepath.Join(root, "instances", dst.vm), last.CreatedAt)
 	}
 	snapshots := filepath.Join(root, ".snapshots")
 	if err := clearStub(snapshots); err != nil {
@@ -161,7 +162,7 @@ func restore(ctx context.Context, archive string, chain []generation, dst restor
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(out, in)
+		_, err = io.Copy(transfer.Writer(ctx, out, transfer.Write, ""), transfer.Reader(ctx, in, transfer.Read, ""))
 		if err = errors.Join(err, out.Close()); err != nil {
 			return err
 		}
@@ -210,7 +211,8 @@ func receiveComponent(ctx context.Context, stream, dir string, c Component) erro
 	}
 	defer f.Close()
 	cmd := exec.CommandContext(ctx, "btrfs", "receive", dir)
-	cmd.Stdin = f
+	// Account for the logical receive stream, not physical Btrfs writes.
+	cmd.Stdin = transfer.Reader(ctx, transfer.Reader(ctx, f, transfer.Read, ""), transfer.Write, "")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("btrfs receive: %w: %s", err, strings.TrimSpace(string(out)))
 	}

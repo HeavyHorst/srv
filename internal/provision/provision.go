@@ -90,6 +90,7 @@ type Provisioner struct {
 	readFilesystemBytes func(path string) (int64, error)
 	readFilesystemUsage func(path string) (host.FilesystemUsage, error)
 	admissionMu         sync.Mutex
+	payloadAdmission    storage.PayloadAdmission
 	backendID           string
 	closeGateways       func(context.Context, model.Instance) error
 	monitoring          *monitoringWorker

@@ -8,8 +8,22 @@ import (
 	"io"
 
 	"srv/internal/model"
+	"srv/internal/storage"
 	"srv/internal/vmrunner"
 )
+
+func (p *Provisioner) acquirePayload(ctx context.Context, native *storage.Cutover) (context.Context, func(), error) {
+	leave, err := p.payloadAdmission.Enter(native)
+	if err != nil {
+		return ctx, nil, err
+	}
+	ctx, release, err := storage.AcquirePayload(ctx, p.cfg.DataDirAbs())
+	if err != nil {
+		leave()
+		return ctx, nil, err
+	}
+	return ctx, func() { release(); leave() }, nil
+}
 
 func (p *Provisioner) migrationDiskRPC(ctx context.Context, q vmrunner.MigrationDiskRequest, in io.Reader, out io.Writer) (vmrunner.MigrationDiskResult, error) {
 	runner, ok := p.vmRunner.(interface {
@@ -77,6 +91,12 @@ func (p *Provisioner) TransferMigrationDisk(ctx context.Context, q vmrunner.Migr
 				return vmrunner.MigrationDiskResult{}, fmt.Errorf("native transfer requires the matching %s migration", phase)
 			}
 		}
+	case "reserve-cutover":
+		release, err := p.payloadAdmission.Reserve(q.Cutover())
+		if err != nil {
+			return vmrunner.MigrationDiskResult{}, err
+		}
+		defer release()
 	case "check", "base-present", "receive-base", "receive-disk", "drop-precopy":
 	default:
 		return vmrunner.MigrationDiskResult{}, errors.New("unsupported native transfer action")

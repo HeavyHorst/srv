@@ -20,6 +20,7 @@ import (
 	"srv/internal/front"
 	"srv/internal/model"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 	"srv/internal/vmrunner"
 )
 
@@ -104,7 +105,7 @@ func (a *App) sendMigration(ctx context.Context, in io.Reader, produce func(io.W
 		rd.CloseWithError(err)
 		done <- err
 	}()
-	err = produce(wr)
+	err = produce(transfer.Writer(ctx, wr, transfer.Send, ""))
 	wr.CloseWithError(err)
 	if err = errors.Join(err, <-done); err != nil {
 		return 1, err
@@ -123,8 +124,17 @@ func (a *App) handleMigrationDisk(sess gssh.Session, actor model.Actor, args []s
 		if grantStart {
 			policy = policy[1:]
 		}
+		ctx := transfer.WithPriority(a.transferContext(sess.Context()), transfer.Cutover)
+		if len(policy) >= 2 && policy[0] == "--bandwidth" {
+			n, err := transfer.ParseRate(policy[1])
+			if err != nil || n <= 0 {
+				return 2, errors.New("invalid migration bandwidth")
+			}
+			ctx = transfer.WithBandwidth(ctx, n)
+			policy = policy[2:]
+		}
 		return a.receiveMigration(sess, func(input gssh.Session) (int, error) {
-			return a.handleImportSessionMode(input, actor, append([]string{"import"}, policy...), via, grantStart)
+			return a.handleImportSessionMode(ctx, input, actor, append([]string{"import"}, policy...), via, grantStart)
 		})
 	}
 	q, err := decodeMigrationDisk(args)
@@ -151,7 +161,9 @@ func (a *App) handleMigrationDisk(sess gssh.Session, actor model.Actor, args []s
 				return 0, nil
 			}
 			defer a.migrationMetrics.beginTransfer()()
-			_, err := a.provisioner.TransferMigrationDisk(sess.Context(), q, migrationReader{input, &a.migrationMetrics}, nil)
+			ctx := a.migrationContext(sess.Context(), q)
+			payload := transfer.Reader(ctx, input, transfer.Receive, "")
+			_, err := a.provisioner.TransferMigrationDisk(ctx, q, migrationReader{payload, &a.migrationMetrics}, nil)
 			if err != nil {
 				return 1, err
 			}
@@ -159,7 +171,57 @@ func (a *App) handleMigrationDisk(sess gssh.Session, actor model.Actor, args []s
 		})
 	}
 	q.ReceiverPeer = via
-	return a.migrationDisk(sess.Context(), actor, q, sess, sess)
+	ctx := context.Context(sess.Context())
+	if q.Action == "reserve-cutover" || q.Action == "reserve-source" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		go watchCutover(ctx, cancel, sess)
+		if q.Action == "reserve-source" {
+			// External coordinators use separate SSH commands for prepare,
+			// send and complete. Protect the gaps without reserving receiver
+			// resources or holding the instance lock across those commands.
+			inst, err := a.lookupVisibleInstance(ctx, actor, q.Name)
+			if err != nil {
+				return 1, err
+			}
+			if inst.ID != q.InstanceID {
+				return 1, errors.New("migration source changed")
+			}
+			release, err := a.beginCutover()
+			if err != nil {
+				return 1, err
+			}
+			defer release()
+			if _, err := io.WriteString(sess, "ready\n"); err != nil {
+				return 1, err
+			}
+			<-ctx.Done()
+			return 0, nil
+		}
+	}
+	return a.migrationDisk(ctx, actor, q, sess, sess)
+}
+
+// A partition can hide the coordinator's disconnect until the SSH idle
+// timeout. Release admission independently of buffered TCP writes. Even a
+// negative channel reply proves that the coordinator is still reachable.
+func watchCutover(ctx context.Context, cancel context.CancelFunc, sess gssh.Session) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			timer := time.AfterFunc(10*time.Second, cancel)
+			_, err := sess.SendRequest("keepalive@openssh.com", true, nil)
+			if !timer.Stop() || err != nil {
+				cancel()
+				return
+			}
+		}
+	}
 }
 
 func decodeMigrationDisk(args []string) (vmrunner.MigrationDiskRequest, error) {
@@ -168,7 +230,7 @@ func decodeMigrationDisk(args []string) (vmrunner.MigrationDiskRequest, error) {
 		return q, errors.New("invalid internal migration command")
 	}
 	data, err := base64.RawURLEncoding.DecodeString(args[1])
-	if err != nil || json.Unmarshal(data, &q) != nil {
+	if err != nil || json.Unmarshal(data, &q) != nil || q.Bandwidth < 0 {
 		return q, errors.New("invalid migration request")
 	}
 	q.ReceiverLogin, q.ReceiverPeer, q.ReceiverAdmin = "", "", false
@@ -182,7 +244,19 @@ func checkCoordinator(j model.PreCopy, peer, login string) error {
 	return nil
 }
 
+func (a *App) migrationContext(ctx context.Context, q vmrunner.MigrationDiskRequest) context.Context {
+	ctx = transfer.WithBandwidth(a.transferContext(ctx), q.Bandwidth)
+	if !q.PreCopy || q.Action == "metadata" {
+		return transfer.WithPriority(ctx, transfer.Cutover)
+	}
+	if q.Scheduled {
+		return transfer.WithPriority(ctx, transfer.Sync)
+	}
+	return ctx
+}
+
 func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.MigrationDiskRequest, in io.Reader, reply io.Writer) (int, error) {
+	ctx = a.migrationContext(ctx, q)
 	// Refuse an old relaying frontend before it stops the source.
 	if q.Action == "check" && (!q.DirectBtrfs || !q.BoundReceipts || a.migrationDial == nil) {
 		return 1, errors.New("upgrade frontend and backend for direct Btrfs migration")
@@ -339,6 +413,19 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 	if q.Action == "send-probe" {
 		return a.sendMigration(ctx, in, func(io.Writer) error { return nil })
 	}
+	if q.Action == "reserve-cutover" {
+		unlock()
+		release, err := a.beginCutover()
+		if err != nil {
+			return 1, err
+		}
+		defer release()
+		_, err = a.provisioner.TransferMigrationDisk(ctx, q, nil, reply)
+		if err != nil {
+			return 1, err
+		}
+		return 0, nil
+	}
 	if q.Action == "metadata" {
 		m, err := a.provisioner.MigrationStatus(ctx, q.Name)
 		if err != nil {
@@ -378,6 +465,7 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 	}
 	result.StartRequestID = startRequestID
 	result.BudgetSupport = q.Action == "check" && result.Generations
+	result.BandwidthSupport = q.Action == "check"
 	result.PeerMigration = q.Action == "check"
 	if err = json.NewEncoder(reply).Encode(result); err != nil {
 		return 1, err

@@ -2,6 +2,7 @@ package provision
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 
 	"srv/internal/host"
 	"srv/internal/model"
+	"srv/internal/transfer"
 )
 
 func volumeDestination(t *testing.T) *Provisioner {
@@ -28,7 +30,14 @@ func volumeDestination(t *testing.T) *Provisioner {
 }
 
 func TestPortableVolumeRoundTrip(t *testing.T) {
-	ctx := t.Context()
+	charged := map[transfer.Direction]int{}
+	ctx := transfer.WithGrant(t.Context(), func(_ context.Context, req transfer.Request) error {
+		if req.Priority != transfer.Manual || req.Pool != "" {
+			t.Errorf("unexpected portable transfer: %+v", req)
+		}
+		charged[req.Direction] += req.Bytes
+		return nil
+	}, "portable")
 	src, dir := volumeFixture(t)
 	vm, err := src.store.GetInstance(ctx, "demo")
 	if err != nil {
@@ -56,6 +65,10 @@ func TestPortableVolumeRoundTrip(t *testing.T) {
 	if _, _, err := dst.ImportInstance(ctx, model.Actor{}, &stream); err != nil {
 		t.Fatal(err)
 	}
+	logical := len(data) + 3*512 // rootfs, data and backup slot, including holes
+	if len(charged) != 2 || charged[transfer.Read] != logical || charged[transfer.Write] != logical {
+		t.Fatalf("want one disk read and write per byte and no network charge, got %v", charged)
+	}
 	volumes, err := dst.ListVolumes(vm.Name)
 	want := []VolumeInfo{{ID: "archive", SizeBytes: 1 << 20}, {ID: "db", SizeBytes: 512, Attached: true, Backup: true}}
 	if err != nil || !slices.Equal(volumes, want) {
@@ -82,7 +95,7 @@ func TestRecoveredVMImport(t *testing.T) {
 	writeVolumeFixture(t, dir, "volumes/db/data.img", "d")
 	writeVolumeFixture(t, dir, "volumes/db/backup.img", "b")
 	var data bytes.Buffer
-	if err := ExportRecoveredVM(&data, vm, dir, time.Now()); err != nil {
+	if err := ExportRecoveredVM(t.Context(), &data, vm, dir, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	dst := volumeDestination(t)

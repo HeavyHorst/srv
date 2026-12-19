@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
+	"srv/internal/transfer"
 )
 
 const volumeTargetEndpoint = "/vm/volume-target-v1"
@@ -60,7 +61,7 @@ func (s *Server) handleVolumeTarget(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusConflict, err)
 		return
 	}
-	if err := errors.Join(writeVerifiedImage(f, r.Body, q.SizeBytes), f.Close()); err != nil {
+	if err := errors.Join(writeVerifiedImage(ctx, f, r.Body, q.Block), f.Close()); err != nil {
 		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -98,16 +99,18 @@ func (claims blockClaims) volumeTarget(p blockPolicy, q BlockRequest) (blockClai
 	return c, nil
 }
 
-func writeVerifiedImage(f *os.File, image io.Reader, size int64) error {
+func writeVerifiedImage(ctx context.Context, f *os.File, image io.Reader, b BlockVolume) error {
 	want := sha256.New()
-	if _, err := io.CopyN(io.MultiWriter(f, want), image, size); err != nil {
+	dst := transfer.Writer(ctx, f, transfer.Write, b.Storage)
+	if _, err := io.CopyN(io.MultiWriter(dst, want), image, b.SizeBytes); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		return err
 	}
 	got := sha256.New()
-	if _, err := io.CopyN(got, io.NewSectionReader(f, 0, size), size); err != nil {
+	src := transfer.Reader(ctx, io.NewSectionReader(f, 0, b.SizeBytes), transfer.Read, b.Storage)
+	if _, err := io.CopyN(got, src, b.SizeBytes); err != nil {
 		return err
 	}
 	if !bytes.Equal(got.Sum(nil), want.Sum(nil)) {

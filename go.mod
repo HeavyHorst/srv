@@ -15,6 +15,7 @@ require (
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
+	golang.org/x/time v0.16.0
 	hegel.dev/go/hegel v0.9.25
 	modernc.org/sqlite v1.48.0
 	tailscale.com v1.104.1
@@ -126,7 +127,6 @@ require (
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
-	golang.org/x/time v0.16.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	golang.zx2c4.com/wireguard/windows v1.0.1 // indirect
 	gopkg.in/cheggaaa/pb.v1 v1.0.28 // indirect

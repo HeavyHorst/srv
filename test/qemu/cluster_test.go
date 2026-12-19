@@ -144,6 +144,46 @@ func TestClusterClient(t *testing.T) {
 			return nil, err
 		}
 		defer s.Close()
+		if cmd == "transfer-load" {
+			// Use independent SSH channels on the same backend. Launch the
+			// cutover while the backup and live copy are already in flight.
+			commands := []string{
+				"migrate syncing --to b --prepare --bandwidth 2MiB/s",
+				"backup create saving --store load --automatic --wait",
+				"migrate moving --to b --cold",
+			}
+			var results, diagnostics [3]bytes.Buffer
+			var sessions []*ssh.Session
+			start := time.Now()
+			for i, command := range commands {
+				if i > 0 && (!scanner.Scan() || scanner.Text() != "continue") {
+					t.Fatal("missing load barrier")
+				}
+				ch, err := c.NewSession()
+				if err != nil {
+					return nil, err
+				}
+				defer ch.Close()
+				ch.Stdout, ch.Stderr = &results[i], &diagnostics[i]
+				if err := ch.Start(command); err != nil {
+					return nil, err
+				}
+				sessions = append(sessions, ch)
+			}
+			for i, ch := range sessions {
+				err := ch.Wait()
+				if i == 0 {
+					if err == nil {
+						return nil, fmt.Errorf("held live receive completed instead of yielding")
+					}
+					continue
+				}
+				if err != nil {
+					return nil, fmt.Errorf("%s: %w (%s %s)", commands[i], err, results[i].String(), diagnostics[i].String())
+				}
+			}
+			return fmt.Appendf(nil, "load elapsed=%s %s%s%s", time.Since(start), results[0].String(), results[1].String(), results[2].String()), nil
+		}
 		if command, overlap := strings.CutPrefix(cmd, "overlap "); overlap {
 			var first, second bytes.Buffer
 			s.Stderr = &first
@@ -169,6 +209,7 @@ func TestClusterClient(t *testing.T) {
 			return append(first.Bytes(), second.Bytes()...), errors.Join(firstErr, secondErr)
 		}
 		if command, cut := strings.CutPrefix(cmd, "interrupt "); cut {
+			s.Stderr = os.Stderr
 			if err := s.Start(command); err != nil {
 				return nil, err
 			}

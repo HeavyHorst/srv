@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -15,7 +17,84 @@ import (
 
 	"srv/internal/config"
 	"srv/internal/model"
+	"srv/internal/provision"
+	"srv/internal/transfer"
 )
+
+func TestSnapshotMaterializedLVTransfer(t *testing.T) {
+	for command, priority := range map[string]transfer.Priority{
+		"snapshot create": transfer.Manual, "snapshot create --automatic": transfer.Backup,
+	} {
+		t.Run(command, func(t *testing.T) {
+			var written int
+			var job string
+			a := App{transfers: transfer.Budget{Acquire: func(_ context.Context, q transfer.Request) (time.Time, error) {
+				if q.Direction != transfer.Write || q.Job != job || q.Priority != priority {
+					t.Errorf("unexpected LV image grant: %+v", q)
+				}
+				written += q.Bytes
+				return time.Now(), nil
+			}}}
+			ctx, err := a.snapshotContext(t.Context(), strings.Fields(command))
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, _ = transfer.Identity(ctx)
+			if job == "" {
+				t.Fatal("missing snapshot job")
+			}
+			cfg := loadServiceTestConfig(t, nil)
+			cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Srv-Transfer-Job") != job || r.Header.Get("Srv-Transfer-Priority") != strconv.Itoa(int(priority)) {
+					t.Errorf("runner did not inherit snapshot job and priority: %v", r.Header)
+				}
+				_, _ = w.Write([]byte(strings.Repeat("x", 512)))
+			})
+			p, err := provision.New(cfg, nil, newServiceTestStore(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			dir := filepath.Join(root, "instances/vm/volumes/lv")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			device := `{"storage":"fast","fs":"xfs","size_bytes":512,"token":"private-lv"}`
+			if err := os.WriteFile(filepath.Join(dir, "device.json"), []byte(device), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.MaterializeSnapshotVolumes(ctx, root, "vm"); err != nil {
+				t.Fatal(err)
+			}
+			if written != 512 {
+				t.Fatalf("charged %d bytes for 512-byte LV image", written)
+			}
+		})
+	}
+}
+
+func TestSnapshotCutoverExclusion(t *testing.T) {
+	var a App
+	release, err := a.beginCutover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.beginCommand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	if err := lease.PromoteToSnapshot(t.Context()); err == nil {
+		t.Fatal("snapshot admitted during cutover")
+	}
+	release()
+	if err := lease.PromoteToSnapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.beginCutover(); err == nil {
+		t.Fatal("cutover admitted during snapshot")
+	}
+}
 
 // SRV_TEST_BTRFS_DIR must name a disposable writable btrfs directory; this test
 // creates and removes only its own uniquely named subtree there.

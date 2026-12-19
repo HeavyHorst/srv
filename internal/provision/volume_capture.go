@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 	"srv/internal/vmrunner"
 )
 
@@ -148,9 +149,9 @@ func (p *Provisioner) captureBlock(ctx context.Context, name string, v VolumeInf
 	return runner.SnapshotBlock(ctx, v.blockRequest(name, ""), w)
 }
 
-func writeBlockImage(f *os.File, id string, size int64, stream func(io.Writer) error) error {
+func writeBlockImage(ctx context.Context, f *os.File, id string, size int64, stream func(io.Writer) error) error {
 	w := &blockImageWriter{sparseImage: sparseImage{file: f}, limit: size}
-	if err := stream(w); err != nil {
+	if err := stream(transfer.Writer(ctx, w, transfer.Write, "")); err != nil {
 		return err
 	}
 	if w.size != size {
@@ -164,7 +165,7 @@ func writeBlockImage(f *os.File, id string, size int64, stream func(io.Writer) e
 func (p *Provisioner) copyBlockImage(ctx context.Context, name string, v VolumeInfo, dest string) error {
 	root := filepath.Dir(filepath.Dir(dest))
 	return publishVolumeFile(root, dest, ".copy-", func(f *os.File) error {
-		if err := writeBlockImage(f, v.ID, v.SizeBytes, func(w io.Writer) error {
+		if err := writeBlockImage(ctx, f, v.ID, v.SizeBytes, func(w io.Writer) error {
 			return p.captureBlock(ctx, name, v, w)
 		}); err != nil {
 			return err

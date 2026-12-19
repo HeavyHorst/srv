@@ -32,6 +32,7 @@ func TestHostBackupBtrfs(t *testing.T) {
 	if src == "" || dst == "" {
 		t.Skip("requires two disposable Btrfs filesystems")
 	}
+	t.Setenv("SRV_TRANSFER_STANDALONE", "1")
 	ctx := t.Context()
 	must := func(err error) {
 		t.Helper()

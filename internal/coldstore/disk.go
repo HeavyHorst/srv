@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 // BTRFS_IOC_SUBVOL_GETFLAGS reads the actual kernel read-only flag, without
@@ -110,7 +111,7 @@ func verifyDisk(ctx context.Context, path string, o Object, received bool) error
 		return errors.New("rootfs size mismatch")
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, contextReader{ctx, f})
+	n, err := io.Copy(h, transfer.Reader(ctx, contextReader{ctx, f}, transfer.Read, ""))
 	if err != nil {
 		return err
 	}

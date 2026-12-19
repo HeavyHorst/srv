@@ -15,6 +15,7 @@ import (
 
 	"srv/internal/model"
 	"srv/internal/offsite"
+	"srv/internal/transfer"
 	"srv/internal/vmrunner"
 )
 
@@ -193,13 +194,13 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 		}
 	}
 	saveImage := func(id string, size int64) error {
-		return save(id, size, false, func(_ context.Context, w io.Writer) error {
+		return save(id, size, false, func(work context.Context, w io.Writer) error {
 			f, err := os.Open(filepath.Join(stage, id))
 			if err != nil {
 				return err
 			}
 			defer f.Close()
-			_, err = io.CopyN(w, f, size)
+			_, err = io.CopyN(w, transfer.Reader(work, f, transfer.Read, ""), size)
 			return err
 		})
 	}
@@ -285,7 +286,7 @@ func (p *Provisioner) RestoreOffsite(ctx context.Context, actor model.Actor, nam
 				id = "volume-" + v.ID
 			}
 			if err := stage(hdr.Name, func(tmp *os.File) error {
-				return writeBlockImage(tmp, id, hdr.Size, func(w io.Writer) error { return load(id, hdr.Size, w) })
+				return writeBlockImage(ctx, tmp, id, hdr.Size, func(w io.Writer) error { return load(id, hdr.Size, w) })
 			}); err != nil {
 				return fmt.Errorf("load %s: %w", id, err)
 			}

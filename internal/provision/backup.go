@@ -22,6 +22,7 @@ import (
 	"srv/internal/format"
 	"srv/internal/model"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 	"srv/internal/vmrunner"
 )
 
@@ -334,6 +335,7 @@ func (p *Provisioner) RestoreBackup(ctx context.Context, name, backupID string) 
 }
 
 func (p *Provisioner) RestoreBackupWithTargets(ctx context.Context, name, backupID string, targets map[string]string) (model.Instance, BackupInfo, error) {
+	ctx = transfer.WithPriority(ctx, transfer.Restore)
 	inst, info, err := p.restoreImages(ctx, name, backupID, targets)
 	if err == nil && len(targets) > 0 {
 		if e := p.ApplyVolumeTargets(ctx, name, targets); e != nil {
@@ -694,7 +696,7 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 	}
 
 	var logs exportLogs
-	info, err := logs.write(w, manifest, inst, volumeRoot, func(v VolumeInfo, w io.Writer) error { return p.streamBlock(ctx, name, v, w) })
+	info, err := logs.write(ctx, w, manifest, inst, volumeRoot, func(v VolumeInfo, w io.Writer) error { return p.streamBlock(ctx, name, v, w) })
 	if err != nil {
 		return PortableArtifactInfo{}, err
 	}
@@ -711,7 +713,7 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 
 // ExportRecoveredVM reads only the isolated restore tree. In particular, the
 // absolute disk and log paths in the saved database belong to another host.
-func ExportRecoveredVM(w io.Writer, inst model.Instance, dir string, at time.Time) error {
+func ExportRecoveredVM(ctx context.Context, w io.Writer, inst model.Instance, dir string, at time.Time) error {
 	if !validName.MatchString(inst.Name) || inst.KindName() != model.KindVM || inst.State == model.StateDeleted || inst.DeletedAt != nil {
 		return errors.New("backup does not contain an active VM with this name")
 	}
@@ -742,7 +744,7 @@ func ExportRecoveredVM(w io.Writer, inst model.Instance, dir string, at time.Tim
 		return err
 	}
 	var logs exportLogs
-	_, err = logs.write(w, manifest, inst, volumeRoot, nil)
+	_, err = logs.write(ctx, w, manifest, inst, volumeRoot, nil)
 	return err
 }
 
@@ -766,7 +768,7 @@ func (m portableManifest) diskHeaders(yield func(*tar.Header, VolumeInfo) bool) 
 	}
 }
 
-func (logs *exportLogs) write(w io.Writer, manifest portableManifest, inst model.Instance, volumeRoot string, copyBlock func(VolumeInfo, io.Writer) error) (PortableArtifactInfo, error) {
+func (logs *exportLogs) write(ctx context.Context, w io.Writer, manifest portableManifest, inst model.Instance, volumeRoot string, copyBlock func(VolumeInfo, io.Writer) error) (PortableArtifactInfo, error) {
 	payload, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return PortableArtifactInfo{}, fmt.Errorf("marshal portable artifact manifest: %w", err)
@@ -787,7 +789,7 @@ func (logs *exportLogs) write(w io.Writer, manifest portableManifest, inst model
 		file := filepath.Base(hdr.Name)
 		switch {
 		case v.ID == "":
-			err = writeTarFile(tw, hdr.Name, inst.RootFSPath, 0660)
+			err = writeTarFile(ctx, tw, hdr.Name, inst.RootFSPath, 0660)
 		case file == "data.img" && v.Block.Token != "":
 			if manifest.NativeBlocks[v.ID] {
 				continue
@@ -796,7 +798,7 @@ func (logs *exportLogs) write(w io.Writer, manifest portableManifest, inst model
 				err = copyBlock(v, tw)
 			}
 		default:
-			err = writeTarFile(tw, hdr.Name, filepath.Join(volumeRoot, v.ID, file), 0660)
+			err = writeTarFile(ctx, tw, hdr.Name, filepath.Join(volumeRoot, v.ID, file), 0660)
 		}
 		if err != nil {
 			_ = closePortableArtifactTarWriter(tw, zw)
@@ -804,14 +806,14 @@ func (logs *exportLogs) write(w io.Writer, manifest portableManifest, inst model
 		}
 	}
 	if manifest.Files.SerialLog != "" {
-		logs.serialTruncated, err = writeTarFileTail(tw, manifest.Files.SerialLog, inst.SerialLogPath, 0o660, portableLogMaxSize)
+		logs.serialTruncated, err = writeTarFileTail(ctx, tw, manifest.Files.SerialLog, inst.SerialLogPath, 0o660, portableLogMaxSize)
 		if err != nil {
 			_ = closePortableArtifactTarWriter(tw, zw)
 			return PortableArtifactInfo{}, fmt.Errorf("write serial log to portable artifact: %w", err)
 		}
 	}
 	if manifest.Files.FirecrackerLog != "" {
-		logs.firecrackerTruncated, err = writeTarFileTail(tw, manifest.Files.FirecrackerLog, inst.LogPath, 0o660, portableLogMaxSize)
+		logs.firecrackerTruncated, err = writeTarFileTail(ctx, tw, manifest.Files.FirecrackerLog, inst.LogPath, 0o660, portableLogMaxSize)
 		if err != nil {
 			_ = closePortableArtifactTarWriter(tw, zw)
 			return PortableArtifactInfo{}, fmt.Errorf("write firecracker log to portable artifact: %w", err)
@@ -877,6 +879,9 @@ func (opts ImportOptions) Validate(pooledSource bool) error {
 }
 
 func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model.Actor, r io.Reader, opts ImportOptions, progressFns ...func(ImportProgress)) (model.Instance, PortableArtifactInfo, error) {
+	if opts.RestoreVM != "" {
+		ctx = transfer.WithPriority(ctx, transfer.Restore)
+	}
 	verifyStream := opts.RestoreVM != "" || opts.nativeMigration
 	var decoderOpts []zstd.DOption
 	if verifyStream {
@@ -958,7 +963,7 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 				progress(ImportProgress{Name: hdr.Name, TotalBytes: hdr.Size})
 				entry = &importProgressReader{src: tr, name: hdr.Name, total: hdr.Size, progress: progress}
 			}
-			if err := stage(t.name, func(tmp *os.File) error { return copySparse(tmp, entry) }); err != nil {
+			if err := stage(t.name, func(tmp *os.File) error { return copySparse(ctx, tmp, entry) }); err != nil {
 				return fmt.Errorf("stage %s from portable artifact: %w", t.label, err)
 			}
 			seen[t.name] = true
@@ -1027,7 +1032,11 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 	}
 	// This host admits one bulk writer at a time. Wait without admissionMu:
 	// ordinary lifecycle work must remain available during long imports.
-	ctx, releasePayload, err := storage.AcquirePayload(ctx, p.cfg.DataDirAbs())
+	var native *storage.Cutover
+	if opts.nativeMigration && manifest.NativeDisk != nil {
+		native = &storage.Cutover{Name: targetName, SourceID: manifest.Instance.ID, Token: manifest.MigrationToken, Peer: opts.MigrationPeer}
+	}
+	ctx, releasePayload, err := p.acquirePayload(ctx, native)
 	if err != nil {
 		return model.Instance{}, PortableArtifactInfo{}, err
 	}
@@ -1455,12 +1464,12 @@ func writeTarBytes(tw *tar.Writer, name string, payload []byte, mode os.FileMode
 	return err
 }
 
-func writeTarFile(tw *tar.Writer, name, path string, mode os.FileMode) error {
-	_, err := writeTarFileTail(tw, name, path, mode, 0)
+func writeTarFile(ctx context.Context, tw *tar.Writer, name, path string, mode os.FileMode) error {
+	_, err := writeTarFileTail(ctx, tw, name, path, mode, 0)
 	return err
 }
 
-func writeTarFileTail(tw *tar.Writer, name, path string, mode os.FileMode, maxBytes int64) (bool, error) {
+func writeTarFileTail(ctx context.Context, tw *tar.Writer, name, path string, mode os.FileMode, maxBytes int64) (bool, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return false, err
@@ -1496,7 +1505,7 @@ func writeTarFileTail(tw *tar.Writer, name, path string, mode os.FileMode, maxBy
 	}); err != nil {
 		return false, err
 	}
-	if _, err := io.CopyN(tw, file, size); err != nil {
+	if _, err := io.CopyN(tw, transfer.Reader(ctx, file, transfer.Read, ""), size); err != nil {
 		return false, err
 	}
 	return truncated, nil
@@ -1555,9 +1564,9 @@ func (s *sparseImage) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func copySparse(dst *os.File, src io.Reader) error {
+func copySparse(ctx context.Context, dst *os.File, src io.Reader) error {
 	s := &sparseImage{file: dst}
-	if _, err := io.CopyBuffer(s, src, make([]byte, len(zeroBlock))); err != nil {
+	if _, err := io.CopyBuffer(transfer.Writer(ctx, s, transfer.Write, ""), src, make([]byte, len(zeroBlock))); err != nil {
 		return err
 	}
 	return dst.Truncate(s.size)

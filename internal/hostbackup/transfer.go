@@ -17,12 +17,17 @@ import (
 
 	"srv/internal/offsite"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 // The sender never supplies filenames. After a length-prefixed JSON header,
 // each stream consists of bounded blocks ending in zero, then one final
 // receipt commits the whole set only after every producer exited successfully.
 const blockSize = 1 << 20
+
+// Both endpoints of a local relay share the caller's disk budget, but the
+// pipe carries no network traffic.
+type localRelay struct{}
 
 type blocks struct{ out io.Writer }
 
@@ -56,7 +61,11 @@ func send(ctx context.Context, out io.Writer, dir string, g *generation, parent 
 	produce := func(name string, args ...string) error {
 		cmd := exec.Command(name, args...)
 		h := sha256.New()
-		cmd.Stdout = io.MultiWriter(blocks{out}, h)
+		var payload io.Writer = blocks{out}
+		if ctx.Value(localRelay{}) == nil {
+			payload = transfer.Writer(ctx, payload, transfer.Send, "")
+		}
+		cmd.Stdout = transfer.Writer(ctx, io.MultiWriter(payload, h), transfer.Read, "")
 		cmd.Stderr = os.Stderr
 		if err := offsite.RunProducer(ctx, cmd); err != nil {
 			return err
@@ -98,15 +107,20 @@ func (g generation) produce(dir string, parent generation, hook string, produce 
 	return nil
 }
 
-func receiveFile(in io.Reader, path string) (string, error) {
+func receiveFile(ctx context.Context, in io.Reader, path string) (string, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	dst := io.MultiWriter(f, h)
+	dst := io.MultiWriter(transfer.Writer(ctx, f, transfer.Write, ""), h)
 	buf := make([]byte, 32<<10)
+	block := &io.LimitedReader{R: in}
+	var payload io.Reader = block
+	if ctx.Value(localRelay{}) == nil {
+		payload = transfer.Reader(ctx, block, transfer.Receive, "")
+	}
 	for {
 		var n uint32
 		if err := binary.Read(in, binary.BigEndian, &n); err != nil {
@@ -118,7 +132,8 @@ func receiveFile(in io.Reader, path string) (string, error) {
 		if n > blockSize {
 			return "", errors.New("oversize block")
 		}
-		written, err := io.CopyBuffer(dst, io.LimitReader(in, int64(n)), buf)
+		block.N = int64(n)
+		written, err := io.CopyBuffer(dst, payload, buf)
 		if err != nil {
 			return "", err
 		}
@@ -180,7 +195,7 @@ func store(ctx context.Context, dir string, in io.Reader, out io.Writer) error {
 	}
 	defer os.RemoveAll(stage)
 	for _, name := range g.files() {
-		hash, err := receiveFile(in, filepath.Join(stage, name))
+		hash, err := receiveFile(ctx, in, filepath.Join(stage, name))
 		if err != nil {
 			return fmt.Errorf("receive %s: %w", name, err)
 		}

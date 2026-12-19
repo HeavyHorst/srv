@@ -227,7 +227,7 @@ not accepted. Restrict the backend's SSH key to this forced
 command in the storage server's root `authorized_keys`, for example:
 
 ```text
-restrict,command="/usr/local/sbin/srv-cold-store --root /storage/backend-a" ssh-ed25519 <backend-public-key>
+restrict,command="SRV_TRANSFER_STANDALONE=1 /usr/local/sbin/srv-cold-store --root /storage/backend-a" ssh-ed25519 <backend-public-key>
 ```
 
 Do not use this key for an unrestricted remote shell. Protect the server,

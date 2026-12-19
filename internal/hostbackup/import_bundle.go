@@ -11,6 +11,7 @@ import (
 
 	"srv/internal/offsite"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 // Import only sealed components, never the writable data/ clone of a recovery.
@@ -50,7 +51,10 @@ func importBundle(ctx context.Context, archive, bundle, metadata string, out io.
 				return err
 			}
 			defer f.Close()
-			if err := a.Save(saved, -1, func(_ context.Context, w io.Writer) error { _, err := io.Copy(w, f); return err }); err != nil {
+			if err := a.Save(saved, -1, func(work context.Context, w io.Writer) error {
+				_, err := io.Copy(w, transfer.Reader(work, f, transfer.Read, ""))
+				return err
+			}); err != nil {
 				return err
 			}
 			if len(source.Hashes) == 0 || saved.Files[0].Hash != source.Hashes[0] {

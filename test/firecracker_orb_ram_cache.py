@@ -320,7 +320,7 @@ try:
     (base / 'bin').mkdir()
     (base / 'bin/ssh').write_text(
         '#!/bin/sh\n# Stand-in for the SSH hop: run the forced command locally.\n'
-        'for last; do :; done\nSSH_ORIGINAL_COMMAND="$last" exec %s --root %s\n'
+        'for last; do :; done\nunset SRV_VM_RUNNER_SOCKET\nSRV_TRANSFER_STANDALONE=1 SSH_ORIGINAL_COMMAND="$last" exec %s --root %s\n'
         % (args.cold_store.resolve(), base / 'cold/store'))
     (base / 'bin/ssh').chmod(0o755)
     for name, mode in (('cold-key', 0o600), ('cold-known-hosts', 0o644)):

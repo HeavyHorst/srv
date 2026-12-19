@@ -43,8 +43,10 @@ install -d -o vault -m 0700 /storage/srv-vms
 Keep the helper and `authorized_keys` outside the store. Use a separate SSH key for each directory and role. Add this line to the account's `authorized_keys`, replacing the public key:
 
 ```text
-restrict,command="/usr/local/bin/srv-store vms /storage/srv-vms full" ssh-ed25519 REPLACE
+restrict,command="SRV_TRANSFER_STANDALONE=1 /usr/local/bin/srv-store vms /storage/srv-vms full" ssh-ed25519 REPLACE
 ```
+
+Use `SRV_TRANSFER_STANDALONE=1` only on a dedicated vault without a runner. On a VM host, omit it so all sessions share the runner's limits. SSH keepalives let throttled transfers wait for credit. The client stops an individual store request after six hours even if the SSH connection still responds.
 
 The server chooses the directory and permissions. `read` can list and retrieve objects. `append` adds permission to create new objects, but cannot replace or delete existing ones. `full` also permits replacement, deletion and maintenance. Use `full` for automatic vacuum. Keep a protected copy outside the reach of any key with `full` access.
 
@@ -112,7 +114,7 @@ A renamed Tailnet VM uses host networking. Guest disks still contain the origina
 
 ```sh
 umask 077
-srv-store --extract-dump /recovery "$ID" > database.dump.tmp && mv database.dump.tmp database.dump
+SRV_TRANSFER_STANDALONE=1 srv-store --extract-dump /recovery "$ID" > database.dump.tmp && mv database.dump.tmp database.dump
 ```
 
 Wait for the command to succeed before importing the dump. A failed check can leave a partial file.

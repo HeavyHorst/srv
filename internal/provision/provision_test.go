@@ -1102,7 +1102,7 @@ func TestWriteTarFileTailExportsNewestBytes(t *testing.T) {
 
 	var stream bytes.Buffer
 	tw := tar.NewWriter(&stream)
-	truncated, err := writeTarFileTail(tw, backupSerialLogName, path, 0o660, 4)
+	truncated, err := writeTarFileTail(t.Context(), tw, backupSerialLogName, path, 0o660, 4)
 	if err != nil {
 		t.Fatalf("writeTarFileTail(): %v", err)
 	}

@@ -22,6 +22,8 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio-go/v7/pkg/s3utils"
 	"golang.org/x/sys/unix"
+
+	"srv/internal/transfer"
 )
 
 // Config names a private directory, SSH store or bucket prefix.
@@ -197,7 +199,7 @@ func (d *directoryObjects) Get(ctx context.Context, k string, max int64) ([]byte
 		return nil, err
 	}
 	defer f.Close()
-	return readObject(f, max)
+	return readObject(transfer.Reader(ctx, f, transfer.Read, ""), max)
 }
 
 const chunkBatch = 128
@@ -255,7 +257,7 @@ func (d *directoryObjects) Put(ctx context.Context, k string, b []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err = f.Write(b); err == nil && !batch {
+	if _, err = transfer.Writer(ctx, f, transfer.Write, "").Write(b); err == nil && !batch {
 		err = f.Sync()
 	}
 	if err := errors.Join(err, f.Close(), ctx.Err()); err != nil {
@@ -399,7 +401,7 @@ func (s *s3Objects) Get(ctx context.Context, k string, max int64) ([]byte, error
 		return nil, err
 	}
 	defer r.Close()
-	return readObject(r, max)
+	return readObject(transfer.Reader(ctx, r, transfer.Receive, ""), max)
 }
 
 func (s *s3Objects) mutate(k string, send func() error) error {
@@ -426,7 +428,8 @@ func (s *s3Objects) mutate(k string, send func() error) error {
 
 func (s *s3Objects) Put(ctx context.Context, k string, b []byte) error {
 	return s.mutate(k, func() error {
-		_, err := s.client.Client.PutObject(ctx, s.bucket, s.prefix+k, bytes.NewReader(b), int64(len(b)), minio.PutObjectOptions{})
+		r := transfer.Reader(ctx, bytes.NewReader(b), transfer.Send, "")
+		_, err := s.client.Client.PutObject(ctx, s.bucket, s.prefix+k, r, int64(len(b)), minio.PutObjectOptions{})
 		return err
 	})
 }

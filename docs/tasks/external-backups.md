@@ -1,6 +1,7 @@
 # Off-host backups and restore drills
 
-Run `srv backup` locally on Linux. It works without starting another daemon.
+Run `srv backup` locally on Linux. On a dedicated vault or recovery host without `srv-vm-runner`, run `export SRV_TRANSFER_STANDALONE=1` first. The [transfer limits](volumes.md#share-transfer-limits-between-pools) then apply per process. Upgrade the archive commands before enabling automatic uploads or remote VM restores on the source.
+
 `ssh srv backup create NAME` still creates a local backup of one VM. The
 [optional timers](../../contrib/backup/) use the same `srv` binary to back up
 the whole host daily and test recovery weekly. Neither timer starts by default.
@@ -94,7 +95,7 @@ The upload account only writes ordinary files. It needs neither Btrfs nor root.
    the public key on the same line:
 
    ```text
-   restrict,command="/usr/local/bin/srv backup store /backup/srv-a"
+   restrict,command="SRV_TRANSFER_STANDALONE=1 /usr/local/bin/srv backup store /backup/srv-a"
    ```
 
    Do not grant the SSH key shell, readback or deletion access. Keep software
@@ -217,8 +218,8 @@ in these and subsequent examples with the private store configuration path
 when using a JSON destination. SSH callers cannot supply store paths.
 
 ```text
-restrict,command="/usr/local/bin/srv backup admin-recovery /backup/srv-a /scratch"
-restrict,command="/usr/local/bin/srv backup admin-maintenance --keep-daily 7 --keep-weekly 4 --keep-monthly 12 /backup/srv-a /scratch"
+restrict,command="SRV_TRANSFER_STANDALONE=1 /usr/local/bin/srv backup admin-recovery /backup/srv-a /scratch"
+restrict,command="SRV_TRANSFER_STANDALONE=1 /usr/local/bin/srv backup admin-maintenance --keep-daily 7 --keep-weekly 4 --keep-monthly 12 /backup/srv-a /scratch"
 ```
 
 ## Recover one VM
@@ -308,6 +309,7 @@ Test those separately.
 For automatic maintenance, set `/etc/srv/backup-maintain.env` (root, 0600):
 
 ```ini
+SRV_TRANSFER_STANDALONE=1
 ARCHIVE=/backup/srv-a
 SCRATCH=/mnt/drill
 RETENTION="--keep-daily 7 --keep-weekly 4 --keep-monthly 12"

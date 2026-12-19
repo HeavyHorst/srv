@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 	"srv/internal/vmrunner"
 )
 
@@ -208,7 +209,7 @@ func (p *Provisioner) writeTarget(ctx context.Context, root string, op *blockOpe
 			return err
 		}
 	}
-	if err := runner.WriteVolumeTarget(ctx, *q, f); err != nil {
+	if err := runner.WriteVolumeTarget(ctx, *q, transfer.Reader(ctx, f, transfer.Read, "")); err != nil {
 		return err
 	}
 	return op.transition(root, "target-verified")
@@ -269,7 +270,7 @@ func (p *Provisioner) finishVolumeTarget(ctx context.Context, root string, op bl
 		// A verified target may have disappeared or changed since the crash.
 		// Replay checks the current claim and contents without writing again.
 		want, got := sha256.New(), sha256.New()
-		if n, err := io.Copy(want, f); err != nil || n != q.SizeBytes {
+		if n, err := io.Copy(want, transfer.Reader(ctx, f, transfer.Read, "")); err != nil || n != q.SizeBytes {
 			return errors.Join(errors.New("cannot verify retained image"), err)
 		}
 		if err := p.streamBlock(ctx, q.Name, VolumeInfo{ID: q.ID, Block: q.Block}, got); err != nil {

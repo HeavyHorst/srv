@@ -221,6 +221,55 @@ func (f *coldFixture) contents() string {
 	return string(b)
 }
 
+func TestColdHydrateCutoverAdmission(t *testing.T) {
+	f := newColdFixture(t)
+	f.s.config.MigrationStoreDir = t.TempDir()
+	f.must("offload", "cold")
+	q := MigrationDiskRequest{Action: "reserve-cutover", Name: "other", InstanceID: uuid.NewString(), Token: uuid.NewString(), ReceiverPeer: "frontend"}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// Hold the reservation after the runner has released its probe flock.
+	metadata, _ := json.Marshal(q)
+	req := httptest.NewRequestWithContext(ctx, q.method(), "/vm/migration-disk-v1", nil)
+	req.Header.Set("X-Srv-Migration", string(metadata))
+	w := &cutoverResponse{httptest.NewRecorder(), make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.s.Handler().ServeHTTP(w, req)
+	}()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-w.ready:
+	case <-done:
+		t.Fatalf("reservation failed: %s", w.Body)
+	}
+	for _, action := range []string{"base-present", "receive-base", "receive-disk"} {
+		other := q
+		other.Action, other.ReceiverPeer = action, "different"
+		if _, err := f.c.MigrationDisk(ctx, other, nil, nil); err == nil || !strings.Contains(err.Error(), "cutover in progress") {
+			t.Fatalf("unrelated %s during reservation: %v", action, err)
+		}
+	}
+	if _, err := f.call("hydrate"); err == nil || !strings.Contains(err.Error(), "cutover in progress") {
+		t.Fatalf("hydrate during reservation: %v", err)
+	}
+	f.must("status", "cold")
+	cancel()
+	<-done
+	f.must("hydrate", "hot")
+}
+
+type cutoverResponse struct {
+	*httptest.ResponseRecorder
+	ready chan struct{}
+}
+
+func (w *cutoverResponse) Flush() {
+	w.ResponseRecorder.Flush()
+	close(w.ready)
+}
+
 func TestPayloadWaitDoesNotBlockRunnerDrain(t *testing.T) {
 	for _, action := range []string{"hydrate", "receive-base", "receive-disk"} {
 		t.Run(action, func(t *testing.T) {
@@ -266,6 +315,11 @@ func TestPayloadWaitDoesNotBlockRunnerDrain(t *testing.T) {
 				defer close(drainDone)
 				select {
 				case <-waiting:
+					q := MigrationDiskRequest{Action: "reserve-cutover", Name: "other", InstanceID: uuid.NewString(), Token: uuid.NewString(), ReceiverPeer: "frontend"}
+					if _, err := f.c.MigrationDisk(ctx, q, nil, nil); err == nil || !strings.Contains(err.Error(), "target busy") {
+						drainResult <- fmt.Errorf("cutover during %s: %v", action, err)
+						return
+					}
 					drainResult <- f.c.Drain(ctx)
 				case <-ctx.Done():
 					drainResult <- ctx.Err()

@@ -324,7 +324,7 @@ func (p *Provisioner) ChangeVolume(ctx context.Context, name, action, id string,
 	case "create", "claim":
 		if opts.Storage == "" && opts.Device == "" {
 			var release func()
-			ctx, release, err = storage.AcquirePayload(ctx, p.cfg.DataDirAbs())
+			ctx, release, err = p.acquirePayload(ctx, nil)
 			if err != nil {
 				return err
 			}

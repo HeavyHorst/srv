@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 var alias = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
@@ -27,7 +28,11 @@ func ssh(ctx context.Context, host string, args ...string) *exec.Cmd {
 
 func capture(ctx context.Context, root, admin string) (Manifest, error) {
 	var m Manifest
-	out, err := ssh(ctx, admin, "snapshot", "create").Output()
+	args := []string{"snapshot", "create"}
+	if _, priority := transfer.Identity(ctx); priority == transfer.Backup {
+		args = append(args, "--automatic")
+	}
+	out, err := ssh(ctx, admin, args...).Output()
 	if err != nil {
 		return m, fmt.Errorf("snapshot create: %w", err)
 	}
@@ -140,7 +145,11 @@ func upload(ctx context.Context, host, root, hook string, g *generation, prev ge
 	if filepath.IsAbs(host) {
 		return direct(ctx, host, root, hook, g, prev, out)
 	}
-	cmd := ssh(ctx, host, "store")
+	args := []string{"store"}
+	if _, p := transfer.Identity(ctx); p == transfer.Backup {
+		args = append(args, "--automatic")
+	}
+	cmd := ssh(ctx, host, args...)
 	cmd.Stdout = &ack
 	w, err := cmd.StdinPipe()
 	if err != nil {

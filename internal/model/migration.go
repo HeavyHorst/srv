@@ -35,6 +35,7 @@ type PreCopy struct {
 	Coordinator      string        `json:"coordinator,omitempty"`
 	CoordinatorLogin string        `json:"coordinator_login,omitempty"`
 	Budget           time.Duration `json:"budget,omitempty"`
+	Bandwidth        int64         `json:"bandwidth,omitempty"`
 	RoundStarted     int64         `json:"round_started,omitempty"`
 	LastStarted      int64         `json:"last_started,omitempty"`
 	Sample           PreCopySample `json:"sample"`

@@ -10,6 +10,8 @@ import (
 	"os"
 
 	"github.com/folbricht/desync"
+
+	"srv/internal/transfer"
 )
 
 // Native block payloads use fixed-offset desync IDs interleaved with the
@@ -83,6 +85,9 @@ func receiveMigrationBlock(ctx context.Context, in io.Reader, tmp *os.File, size
 	index := sha256.New()
 	buf := make([]byte, blockChunkSize)
 	image := sparseImage{file: tmp}
+	out := transfer.Writer(ctx, &image, transfer.Write, "")
+	previous := io.NewSectionReader(tmp, 0, size)
+	duplicates := transfer.Reader(ctx, previous, transfer.Read, "")
 	for image.size < size {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -97,7 +102,10 @@ func receiveMigrationBlock(ctx context.Context, in io.Reader, tmp *os.File, size
 		}
 		chunk := buf[:min(size-image.size, blockChunkSize)]
 		if pos, ok := seen[id]; ok {
-			if _, err := tmp.ReadAt(chunk, pos); err != nil {
+			if _, err := previous.Seek(pos, io.SeekStart); err != nil {
+				return err
+			}
+			if _, err := io.ReadFull(duplicates, chunk); err != nil {
 				return err
 			}
 		} else {
@@ -109,7 +117,7 @@ func receiveMigrationBlock(ctx context.Context, in io.Reader, tmp *os.File, size
 		if desync.Digest.Sum(chunk) != id {
 			return errors.New("migration block chunk checksum mismatch")
 		}
-		if _, err := image.Write(chunk); err != nil {
+		if _, err := out.Write(chunk); err != nil {
 			return err
 		}
 		if progress != nil {

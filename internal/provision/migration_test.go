@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -18,9 +19,95 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"srv/internal/host"
 	"srv/internal/model"
+	"srv/internal/storage"
 	"srv/internal/vmrunner"
 	"tailscale.com/client/tailscale/v2"
 )
+
+type cutoverRunner struct {
+	noopVMRunner
+	ready func()
+}
+
+func (r cutoverRunner) MigrationDisk(context.Context, vmrunner.MigrationDiskRequest, io.Reader, io.Writer) (vmrunner.MigrationDiskResult, error) {
+	r.ready()
+	return vmrunner.MigrationDiskResult{}, nil
+}
+
+func TestTransferPayloadAdmission(t *testing.T) {
+	p := volumeDestination(t)
+	p.readFilesystemUsage = func(string) (host.FilesystemUsage, error) {
+		return host.FilesystemUsage{Available: 4 << 30}, nil
+	}
+	m := validPortableManifest()
+	q := vmrunner.MigrationDiskRequest{Action: "reserve-cutover", Name: m.Instance.Name, InstanceID: m.Instance.ID, Token: "transfer", ReceiverPeer: "frontend"}
+	reserve := func() error {
+		_, err := p.TransferMigrationDisk(t.Context(), q, nil, io.Discard)
+		return err
+	}
+	_, release, err := p.acquirePayload(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = reserve()
+	release()
+	if err == nil || !strings.Contains(err.Error(), "target busy") {
+		t.Fatalf("cutover during block backup: %v", err)
+	}
+	staged := errors.New("reached staging")
+	tryImport := func(manifest portableManifest, opts ImportOptions) error {
+		_, _, err := p.importManifest(t.Context(), model.Actor{}, manifest, opts, func(ctx context.Context, _ stageImportFile) error {
+			var cmd exec.Cmd
+			storage.InheritLocks(ctx, &cmd)
+			if len(cmd.ExtraFiles) == 0 {
+				t.Fatal("import lost inherited payload flock")
+			}
+			if err := reserve(); err == nil || !strings.Contains(err.Error(), "target busy") {
+				t.Fatalf("cutover during import: %v", err)
+			}
+			return staged
+		})
+		return err
+	}
+	restore := ImportOptions{RestoreVM: q.Name}
+	if err := tryImport(m, restore); !errors.Is(err, staged) {
+		t.Fatal(err)
+	}
+	p.vmRunner = cutoverRunner{ready: func() {
+		blocked := func(err error) {
+			t.Helper()
+			if err == nil || !strings.Contains(err.Error(), "cutover in progress") {
+				t.Fatalf("expected cutover conflict, got %v", err)
+			}
+		}
+		blocked(tryImport(m, ImportOptions{}))
+		blocked(tryImport(m, restore))
+		native := m
+		native.NativeDisk = &vmrunner.MigrationDisk{}
+		native.MigrationToken = "other"
+		opts := ImportOptions{nativeMigration: true, MigrationPeer: q.ReceiverPeer}
+		blocked(tryImport(native, opts))
+		native.MigrationToken = q.Token
+		blocked(tryImport(native, ImportOptions{nativeMigration: true, MigrationPeer: "other"}))
+		native.Instance.ID = "other"
+		blocked(tryImport(native, opts))
+		native.Instance.ID = q.InstanceID
+		native.Instance.Name = "other"
+		blocked(tryImport(native, opts))
+		native.Instance.Name = q.Name
+		if err := tryImport(native, opts); !errors.Is(err, staged) {
+			t.Fatalf("matching native import: %v", err)
+		}
+		// The coordinator has not yet checked the receipt.
+		blocked(p.backupBlockSlot(t.Context(), q.Name, "", VolumeInfo{}))
+	}}
+	if err := reserve(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tryImport(m, ImportOptions{}); !errors.Is(err, staged) {
+		t.Fatalf("after reservation: %v", err)
+	}
+}
 
 func TestNativeMigrationRejectsCorruptTrailerAfterVolume(t *testing.T) {
 	ctx := t.Context()

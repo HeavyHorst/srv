@@ -27,10 +27,12 @@ import (
 
 	"srv/internal/coldstore"
 	"srv/internal/model"
+	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 const (
-	DefaultSocketPath = "/run/srv-vm-runner/vm-runner.sock"
+	DefaultSocketPath = transfer.DefaultSocket
 	// firecracker-go-sdk requires NumaNode to be set, but a negative value keeps
 	// the SDK from synthesizing cpuset cgroup arguments for every jailed launch.
 	defaultCgroupCPUQuotaPeriodMicros = int64(100000)
@@ -202,7 +204,7 @@ func NewClient(socketPath string) *Client {
 	}
 	return &Client{
 		socketPath: socketPath,
-		httpClient: &http.Client{Transport: transport},
+		httpClient: &http.Client{Transport: transferTransport{transport}},
 		baseURL:    "http://srv-vm-runner",
 	}
 }
@@ -385,6 +387,8 @@ type firecrackerSocketClient struct {
 }
 
 type Server struct {
+	transfers        *transfer.Scheduler
+	limits           transfer.Limits
 	log              *slog.Logger
 	config           ServerConfig
 	start            StartFunc
@@ -392,6 +396,7 @@ type Server struct {
 	metrics          MetricsFunc
 	deleteMemoryPool DeleteMemoryPoolFunc
 
+	receives           storage.PayloadAdmission
 	startAdmission     sync.RWMutex
 	draining           bool
 	cgroupMu           sync.Mutex
@@ -455,10 +460,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/metrics", s.handleMetrics)
 	mux.HandleFunc("/pool/delete", s.handleDeleteMemoryPool)
 	mux.HandleFunc("/pool/resize", s.handleResizeMemoryPool)
-	return mux
+	mux.HandleFunc(transferPath, s.handleTransfer)
+	return s.withTransfers(mux)
 }
 
 func (s *Server) ServeUnix(ctx context.Context, socketPath, clientGroup string) error {
+	if err := s.configureTransfers(); err != nil {
+		return fmt.Errorf("transfer policy: %w", err)
+	}
 	s.recoverBlockSnapshots(ctx)
 	listener, err := listenUnixSocket(socketPath, clientGroup)
 	if err != nil {

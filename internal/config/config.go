@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"srv/internal/identity"
+	"srv/internal/transfer"
 )
 
 const (
@@ -54,6 +55,7 @@ type Config struct {
 	TrustedFrontends       []string
 	MigrationHostsFile     string
 	MigrationSources       []string
+	Transfers              transfer.Limits
 	ProviderNodes          identity.Providers
 
 	BaseKernelPath           string
@@ -185,6 +187,9 @@ func Load() (Config, error) {
 	cfg.GuestTailscaleAuthOnce = true
 
 	var err error
+	if cfg.Transfers, err = transfer.Environment(); err != nil {
+		return Config{}, err
+	}
 	if cfg.ColdStorageRetention, err = time.ParseDuration(*coldRetention); err != nil {
 		return Config{}, fmt.Errorf("parse cold storage retention: %w", err)
 	}

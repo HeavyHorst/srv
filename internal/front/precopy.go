@@ -19,6 +19,7 @@ type preCopySession struct {
 	name           string
 	job            model.PreCopy
 	sample         model.PreCopySample
+	scheduled      bool
 }
 
 func (s *preCopySession) advance(ctx context.Context, action string) error {
@@ -36,6 +37,9 @@ func (s *preCopySession) advance(ctx context.Context, action string) error {
 	}
 	if action != "pre-remove" && (next.ID == "" || next.InstanceID == "" || next.StartID == "" || next.Target == "" || (s.job.ID != "" && s.job.ID != next.ID)) {
 		return errors.New("invalid pre-copy journal response")
+	}
+	if next.Bandwidth < 0 || (action != "pre-status" && action != "pre-remove" && next.Bandwidth != s.job.Bandwidth) {
+		return errors.New("invalid or changed pre-copy bandwidth")
 	}
 	s.job = next
 	return nil
@@ -66,6 +70,9 @@ func (s *preCopySession) status(out io.Writer) {
 	j := s.job
 	fmt.Fprintf(out, "pre-copy %s/%s -> %s token=%s generation=%d confirmed=%s at=%s pending=%s retired=%s aborting=%t\n", s.source.Name, s.name, j.Target, j.ID, j.Generation, j.Confirmed, j.ConfirmedAt, j.Pending, j.Retired, j.Aborting)
 	fmt.Fprintf(out, "last-stream=%d bytes elapsed=%s remaining=%d bytes max-downtime=%s estimate=%s\n", j.Sample.Bytes, j.Sample.Elapsed, j.RemainingBytes, j.Budget, j.Estimate)
+	if j.Bandwidth > 0 {
+		fmt.Fprintf(out, "bandwidth=%dB/s\n", j.Bandwidth)
+	}
 	if j.Interval > 0 {
 		fmt.Fprintf(out, "sync-interval=%s %s\n", j.Interval, s.router.schedules.status(j.ID))
 	}
@@ -182,7 +189,7 @@ func (s *preCopySession) sync(ctx context.Context, stderr io.Writer) error {
 		return errors.New("missing pending pre-copy generation")
 	}
 	fmt.Fprintf(stderr, "migration: pre-copy rootfs generation=%d token=%s\n", j.Generation+1, j.Pending)
-	q := vmrunner.MigrationDiskRequest{Name: s.name, InstanceID: j.InstanceID, Token: j.Pending, Previous: j.Confirmed, PreCopy: true, Job: &j, DirectBtrfs: true}
+	q := vmrunner.MigrationDiskRequest{Name: s.name, InstanceID: j.InstanceID, Token: j.Pending, Previous: j.Confirmed, PreCopy: true, Job: &j, DirectBtrfs: true, Bandwidth: j.Bandwidth, Scheduled: s.scheduled}
 	result, err := s.router.copyMigrationDisk(ctx, s.actor, s.source, s.target, q, stderr)
 	if err != nil {
 		return err

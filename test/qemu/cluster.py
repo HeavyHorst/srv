@@ -135,6 +135,11 @@ def run(base, guest, args, archive):
             value = None
             if command == 'bytes':
                 value = int(node.until('BYTES ').split()[1])
+            if command == 'io-probe':
+                line = node.until('IO-PROBE ')
+                if 'no-io-controller' not in line:
+                    written = re.search(r'wbytes=(\d+)', line)
+                    require('wbps=4194304' in line and written and int(written[1]) > 0, line)
             if command == 'probe':
                 value = node.until('PROBE').split()[1:]
             if command == 'journal-clean':
@@ -292,11 +297,17 @@ def run(base, guest, args, archive):
         # can own the timer or authenticate a sync against the staged parent.
         ssh(f'new delegated {shape} --host a')
         expected = proof('a/delegated')
-        prepared = ssh('migrate a/delegated --to b --prepare --sync-interval 2s', 'delegated')
+        started = time.monotonic()
+        prepared = ssh('migrate a/delegated --to b --prepare --sync-interval 2s --bandwidth 4MiB/s', 'delegated')
+        elapsed = time.monotonic() - started
+        payload = int(re.search(r'rootfs stream (\d+) bytes', prepared)[1])
+        require(payload > 4 << 20 and elapsed >= (payload - (128 << 10)) / (4 << 20), (payload, elapsed))
+        print(f'TRANSFER capped bytes={payload} elapsed={elapsed:.3f}s', flush=True)
         require('generation=1 ' in prepared and 'sync-interval=2s next=' in prepared, prepared)
         deadline = time.monotonic() + 45
         while True:
             status = ssh('migrate status delegated', 'node-a')
+            require('bandwidth=4194304B/s' in status, status)
             if 'generation=2 ' in status and 'pending= retired= ' in status:
                 break
             require(time.monotonic() < deadline, status)
@@ -311,6 +322,33 @@ def run(base, guest, args, archive):
 
         # No frontend (including for inspect, recovery and guest verification).
         crash('front')
+
+        action('a', 'io-probe')
+        for name in ('saving', 'syncing', 'moving'):
+            ssh(f'new {name} {shape}', 'node-a')
+            if name == 'saving':
+                ssh('stop saving', 'node-a')
+        action('b', 'yield-live')
+        client.advance('node-a transfer-load')
+        nodes['b'].until('RECEIVING')
+        client.advance('continue')
+        action('a', 'backup-active')
+        start = time.monotonic()
+        client.advance('continue')
+        result = response('transfer-load', False)
+        require(time.monotonic() - start < 60 and 'backup-id:' in result and 'migrated: b/moving' in result, result)
+        status = ssh('migrate status syncing', 'node-a')
+        pending = re.search(r'generation=0 confirmed= .*pending=([0-9a-f-]{36}) ', status)
+        require(pending, status)
+        resumed = ssh('migrate sync syncing', 'node-a')
+        require('generation=1 ' in resumed and pending[1] in resumed, resumed)
+        backup_id = re.search(r'backup-id: (\S+)', result)[1]
+        ssh(f'backup verify {backup_id} --store load --wait', 'node-a')
+        inspect('moving', host='node-b')
+        ssh('migrate abort syncing', 'node-a')
+        for name in ('saving', 'syncing', 'moving'):
+            ssh('delete ' + name, 'node-a')
+        ssh('delete moving', 'node-b')
 
         def online(name, expected):
             vm = inspect(name, host='node-a')

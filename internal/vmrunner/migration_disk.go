@@ -33,6 +33,8 @@ type MigrationDiskRequest struct {
 	DirectBtrfs   bool                      `json:"direct_btrfs,omitempty"`
 	BoundReceipts bool                      `json:"bound_receipts,omitempty"`
 	PreCopy       bool                      `json:"pre_copy,omitempty"`
+	Scheduled     bool                      `json:"scheduled,omitempty"`
+	Bandwidth     int64                     `json:"bandwidth,omitempty"`
 	Previous      string                    `json:"previous,omitempty"`
 	ReceiverLogin string                    `json:"receiver_login,omitempty"`
 	ReceiverPeer  string                    `json:"receiver_peer,omitempty"`
@@ -49,6 +51,8 @@ type MigrationDiskResult struct {
 	Sample            model.PreCopySample `json:"-"`
 	ScannedBytes      int64               `json:"scanned_bytes,omitempty"`
 	BudgetSupport     bool                `json:"budget_support,omitempty"`
+	BandwidthSupport  bool                `json:"bandwidth_support,omitempty"`
+	CutoverAdmission  bool                `json:"cutover_admission,omitempty"`
 	PeerMigration     bool                `json:"peer_migration,omitempty"`
 	BoundReceipts     bool                `json:"bound_receipts,omitempty"`
 	Generations       bool                `json:"generations,omitempty"`
@@ -218,6 +222,33 @@ func (s *Server) lockMigrationSource(ctx context.Context, name string) (context.
 	return storage.WithInheritedLock(ctx, f), func() { _ = f.Close() }, nil
 }
 
+// Receive and base-present use InstanceID for the source incarnation. Only
+// publish uses SourceID. The forwarding peer is common to all three RPCs;
+// ReceiverLogin is set only on streams, not the reservation or base probe.
+func (q MigrationDiskRequest) Cutover() storage.Cutover {
+	return storage.Cutover{Name: q.Name, SourceID: q.InstanceID, Token: q.Token, Peer: q.ReceiverPeer}
+}
+
+func (q MigrationDiskRequest) admitReceive(ctx context.Context, a *storage.PayloadAdmission, cancel context.CancelFunc) (func(), error) {
+	if q.Action == "drop-precopy" {
+		return a.Enter(nil)
+	}
+	if q.PreCopy {
+		return a.Live(ctx, cancel)
+	}
+	key := q.Cutover()
+	return a.Enter(&key)
+}
+
+type migrationStream struct {
+	io.Reader
+	io.Writer
+	cancel context.CancelFunc
+}
+
+func (b migrationStream) CancelRead()  { b.cancel() }
+func (b migrationStream) CancelWrite() { b.cancel() }
+
 func (s *Server) handleMigrationDisk(w http.ResponseWriter, r *http.Request) {
 	var q MigrationDiskRequest
 	metadata := r.Header.Get("X-Srv-Migration")
@@ -236,6 +267,31 @@ func (s *Server) handleMigrationDisk(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusConflict, errors.New("configure SRV_MIGRATION_STORE on both hosts before native migration"))
 		return
 	}
+	// Admission spans multiple individually bounded disk transfers. Its
+	// lifetime is the coordinator's control connection.
+	if q.Action == "reserve-cutover" {
+		if q.ReceiverPeer == "" {
+			respondError(w, http.StatusBadRequest, errors.New("cutover requires a forwarding peer"))
+			return
+		}
+		ctx := r.Context()
+		leave, err := s.receives.Reserve(q.Cutover())
+		if err != nil {
+			respondError(w, http.StatusConflict, err)
+			return
+		}
+		defer leave()
+		_, release, err := storage.AcquirePayload(ctx, filepath.Dir(s.config.InstancesDir))
+		if err != nil {
+			respondError(w, http.StatusConflict, err)
+			return
+		}
+		release()
+		if _, err := io.WriteString(w, "ready\n"); err == nil && http.NewResponseController(w).Flush() == nil {
+			<-ctx.Done()
+		}
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), coldstore.DefaultTimeout)
 	defer cancel()
 	switch q.Action {
@@ -248,7 +304,35 @@ func (s *Server) handleMigrationDisk(w http.ResponseWriter, r *http.Request) {
 		defer release()
 		ctx = locked
 	}
-	receiving := q.Action == "receive-base" || q.Action == "receive-disk" || q.Action == "drop-precopy"
+	streaming := q.Action == "receive-base" || q.Action == "receive-disk"
+	receiving := streaming || q.Action == "drop-precopy"
+	if receiving || q.Action == "base-present" {
+		leave, err := q.admitReceive(ctx, &s.receives, cancel)
+		if err != nil {
+			respondError(w, http.StatusConflict, err)
+			return
+		}
+		defer leave()
+	}
+	if streaming || q.Action == "send-base" || q.Action == "send-disk" {
+		controller := http.NewResponseController(w)
+		interrupt := controller.SetWriteDeadline
+		if streaming {
+			// A read deadline after EOF can cancel net/http's next RPC.
+			w.Header().Set("Connection", "close")
+			interrupt = controller.SetReadDeadline
+		}
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = interrupt(time.Now())
+			close(done)
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+		}()
+	}
 	s.withDiskAdmission(ctx, w, q.Name, receiving, func(ctx context.Context, releaseName func() context.Context) {
 		if err := coldstore.ValidateRoot(s.config.MigrationStoreDir); err != nil {
 			respondError(w, http.StatusConflict, err)
@@ -269,7 +353,7 @@ func (s *Server) handleMigrationDisk(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if q.Action == "check" {
-			_ = json.NewEncoder(w).Encode(MigrationDiskResult{SerializedPayload: true, DirectBtrfs: true, PreCopy: true, Generations: true, BoundReceipts: true})
+			_ = json.NewEncoder(w).Encode(MigrationDiskResult{SerializedPayload: true, DirectBtrfs: true, PreCopy: true, Generations: true, BoundReceipts: true, CutoverAdmission: true})
 			return
 		}
 		// Live sends only read snapshots. After the destination starts, its
@@ -283,7 +367,8 @@ func (s *Server) handleMigrationDisk(w http.ResponseWriter, r *http.Request) {
 		if q.PreCopy && q.Action != "prepare" {
 			ctx = releaseName()
 		}
-		result, stream, err := s.migrationDiskLocked(ctx, q, r.Body, releaseName)
+		body := migrationStream{r.Body, w, cancel}
+		result, stream, err := s.migrationDiskLocked(ctx, q, body, releaseName)
 		if err == nil && q.PreCopy && q.Action == "cleanup" {
 			// An already authorized prepare may still be queued behind cleanup.
 			err = atomicColdJSON(s.preCopyDeletedPath(q), q.InstanceID, 0600)
@@ -295,7 +380,7 @@ func (s *Server) handleMigrationDisk(w http.ResponseWriter, r *http.Request) {
 		if stream != nil {
 			// Announce success only when the producer has started. A later failure
 			// aborts HTTP rather than turning an incomplete stream into success.
-			if err := stream(w); err != nil {
+			if err := stream(body); err != nil {
 				panic(http.ErrAbortHandler)
 			}
 			return

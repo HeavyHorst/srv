@@ -21,6 +21,7 @@ import (
 	"srv/internal/hostbackup"
 	"srv/internal/model"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 	"srv/internal/vmrunner"
 )
 
@@ -70,6 +71,22 @@ func (a *App) enterGate(wait bool) (*commandGateLease, error) {
 	return &commandGateLease{app: a}, nil
 }
 
+// A cutover must still admit source and target commands. Snapshot promotion
+// would reject them while waiting for the reservation itself to drain.
+func (a *App) beginCutover() (release func(), err error) {
+	a.commandMu.Lock()
+	defer a.commandMu.Unlock()
+	if a.snapshotOn || a.cutoverOn {
+		return nil, errors.New("host busy with snapshot or cutover")
+	}
+	a.cutoverOn = true
+	return func() {
+		a.commandMu.Lock()
+		a.cutoverOn = false
+		a.commandMu.Unlock()
+	}, nil
+}
+
 func (l *commandGateLease) PromoteToSnapshot(ctx context.Context) error {
 	if l == nil || l.app == nil {
 		return errors.New("snapshot gate is unavailable")
@@ -85,6 +102,9 @@ func (l *commandGateLease) PromoteToSnapshot(ctx context.Context) error {
 	}
 	if a.snapshotOn {
 		return errSnapshotInProgress
+	}
+	if a.cutoverOn {
+		return errors.New("migration cutover in progress; retry snapshot")
 	}
 
 	a.snapshotOn = true
@@ -133,20 +153,10 @@ func (l *commandGateLease) Release() {
 }
 
 func (a *App) cmdSnapshot(ctx context.Context, args []string, lease *commandGateLease) (commandResult, error) {
-	action, err := parseSnapshotArgs(args)
+	ctx, err := a.snapshotContext(ctx, args)
 	if err != nil {
-		return commandResult{stderr: err.Error() + "\n", exitCode: 2}, err
+		return commandFailure(2, err)
 	}
-
-	switch action {
-	case "create":
-		return a.cmdSnapshotCreate(ctx, lease)
-	default:
-		return commandResult{stderr: snapshotUsage() + "\n", exitCode: 2}, errors.New(snapshotUsage())
-	}
-}
-
-func (a *App) cmdSnapshotCreate(ctx context.Context, lease *commandGateLease) (commandResult, error) {
 	if err := lease.PromoteToSnapshot(ctx); err != nil {
 		return commandResult{stderr: fmt.Sprintf("snapshot create: %v\n", err), exitCode: 1}, err
 	}
@@ -563,20 +573,19 @@ func createSnapshotBundle(ctx context.Context, dataDir, archive string, disks []
 	return dataSnapshotInfo{ID: id, Path: path, CreatedAt: createdAt}, nil
 }
 
-func parseSnapshotArgs(args []string) (string, error) {
-	if len(args) != 2 {
-		return "", errors.New(snapshotUsage())
+func (a *App) snapshotContext(ctx context.Context, args []string) (context.Context, error) {
+	const usage = "usage: snapshot create [--automatic]"
+	if len(args) != 2 && !(len(args) == 3 && args[2] == "--automatic") {
+		return nil, errors.New(usage)
 	}
-	switch args[1] {
-	case "create":
-		return args[1], nil
-	default:
-		return "", fmt.Errorf("unknown snapshot action %q\n%s", args[1], snapshotUsage())
+	if args[1] != "create" {
+		return nil, fmt.Errorf("unknown snapshot action %q\n%s", args[1], usage)
 	}
-}
-
-func snapshotUsage() string {
-	return "usage: snapshot create"
+	ctx = a.transferContext(ctx)
+	if len(args) == 3 {
+		ctx = transfer.WithPriority(ctx, transfer.Backup)
+	}
+	return ctx, nil
 }
 
 func ensureBtrfsSubvolume(path string) error {

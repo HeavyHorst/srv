@@ -21,6 +21,7 @@ import (
 
 	"srv/internal/coldstore"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 type ColdRequest struct {
@@ -185,6 +186,14 @@ func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(request.Context(), timeout)
 	defer cancel()
+	if q.Action == "hydrate" {
+		leave, err := s.receives.Enter(nil)
+		if err != nil {
+			respondError(w, http.StatusConflict, err)
+			return
+		}
+		defer leave()
+	}
 	s.withDiskAdmission(ctx, w, q.Name, q.Action == "hydrate", func(ctx context.Context, _ func() context.Context) {
 		result, err := s.coldDiskLocked(ctx, q)
 		if err != nil {
@@ -421,7 +430,7 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 			cancel()
 		}
 	case "hydrate":
-		err = s.hydrateCold(ctx, q, r)
+		err = s.hydrateCold(transfer.WithPriority(ctx, transfer.Restore), q, r)
 	case "purge", "delete":
 		if q.Action == "purge" {
 			if err := s.recoverLocalCold(ctx, q, r); err != nil {
@@ -485,13 +494,14 @@ func coldObject(ctx context.Context, id, path string) (coldstore.Object, error) 
 	}
 	defer f.Close()
 	h := sha256.New()
+	src := transfer.Reader(ctx, f, transfer.Read, "")
 	var size int64
 	buf := make([]byte, 1<<20)
 	for {
 		if err := ctx.Err(); err != nil {
 			return coldstore.Object{}, err
 		}
-		n, err := f.Read(buf)
+		n, err := src.Read(buf)
 		_, _ = h.Write(buf[:n])
 		size += int64(n)
 		if errors.Is(err, io.EOF) {

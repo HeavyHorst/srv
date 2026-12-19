@@ -34,11 +34,30 @@ func volumeFixture(t *testing.T) (*Provisioner, string) {
 func TestVolumeCreateRespectsRuntimeFloor(t *testing.T) {
 	p, dir := volumeFixture(t)
 	p.readFilesystemUsage = func(string) (host.FilesystemUsage, error) {
+		if release, err := p.payloadAdmission.Reserve(storage.Cutover{}); err == nil {
+			release()
+			t.Fatal("cutover admitted while volume creation owns payload")
+		}
 		return host.FilesystemUsage{Available: storage.DiskRuntimeFloorBytes - 1}, nil
 	}
-	if err := p.ChangeVolume(t.Context(), "demo", "create", "data", 16<<20); err == nil || !strings.Contains(err.Error(), "runtime floor") {
+	create := func() error { return p.ChangeVolume(t.Context(), "demo", "create", "data", 16<<20) }
+	release, err := p.payloadAdmission.Reserve(storage.Cutover{})
+	if err != nil {
 		t.Fatal(err)
 	}
+	err = create()
+	release()
+	if err == nil || !strings.Contains(err.Error(), "cutover in progress") {
+		t.Fatalf("volume creation during reservation: %v", err)
+	}
+	if err := create(); err == nil || !strings.Contains(err.Error(), "runtime floor") {
+		t.Fatal(err)
+	}
+	release, err = p.payloadAdmission.Reserve(storage.Cutover{})
+	if err != nil {
+		t.Fatal("failed volume creation leaked admission", err)
+	}
+	release()
 	if _, err := os.Stat(filepath.Join(dir, "volumes")); !os.IsNotExist(err) {
 		t.Fatal("unexpected allocation", err)
 	}

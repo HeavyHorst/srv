@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"srv/internal/coldstore"
 	"srv/internal/front"
@@ -22,17 +23,74 @@ import (
 type fake func(front.Host, []string, io.Reader, io.Writer) error
 
 type checkedTransport struct {
-	t    *testing.T
-	next front.Transport
+	*migrationBackend
+	router   *front.Router
+	held     sync.Map
+	drop     chan struct{}
+	transfer context.Context
 }
 
-func (c checkedTransport) Run(ctx context.Context, h front.Host, a model.Actor, args []string, in io.Reader, out, stderr io.Writer) error {
-	if len(args) > 2 && args[0] == "--json" && args[1] == "migration" && (args[2] == "prepare" || args[2] == "complete") {
+func (b *migrationBackend) router() *front.Router {
+	r := router(b.run)
+	r.Transport = &checkedTransport{migrationBackend: b, router: r, drop: make(chan struct{})}
+	return r
+}
+
+func (c *checkedTransport) Run(ctx context.Context, h front.Host, a model.Actor, args []string, in io.Reader, out, stderr io.Writer) error {
+	if args[0] == "migration-disk" && args[1] != "import" {
+		data, _ := base64.RawURLEncoding.DecodeString(args[1])
+		var q vmrunner.MigrationDiskRequest
+		if err := json.Unmarshal(data, &q); err != nil {
+			return err
+		}
+		if q.Action == "reserve-cutover" || q.Action == "reserve-source" {
+			if h.Name == c.router.LocalHost || (h.Name == "a") != (q.Action == "reserve-source") || c.failure == q.Action {
+				return errors.New("admission refused")
+			}
+			c.held.Store(h.Name, ctx)
+			defer c.held.Delete(h.Name)
+			if _, err := io.WriteString(out, "ready\n"); err != nil {
+				return err
+			}
+			if c.failure == "disconnect-"+h.Name {
+				select {
+				case <-c.drop:
+				case <-ctx.Done():
+				}
+			} else {
+				<-ctx.Done()
+			}
+			return io.ErrClosedPipe
+		}
+	}
+	mutation := len(args) > 2 && args[0] == "--json" && args[1] == "migration" && (args[2] == "prepare" || args[2] == "complete")
+	if mutation || args[0] == "start" {
+		for _, host := range []string{"a", "b"} {
+			if host == c.router.LocalHost || args[0] == "start" && (host == "a" || c.failure == "disconnect-"+host) {
+				continue
+			}
+			if control, ok := c.held.Load(host); !ok || control.(context.Context).Err() != nil {
+				c.t.Errorf("missing reservation on %s during %v", host, args)
+			}
+		}
+		if mutation && args[2] == "prepare" {
+			c.transfer = ctx
+		} else if mutation && strings.HasPrefix(c.failure, "disconnect-") {
+			close(c.drop)
+			select {
+			case <-c.transfer.Done():
+			case <-time.After(time.Second):
+				return errors.New("lost reservation did not cancel transfer context")
+			}
+		}
+		if ctx.Err() != nil {
+			c.t.Errorf("admission loss canceled %v", args)
+		}
 		if _, ok := ctx.Deadline(); ok {
 			c.t.Error("migration mutation must not inherit read-only query timeout")
 		}
 	}
-	return c.next.Run(ctx, h, a, args, in, out, stderr)
+	return c.run(h, args, in, out)
 }
 
 func (f fake) Run(_ context.Context, h front.Host, _ model.Actor, args []string, in io.Reader, out, stderr io.Writer) error {
@@ -47,7 +105,7 @@ func run(r *front.Router, args ...string) (string, string, error) {
 	return out.String(), stderr.String(), err
 }
 func TestSourceMigrationDelegation(t *testing.T) {
-	for _, command := range []string{"migrate a/demo --to b --prepare --sync-interval 5m", "migrate commit a/demo", "migrate abort a/demo --job-id old"} {
+	for _, command := range []string{"migrate a/demo --to b --prepare --sync-interval 5m --bandwidth 5MiB/s", "migrate commit a/demo", "migrate abort a/demo --job-id old"} {
 		calls := 0
 		r := router(func(h front.Host, args []string, _ io.Reader, _ io.Writer) error {
 			calls++
@@ -166,8 +224,7 @@ func TestMigrationCompletionOrdering(t *testing.T) {
 		for _, failure := range []string{"base-present", "send-base", "receive-base", "send-disk", "receive-disk", "metadata", "import", "complete", "wrong-token", "success"} {
 			t.Run(failure, func(t *testing.T) {
 				backend := newMigrationBackend(t, policy, failure)
-				r := router(backend.run)
-				r.Transport = checkedTransport{t: t, next: r.Transport}
+				r := backend.router()
 				out, stderr, err := run(r, append([]string{"migrate", "a/vm", "--to", "b"}, policy...)...)
 				if failure == "success" {
 					if err != nil || backend.count("b/start") != 1 || backend.count("a/start") != 0 || backend.count("a/cleanup") != 1 || backend.count("a/cutover-report") != 1 || strings.Contains(stderr, "could not record cutover") || !strings.Contains(out, "b/vm") {
@@ -202,11 +259,32 @@ func TestMigrationCompletionOrdering(t *testing.T) {
 	}
 }
 
+func TestMigrationAdmission(t *testing.T) {
+	for _, failure := range []string{"reserve-source", "reserve-cutover", "no-admission", "disconnect-a", "disconnect-b"} {
+		t.Run(failure, func(t *testing.T) {
+			b := newMigrationBackend(t, nil, failure)
+			r := b.router()
+			_, _, err := run(r, "migrate", "a/vm", "--to", "b")
+			if strings.HasPrefix(failure, "disconnect-") {
+				if err != nil || b.count("a/complete") != 1 || b.count("b/start") != 1 {
+					t.Fatalf("admission loss after receipt interrupted commit: %v, %v", b.events, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "source not prepared") || b.count("a/prepare") != 0 {
+				t.Fatalf("failed admission reached prepare: %v, %v", b.events, err)
+			}
+			r.Transport.(*checkedTransport).held.Range(func(host, _ any) bool {
+				t.Errorf("reservation leaked on %v", host)
+				return true
+			})
+		})
+	}
+}
+
 func TestMigrationLostCommitReplies(t *testing.T) {
 	for _, point := range []string{"import", "complete"} {
 		t.Run(point, func(t *testing.T) {
 			backend := newMigrationBackend(t, nil, "lost-"+point)
-			_, _, err := run(router(backend.run), "migrate", "a/vm", "--to", "b")
+			_, _, err := run(backend.router(), "migrate", "a/vm", "--to", "b")
 			if err == nil || !strings.Contains(err.Error(), "recover manually") {
 				t.Fatalf("expected manual recovery, got %v", err)
 			}
@@ -228,6 +306,7 @@ type migrationBackend struct {
 	policy      []string
 	failure     string
 	preCopy     string
+	bandwidth   int64
 	mu          sync.Mutex
 	events      []string
 	tokens      map[string]string
@@ -278,11 +357,20 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 				return err
 			}
 			action = q.Action
+			switch action {
+			case "prepare", "base-present", "send-base", "receive-base", "send-disk", "receive-disk", "metadata":
+				if q.Bandwidth != b.bandwidth || q.Scheduled {
+					return fmt.Errorf("%s: unexpected bandwidth %d or scheduled=%t", action, q.Bandwidth, q.Scheduled)
+				}
+			}
 			if strings.HasPrefix(action, "pre-") && q.Job != nil && h.Name == "a" {
 				j := *q.Job
 				switch action {
 				case "pre-create":
 					j.ID, j.StartID, j.Pending = "job-id", "boot-id", "snapshot-id"
+					if b.failure == "lost-bandwidth" {
+						j.Bandwidth = 0
+					}
 				case "pre-confirm":
 					if j.Pending != b.preCopy || b.count("b/receive-disk") != 1 {
 						return errors.New("confirmation without matching transfer")
@@ -425,7 +513,7 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 			if b.failure == "legacy-"+h.Name {
 				return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{SerializedPayload: true})
 			}
-			return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{DirectBtrfs: true, SerializedPayload: true, PeerMigration: true, BoundReceipts: true, Generations: true, PreCopy: b.failure != "old-"+h.Name})
+			return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{DirectBtrfs: true, SerializedPayload: true, PeerMigration: true, BoundReceipts: true, Generations: true, PreCopy: b.failure != "old-"+h.Name, BandwidthSupport: b.failure != "no-bandwidth-"+h.Name, CutoverAdmission: b.failure != "no-admission"})
 		case "receive-probe":
 			_, err := io.WriteString(out, "probe-ticket")
 			return err
@@ -467,7 +555,11 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 			_, err := io.WriteString(out, "send-disk-ticket")
 			return err
 		case "import":
-			if !reflect.DeepEqual(args, append([]string{"migration-disk", "import", "--grant-start"}, b.policy...)) {
+			want := []string{"migration-disk", "import", "--grant-start"}
+			if b.bandwidth != 0 {
+				want = append(want, "--bandwidth", fmt.Sprintf("%dB/s", b.bandwidth))
+			}
+			if !reflect.DeepEqual(args, append(want, b.policy...)) {
 				return errors.New("import policy mismatch")
 			}
 			if _, err := io.WriteString(out, "metadata-ticket"); err != nil {
@@ -510,7 +602,7 @@ func TestMigrationCleanupAfterFailedStart(t *testing.T) {
 	for _, mode := range []string{"--cold", "--pre-copy"} {
 		t.Run(mode, func(t *testing.T) {
 			b := newMigrationBackend(t, nil, "start")
-			_, _, err := run(router(b.run), "migrate", "a/vm", "--to", "b", mode)
+			_, _, err := run(b.router(), "migrate", "a/vm", "--to", "b", mode)
 			if err == nil || !strings.Contains(err.Error(), "start failed") || b.count("b/start") != 1 || b.count("a/cleanup") != 1 || b.count("a/cutover-report") != 0 {
 				t.Fatalf("events=%v err=%v", b.events, err)
 			}
@@ -536,11 +628,35 @@ func TestMigrationPlacementRecheckedBeforeFence(t *testing.T) {
 	}
 }
 
+func TestMigrationBandwidth(t *testing.T) {
+	for _, values := range [][]string{nil, {""}, {"0B/s"}, {"-1MiB/s"}, {"1bogus"}, {"1MiB/s", "--bandwidth", "2MiB/s"}} {
+		b := newMigrationBackend(t, nil, "")
+		args := append([]string{"migrate", "a/vm", "--to", "b", "--bandwidth"}, values...)
+		if _, _, err := run(router(b.run), args...); err == nil || !strings.Contains(err.Error(), "--bandwidth") || len(b.events) != 0 {
+			t.Fatalf("%v: events=%v err=%v", args, b.events, err)
+		}
+	}
+	for _, failure := range []string{"no-bandwidth-a", "no-bandwidth-b", "lost-bandwidth", ""} {
+		b := newMigrationBackend(t, nil, failure)
+		b.bandwidth = 2 << 20
+		r := b.router()
+		r.LocalHost = "a"
+		_, _, err := run(r, "migrate", "vm", "--to", "b", "--pre-copy", "--bandwidth", "2MiB/s")
+		if failure == "" {
+			if err != nil || b.count("b/receive-disk") != 2 || b.count("b/import") != 1 {
+				t.Fatalf("events=%v err=%v", b.events, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "bandwidth") || b.count("a/prepare") != 0 || b.count("a/disk-prepare") != 0 {
+			t.Fatalf("%s: events=%v err=%v", failure, b.events, err)
+		}
+	}
+}
+
 func TestMigrationPreCopy(t *testing.T) {
 	for _, failure := range []string{"old-a", "old-b", "receive-disk", "success"} {
 		t.Run(failure, func(t *testing.T) {
 			b := newMigrationBackend(t, []string{"--pool", "shared"}, failure)
-			_, progress, err := run(router(b.run), "migrate", "a/vm", "--to", "b", "--pre-copy", "--pool", "shared")
+			_, progress, err := run(b.router(), "migrate", "a/vm", "--to", "b", "--pre-copy", "--pool", "shared")
 			if failure == "success" {
 				if err != nil || b.count("a/send-disk") != 2 || b.count("a/send-base") != 1 || b.count("b/start") != 1 || !strings.Contains(progress, "final delta") {
 					t.Fatalf("pre-copy: %v %s %v", b.events, progress, err)
@@ -557,7 +673,7 @@ func TestMigrationPreCopy(t *testing.T) {
 
 func TestMigrationReusesSharedBase(t *testing.T) {
 	backend := newMigrationBackend(t, nil, "")
-	r := router(backend.run)
+	r := backend.router()
 	for _, name := range []string{"vm-one", "vm-two"} {
 		if out, stderr, err := run(r, "migrate", "a/"+name, "--to", "b"); err != nil || !strings.Contains(out, "b/"+name) {
 			t.Fatalf("out=%s stderr=%s err=%v", out, stderr, err)

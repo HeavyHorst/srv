@@ -9,7 +9,7 @@ if [ "$#" -eq 0 ]; then
     exit 1
 fi
 backup() {
-    ssh -T -o BatchMode=yes "$SRV_ADMIN" backup "$@" --store "$BACKUP_STORE" --wait
+    ssh -T -o BatchMode=yes "$SRV_ADMIN" backup "$@" --store "$BACKUP_STORE" --wait --automatic
 }
 for vm do
     result=$(backup create "$vm" ${FREEZE:-})

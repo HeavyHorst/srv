@@ -218,7 +218,7 @@ func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, 
 	// No runner admission while holding payload: hydration/drain can otherwise
 	// form a lock cycle. Match import's payload -> admission order. Surviving
 	// Btrfs children retain it until their destructive work ends.
-	ctx, release, err := storage.AcquirePayload(ctx, p.cfg.DataDirAbs())
+	ctx, release, err := p.acquirePayload(ctx, nil)
 	if err != nil {
 		return r, err
 	}

@@ -14,10 +14,11 @@ import (
 
 	"srv/internal/offsite"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 const usage = `usage: srv backup
-  run [--full-every 7] [--hook PATH] STATE_DIR DATA_DIR ADMIN_ALIAS VAULT_ALIAS_OR_ARCHIVE
+  run [--automatic] [--full-every 7] [--hook PATH] STATE_DIR DATA_DIR ADMIN_ALIAS VAULT_ALIAS_OR_ARCHIVE
   status STATE_DIR
   store DIRECTORY
   import-bundle STORE_JSON BUNDLE MANIFEST
@@ -27,7 +28,7 @@ const usage = `usage: srv backup
   restore ARCHIVE ID RECEIPT NEW_TARGET
   export-vm ARCHIVE ID RECEIPT SCRATCH NAME > vm.tar.zst
   restore-test ARCHIVE ID RECEIPT SCRATCH
-  maintain [--keep-daily 7 --keep-weekly 4 --keep-monthly 12] [--apply] ARCHIVE SCRATCH
+  maintain [--automatic] [--keep-daily 7 --keep-weekly 4 --keep-monthly 12] [--apply] ARCHIVE SCRATCH
   admin-source [run options] STATE_DIR DATA_DIR ADMIN_ALIAS VAULT_ALIAS_OR_ARCHIVE
   admin-recovery ARCHIVE SCRATCH
   admin-maintenance [retention options] ARCHIVE SCRATCH
@@ -40,16 +41,40 @@ func Run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		fmt.Fprintln(out, usage)
 		return nil
 	}
+	var err error
 	action := args[0]
-	if strings.HasPrefix(action, "admin-") {
-		var err error
-		args, err = forcedCommand(args, strings.Fields(os.Getenv("SSH_ORIGINAL_COMMAND")))
+	forced := strings.HasPrefix(action, "admin-")
+	if forced {
+		request := strings.Fields(os.Getenv("SSH_ORIGINAL_COMMAND"))
+		if len(request) == 5 && request[0] == "export-vm" && request[4] == "--restore" {
+			request = request[:4]
+			ctx = transfer.WithPriority(ctx, transfer.Restore)
+		}
+		args, err = forcedCommand(args, request)
 		if err != nil {
 			return err
 		}
 		action = args[0]
 	}
+	if action != "status" {
+		ctx, err = transfer.StandaloneContext(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if forced && action == "export-vm" {
+		out = transfer.Writer(ctx, out, transfer.Send, "")
+	}
 	fs := flag.NewFlagSet(action, flag.ContinueOnError)
+	var automatic bool
+	if action == "store" {
+		// The vault key fixes the directory. Only a scheduled upload can
+		// lower its priority; legacy clients send just "store".
+		automatic = os.Getenv("SSH_ORIGINAL_COMMAND") == "store --automatic"
+	}
+	if action == "run" || action == "maintain" {
+		fs.BoolVar(&automatic, "automatic", false, "use scheduled backup priority")
+	}
 	var interval int
 	var hook string
 	var r retention
@@ -66,6 +91,11 @@ func Run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if action == "restore" {
+		ctx = transfer.WithPriority(ctx, transfer.Restore)
+	} else if automatic {
+		ctx = transfer.WithPriority(ctx, transfer.Backup)
 	}
 	a := fs.Args()
 	n := map[string]int{"run": 4, "status": 1, "store": 1, "list": 1, "verify": 3, "restore": 4, "restore-test": 4, "export-vm": 5, "maintain": 2, "import-bundle": 3, "prune-orphans": 1}[action]

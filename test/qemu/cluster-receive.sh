@@ -13,6 +13,14 @@ if [ "$1" = subvolume ] && [ "$2" = delete ] && [ -f /run/cut-prune ]; then
     esac
 fi
 # Hold a real Btrfs receive after the SSH stream has started.
+if [ "$1" = receive ] && [ -f /run/yield-live ]; then
+    rm /run/yield-live
+    echo RECEIVING >/dev/ttyS0
+    # No child may inherit the payload lock: only runner cancellation
+    # can terminate this stopped helper and admit the cold receive.
+    kill -STOP "$$"
+    exit 1
+fi
 if [ "$1" = receive ] && [ -f /run/hold ]; then
     {
         # A live delta can be smaller than the 256 KiB cold fault prefix.

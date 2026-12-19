@@ -192,7 +192,7 @@ for module in virtio_pci virtio_blk virtio_net btrfs "$(cat /module)"; do /sbin/
 ip link set lo up
 ip link set eth0 up
 mount -t btrfs /dev/vda /disk
-chmod 755 /
+chmod 755 / /etc
 if [ "$1" = a ]; then
     ip addr add 192.0.2.1/24 dev eth0
     test "$(cat /sys/block/vdd/serial)" = srv-test-drill
@@ -272,12 +272,13 @@ Host source recovery maintenance
     UserKnownHostsFile /etc/vault_hosts
 EOF
     mkdir /run/sshd
-    /sbin/sshd -e -f /dev/null -h /server -o AuthorizedKeysFile=/source-root -o PasswordAuthentication=no -o AllowUsers=root
+    /sbin/sshd -e -f /dev/null -h /server -o SetEnv=SRV_VM_RUNNER_SOCKET=/run/runner.sock -o AuthorizedKeysFile=/source-root -o PasswordAuthentication=no -o AllowUsers=root
     export SRV_BACKUP_SOURCE=source SRV_BACKUP_RECOVERY=recovery SRV_BACKUP_MAINTENANCE=maintenance
     export HOME=/tmp TS_NO_LOGS_NO_SUPPORT=true
     /front.test -test.v -test.run '^TestBackupSource$' -test.timeout=300s
 else
     ip addr add 192.0.2.2/24 dev eth0
+    export SRV_TRANSFER_STANDALONE=1
     mkdir /scratch /run/sshd
     mkdir -m 700 /disk/archive /disk/vm /disk/host /disk/cold
     chown 101:101 /disk/archive /disk/vm /disk/host
@@ -285,7 +286,7 @@ else
     mkdir -p /disk/s3/backups
     /sbin/versitygw --access testuser --secret test-only-secret posix /disk/s3 >/tmp/gateway.log 2>&1 &
     timeout 15 sh -c 'until nc -w 1 127.0.0.1 7070 </dev/null; do sleep .2; done' || { cat /tmp/gateway.log; exit 1; }
-    /sbin/sshd -e -f /dev/null -h /server -o AuthorizedKeysFile=/allowed-%u -o PasswordAuthentication=no -o 'AllowUsers=vault root'
+    /sbin/sshd -e -f /dev/null -h /server -o SetEnv=SRV_TRANSFER_STANDALONE=1 -o AuthorizedKeysFile=/allowed-%u -o PasswordAuthentication=no -o 'AllowUsers=vault root'
     echo VAULT-READY
     # Only RAW uses desync. The second upload must contain exactly one new
     # chunk and no additional bytes for the unchanged root and file volume.

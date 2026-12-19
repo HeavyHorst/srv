@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 const layout = "20060102T150405.000000000Z"
@@ -224,7 +225,7 @@ func verify(ctx context.Context, dir string, g generation) error {
 			return err
 		}
 		h := sha256.New()
-		_, err = io.Copy(h, f)
+		_, err = io.Copy(h, transfer.Reader(ctx, f, transfer.Read, ""))
 		f.Close()
 		if err != nil {
 			return err

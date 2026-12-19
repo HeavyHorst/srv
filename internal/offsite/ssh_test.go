@@ -11,9 +11,225 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/folbricht/desync"
+
+	"srv/internal/transfer"
 )
+
+func TestSSHStalledStoreWithHealthyTransport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		stop := watchSSH(conn, func() error { return nil })
+		defer stop()
+		defer conn.Close()
+		defer peer.Close()
+		s := &sshObjects{conn: conn, r: bufio.NewReader(conn), w: conn}
+		go io.Copy(io.Discard, peer)
+		ctx, cancel := context.WithTimeout(t.Context(), 7*time.Hour)
+		defer cancel()
+		start := time.Now()
+		if _, err := s.Has(ctx, "srv-store-v1"); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 6*time.Hour {
+			t.Fatalf("stalled command: %v after %s", err, time.Since(start))
+		}
+	})
+}
+
+func TestSSHRemoteBudgetWait(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		stop := watchSSH(conn, func() error { return nil })
+		defer stop()
+		defer conn.Close()
+		defer peer.Close()
+		ctx := transfer.WithGrant(t.Context(), func(_ context.Context, r transfer.Request) error {
+			switch r.Direction {
+			case transfer.Read, transfer.Write, transfer.Receive:
+				time.Sleep(11 * time.Minute)
+			}
+			return nil
+		}, "vault")
+		done := make(chan error, 1)
+		go func() {
+			done <- serveSSH(ctx, "vault", dir, "full", "srv-store-v1 vault", peer, peer)
+			peer.Close()
+		}()
+		s := &sshObjects{conn: conn, r: bufio.NewReader(conn), w: conn}
+		if _, err := readLine(s.r); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if err := s.Put(t.Context(), "srv-store-v1", []byte("data")); err != nil || time.Since(start) != 22*time.Minute {
+			t.Fatalf("remote receive and disk write: %v after %s", err, time.Since(start))
+		}
+		start = time.Now()
+		if got, err := s.Get(t.Context(), "srv-store-v1", 4); err != nil || string(got) != "data" || time.Since(start) != 11*time.Minute {
+			t.Fatalf("remote disk read: %q, %v after %s", got, err, time.Since(start))
+		}
+		if _, err := io.WriteString(conn, "end\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestSSHExchangeIdleTimeout(t *testing.T) {
+	for _, mode := range []string{"progress", "throttled", "stalled", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				conn, peer := net.Pipe()
+				closed := make(chan struct{})
+				stop := watchSSH(conn, func() error {
+					if mode == "stalled" {
+						// An unanswered probe must not renew the deadline.
+						<-closed
+						return net.ErrClosed
+					}
+					return nil
+				})
+				defer stop()
+				defer close(closed)
+				defer conn.Close()
+				defer peer.Close()
+				s := &sshObjects{conn: conn, r: bufio.NewReader(conn), w: conn}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if mode == "throttled" {
+					ctx = transfer.WithGrant(ctx, func(context.Context, transfer.Request) error {
+						time.Sleep(11 * time.Minute)
+						return nil
+					}, "slow")
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					if _, err := readLine(bufio.NewReader(peer)); err != nil {
+						return
+					}
+					io.WriteString(peer, "data 3\na")
+					switch mode {
+					case "stalled":
+						return
+					case "cancel":
+						cancel()
+						return
+					}
+					for _, b := range []string{"b", "c"} {
+						time.Sleep(6 * time.Minute)
+						io.WriteString(peer, b)
+					}
+				}()
+				start := time.Now()
+				got, err := s.Get(ctx, "key", 3)
+				conn.Close()
+				<-done
+				switch mode {
+				case "stalled":
+					if !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) != 10*time.Minute {
+						t.Fatalf("stall: %v after %s", err, time.Since(start))
+					}
+				case "cancel":
+					if !errors.Is(err, context.Canceled) || time.Since(start) != 0 {
+						t.Fatalf("cancel: %v after %s", err, time.Since(start))
+					}
+				default:
+					if err != nil || string(got) != "abc" {
+						t.Fatalf("get: %q, %v", got, err)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestSSHThrottledUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		stop := watchSSH(conn, func() error { return nil })
+		defer stop()
+		defer conn.Close()
+		defer peer.Close()
+		s := &sshObjects{conn: conn, r: bufio.NewReader(conn), w: conn}
+		ctx := transfer.WithGrant(t.Context(), func(context.Context, transfer.Request) error {
+			time.Sleep(11 * time.Minute)
+			return nil
+		}, "slow")
+		data := make([]byte, transfer.Chunk+1)
+		go func() {
+			r := bufio.NewReader(peer)
+			if _, err := readLine(r); err != nil {
+				return
+			}
+			if _, err := io.CopyN(io.Discard, r, int64(len(data))); err == nil {
+				io.WriteString(peer, "ok\n")
+			}
+		}()
+		if err := s.Put(ctx, "key", data); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestSSHPayloadBudgets(t *testing.T) {
+	for name, priority := range map[string]transfer.Priority{"manual": transfer.Manual, "backup": transfer.Backup, "restore": transfer.Restore} {
+		t.Run(name, func(t *testing.T) { testSSHPayloadBudgets(t, priority) })
+	}
+}
+
+func testSSHPayloadBudgets(t *testing.T, priority transfer.Priority) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	charged := map[transfer.Direction]int{}
+	ctx := transfer.WithGrant(t.Context(), func(_ context.Context, req transfer.Request) error {
+		if req.Priority != priority {
+			t.Errorf("request %+v, want priority %d", req, priority)
+		}
+		charged[req.Direction] += req.Bytes
+		return nil
+	}, "vault")
+	s := &sshObjects{name: "vault"}
+	client := transfer.WithPriority(ctx, priority)
+	command := s.command(client)
+	if s.command(transfer.WithPriority(ctx, transfer.Cutover)) != "srv-store-v1 vault" {
+		t.Fatal("forwarded cutover priority")
+	}
+	const key = "srv-store-v1"
+	request := "put srv-store-v1 4\ndata" + "get srv-store-v1 4\nend\n"
+	var reply bytes.Buffer
+	if err := serveSSH(ctx, "vault", dir, "full", command, strings.NewReader(request), &reply); err != nil {
+		t.Fatal(err)
+	}
+	if charged[transfer.Read] != 4 || charged[transfer.Write] != 4 || charged[transfer.Send] != 4 || charged[transfer.Receive] != 4 {
+		t.Fatalf("server payload charges: %v", charged)
+	}
+	clear(charged)
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	s.conn, s.r, s.w = conn, bufio.NewReader(&reply), io.Discard
+	if hello, err := readLine(s.r); err != nil || hello != command+" full" {
+		t.Fatalf("greeting %q, %v", hello, err)
+	}
+	if err := s.Put(client, key, []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Get(client, key, 4); err != nil || string(got) != "data" {
+		t.Fatalf("get: %q, %v", got, err)
+	}
+	if len(charged) != 2 || charged[transfer.Send] != 4 || charged[transfer.Receive] != 4 {
+		t.Fatalf("client payload charges: %v", charged)
+	}
+}
 
 func TestSSHChunkBatches(t *testing.T) {
 	// The full batch is present. The last chunk needs a PUT before the index.
@@ -44,6 +260,7 @@ func TestSSHChunkBatches(t *testing.T) {
 }
 
 func TestSSHStoreRoles(t *testing.T) {
+	t.Setenv("SRV_TRANSFER_STANDALONE", "1")
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -93,6 +310,7 @@ func TestSSHStoreRoles(t *testing.T) {
 }
 
 func TestSSHStoreSharesDirectoryLock(t *testing.T) {
+	t.Setenv("SRV_TRANSFER_STANDALONE", "1")
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -114,7 +332,7 @@ func TestSSHStoreSharesDirectoryLock(t *testing.T) {
 	if err := unlock(); err != nil {
 		t.Fatal(err)
 	}
-	for _, cmd := range []string{"", "srv-store-v1 other", "srv-store-v1 v full"} {
+	for _, cmd := range []string{"", "srv-store-v1 other", "srv-store-v1 v full", "srv-store-v1 v cutover", "srv-store-v1 v 0", "srv-store-v1 v restore backup"} {
 		if serve(cmd) == nil {
 			t.Fatalf("accepted %q", cmd)
 		}

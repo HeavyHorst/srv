@@ -6,10 +6,85 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+// Cutover identifies the one migration allowed to publish during a reservation.
+type Cutover struct{ Name, SourceID, Token, Peer string }
+
+// PayloadAdmission runs independently in the service and the runner. Count
+// non-yielding waiters before they queue on the inherited cross-process flock.
+// Only live pre-copy can be interrupted, never a final receive or publication.
+type PayloadAdmission struct {
+	mu             sync.Mutex
+	reserved       *Cutover
+	active, finals int
+	live           map[context.Context]context.CancelFunc
+}
+
+func (a *PayloadAdmission) Reserve(key Cutover) (func(), error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active != 0 || a.reserved != nil {
+		return nil, errors.New("target busy with payload transfer or cutover")
+	}
+	a.reserved = &key
+	a.cancelLive()
+	return func() {
+		a.mu.Lock()
+		a.reserved = nil
+		a.mu.Unlock()
+	}, nil
+}
+
+// Enter takes a nil key for ordinary work and the authenticated identity for
+// a final transfer. A lost reservation cannot release a still-running writer.
+func (a *PayloadAdmission) Enter(key *Cutover) (func(), error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.reserved != nil && (key == nil || *a.reserved != *key) {
+		return nil, errors.New("migration cutover in progress; retry payload transfer")
+	}
+	a.active++
+	if key != nil {
+		a.finals++
+		a.cancelLive()
+	}
+	return func() {
+		a.mu.Lock()
+		a.active--
+		if key != nil {
+			a.finals--
+		}
+		a.mu.Unlock()
+	}, nil
+}
+
+func (a *PayloadAdmission) Live(ctx context.Context, cancel context.CancelFunc) (func(), error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.reserved != nil || a.finals != 0 {
+		return nil, errors.New("migration cutover in progress; retry pre-copy")
+	}
+	if a.live == nil {
+		a.live = make(map[context.Context]context.CancelFunc)
+	}
+	a.live[ctx] = cancel
+	return func() {
+		a.mu.Lock()
+		delete(a.live, ctx)
+		a.mu.Unlock()
+	}, nil
+}
+
+func (a *PayloadAdmission) cancelLive() {
+	for _, stop := range a.live {
+		stop()
+	}
+}
 
 type inheritedLocksKey struct{}
 

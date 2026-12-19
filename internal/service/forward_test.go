@@ -34,6 +34,7 @@ import (
 	"srv/internal/model"
 	"srv/internal/provision"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 	"srv/internal/vmrunner"
 )
 
@@ -180,6 +181,10 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	var direct atomic.Bool
+	var refuseCutover atomic.Bool
+	var reserved sync.Map
+	var budget [2]atomic.Pointer[transfer.Scheduler]
+	var network [2][4]atomic.Int64
 	who := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("addr") == "remote" {
 			_ = json.NewEncoder(w).Encode(apitype.WhoIsResponse{Node: &tailcfg.Node{StableID: "laptop"}, UserProfile: &tailcfg.UserProfile{LoginName: "alice@example.com"}})
@@ -235,7 +240,7 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 				return
 			}
 			runner := filepath.Base(r.Context().Value(http.LocalAddrContextKey).(net.Addr).String())
-			result := vmrunner.MigrationDiskResult{SerializedPayload: true, DirectBtrfs: true, PreCopy: true, Generations: true, BoundReceipts: legacyRunner.Load() != runner}
+			result := vmrunner.MigrationDiskResult{SerializedPayload: true, DirectBtrfs: true, PreCopy: true, Generations: true, BoundReceipts: legacyRunner.Load() != runner, CutoverAdmission: true}
 			binding := [2]string{q.ReceiverPeer, strings.ToLower(q.ReceiverLogin)}
 			if q.Action == "receive-disk" || q.Action == "drop-precopy" || q.Action == "publish" || q.Action == "discard" {
 				token := q.Token
@@ -250,6 +255,17 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 			}
 			switch q.Action {
 			case "check":
+			case "reserve-cutover":
+				if refuseCutover.Swap(false) {
+					http.Error(w, "target busy", http.StatusConflict)
+					return
+				}
+				reserved.Store(q.Token, runner)
+				defer reserved.Delete(q.Token)
+				io.WriteString(w, "ready\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				return
 			case "cleanup":
 				if interruptCleanup.Swap(false) {
 					http.Error(w, "interrupted cleanup", 409)
@@ -279,6 +295,16 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 				_, _ = w.Write(data.([]byte))
 				return
 			case "receive-disk":
+				if !q.PreCopy {
+					for _, app := range apps {
+						// Only a local coordinator already holds its source
+						// command lease across all steps instead of reserving it.
+						if direct.Load() && filepath.Base(app.cfg.VMRunnerSocketPath) != runner {
+							continue
+						}
+						checkCutoverExcludesSnapshot(t, app)
+					}
+				}
 				if prior, _ := bindings.LoadOrStore(q.Token, binding); prior != binding {
 					http.Error(w, "different receiver on retry", 409)
 					return
@@ -293,6 +319,9 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 				}
 				receivedDisks.Store(q.Token, data)
 			case "publish":
+				if owner, _ := reserved.Load(q.Token); owner != runner {
+					t.Error("cutover reservation lost before metadata publication")
+				}
 				for _, a := range apps {
 					inst, err := a.store.GetInstance(r.Context(), q.Name)
 					if err == nil && inst.ID == q.InstanceID {
@@ -357,6 +386,17 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 			t.Fatal(err)
 		}
 		app := &App{cfg: cfg, store: st, provisioner: p, log: logger, localAPI: localAPI}
+		index := len(apps)
+		app.transfers = transfer.Budget{Acquire: func(ctx context.Context, q transfer.Request) (time.Time, error) {
+			if s := budget[index].Load(); s != nil {
+				w := transfer.Writer(s.Budget.Context(ctx, q.Job), io.Discard, q.Direction, q.Pool)
+				if _, err := w.Write(make([]byte, q.Bytes)); err != nil {
+					return time.Time{}, err
+				}
+			}
+			network[index][q.Direction].Add(int64(q.Bytes))
+			return time.Now(), nil
+		}}
 		app.migrationDial = (&net.Dialer{}).DialContext
 		app.backendID = "fixture-" + name
 		p.SetCleanup(app.backendID, app.closeInstanceGateways)
@@ -453,6 +493,10 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 	if err := router.Run(ctx, actor, []string{"migrate", "a/demo", "--to", "b"}, nil, &out, &stderr); err == nil || !strings.Contains(err.Error(), "source not prepared") || !strings.Contains(stderr.String(), "host key pin mismatch") {
 		t.Fatalf("expected pinned direct route failure: %v %s", err, &stderr)
 	}
+	refuseCutover.Store(true)
+	if err := router.Run(ctx, actor, []string{"migrate", "a/demo", "--to", "b", "--cold"}, nil, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "cutover admission failed (source not prepared)") {
+		t.Fatalf("expected admission failure before fencing: %v", err)
+	}
 	if _, err := apps[0].store.GetMigration(ctx, source.ID); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("failed preflight created a migration fence: %v", err)
 	}
@@ -492,7 +536,27 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 		if err := router.Run(ctx, localAdmin, []string{"migrate", "a/demo", "--to", "b", "--prepare"}, nil, &out, &stderr); err == nil || !strings.Contains(err.Error(), "artifact owner") || halted.Load() {
 			t.Fatalf("target did not reject foreign owner before preparation: %v %s", err, &stderr)
 		}
-		run("a/demo", "--to", "b", "--prepare")
+		// No per-job cap. Make each host the only bottleneck in turn.
+		for i, d := range []transfer.Direction{transfer.Send, transfer.Receive} {
+			var limits transfer.Limits
+			limits.Rates[d] = int64(len(payload)) * 2
+			s, err := transfer.New(limits, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			budget[i].Store(s)
+			beforeSend, beforeReceive := network[0][transfer.Send].Load(), network[1][transfer.Receive].Load()
+			start := time.Now()
+			if i == 0 {
+				run("a/demo", "--to", "b", "--prepare")
+			} else {
+				run("sync", "a/demo")
+			}
+			budget[i].Store(nil)
+			if sent, received := network[0][transfer.Send].Load()-beforeSend, network[1][transfer.Receive].Load()-beforeReceive; sent != int64(len(payload)) || received != sent || time.Since(start) < 400*time.Millisecond {
+				t.Fatalf("SSH direction %d payload %d bytes, sent %d, received %d in %s", d, len(payload), sent, received, time.Since(start))
+			}
+		}
 		status := newServiceTestSession(ctx, "", false, []string{"migrate", "status", "demo"})
 		apps[0].handleSession(status)
 		if status.exitCode != 0 || apps[0].migrations != nil || !strings.Contains(status.stdout.String(), "token=") {
@@ -793,7 +857,9 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 			t.Fatal(err)
 		}
 		direct.Store(true)
-		transport := &migrationStartRecorder{Transport: migrationTransport{apps[0]}}
+		transport := &migrationStartRecorder{Transport: migrationTransport{apps[0]}, beforeStart: func() {
+			checkCutoverExcludesSnapshot(t, apps[1])
+		}}
 		r := front.Router{LocalHost: "a", Hosts: hosts, Transport: transport}
 		for _, args := range [][]string{{"migrate", "demo", "--to", "b", "--prepare", "--max-downtime", "1h"}, {"migrate", "sync", "demo"}} {
 			stderr.Reset()
@@ -850,15 +916,32 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 
 var errTargetBoot = errors.New("target boot unavailable")
 
+func checkCutoverExcludesSnapshot(t *testing.T, app *App) {
+	t.Helper()
+	lease, err := app.beginCommand()
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer lease.Release()
+	probe, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := lease.PromoteToSnapshot(probe); err == nil || !strings.Contains(err.Error(), "cutover in progress") {
+		t.Errorf("snapshot during cutover on %s: %v", app.cfg.Hostname, err)
+	}
+}
+
 // Stop at the guest boot boundary; this fixture has no Firecracker process.
 type migrationStartRecorder struct {
 	front.Transport
-	start string
-	token string
+	beforeStart func()
+	start       string
+	token       string
 }
 
 func (r *migrationStartRecorder) Run(ctx context.Context, h front.Host, a model.Actor, args []string, in io.Reader, out, stderr io.Writer) error {
 	if len(args) == 4 && args[0] == "start" && args[2] == "--migration-token" && args[3] != "" {
+		r.beforeStart()
 		r.start = h.Name + "/" + args[1]
 		r.token = args[3]
 		return errTargetBoot

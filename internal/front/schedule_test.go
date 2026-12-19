@@ -116,6 +116,71 @@ func (f scheduleTransport) Run(_ context.Context, _ Host, _ model.Actor, args []
 	return f(args, out)
 }
 
+func TestTransferLostCutoverReservation(t *testing.T) {
+	for _, failure := range []error{nil, io.ErrClosedPipe} {
+		drop := make(chan struct{})
+		r := Router{Transport: scheduleTransport(func(_ []string, out io.Writer) error {
+			if _, err := io.WriteString(out, "ready\n"); err != nil {
+				return err
+			}
+			<-drop
+			return failure
+		})}
+		ctx, cancelTransfer := context.WithCancelCause(t.Context())
+		release, err := r.reserveCutover(t.Context(), Host{Name: "target"}, model.Actor{}, vmrunner.MigrationDiskRequest{}, "reserve-cutover", cancelTransfer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		importCtx, cancel := context.WithCancel(ctx)
+		close(drop)
+		select {
+		case <-importCtx.Done():
+			if !strings.Contains(context.Cause(importCtx).Error(), "lost cutover reservation on target") {
+				t.Error(context.Cause(importCtx))
+			}
+		case <-time.After(time.Second):
+			t.Error("metadata import still running after losing admission")
+		}
+		cancel()
+		release()
+	}
+}
+
+func TestScheduledRoundUsesJournalBandwidth(t *testing.T) {
+	job := model.PreCopy{ID: "job", InstanceID: "vm", StartID: "boot", Target: "b", Pending: "next", Interval: time.Minute, Bandwidth: 1 << 20}
+	stop := errors.New("stop at receiver")
+	for _, scheduled := range []bool{true, false} {
+		r := Router{Transport: scheduleTransport(func(args []string, out io.Writer) error {
+			data, err := base64.RawURLEncoding.DecodeString(args[1])
+			var q vmrunner.MigrationDiskRequest
+			if err != nil || json.Unmarshal(data, &q) != nil {
+				t.Fatal(args)
+			}
+			if q.Action == "pre-status" || q.Action == "pre-sync" {
+				return json.NewEncoder(out).Encode(job)
+			}
+			if !q.PreCopy || q.Scheduled != scheduled || q.Bandwidth != job.Bandwidth {
+				t.Fatalf("scheduled=%t: %+v", scheduled, q)
+			}
+			if q.Action == "prepare" {
+				_, err := io.WriteString(out, `{"start_request_id":"boot","transfer":{"disk":{"id":"next"}}}`)
+				return err
+			}
+			if q.Action != "base-present" || q.Job != nil {
+				t.Fatalf("unexpected receiver request: %+v", q)
+			}
+			return stop
+		})}
+		s := preCopySession{router: &r, scheduled: scheduled}
+		if err := s.advance(t.Context(), "pre-status"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.sync(t.Context(), io.Discard); !errors.Is(err, stop) {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestSyncInvalidStartStaysPaused(t *testing.T) {
 	for _, inst := range []model.Instance{
 		{ID: "vm", State: model.StateStopped, StartRequestID: "original"},

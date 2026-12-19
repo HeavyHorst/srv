@@ -2,6 +2,33 @@
 
 A volume is an extra writable disk owned by one VM. The VM owner or an admin can list volumes while the VM runs. Stop the VM before changing disks or policies. Saved RAM, unfinished migrations and pending recovery can block changes. Native Orbs do not support volumes.
 
+## Share transfer limits between pools
+
+Add these optional fields to the root-owned `/etc/srv/volumes.json` on a VM host. The runner reads the limits at startup. Existing string mappings work unchanged.
+
+```json
+{
+  "pools": {"fast": "vg0", "thin": "vg0/pool"},
+  "devices": {"db": "/dev/vdb"},
+  "io_groups": {
+    "default": {"read": "800MiB/s", "write": "500MiB/s"},
+    "production": {"read": "1500MiB/s", "write": "800MiB/s"}
+  },
+  "pool_options": {
+    "fast": {"io_group": "production"},
+    "thin": {"io_group": "production"}
+  }
+}
+```
+
+`fast` and `thin` share the production budget. Btrfs, raw devices and pools without a group share `default`. An omitted group rate adds no restriction to the [host limits](../getting-started/multi-host.md#limit-transfer-traffic). Assign all aliases of the same pool to the same group. An unknown pool or group, conflicting aliases or an invalid rate prevents runner startup.
+
+The runner and service share logical transfer budgets. A backup from `thin` to a local image consumes production reads and default writes. Verification consumes reads. A local copy uses no network budget. The example timers use `--automatic` for low priority.
+
+`srv backup`, `srv-store` and `srv-cold-store` require a reachable runner with transfer support. Upgrade the vault commands before the source. On a dedicated vault without a runner, set `SRV_TRANSFER_STANDALONE=1` in the command environment and leave `SRV_VM_RUNNER_SOCKET` unset. This makes each process enforce its own environment limits, so two concurrent sessions can use twice the configured rate. Never give a vault account access to the privileged runner just to enable metering.
+
+Disk rates count image bytes and Btrfs stream bytes. A reader can fetch one buffer (up to 128 KiB per stream) before it gets credit to deliver those bytes. A reflink or snapshot alone consumes no stream budget. The kernel can read ahead, cache data, or write extra CoW metadata. These limits do not set physical device `io.max`, limit live guest I/O, or control DRBD replication.
+
 ## Add a disk
 
 ```bash

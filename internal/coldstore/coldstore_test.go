@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 const testID = "0e4071d6-9e11-4d1a-b827-e5dbd305ef3b"
@@ -193,6 +196,242 @@ func TestPipeline(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "intentional failure") || time.Since(start) > 4*time.Second {
 			t.Fatalf("stage %d did not cancel its peers promptly: %v", i, err)
 		}
+	}
+}
+
+func TestPipelineDirectFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	// Compare the child's pipe inode with the caller's, not just the bytes:
+	// a Go relay would deliver the same payload through a different pipe.
+	script := `#!/bin/sh
+if [ "$1" = send ]; then
+    [ /proc/self/fd/1 -ef "$PIPE" ] || exit 7
+    printf disk
+else
+    [ /proc/self/fd/0 -ef "$PIPE" ] || exit 8
+    cat
+fi
+`
+	if err := os.WriteFile(filepath.Join(dir, "btrfs"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, forced := range []string{"", "get", "put"} {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		defer w.Close()
+		t.Setenv("PIPE", fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), r.Fd()))
+		ctx := t.Context()
+		if forced == "" {
+			// A network cap must not wrap local disk streams.
+			ctx = transfer.WithBandwidth(ctx, 1)
+		}
+		if forced == "put" {
+			if _, err := w.WriteString("disk"); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := runPipeline(ctx, forced, nil, w, []string{"btrfs", "send"}); err != nil {
+			t.Fatalf("%q send: %v", forced, err)
+		}
+		w.Close()
+		var out strings.Builder
+		if forced == "get" {
+			_, err = io.Copy(&out, r)
+		} else {
+			err = runPipeline(ctx, forced, r, &out, []string{"btrfs", "receive"})
+		}
+		if err != nil || out.String() != "disk" {
+			t.Fatalf("%q receive: %q, %v", forced, out.String(), err)
+		}
+	}
+}
+
+func TestPipelineMeteredForcedFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	script := "#!/bin/sh\nif [ \"$1\" = send ]; then printf disk; else cat; fi\n"
+	if err := os.WriteFile(filepath.Join(dir, "btrfs"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	var got [4]int
+	ctx := transfer.WithGrant(t.Context(), func(_ context.Context, req transfer.Request) error {
+		got[req.Direction] += req.Bytes
+		return nil
+	}, "test")
+	if err := runPipeline(ctx, "get", nil, w, []string{"btrfs", "send"}); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	var out strings.Builder
+	if err := runPipeline(ctx, "put", r, &out, []string{"btrfs", "receive"}); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "disk" || got != [4]int{4, 4, 4, 4} {
+		t.Fatalf("output %q, charges %v", out.String(), got)
+	}
+}
+
+func TestPipelineTransferBytes(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	for name, script := range map[string]string{
+		"btrfs": `if [ "$1" = send ]; then printf disk; else cat; fi`,
+		"zstd":  `cat >/dev/null; printf %s "$1"`,
+		"ssh":   `if [ "$1" = get ]; then printf net; else cat; fi`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		forced   string
+		commands [][]string
+		in, out  string
+		want     [4]int
+	}{
+		{"", [][]string{{"btrfs", "send"}}, "", "disk", [4]int{transfer.Read: 4}},
+		{"", [][]string{{"btrfs", "receive"}}, "disk", "disk", [4]int{transfer.Write: 4}},
+		{"", [][]string{{"btrfs", "send"}, {"zstd", "net"}, {"ssh", "put"}}, "", "net", [4]int{transfer.Read: 4, transfer.Send: 3}},
+		{"", [][]string{{"ssh", "get"}, {"zstd", "disk"}, {"btrfs", "receive"}}, "", "disk", [4]int{transfer.Receive: 3, transfer.Write: 4}},
+		{"get", [][]string{{"btrfs", "send"}, {"zstd", "net"}}, "", "net", [4]int{transfer.Read: 4, transfer.Send: 3}},
+		{"put", [][]string{{"zstd", "disk"}, {"btrfs", "receive"}}, "net", "disk", [4]int{transfer.Receive: 3, transfer.Write: 4}},
+		{"get", [][]string{{"btrfs", "send"}}, "", "disk", [4]int{transfer.Read: 4, transfer.Send: 4}},
+		{"put", [][]string{{"btrfs", "receive"}}, "disk", "disk", [4]int{transfer.Receive: 4, transfer.Write: 4}},
+	} {
+		var mu sync.Mutex
+		var got [4]int
+		ctx := transfer.WithGrant(t.Context(), func(_ context.Context, r transfer.Request) error {
+			mu.Lock()
+			defer mu.Unlock()
+			got[r.Direction] += r.Bytes
+			return nil
+		}, "test")
+		var out strings.Builder
+		var in io.Reader
+		if tc.in != "" {
+			in = strings.NewReader(tc.in)
+		}
+		if err := runPipeline(ctx, tc.forced, in, &out, tc.commands...); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != tc.out || got != tc.want {
+			t.Fatalf("%v: output %q, charges %v, want %q, %v", tc.commands, out.String(), got, tc.out, tc.want)
+		}
+	}
+	// A failed grant must abort the pipeline, even if downstream helpers
+	// accept a truncated stream and exit successfully.
+	denied := errors.New("grant denied")
+	ctx := transfer.WithGrant(t.Context(), func(context.Context, transfer.Request) error { return denied }, "test")
+	if err := pipeline(ctx, nil, nil, []string{"btrfs", "send"}, []string{"zstd", "net"}, []string{"ssh", "put"}); !errors.Is(err, denied) {
+		t.Fatalf("lost relay failure: %v", err)
+	}
+}
+
+func TestPipelineCancelsBlockedGrant(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("READY", filepath.Join(dir, "ready"))
+	// Fail only after the final copy is waiting for credit. A Cmd.Wait
+	// that also waits for the copy would deadlock until the outer timeout.
+	script := "#!/bin/sh\nprintf disk\nwhile [ ! -f \"$READY\" ]; do :; done\nexit 7\n"
+	if err := os.WriteFile(filepath.Join(dir, "btrfs"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	throttled := transfer.WithGrant(ctx, func(ctx context.Context, _ transfer.Request) error {
+		if err := os.WriteFile(os.Getenv("READY"), nil, 0600); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}, "test")
+	err := pipeline(throttled, nil, io.Discard, []string{"btrfs", "send"})
+	if ctx.Err() != nil || !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "exit status 7") {
+		t.Fatalf("helper failure did not promptly cancel pending grant: %v", err)
+	}
+}
+
+type idleBody struct {
+	io.Reader
+	*http.ResponseController
+}
+
+func (r idleBody) CancelRead() { _ = r.SetReadDeadline(time.Now()) }
+
+type idleOutput struct{ *io.PipeWriter }
+
+func (w idleOutput) CancelWrite() { _ = w.CloseWithError(context.Canceled) }
+
+func TestPipelineFailedSendInterruptsIdleOutput(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(dir, "btrfs"), []byte("#!/bin/sh\nprintf disk\nexit 7\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r, w := io.Pipe()
+	defer r.Close()
+	done := make(chan error, 1)
+	go func() { done <- pipeline(t.Context(), nil, idleOutput{w}, []string{"btrfs", "send"}) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "exit status 7") {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("failed send blocked on output")
+	}
+}
+
+func TestPipelineFailedReceiveInterruptsIdleHTTP(t *testing.T) {
+	done := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := idleBody{r.Body, http.NewResponseController(w)}
+		done <- pipeline(r.Context(), body, io.Discard, []string{"sh", "-c", "exit 7"})
+	}))
+	defer srv.Close()
+	r, w := io.Pipe()
+	defer w.Close()
+	go func() {
+		if res, err := http.Post(srv.URL, "application/octet-stream", r); err == nil {
+			res.Body.Close()
+		}
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "exit status 7") {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("failed receive blocked on HTTP input")
+	}
+}
+
+func TestPipelineFailedReceiveInterruptsIdleSSH(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	// Keep the sender open without sending any more bytes until the receiver
+	// has failed. The forced command cannot wait for EOF from its caller.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	defer context.AfterFunc(ctx, func() { _ = w.Close() })()
+	ctx = transfer.WithGrant(ctx, func(context.Context, transfer.Request) error { return nil }, "test")
+	err = runPipeline(ctx, "put", r, io.Discard, []string{"sh", "-c", "exit 7"})
+	if ctx.Err() != nil || err == nil || !strings.Contains(err.Error(), "exit status 7") {
+		t.Fatalf("receiver failure did not interrupt idle input: %v", err)
 	}
 }
 

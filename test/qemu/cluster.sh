@@ -37,13 +37,20 @@ if [ "$1" = front ]; then
 fi
 if [ "$1" = a ]; then
     export SRV_MIGRATION_HOSTS_FILE=/migration.json
+    export SRV_TRANSFER_NETWORK_SEND=48MiB/s SRV_TRANSFER_NETWORK_RECEIVE=96MiB/s
 else
     export SRV_MIGRATION_SOURCES=${source:?}
+    export SRV_TRANSFER_NETWORK_SEND=80MiB/s SRV_TRANSFER_NETWORK_RECEIVE=64MiB/s
 fi
+export SRV_TRANSFER_DISK_READ=1500MiB/s SRV_TRANSFER_DISK_WRITE=800MiB/s SRV_TRANSFER_CONCURRENCY=2
 for module in $(cat /drivers) loop "$(cat /module)"; do modprobe "$module"; done
 mount -t cgroup2 none /sys/fs/cgroup
 echo '+cpu +memory +pids' >/sys/fs/cgroup/cgroup.subtree_control
 mkdir /sys/fs/cgroup/runner
+mkdir -p /etc/srv
+echo '{"load":{"directory":"/disk/backup-load"}}' >/etc/srv/backup-stores.json
+chmod 600 /etc/srv/backup-stores.json
+echo '{"io_groups":{"default":{"read":"1200MiB/s","write":"600MiB/s"}}}' >/etc/srv/volumes.json
 export SRV_DATA_DIR=/disk/data SRV_VM_RUNNER_SOCKET=/run/runner.sock SRV_NET_HELPER_SOCKET=/run/net.sock
 export SRV_COLD_STORAGE_HOST=192.0.2.2 SRV_COLD_STORAGE_KEY=/client SRV_COLD_STORAGE_KNOWN_HOSTS=/known_hosts
 export SRV_MIGRATION_STORE=/disk/transfer SRV_OUTBOUND_IFACE=eth0 SRV_EXTRA_KERNEL_ARGS=quiet
@@ -71,6 +78,22 @@ start_srv "$1"
 echo NODE-UP
 while read -r action; do
     case "$action" in
+        io-probe)
+            # Use a separate, disposable helper cgroup. Never move the runner
+            # or the guests. Buffered CoW writeback may not follow the writer.
+            if grep -qw io /sys/fs/cgroup/cgroup.controllers; then
+                echo +io >/sys/fs/cgroup/cgroup.subtree_control
+                cg=/sys/fs/cgroup/transfer-probe
+                mkdir "$cg"
+                dev=$(cat /sys/class/block/vda/dev)
+                echo "$dev wbps=4194304" >"$cg/io.max"
+                sh -ec 'echo $$ > /sys/fs/cgroup/transfer-probe/cgroup.procs; dd if=/dev/zero of=/disk/io-probe bs=1M count=8; sync'
+                echo IO-PROBE max "$(cat "$cg/io.max")" stat "$(cat "$cg/io.stat")"
+                rm /disk/io-probe
+                rmdir "$cg"
+            else
+                echo IO-PROBE no-io-controller
+            fi ;;
         local-disk) test -f /disk/data/instances/cold/disk/rootfs.img ;;
         evicted) test ! -e /disk/data/instances/cold/disk/rootfs.img ;;
         bytes) echo BYTES "$(cat /sys/class/net/eth0/statistics/tx_bytes)" ;;
@@ -158,6 +181,9 @@ EOF
             rm /run/hold ;;
         free) rm -f /disk/filler /disk/tail; sync ;;
         hold) touch /run/hold ;;
+        yield-live) touch /run/yield-live ;;
+        backup-active)
+            timeout 15 sh -c 'until test -f /disk/data/instances/saving/.offsite-*/rootfs; do sleep .01; done' ;;
         hold-live) touch /run/live /run/hold ;;
         truncate) touch /run/truncate; rm /run/hold ;;
         lose-ack)

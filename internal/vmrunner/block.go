@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 type BlockVolume struct {
@@ -203,8 +204,15 @@ const (
 )
 
 type blockPolicy struct {
-	Pools   map[string]string `json:"pools"`
-	Devices map[string]string `json:"devices"`
+	Pools   map[string]string         `json:"pools"`
+	Devices map[string]string         `json:"devices"`
+	Groups  map[string]transfer.Group `json:"io_groups"`
+	Options map[string]poolOptions    `json:"pool_options"`
+}
+
+type poolOptions struct {
+	Group       string `json:"io_group"`
+	Incremental *bool  `json:"incremental_backup"`
 }
 
 // Only this registry, never the frontend-writable device.json, authorizes
@@ -240,38 +248,45 @@ func readBlockState() (blockPolicy, blockClaims, error) {
 	return loadBlockState(true)
 }
 
-func loadBlockState(policy bool) (blockPolicy, blockClaims, error) {
+func readBlockPolicy() (blockPolicy, error) {
 	var p blockPolicy
-	claims := make(blockClaims)
-	dirs := []string{"/var", "/var/lib", blockDir}
-	if policy {
-		dirs = append(dirs, "/etc", "/etc/srv")
+	if err := readBlockJSON([]string{"/etc", "/etc/srv"}, blockConfig, &p); err != nil {
+		return blockPolicy{}, err
 	}
+	return p, nil
+}
+
+func readBlockJSON(dirs []string, path string, dst any) error {
 	for _, dir := range dirs {
 		if err := checkBlockOwner(dir, unix.S_IFDIR); err != nil {
-			return p, nil, err
+			return err
 		}
 	}
-	for _, file := range []struct {
-		path string
-		dst  any
-	}{{blockConfig, &p}, {blockDir + "/claims.json", &claims}} {
-		if !policy && file.path == blockConfig {
-			continue
+	if err := checkBlockOwner(path, unix.S_IFREG); err != nil {
+		if path != blockConfig && errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
-		if err := checkBlockOwner(file.path, unix.S_IFREG); err != nil {
-			if file.path != blockConfig && errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return p, nil, err
-		}
-		data, err := os.ReadFile(file.path)
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, dst)
+}
+
+func loadBlockState(policy bool) (blockPolicy, blockClaims, error) {
+	var p blockPolicy
+	var err error
+	if policy {
+		p, err = readBlockPolicy()
 		if err != nil {
 			return p, nil, err
 		}
-		if err := json.Unmarshal(data, file.dst); err != nil {
-			return p, nil, err
-		}
+	}
+	claims := make(blockClaims)
+	if err := readBlockJSON([]string{"/var", "/var/lib", blockDir}, blockDir+"/claims.json", &claims); err != nil {
+		return p, nil, err
 	}
 	if claims == nil {
 		return p, nil, errors.New("invalid block registry")
@@ -335,7 +350,7 @@ func (claims blockClaims) available(c blockClaim) error {
 
 // Caller holds the VM lifecycle lock. Serialize registry mutations across
 // names and runner processes, but not the subsequent HTTP copy.
-func blockLocked(ctx context.Context, q BlockRequest) (BlockVolume, *os.File, error) {
+func blockLocked(ctx context.Context, q BlockRequest) (BlockVolume, io.ReadCloser, error) {
 	var b BlockVolume
 	var stream *os.File
 	policy := q.Action != "cancel" && !(q.Action == "release" && q.Block.Device != "")
@@ -344,7 +359,14 @@ func blockLocked(ctx context.Context, q BlockRequest) (BlockVolume, *os.File, er
 		b, stream, err = claims.apply(ctx, p, q, blockDir+"/claims.json")
 		return err
 	})
-	return b, stream, err
+	if stream == nil {
+		return b, nil, err
+	}
+	// Both offline copies and pinned snapshots read the claimed pool.
+	return b, struct {
+		io.Reader
+		io.Closer
+	}{transfer.Reader(ctx, stream, transfer.Read, b.Storage), stream}, err
 }
 
 func withBlockRegistry(ctx context.Context, lock int, policy bool, fn func(context.Context, blockPolicy, blockClaims) error) error {

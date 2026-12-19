@@ -16,6 +16,7 @@ import (
 	"srv/internal/model"
 	"srv/internal/offsite"
 	"srv/internal/provision"
+	"srv/internal/transfer"
 )
 
 func TestOffsiteArgumentsAndPermissions(t *testing.T) {
@@ -24,6 +25,7 @@ func TestOffsiteArgumentsAndPermissions(t *testing.T) {
 	const purge = "purge --store archive --instance-id " + id
 	for _, cmd := range []string{
 		"create vm --store archive --freeze --wait", "list vm --store archive",
+		"create vm --store archive --automatic --wait", "restore-test id --store archive --automatic",
 		"restore id new --volume-storage data=raw:disk --store archive --confirm-raw-overwrite --wait",
 		"verify id --store archive --wait", "restore-test id --store archive --wait",
 		"vacuum --keep-days 365000 --store archive",
@@ -32,7 +34,7 @@ func TestOffsiteArgumentsAndPermissions(t *testing.T) {
 	} {
 		args := strings.Fields("backup " + cmd)
 		r, err := parseOffsite(args)
-		if err != nil || r.wait != strings.Contains(cmd, "--wait") {
+		if err != nil || r.wait != strings.Contains(cmd, "--wait") || r.automatic != strings.Contains(cmd, "--automatic") {
 			t.Fatalf("%s: %+v, %v", cmd, r, err)
 		}
 		if r.action == "restore" && (r.name != "new" || r.targets["data"] != "raw:disk") {
@@ -50,6 +52,7 @@ func TestOffsiteArgumentsAndPermissions(t *testing.T) {
 		"restore id new --store s --volume-storage data=raw:disk", "restore id new --store s --confirm-raw-overwrite",
 		"vacuum --store s", "vacuum --store s --keep-days 6", "verify id --store s --freeze",
 		"vacuum --store s --keep-days 365001",
+		"create vm --store s --automatic --automatic", "restore id new --store s --automatic",
 		purge, purge + " --dry-run --confirm", purge + " --confirm --confirm", purge + " --dry-run --dry-run",
 		purge + " --instance-id " + id + " --confirm", purge + " --confirm --keep-days 7",
 		"purge --instance-id " + id + " --confirm", "purge --store s --confirm", "purge vm --store s --confirm",
@@ -323,13 +326,21 @@ func TestOffsiteJobLifecycle(t *testing.T) {
 	actor := model.Actor{UserLogin: "admin"}
 	defer a.backupJobs.shutdown()
 	r := offsiteRequest{action: "create", name: "demo", store: "archive"}
-	j, err := a.startBackupJob(r, func(ctx context.Context, out *backupResult) error {
+	parent, disconnect := context.WithCancel(transfer.WithGrant(t.Context(), nil, "original"))
+	disconnect()
+	started := make(chan struct{})
+	j, err := a.startBackupJob(parent, r, func(ctx context.Context, out *backupResult) error {
+		if id, priority := transfer.Identity(ctx); id != "original" || priority != transfer.Manual || ctx.Err() != nil {
+			t.Errorf("detached job lost transfer context: %q, %v, %v", id, priority, ctx.Err())
+		}
+		close(started)
 		<-ctx.Done()
 		return ctx.Err()
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	<-started
 	args := []string{"backup", "status", j.initial.JobID}
 	res, err := a.cmdBackup(t.Context(), actor, args, outputFormatJSON)
 	var status backupResult
@@ -348,7 +359,7 @@ func TestOffsiteJobLifecycle(t *testing.T) {
 	for i := 1; i < maxBackupJobs; i++ {
 		a.backupJobs.jobs = append(a.backupJobs.jobs, &backupJob{initial: backupResult{JobID: strconv.Itoa(i)}, done: done, cancel: func() {}})
 	}
-	completed, err := a.startBackupJob(r, func(context.Context, *backupResult) error { return nil })
+	completed, err := a.startBackupJob(t.Context(), r, func(context.Context, *backupResult) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +378,7 @@ func TestOffsiteJobLifecycle(t *testing.T) {
 			t.Fatalf("%s did not propagate failure: %+v, %v", action, res, err)
 		}
 	}
-	if _, err := a.startBackupJob(r, nil); err == nil {
+	if _, err := a.startBackupJob(t.Context(), r, nil); err == nil {
 		t.Fatal("accepted job after shutdown")
 	}
 }
@@ -378,12 +389,12 @@ func TestOffsiteGateAndCreateOutput(t *testing.T) {
 		a.backupJobs.jobs = append(a.backupJobs.jobs, &backupJob{initial: backupResult{JobID: strconv.Itoa(i)}, done: make(chan struct{})})
 	}
 	r := offsiteRequest{action: "create", store: "archive", name: "demo", wait: true}
-	if _, err := a.startBackupJob(r, nil); err == nil || a.inFlight != 0 {
+	if _, err := a.startBackupJob(t.Context(), r, nil); err == nil || a.inFlight != 0 {
 		t.Fatalf("full history: %v, %d in flight", err, a.inFlight)
 	}
 	close(a.backupJobs.jobs[0].done)
 	a.snapshotOn = true
-	if _, err := a.startBackupJob(r, nil); !errors.Is(err, errSnapshotInProgress) {
+	if _, err := a.startBackupJob(t.Context(), r, nil); !errors.Is(err, errSnapshotInProgress) {
 		t.Fatalf("snapshot gate: %v", err)
 	}
 	if a.backupJobs.find("0") == nil || len(a.backupJobs.jobs) != maxBackupJobs {

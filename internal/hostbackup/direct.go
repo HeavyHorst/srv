@@ -14,6 +14,7 @@ import (
 
 	"srv/internal/offsite"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 // A directory is the original flat stream archive. Only a private JSON
@@ -66,7 +67,7 @@ func direct(ctx context.Context, path, root, hook string, g *generation, prev ge
 	}
 	if st.IsDir() {
 		// Reuse the relay protocol, locking, staging and readback locally.
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := context.WithCancel(context.WithValue(ctx, localRelay{}, true))
 		r, w := io.Pipe()
 		done := make(chan error, 1)
 		go func() {
@@ -111,7 +112,7 @@ func (g *generation) saveBundle(root string, prev generation, hook string, a *of
 	err := g.produce(root, prev, hook, func(name string, args ...string) error {
 		return a.Save(saved, -1, func(work context.Context, w io.Writer) error {
 			cmd := exec.Command(name, args...)
-			cmd.Stdout, cmd.Stderr = w, os.Stderr
+			cmd.Stdout, cmd.Stderr = transfer.Writer(work, w, transfer.Read, ""), os.Stderr
 			return offsite.RunProducer(work, cmd)
 		})
 	})
@@ -150,7 +151,7 @@ func decodeGeneration(saved *offsite.HostGeneration) (generation, error) {
 
 // Never pipe unverified network data to privileged btrfs receive. Stage the
 // entire chain on the isolated recovery filesystem, or discard on verify.
-func (a archive) extract(g generation, dir string) error {
+func (a archive) extract(ctx context.Context, g generation, dir string) error {
 	saved, err := a.store.Read(g.ID)
 	if err != nil {
 		return err
@@ -173,7 +174,7 @@ func (a archive) extract(g generation, dir string) error {
 			if e != nil {
 				return e
 			}
-			err = errors.Join(a.store.Extract(saved, i, f), f.Close())
+			err = errors.Join(a.store.Extract(saved, i, transfer.Writer(ctx, f, transfer.Write, "")), f.Close())
 		}
 		if err != nil {
 			return fmt.Errorf("extract %s: %w", name, err)

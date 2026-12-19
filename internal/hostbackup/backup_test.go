@@ -2,6 +2,7 @@ package hostbackup
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -12,7 +13,31 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"srv/internal/transfer"
 )
+
+func TestRunSnapshotPriority(t *testing.T) {
+	t.Setenv("SRV_TRANSFER_STANDALONE", "1")
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte("#!/bin/sh\necho \"$*\" >\"$COMMAND\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := transfer.WithGrant(t.Context(), nil, "host-backup")
+	for _, flag := range []string{"", " --automatic"} {
+		path := filepath.Join(t.TempDir(), "command")
+		t.Setenv("COMMAND", path)
+		args := append(strings.Fields("run"+flag), t.TempDir(), t.TempDir(), "admin", "vault")
+		if err := Run(ctx, args, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "unexpected snapshot response") {
+			t.Fatalf("expected empty SSH response, got %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || !strings.HasSuffix(string(got), " admin snapshot create"+flag+"\n") {
+			t.Fatalf("run%s: SSH command %q, %v", flag, got, err)
+		}
+	}
+}
 
 func TestRetentionCalendarAndDependencies(t *testing.T) {
 	var all []generation
@@ -61,6 +86,7 @@ func TestRetentionCalendarAndDependencies(t *testing.T) {
 
 func fixture(t *testing.T) generation {
 	t.Helper()
+	t.Setenv("SRV_TRANSFER_STANDALONE", "1")
 	bin := t.TempDir()
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	if err := os.WriteFile(filepath.Join(bin, "btrfs"), []byte("#!/bin/sh\nprintf '%s' \"$*\"\n"), 0700); err != nil {
@@ -73,6 +99,55 @@ func fixture(t *testing.T) generation {
 		g.Components = append(g.Components, c)
 	}
 	return g
+}
+
+func TestTransferArchiveBlockQuotas(t *testing.T) {
+	s, err := transfer.New(transfer.Limits{Rates: [4]int64{transfer.Receive: 1 << 30}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire bytes.Buffer
+	buf := make([]byte, 32<<10)
+	for range 64 {
+		if _, err := (blocks{&wire}).Write(buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wire.Write(make([]byte, 4))
+	var calls int
+	b := s.Budget
+	b.Acquire = func(ctx context.Context, r transfer.Request) (time.Time, error) { calls++; return s.Acquire(ctx, r) }
+	if _, err := receiveFile(b.Context(t.Context(), "archive"), &wire, filepath.Join(t.TempDir(), "payload")); err != nil {
+		t.Fatal(err)
+	}
+	if calls == 0 || calls > 10 || wire.Len() != 0 {
+		t.Fatalf("64 blocks: %d grants, %d unread bytes", calls, wire.Len())
+	}
+}
+
+func TestArchivePayloadBudgets(t *testing.T) {
+	g := fixture(t)
+	charged := map[transfer.Direction]int{}
+	ctx := transfer.WithGrant(t.Context(), func(_ context.Context, r transfer.Request) error {
+		charged[r.Direction] += r.Bytes
+		return nil
+	}, "archive")
+	var wire bytes.Buffer
+	if err := send(ctx, &wire, "/snapshots", &g, generation{}, ""); err != nil {
+		t.Fatal(err)
+	}
+	n := charged[transfer.Send]
+	if n == 0 || n != charged[transfer.Read] || len(charged) != 2 {
+		t.Fatalf("sender charges: %v", charged)
+	}
+	clear(charged)
+	if err := Run(ctx, []string{"store", t.TempDir()}, &wire, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	// The vault reads back each stream before publishing the generation.
+	if charged[transfer.Receive] != n || charged[transfer.Write] != n || charged[transfer.Read] != n || len(charged) != 3 {
+		t.Fatalf("vault charges for %d payload bytes: %v", n, charged)
+	}
 }
 
 func TestArchiveRoundTripAndParentBinding(t *testing.T) {

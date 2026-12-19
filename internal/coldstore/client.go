@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 // DefaultTimeout accommodates large disk transfers; both peers must allow it.
@@ -153,14 +154,64 @@ func run(ctx context.Context, name string, args []string, in io.Reader, out io.W
 	return nil
 }
 
-// pipeline waits for all processes, cancelling the others immediately on
-// failure. OS pipes avoid uninterruptible Go copier goroutines on broken peers.
+// Meter the uncompressed Btrfs stream and the compressed SSH payload, not
+// the local RPC or zstd's work. A migration uses just the Btrfs endpoint.
+func pipelineReader(ctx context.Context, from, to string, in io.Reader) io.Reader {
+	switch from {
+	case "btrfs":
+		in = transfer.Reader(ctx, in, transfer.Read, "")
+	case "ssh":
+		in = transfer.Reader(ctx, in, transfer.Receive, "")
+	}
+	switch to {
+	case "btrfs":
+		return transfer.Reader(ctx, in, transfer.Write, "")
+	case "ssh":
+		return transfer.Reader(ctx, in, transfer.Send, "")
+	}
+	return in
+}
+
 func pipeline(ctx context.Context, in io.Reader, out io.Writer, commands ...[]string) error {
+	return runPipeline(ctx, "", in, out, commands...)
+}
+
+// Probe both meters before sshPipe changes the descriptor flags. Helpers
+// expect blocking stdio; an already nonblocking SSH stream needs a relay.
+func directPipelineFile(ctx context.Context, from, to string, f *os.File) bool {
+	if pipelineReader(ctx, from, to, f) != f {
+		return false
+	}
+	flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0)
+	return err == nil && flags&unix.O_NONBLOCK == 0
+}
+
+// The forced command owns its SSH stdio. Register inherited blocking pipes
+// with Go's poller so a failed helper can interrupt an idle SSH peer. The
+// duplicate shares O_NONBLOCK with the original; never do this on local RPCs.
+func sshPipe(ctx context.Context, f *os.File) (*os.File, error) {
+	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	pipe := os.NewFile(uintptr(fd), f.Name())
+	context.AfterFunc(ctx, func() { _ = pipe.Close() })
+	return pipe, nil
+}
+
+// Keep throttled copies separate from Cmd.Wait. A child failure must cancel
+// outstanding grants, and successful exit must not truncate a slow final copy.
+func runPipeline(ctx context.Context, forcedOperation string, in io.Reader, out io.Writer, commands ...[]string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmds := make([]*exec.Cmd, len(commands))
 	stderrs := make([]limitBuffer, len(commands))
 	var pipes []*os.File
+	var relays []func() error
 	closePipes := func() {
 		for _, p := range pipes {
 			_ = p.Close()
@@ -175,19 +226,95 @@ func pipeline(ctx context.Context, in io.Reader, out io.Writer, commands ...[]st
 		cmd.Stderr = &stderrs[i]
 		cmd.WaitDelay = time.Second
 		cmds[i] = cmd
-		if i == 0 {
-			cmd.Stdin = in
-		} else {
+		var upstream *os.File
+		var src io.Reader
+		if i > 0 {
 			r, w, err := os.Pipe()
 			if err != nil {
 				return err
 			}
-			pipes = append(pipes, r, w)
-			cmds[i-1].Stdout, cmd.Stdin = w, r
+			pipes = append(pipes, w)
+			cmds[i-1].Stdout = w
+			src = pipelineReader(ctx, commands[i-1][0], command[0], r)
+			if src == r {
+				pipes = append(pipes, r)
+				cmd.Stdin = r
+				continue
+			}
+			defer r.Close() // also cover setup failure before relays start
+			upstream = r
+		} else if in != nil {
+			from := ""
+			if forcedOperation == "put" {
+				from = "ssh"
+			}
+			if f, ok := in.(*os.File); ok {
+				if directPipelineFile(ctx, from, command[0], f) {
+					cmd.Stdin = f
+					continue
+				}
+				if forcedOperation == "put" {
+					pipe, err := sshPipe(ctx, f)
+					if err != nil {
+						return err
+					}
+					defer pipe.Close()
+					in = pipe
+				}
+			}
+			src = pipelineReader(ctx, from, command[0], in)
+		} else {
+			continue
 		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			return err
+		}
+		pipes = append(pipes, r)
+		cmd.Stdin = r
+		defer w.Close()
+		relays = append(relays, func() error {
+			if upstream != nil {
+				defer upstream.Close()
+			}
+			defer w.Close()
+			_, err := io.Copy(w, src)
+			return err
+		})
 	}
-	cmds[len(cmds)-1].Stdout = out
-	results := make(chan error, len(cmds))
+	last := len(cmds) - 1
+	send := commands[last][0] == "btrfs" && len(commands[last]) > 1 && commands[last][1] == "send"
+	to := ""
+	if forcedOperation == "get" {
+		to = "ssh"
+	}
+	f, file := out.(*os.File)
+	if out == nil || (!send && to == "") || (file && directPipelineFile(ctx, commands[last][0], to, f)) {
+		cmds[last].Stdout = out
+	} else {
+		if file && forcedOperation == "get" {
+			pipe, err := sshPipe(ctx, f)
+			if err != nil {
+				return err
+			}
+			defer pipe.Close()
+			out = pipe
+		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			return err
+		}
+		pipes = append(pipes, w)
+		cmds[last].Stdout = w
+		defer r.Close()
+		src := pipelineReader(ctx, commands[last][0], to, r)
+		relays = append(relays, func() error {
+			defer r.Close()
+			_, err := io.Copy(out, src)
+			return err
+		})
+	}
+	results := make(chan error, len(cmds)+len(relays))
 	started := 0
 	var failures []error
 	for i := len(cmds) - 1; i >= 0; i-- {
@@ -206,10 +333,23 @@ func pipeline(ctx context.Context, in io.Reader, out io.Writer, commands ...[]st
 		}(i)
 	}
 	closePipes()
+	if started == len(cmds) {
+		for _, relay := range relays {
+			go func() { results <- relay() }()
+		}
+		started += len(relays)
+	}
 	for range started {
 		if err := <-results; err != nil {
 			failures = append(failures, err)
 			cancel()
+			// A failed helper can leave either HTTP relay blocked on its peer.
+			if body, ok := in.(interface{ CancelRead() }); ok {
+				body.CancelRead()
+			}
+			if body, ok := out.(interface{ CancelWrite() }); ok {
+				body.CancelWrite()
+			}
 		}
 	}
 	return errors.Join(failures...)

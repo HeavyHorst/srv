@@ -42,6 +42,8 @@ import (
 	"srv/internal/provision"
 	"srv/internal/storage"
 	"srv/internal/store"
+	"srv/internal/transfer"
+	"srv/internal/vmrunner"
 	"srv/internal/wazuh"
 )
 
@@ -53,6 +55,7 @@ type App struct {
 	tailscale          *tsnet.Server
 	migrationTickets   sync.Map // one-shot direct streams, owned by trusted frontend commands
 	migrationMetrics   migrationMetrics
+	transfers          transfer.Budget
 	migrationDial      func(context.Context, string, string) (net.Conn, error)
 	migrations         *front.Router
 	localAPI           *local.Client
@@ -65,6 +68,7 @@ type App struct {
 	commandMu          sync.Mutex
 	commandCond        *sync.Cond
 	snapshotOn         bool
+	cutoverOn          bool
 	inFlight           int
 	recoveryTransfers  sync.WaitGroup
 	backupJobs         backupJobs
@@ -496,7 +500,11 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		return nil, err
 	}
 
-	return &App{cfg: cfg, log: logger, store: st, provisioner: prov, zenGateway: zenGateway, deepseekGateway: deepseekGateway, integrationGateway: integrationGateway, ampConnectGateway: ampConnectGateway}, nil
+	return &App{
+		cfg: cfg, log: logger, store: st, provisioner: prov,
+		zenGateway: zenGateway, deepseekGateway: deepseekGateway,
+		integrationGateway: integrationGateway, ampConnectGateway: ampConnectGateway,
+	}, nil
 }
 
 func (a *App) lockInstance(name string) func() {
@@ -545,6 +553,13 @@ func (a *App) Run(ctx context.Context) error {
 		return fmt.Errorf("fence interrupted lifecycle requests: %w", err)
 	}
 
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	budget, err := vmrunner.NewClient(a.cfg.VMRunnerSocketPath).TransferBudget(probe, &a.cfg.Transfers)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("load transfer policy: %w", err)
+	}
+	a.transfers = budget
 	hostSigner, err := ensureHostSigner(a.cfg.HostKeyPath())
 	if err != nil {
 		return fmt.Errorf("ensure host signer: %w", err)
@@ -1127,7 +1142,12 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 	return cancel
 }
 
+func (a *App) transferContext(ctx context.Context) context.Context {
+	return a.transfers.Context(ctx, "")
+}
+
 func (a *App) dispatch(ctx context.Context, actor model.Actor, req commandRequest) (commandResult, error) {
+	ctx = a.transferContext(ctx)
 	switch req.args[0] {
 	case "cleanup-receipt":
 		return a.cmdCleanupReceipt(ctx, actor, req.args)
@@ -2640,7 +2660,8 @@ func (a *App) handleExportSession(sess gssh.Session, actor model.Actor, args []s
 		return result.exitCode, err
 	}
 
-	if _, err := a.provisioner.ExportInstance(sess.Context(), name, sess); err != nil {
+	ctx := a.transferContext(sess.Context())
+	if _, err := a.provisioner.ExportInstance(ctx, name, transfer.Writer(ctx, sess, transfer.Send, "")); err != nil {
 		wrapped := fmt.Errorf("export %s: %w", name, err)
 		_, _ = io.WriteString(sess.Stderr(), wrapped.Error()+"\n")
 		return 1, wrapped
@@ -2649,10 +2670,11 @@ func (a *App) handleExportSession(sess gssh.Session, actor model.Actor, args []s
 }
 
 func (a *App) handleImportSession(sess gssh.Session, actor model.Actor, args []string) (int, error) {
-	return a.handleImportSessionMode(sess, actor, args, "", false)
+	ctx := transfer.WithPriority(a.transferContext(sess.Context()), transfer.Restore)
+	return a.handleImportSessionMode(ctx, sess, actor, args, "", false)
 }
 
-func (a *App) handleImportSessionMode(sess gssh.Session, actor model.Actor, args []string, peer string, grantStart bool) (int, error) {
+func (a *App) handleImportSessionMode(ctx context.Context, sess gssh.Session, actor model.Actor, args []string, peer string, grantStart bool) (int, error) {
 	opts, err := parseImportOptions(args)
 	if err != nil {
 		_, _ = io.WriteString(sess.Stderr(), err.Error()+"\n")
@@ -2663,7 +2685,7 @@ func (a *App) handleImportSessionMode(sess gssh.Session, actor model.Actor, args
 		return 1, err
 	}
 
-	artifactInfo, stream, err := provision.PeekPortableArtifactInfo(sess)
+	artifactInfo, stream, err := provision.PeekPortableArtifactInfo(transfer.Reader(ctx, sess, transfer.Receive, ""))
 	if err != nil {
 		wrapped := fmt.Errorf("import: %w", err)
 		_, _ = io.WriteString(sess.Stderr(), wrapped.Error()+"\n")
@@ -2686,12 +2708,12 @@ func (a *App) handleImportSessionMode(sess gssh.Session, actor model.Actor, args
 	var info provision.PortableArtifactInfo
 	if peer != "" {
 		opts.MigrationPeer = peer
-		inst, info, err = a.provisioner.ImportNativeMetadata(sess.Context(), actor, stream, opts)
+		inst, info, err = a.provisioner.ImportNativeMetadata(ctx, actor, stream, opts)
 		if err == nil && grantStart {
 			err = a.store.GrantMigrationStart(sess.Context(), inst, info.MigrationToken, peer, actor.UserLogin)
 		}
 	} else {
-		inst, info, err = a.provisioner.ImportInstanceWithOptions(sess.Context(), actor, stream, opts, reporter.Update)
+		inst, info, err = a.provisioner.ImportInstanceWithOptions(ctx, actor, stream, opts, reporter.Update)
 	}
 	reporter.Close(err == nil)
 	if err != nil {
@@ -2917,7 +2939,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"restore <name> <backup-id>" + volumeTargetUsage, "Restore a normal VM, not an Orb. Block volumes and --volume-storage require admin access. POOL is a pool alias, btrfs or raw:ALIAS (requires --confirm-raw-overwrite)."},
 				{"export <name>", "Export instance as a portable archive to stdout."},
 				{"import [--pool POOL | --fixed-memory]", "Import a portable archive from stdin as a stopped instance."},
-				{"migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION]", "Migrate from this host to a pinned destination."},
+				{"migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE]", "Migrate from this host to a pinned destination."},
 				{"migrate status|sync|commit|abort NAME", "Manage pre-copy on this host."},
 				{"migrate abort NAME --job-id ID", "Retry a pending cleanup from migrate status."},
 				{"migration status NAME", "Inspect source migration state."},
@@ -2957,7 +2979,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"pool inspect <name>", "Show memory pool details and member VMs."},
 				{"pool delete <name>", "Delete an empty memory pool."},
 				{"status", "Show host capacity and allocation summary."},
-				{"snapshot create", "Create a read-only btrfs data snapshot. Stop VMs with offline volumes or non-excluded raw disks first."},
+				{"snapshot create [--automatic]", "Create a read-only btrfs data snapshot. --automatic uses scheduled backup priority. Stop VMs with offline volumes or non-excluded raw disks first."},
 				{"backup create NAME --store STORE [--freeze] [--wait]", "Start an offsite backup job. Use --wait to return the result instead of a job ID. --freeze fails without guaranteed guest thaw."},
 				{"backup list NAME --store STORE", "List offsite backups and instance UUIDs even if the VM no longer exists."},
 				{"backup restore ID NEWNAME --store STORE" + volumeTargetUsage + " [--wait]", "Restore a new stopped VM. A raw:ALIAS target requires --confirm-raw-overwrite."},

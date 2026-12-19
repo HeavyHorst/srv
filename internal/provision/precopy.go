@@ -55,10 +55,11 @@ func (p *Provisioner) AdvancePreCopy(ctx context.Context, inst model.Instance, a
 		if j.ID != "" || seen.InstanceID != inst.ID || seen.Target == "" || inst.KindName() != model.KindVM || inst.StartRequestID == "" {
 			return j, errors.New("pre-copy already exists or source is not a bound VM")
 		}
-		if seen.Interval < 0 || seen.Budget < 0 {
-			return j, errors.New("invalid pre-copy timing")
+		if seen.Interval < 0 || seen.Budget < 0 || seen.Bandwidth < 0 {
+			return j, errors.New("invalid pre-copy timing or bandwidth")
 		}
 		j = model.PreCopy{ID: uuid.NewString(), Name: inst.Name, Owner: inst.CreatedByUser, InstanceID: inst.ID, StartID: inst.StartRequestID, Target: seen.Target, HostKey: seen.HostKey, Pool: seen.Pool, Fixed: seen.Fixed, Interval: seen.Interval, Budget: seen.Budget}
+		j.Bandwidth = seen.Bandwidth
 		j.Scheduler = seen.Scheduler
 		j.Coordinator, j.CoordinatorLogin = seen.Coordinator, seen.CoordinatorLogin
 	} else if j.ID == "" || j != seen {

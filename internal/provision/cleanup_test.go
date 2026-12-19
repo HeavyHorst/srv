@@ -398,7 +398,7 @@ func TestOrbCleanupDoesNotDeadlockImport(t *testing.T) {
 
 func TestDeleteResumesColdAndLocalCleanup(t *testing.T) {
 	for _, kind := range []string{model.KindVM, model.KindOrb} {
-		for _, failure := range []string{"cold", "network", "disk", "commit"} {
+		for _, failure := range []string{"cold", "cutover", "network", "disk", "commit"} {
 			t.Run(kind+"/"+failure, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
@@ -455,6 +455,10 @@ func TestDeleteResumesColdAndLocalCleanup(t *testing.T) {
 				original := removeTree
 				t.Cleanup(func() { removeTree = original })
 				removeTree = func(ctx context.Context, path string) error {
+					if release, err := p.payloadAdmission.Reserve(storage.Cutover{}); err == nil {
+						release()
+						t.Fatal("cutover admitted during local deletion")
+					}
 					if fail && failure == "disk" {
 						return errors.New("disk busy")
 					}
@@ -470,7 +474,17 @@ func TestDeleteResumesColdAndLocalCleanup(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				var release func()
+				if failure == "cutover" {
+					release, err = p.payloadAdmission.Reserve(storage.Cutover{})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 				pending, err := p.Delete(ctx, inst.Name)
+				if release != nil {
+					release()
+				}
 				if err == nil || pending.State != model.StateDeleting {
 					t.Fatalf("failure not retained: %+v, %v", pending, err)
 				}

@@ -26,6 +26,7 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 
 	"srv/internal/model"
+	"srv/internal/transfer"
 )
 
 var ErrUnlock = errors.New("backup store lock release failed")
@@ -354,7 +355,7 @@ func (s *Store) Create(ctx context.Context, name string, capture func(SaveDisk) 
 			if err := save("dump", -1, false, func(ctx context.Context, w io.Writer) error {
 				cmd := exec.Command(s.dump[0], s.dump[1:]...)
 				cmd.Env = append(os.Environ(), "SRV_BACKUP_VM="+name)
-				cmd.Stdout = w
+				cmd.Stdout = transfer.Writer(ctx, w, transfer.Read, "")
 				return RunProducer(ctx, cmd)
 			}); err != nil {
 				return err
@@ -482,7 +483,7 @@ func (s *Store) check(ctx context.Context, id string, drill bool, validate func(
 				f.Close()
 				return err
 			}
-			err = s.extract(ctx, m, key, f)
+			err = s.extract(ctx, m, key, transfer.Writer(ctx, f, transfer.Write, ""))
 			if err == nil {
 				err = ctx.Err()
 			}
@@ -490,7 +491,7 @@ func (s *Store) check(ctx context.Context, id string, drill bool, validate func(
 				err = f.Sync()
 			}
 			if err == nil {
-				err = d.checkReadback(ctx, key, io.NewSectionReader(f, 0, d.Size))
+				err = d.checkReadback(ctx, key, transfer.Reader(ctx, io.NewSectionReader(f, 0, d.Size), transfer.Read, ""))
 			}
 			if err = errors.Join(err, f.Close()); err != nil {
 				return err

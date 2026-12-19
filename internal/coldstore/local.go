@@ -149,7 +149,7 @@ func Send(ctx context.Context, o Object, snapshotPath, parentPath string, out io
 			return err
 		}
 	}
-	return run(ctx, "btrfs", sendArgs(snapshotPath, parentPath), nil, out)
+	return pipeline(ctx, nil, out, append([]string{"btrfs"}, sendArgs(snapshotPath, parentPath)...))
 }
 
 func sendArgs(snapshotPath, parentPath string) []string {

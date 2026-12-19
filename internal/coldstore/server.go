@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 func secureDir(path string) error {
@@ -111,6 +112,7 @@ func Serve(ctx context.Context, root, command string, in io.Reader, out io.Write
 		return err
 	}
 	return withServer(ctx, root, func(s server) error {
+		s.forcedOperation = r.Operation
 		switch r.Operation {
 		case "stat":
 			o, err := s.stat(ctx, r.Object.ID)
@@ -121,7 +123,7 @@ func Serve(ctx context.Context, root, command string, in io.Reader, out io.Write
 		case "put":
 			return s.put(ctx, r.Object, in, r.Compression)
 		case "get":
-			return s.get(ctx, r.Object.ID, r.Parent, out, r.Compression)
+			return s.get(transfer.WithPriority(ctx, transfer.Restore), r.Object.ID, r.Parent, out, r.Compression)
 		case "delete":
 			return s.delete(ctx, r.Object.ID)
 		}
@@ -153,8 +155,9 @@ func withServer(ctx context.Context, root string, fn func(server) error) error {
 }
 
 type server struct {
-	objects, root string
-	namespaceLock *os.File
+	objects, root   string
+	namespaceLock   *os.File
+	forcedOperation string // empty for local RPCs, including uncompressed receives
 	// Optional test hook for simulating publication failures such as ENOSPC.
 	syncDeletionPath func(string) error
 }
@@ -348,7 +351,7 @@ func (s server) put(ctx context.Context, o Object, in io.Reader, compression str
 	if compression == "zstd" {
 		commands = append([][]string{{"zstd", "-q", "-d", "-c"}}, commands...)
 	}
-	if err := pipeline(ctx, in, io.Discard, commands...); err != nil {
+	if err := runPipeline(ctx, s.forcedOperation, in, io.Discard, commands...); err != nil {
 		return err
 	}
 	disk, err := receivedDisk(ctx, stage, o)
@@ -403,7 +406,7 @@ func (s server) get(ctx context.Context, id, parent string, out io.Writer, compr
 	if compression == "zstd" {
 		commands = append(commands, []string{"zstd", "-q", "-c"})
 	}
-	return pipeline(ctx, nil, out, commands...)
+	return runPipeline(ctx, s.forcedOperation, nil, out, commands...)
 }
 
 func (s server) delete(ctx context.Context, id string) error {

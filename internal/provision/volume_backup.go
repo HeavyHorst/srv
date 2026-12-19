@@ -25,7 +25,7 @@ func (p *Provisioner) backupVolumes(ctx context.Context, name, backupDir string)
 	}
 	if slices.ContainsFunc(volumes, func(v VolumeInfo) bool { return v.Block.Token != "" }) {
 		var release func()
-		ctx, release, err = storage.AcquirePayload(ctx, p.cfg.DataDirAbs())
+		ctx, release, err = p.acquirePayload(ctx, nil)
 		if err != nil {
 			return nil, err
 		}

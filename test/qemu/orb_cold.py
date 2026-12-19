@@ -13,7 +13,7 @@ def prepare_vault(root):
     for name in ('client', 'server'):
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root / name], check=True)
     (root / 'known_hosts').write_text('192.0.2.2 ' + (root / 'server.pub').read_text())
-    (root / 'allowed').write_text('restrict,command="/cold-store --root /disk/store" ' +
+    (root / 'allowed').write_text('restrict,command="SRV_TRANSFER_STANDALONE=1 /cold-store --root /disk/store" ' +
                                   (root / 'client.pub').read_text())
 
 

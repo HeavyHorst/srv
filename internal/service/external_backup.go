@@ -10,17 +10,23 @@ import (
 
 	"srv/internal/hostbackup"
 	"srv/internal/model"
+	"srv/internal/transfer"
 )
 
 func (a *App) externalBackup(sess gssh.Session, actor model.Actor, args []string, lease *commandGateLease) error {
 	if err := rejectPTY(sess, "external-backup"); err != nil {
 		return err
 	}
+	ctx := a.transferContext(sess.Context())
 	if len(args) < 4 || args[0] != "restore-vm" {
 		// run calls snapshot create back on this host. Holding our lease
 		// would make the snapshot wait for its own caller.
 		lease.Release()
-		return hostbackup.Remote(sess.Context(), args, sess, sess.Stderr())
+		var out io.Writer = sess
+		if len(args) > 0 && args[0] == "export-vm" {
+			out = transfer.Writer(ctx, out, transfer.Send, "")
+		}
+		return hostbackup.Remote(ctx, args, out, sess.Stderr())
 	}
 	targets, rest, err := parseVolumeTargets(args[4:], "")
 	if err != nil {
@@ -39,7 +45,7 @@ func (a *App) externalBackup(sess gssh.Session, actor model.Actor, args []string
 	} else if found && existing.State != model.StateDeleted {
 		return fmt.Errorf("restore refuses to replace existing instance %q", opts.RestoreVM)
 	}
-	ctx, cancel := context.WithCancel(sess.Context())
+	ctx, cancel := context.WithCancel(transfer.WithPriority(ctx, transfer.Restore))
 	r, w := io.Pipe()
 	done := make(chan struct{})
 	go func() {

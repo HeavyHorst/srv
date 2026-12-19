@@ -1,0 +1,128 @@
+package vmrunner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"srv/internal/transfer"
+)
+
+const transferPath = transfer.GrantPath
+
+func (p blockPolicy) scheduler(l transfer.Limits) (*transfer.Scheduler, error) {
+	for name := range p.Groups {
+		if !validName.MatchString(name) {
+			return nil, fmt.Errorf("invalid io_group %q", name)
+		}
+	}
+	for name := range p.Options {
+		if _, err := p.target(BlockVolume{Storage: name}); err != nil {
+			return nil, fmt.Errorf("pool_options.%s: %w", name, err)
+		}
+	}
+	aliases := map[string]poolOptions{}
+	poolGroups := map[string]string{}
+	for name, target := range p.Pools {
+		opt := p.Options[name]
+		if opt.Group == "" {
+			opt.Group = "default"
+		} else {
+			poolGroups[name] = opt.Group
+		}
+		prior, ok := aliases[target]
+		if ok && prior.Group != opt.Group {
+			return nil, fmt.Errorf("conflicting io_groups for %s", target)
+		}
+		if opt.Incremental == nil {
+			opt.Incremental = prior.Incremental
+		} else if prior.Incremental != nil && *prior.Incremental != *opt.Incremental {
+			return nil, fmt.Errorf("conflicting incremental_backup for %s", target)
+		}
+		aliases[target] = opt
+	}
+	return transfer.New(l, p.Groups, poolGroups)
+}
+
+func (s *Server) configureTransfers() error {
+	l, err := transfer.Environment()
+	if err != nil {
+		return err
+	}
+	p, err := readBlockPolicy()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	s.limits = l
+	s.transfers, err = p.scheduler(l)
+	return err
+}
+
+// Propagate the service job across the Unix socket so its disk and network
+// work use one slot. The runner alone chooses the host and pool limits.
+type transferTransport struct{ *http.Transport }
+
+func (t transferTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if id, p := transfer.Identity(r.Context()); id != "" && r.URL.Path != transferPath {
+		r = r.Clone(r.Context())
+		r.Header.Set("Srv-Transfer-Job", id)
+		r.Header.Set("Srv-Transfer-Priority", strconv.Itoa(int(p)))
+	}
+	return t.Transport.RoundTrip(r)
+}
+
+func (s *Server) withTransfers(next http.Handler) http.Handler {
+	if s.transfers == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != transferPath {
+			ctx := s.transfers.Budget.Context(r.Context(), r.Header.Get("Srv-Transfer-Job"))
+			if v, err := strconv.ParseUint(r.Header.Get("Srv-Transfer-Priority"), 10, 8); err == nil && v <= uint64(transfer.Backup) {
+				ctx = transfer.WithPriority(ctx, transfer.Priority(v))
+			}
+			r = r.WithContext(ctx)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		status := transfer.Status{Limits: s.limits}
+		if s.transfers != nil {
+			status.Budget = s.transfers.Budget
+		}
+		_ = json.NewEncoder(w).Encode(status)
+		return
+	}
+	var q transfer.Request
+	if r.Method != http.MethodPost || json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&q) != nil {
+		respondError(w, 400, errors.New("invalid transfer request"))
+		return
+	}
+	if s.transfers == nil {
+		respondError(w, 409, errors.New("transfer policy changed; restart srv"))
+		return
+	}
+	start := time.Now()
+	issued, err := s.transfers.Acquire(r.Context(), q)
+	if err != nil {
+		respondError(w, 400, err)
+		return
+	}
+	w.Header().Set("Srv-Queue-Ns", strconv.FormatInt(issued.Sub(start).Nanoseconds(), 10))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// A standalone host backup may inherit the runner settings without loading
+// the daemon's environment. The service checks its own settings at startup.
+func (c *Client) TransferBudget(ctx context.Context, expected *transfer.Limits) (transfer.Budget, error) {
+	return transfer.RunnerBudget(ctx, c.httpClient, c.baseURL, expected)
+}

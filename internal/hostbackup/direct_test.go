@@ -10,11 +10,39 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"srv/internal/offsite"
+	"srv/internal/transfer"
 )
+
+func TestFlatArchiveDiskOnly(t *testing.T) {
+	var read, written atomic.Int64
+	ctx := transfer.WithGrant(t.Context(), func(_ context.Context, r transfer.Request) error {
+		if r.Job != "flat" || r.Priority != transfer.Backup {
+			return fmt.Errorf("lost caller context: %+v", r)
+		}
+		switch r.Direction {
+		case transfer.Read:
+			read.Add(int64(r.Bytes))
+		case transfer.Write:
+			written.Add(int64(r.Bytes))
+		default:
+			return fmt.Errorf("network charge on local pipe: %+v", r)
+		}
+		return nil
+	}, "flat")
+	g := fixture(t)
+	if err := direct(transfer.WithPriority(ctx, transfer.Backup), t.TempDir(), "/snapshots", "", &g, generation{}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	// Source read plus vault readback, with one write in between.
+	if written.Load() == 0 || read.Load() != 2*written.Load() {
+		t.Fatalf("flat archive: read %d, wrote %d", read.Load(), written.Load())
+	}
+}
 
 func TestCancelHostDump(t *testing.T) {
 	for _, mode := range []string{"relay", "direct"} {
@@ -63,6 +91,7 @@ func TestCancelHostDump(t *testing.T) {
 }
 
 func TestPreJailerArchiveAndCheckpoint(t *testing.T) {
+	t.Setenv("SRV_TRANSFER_STANDALONE", "1")
 	const id = "20260101T000000.000000000Z"
 	const stream = "original stream"
 	// The original receipt hashes the compact generation in struct field order.
@@ -84,6 +113,8 @@ func TestPreJailerArchiveAndCheckpoint(t *testing.T) {
 	if err := Run(t.Context(), []string{"verify", dir, id, receipt}, nil, io.Discard); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("SRV_TRANSFER_STANDALONE", "")
+	t.Setenv("SRV_VM_RUNNER_SOCKET", filepath.Join(state, "missing"))
 	var out bytes.Buffer
 	if err := Run(t.Context(), []string{"status", state}, nil, &out); err != nil || out.String() != fmt.Sprintln("vault", id, receipt) {
 		t.Fatal(err, out.String())

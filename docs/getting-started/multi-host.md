@@ -359,6 +359,37 @@ Cleanup never releases a stopped migration fence. While staging,
 `restart` is refused before shutdown. If the guest stops independently,
 you can start it again, but must abort the old job and prepare a new one.
 
+### Limit transfer traffic
+
+Set these independently in each host's `/etc/srv/srv.env`. Omit any limit to leave that resource unrestricted. Upgrade both binaries first. Restart `srv-vm-runner` and then `srv` during a maintenance window after changing the settings or the [disk groups](../tasks/volumes.md#share-transfer-limits-between-pools). The service checks its host settings against the runner at startup.
+
+```ini
+SRV_TRANSFER_NETWORK_SEND=500MiB/s
+SRV_TRANSFER_NETWORK_RECEIVE=300MiB/s
+SRV_TRANSFER_DISK_READ=800MiB/s
+SRV_TRANSFER_DISK_WRITE=500MiB/s
+SRV_TRANSFER_CONCURRENCY=3
+```
+
+Use a positive integer followed by `B/s`, `KiB/s`, `MiB/s` or `GiB/s`. With these settings on both hosts, a migration can send at most 300 MiB/s sustained because the receiver has the lower limit. To give one migration a lower ceiling, run:
+
+```bash
+ssh srv migrate a/demo --to b --prepare --bandwidth 80MiB/s
+ssh srv migrate status a/demo
+```
+
+The job keeps its network ceiling through scheduled rounds, manual sync and commit. A cold or one-shot migration also accepts `--bandwidth`. Both hosts must support the option. The cap applies to payload bytes, excluding SSH framing and control messages. Each migration stream starts with 100 ms of job credit, capped at 128 KiB and rounded down to whole bytes with a minimum of one byte. At high rates it can accumulate up to 5 ms of credit (at most 4 MiB) to compensate for timer delays.
+
+The runner shares host and disk group credit across streams. It charges both limits before issuing a quota. The first request covers one read or write. Busy streams can request up to 25 ms of traffic in advance, capped at 4 MiB. Host and group buckets hold the larger of this amount and the initial job credit at their respective rates. For example, a 100 MiB/s host limit allows a 2.5 MiB burst. With only a concurrency limit, a stream can request up to 4 MiB.
+
+Streams can spend a quota for at most 100 ms after issue, even if a higher-priority job arrives. Unused bytes expire without a refund. Short streams can therefore achieve less than the configured rate. If the runner disconnects, the next refill fails. Directions without a rate or concurrency limit skip the scheduler.
+
+`SRV_TRANSFER_CONCURRENCY` counts jobs receiving byte grants, so more SSH connections can stay open. The runner reclaims idle slots after 100 ms. A cutover can take a lower-priority slot immediately. Next come restores, manual transfers, scheduled syncs and automatic backups. Waiting requests gain one priority level per second and can reclaim a busy slot after five seconds. Priority never overrides a rate cap or an exclusive storage lock. Allow for slower transfers when setting the downtime budget and cold-storage timeout.
+
+Before stopping the source, the coordinator blocks host snapshots on both machines and reserves the destination through the target start attempt. Another cutover, an import, a restore, a local block backup or a cold hydration can prevent the reservation. Retry when the operation finishes. The destination admits only the matching migration through the reservation. If a control connection drops before the coordinator verifies the import receipt, the transfer stops. After verification the coordinator still attempts completion and start, even if it loses snapshot protection on one host.
+
+The destination runner cancels competing live Btrfs receives so they can release their storage locks. The source VM of each interrupted pre-copy keeps running. Run `migrate sync` through the original coordinator to retry the pending generation. The retry sends that generation from the beginning.
+
 ### Enable native transfer
 
 Upgrade `srv` and `srv-vm-runner` on both hosts, and `srv-front` if used, before

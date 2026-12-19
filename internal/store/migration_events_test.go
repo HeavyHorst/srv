@@ -40,9 +40,12 @@ func TestMigrationEvents(t *testing.T) {
 	if err := s.CreateInstance(ctx, model.Instance{ID: "source", Name: "example", State: model.StateReady}); err != nil {
 		t.Fatal(err)
 	}
-	j := model.PreCopy{ID: "secret-job", InstanceID: "source", Pending: "secret-snapshot"}
+	j := model.PreCopy{ID: "secret-job", InstanceID: "source", Pending: "secret-snapshot", Bandwidth: 2 << 20}
 	if err := s.SavePreCopy(ctx, j); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := s.PreCopy(ctx, j.InstanceID); err != nil || got.Bandwidth != j.Bandwidth {
+		t.Fatalf("pending bandwidth=%d err=%v", got.Bandwidth, err)
 	}
 	at := time.Now().UTC().Add(-time.Minute)
 	j.Confirmed, j.Pending, j.Generation = j.Pending, "", 1
@@ -50,6 +53,9 @@ func TestMigrationEvents(t *testing.T) {
 	j.Sample = model.PreCopySample{Bytes: 11, Elapsed: 2 * time.Second}
 	if err := s.ConfirmPreCopy(ctx, j); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := s.PreCopyByID(ctx, j.ID); err != nil || got.Bandwidth != j.Bandwidth {
+		t.Fatalf("confirmed bandwidth=%d err=%v", got.Bandwidth, err)
 	}
 	if s.ConfirmPreCopy(ctx, j) == nil {
 		t.Fatal("confirmed the same round twice")

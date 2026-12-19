@@ -105,7 +105,7 @@ func incomingMigration(args []string) bool {
 			return false
 		}
 		switch q.Action {
-		case "check", "receive-probe", "base-present", "receive-base", "receive-disk", "drop-precopy":
+		case "check", "reserve-cutover", "receive-probe", "base-present", "receive-base", "receive-disk", "drop-precopy":
 			return true
 		}
 	}

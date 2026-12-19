@@ -23,6 +23,7 @@ import (
 	"srv/internal/host"
 	"srv/internal/identity"
 	"srv/internal/model"
+	"srv/internal/transfer"
 	"srv/internal/vmrunner"
 )
 
@@ -283,8 +284,8 @@ backup list NAME --store STORE       Require --host or HOST/NAME
 backup %s  Require --host
 disk status|offload|hydrate|purge NAME Manage optional cold storage
 export NAME / import --host HOST      Stream portable VM artifacts
-migrate NAME --to HOST [--cold | --pre-copy | --max-downtime DURATION]
-migrate NAME --to HOST --prepare [--sync-interval DURATION] [--max-downtime DURATION]
+migrate NAME --to HOST [--cold | --pre-copy | --max-downtime DURATION] [--bandwidth RATE]
+migrate NAME --to HOST --prepare [--sync-interval DURATION] [--max-downtime DURATION] [--bandwidth RATE]
 migrate status|sync|commit|abort HOST/NAME         Manage staged rootfs generations
 migrate abort HOST/NAME --job-id ID               Retry a pending cleanup from migrate status
 pool / integration / snapshot         Require --host
@@ -335,7 +336,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 					requiresHost = append(requiresHost, "backup "+action)
 				}
 				response["frontend"] = map[string]any{
-					"commands":      []string{"node list [--host HOST]", "migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--pool POOL | --fixed-memory] (no --json)", "migrate status|sync|commit|abort HOST/NAME", "migrate abort HOST/NAME --job-id ID"},
+					"commands":      []string{"node list [--host HOST]", "migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE] [--pool POOL | --fixed-memory] (no --json)", "migrate status|sync|commit|abort HOST/NAME", "migrate abort HOST/NAME --job-id ID"},
 					"requires_host": requiresHost,
 					"direct_only":   []string{"top", "migration prepare", "migration complete", "migration abort", "placement", "import-placement"},
 				}
@@ -461,6 +462,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	var operation, reference, destination, cleanupID string
 	var expectedTarget string
 	var interval, budget time.Duration
+	var bandwidth int64
 	var cold bool
 	var policy []string
 	if len(args) == 5 && args[1] == "abort" && args[3] == "--job-id" && args[4] != "" {
@@ -488,6 +490,15 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 					operation = "auto"
 				} else {
 					cold = true
+				}
+			case "--bandwidth":
+				i++
+				if i == len(args) || bandwidth != 0 {
+					return errors.New("specify --bandwidth once with a positive rate")
+				}
+				bandwidth, err = transfer.ParseRate(args[i])
+				if err != nil || bandwidth <= 0 {
+					return errors.New("--bandwidth requires a positive rate, e.g. 50MiB/s")
 				}
 			case "--sync-interval", "--max-downtime":
 				i++
@@ -531,7 +542,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 			operation = "auto"
 		}
 	} else {
-		return fmt.Errorf("usage: migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--pool TARGET_POOL | --fixed-memory] or migrate status|sync|commit|abort HOST/NAME")
+		return fmt.Errorf("usage: migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE] [--pool TARGET_POOL | --fixed-memory] or migrate status|sync|commit|abort HOST/NAME")
 	}
 	pool := ""
 	fixed := false
@@ -576,7 +587,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if interval != 0 && r.schedules == nil {
 		return errors.New("periodic sync requires migration on the source host")
 	}
-	session := preCopySession{router: r, actor: a, source: source, name: name}
+	session := preCopySession{router: r, actor: a, source: source, name: name, scheduled: scheduled != nil}
 	if cleanupID != "" {
 		session.job = model.PreCopy{ID: cleanupID, Aborting: true}
 	}
@@ -621,6 +632,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 			}
 		}
 		budget = session.job.Budget
+		bandwidth = session.job.Bandwidth
 		destination, pool, fixed = session.job.Target, session.job.Pool, session.job.Fixed
 		if fixed {
 			policy = []string{"--fixed-memory"}
@@ -692,7 +704,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		preflight = append(preflight, "--pool", pool)
 	}
 	token := uuid.NewString()
-	q := vmrunner.MigrationDiskRequest{Action: "check", DirectBtrfs: true, BoundReceipts: true, Name: name, InstanceID: v.ID, Token: token}
+	q := vmrunner.MigrationDiskRequest{Action: "check", DirectBtrfs: true, BoundReceipts: true, Name: name, InstanceID: v.ID, Token: token, Bandwidth: bandwidth}
 	checkPlacement := func() error {
 		measure := q
 		measure.Action = "remaining-bytes"
@@ -736,6 +748,12 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		if !result.PeerMigration || !result.BoundReceipts {
 			return fmt.Errorf("host %s lacks authenticated migration start support (source not prepared)", h.Name)
 		}
+		if bandwidth != 0 && !result.BandwidthSupport {
+			return fmt.Errorf("host %s lacks --bandwidth support (source not prepared)", h.Name)
+		}
+		if h.Name == target.Name && !result.CutoverAdmission && (operation == "" || operation == "commit" || operation == "auto") {
+			return fmt.Errorf("host %s lacks cutover admission (source not prepared)", h.Name)
+		}
 		if operation != "" && (!result.PreCopy || !result.Generations || (budget != 0 || interval != 0) && !result.BudgetSupport) {
 			return fmt.Errorf("host %s lacks Btrfs pre-copy support (source not prepared)", h.Name)
 		}
@@ -749,7 +767,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	}
 	if operation != "" {
 		if operation == "prepare" || operation == "auto" {
-			session.job = model.PreCopy{InstanceID: v.ID, Target: target.Name, HostKey: target.HostKey, Pool: pool, Fixed: fixed, Interval: interval, Budget: budget}
+			session.job = model.PreCopy{InstanceID: v.ID, Target: target.Name, HostKey: target.HostKey, Pool: pool, Fixed: fixed, Interval: interval, Budget: budget, Bandwidth: bandwidth}
 			if interval > 0 {
 				session.job.Scheduler = r.schedules.binding(&session)
 			}
@@ -781,8 +799,39 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if err := checkPlacement(); err != nil {
 		return fmt.Errorf("migration placement failed (source not prepared): %w", err)
 	}
+	parentCtx := ctx
+	transferCtx, cancelTransfer := context.WithCancelCause(parentCtx)
+	defer cancelTransfer(nil)
+	// Keep the two control connections independent: after the receipt,
+	// losing one must not release the other or cancel the remaining RPCs.
+	releaseTarget, err := r.reserveCutover(parentCtx, target, a, q, "reserve-cutover", cancelTransfer)
+	if err != nil {
+		return fmt.Errorf("cutover admission failed (source not prepared): %w", err)
+	}
+	releaseSource := func() {}
+	if r.LocalHost == "" {
+		// A local coordinator already holds the source command lease and
+		// runs its source steps in-process without re-entering the gate.
+		releaseSource, err = r.reserveCutover(parentCtx, source, a, q, "reserve-source", cancelTransfer)
+		if err != nil {
+			releaseTarget()
+			return fmt.Errorf("source cutover admission failed (source not prepared): %w", err)
+		}
+	}
+	release := sync.OnceFunc(func() {
+		releaseTarget()
+		releaseSource()
+	})
+	defer release()
+	if cause := context.Cause(transferCtx); cause != nil {
+		return fmt.Errorf("cutover admission failed (source not prepared): %w", cause)
+	}
+	ctx = transferCtx
 	defer func() {
 		if err != nil {
+			if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, ctx.Err()) {
+				err = errors.Join(err, cause)
+			}
 			err = fmt.Errorf("migration source=%s target=%s name=%s token=%s: %w; do not retry automatically; inspect migration status on source and receipt on target and recover manually; do not start source while target may exist", source.Name, target.Name, name, token, err)
 		}
 	}()
@@ -818,6 +867,9 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if prepared.WasRunning {
 		importArgs = append(importArgs, "--grant-start")
 	}
+	if bandwidth > 0 {
+		importArgs = append(importArgs, "--bandwidth", fmt.Sprintf("%dB/s", bandwidth))
+	}
 	if err = r.migrationStream(ctx, a, source, target, migrationDiskArgs(q), append(importArgs, policy...), io.Discard, stderr); err != nil {
 		return err
 	}
@@ -837,6 +889,9 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if prepared.InstanceID == "" || receipt.SourceInstanceID != prepared.InstanceID || receipt.Token != prepared.Token || receipt.Phase != "imported" {
 		return fmt.Errorf("target import receipt mismatch")
 	}
+	// A durable receipt ends the transfer, not snapshot exclusion. Keep
+	// both reservations through completion and the target start attempt.
+	ctx = parentCtx
 	fmt.Fprintf(stderr, "migration: import and receipt %s\n", time.Since(importStart))
 	fmt.Fprintln(stderr, "migration: completing source")
 	_, err = r.commandJSON(ctx, source, a, []string{"--json", "migration", "complete", name, token})
@@ -849,6 +904,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	// Don't spend the target's start grant on snapshot removal. For staged
 	// migrations pre-remove cleans the final snapshot before retiring the job.
 	defer func() {
+		release()
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
 		if operation == "commit" {
@@ -869,8 +925,10 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		if err != nil {
 			return err
 		}
-		elapsed := time.Since(cutover)
-		fmt.Fprintf(stderr, "migration: target start %s, cutover %s\n", time.Since(start), elapsed)
+		started := time.Now()
+		elapsed := started.Sub(cutover)
+		release()
+		fmt.Fprintf(stderr, "migration: target start %s, cutover %s\n", started.Sub(start), elapsed)
 		report := vmrunner.MigrationDiskRequest{Action: "cutover-report", Name: name, InstanceID: v.ID, Token: token, Sample: &model.PreCopySample{Elapsed: elapsed}}
 		if _, reportErr := r.commandJSON(ctx, source, a, migrationDiskArgs(report)); reportErr != nil {
 			fmt.Fprintf(stderr, "migration committed; could not record cutover: %v\n", reportErr)
@@ -950,6 +1008,38 @@ func (r *Router) copyMigrationDisk(ctx context.Context, a model.Actor, source, t
 
 func (h Host) pinDigest() string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(h.HostKey))))
+}
+
+// Closing the control connection releases admission after coordinator failure.
+func (r *Router) reserveCutover(ctx context.Context, h Host, actor model.Actor, q vmrunner.MigrationDiskRequest, action string, cancelTransfer context.CancelCauseFunc) (func(), error) {
+	q.Action = action
+	ctx, cancel := context.WithCancel(ctx)
+	rd, wr := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var stderr bytes.Buffer
+		err := r.Transport.Run(ctx, h, actor, migrationDiskArgs(q), nil, wr, &stderr)
+		if err != nil {
+			err = fmt.Errorf("%w: %s", err, stderr.String())
+		}
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		cancelTransfer(fmt.Errorf("lost cutover reservation on %s: %w", h.Name, err))
+		wr.CloseWithError(err)
+	}()
+	release := func() { cancel(); rd.Close(); <-done }
+	var ready [6]byte
+	if _, err := io.ReadFull(rd, ready[:]); err != nil {
+		release()
+		return nil, err
+	}
+	if string(ready[:]) != "ready\n" {
+		release()
+		return nil, errors.New("invalid cutover acknowledgement")
+	}
+	return release, nil
 }
 
 func migrationDiskArgs(q vmrunner.MigrationDiskRequest) []string {

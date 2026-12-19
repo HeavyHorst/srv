@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"srv/internal/coldstore"
+	"srv/internal/transfer"
 )
 
 func main() {
@@ -36,7 +37,10 @@ func main() {
 		}
 		err = coldstore.DiscardObjects(ctx, *root, strings.Split(*discard, ","))
 	} else {
-		err = coldstore.Serve(ctx, *root, os.Getenv("SSH_ORIGINAL_COMMAND"), os.Stdin, os.Stdout)
+		ctx, err = transfer.StandaloneContext(ctx)
+		if err == nil {
+			err = coldstore.Serve(ctx, *root, os.Getenv("SSH_ORIGINAL_COMMAND"), os.Stdin, os.Stdout)
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 const sshCommand = "srv-store-v1 "
@@ -43,11 +44,29 @@ func readLine(r *bufio.Reader) (string, error) {
 	return string(b[:len(b)-1]), nil
 }
 
-// ServeSSH binds a key to one existing directory. Only the version and name
-// come from the client. Hold the same flock as local maintenance until exit.
-func ServeSSH(name, dir, role, command string, in io.Reader, out io.Writer) (err error) {
-	if !storeName.MatchString(name) || command != sshCommand+name || !validSSHRole(role) {
+// ServeSSH binds a key to one existing directory. The client supplies only
+// the version, name and optional workload class, never the role or path.
+func ServeSSH(name, dir, role, command string, in io.Reader, out io.Writer) error {
+	ctx, err := transfer.StandaloneContext(context.Background())
+	if err != nil {
+		return err
+	}
+	return serveSSH(ctx, name, dir, role, command, in, out)
+}
+
+func serveSSH(ctx context.Context, name, dir, role, command string, in io.Reader, out io.Writer) (err error) {
+	if !storeName.MatchString(name) || !validSSHRole(role) {
 		return errors.New("invalid SSH store command or role")
+	}
+	switch command {
+	case sshCommand + name:
+		ctx = transfer.WithPriority(ctx, transfer.Manual)
+	case sshCommand + name + " backup":
+		ctx = transfer.WithPriority(ctx, transfer.Backup)
+	case sshCommand + name + " restore":
+		ctx = transfer.WithPriority(ctx, transfer.Restore)
+	default:
+		return errors.New("invalid SSH store command")
 	}
 	if err := storage.ValidatePath(dir); err != nil {
 		return err
@@ -62,7 +81,6 @@ func ServeSSH(name, dir, role, command string, in io.Reader, out io.Writer) (err
 		return errors.New("SSH store requires a private directory owned by the store user")
 	}
 	d := &directoryObjects{root: root}
-	ctx := context.Background()
 	unlock, err := d.Lock(ctx)
 	if err != nil {
 		fmt.Fprintln(out, "error lock")
@@ -70,7 +88,7 @@ func ServeSSH(name, dir, role, command string, in io.Reader, out io.Writer) (err
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
 	r, w := bufio.NewReader(in), bufio.NewWriter(out)
-	fmt.Fprintln(w, sshCommand+name, role)
+	fmt.Fprintln(w, command, role)
 	var dirtyChunks bool
 	for {
 		if err := w.Flush(); err != nil {
@@ -167,7 +185,7 @@ func (d *directoryObjects) serveRequest(ctx context.Context, role string, a []st
 				return err
 			}
 			fmt.Fprintln(w, "data", len(b))
-			_, err = w.Write(b)
+			_, err = transfer.Writer(ctx, w, transfer.Send, "").Write(b)
 			return err
 		}
 		if role == "read" {
@@ -179,7 +197,7 @@ func (d *directoryObjects) serveRequest(ctx context.Context, role string, a []st
 			}
 		}
 		b := make([]byte, n)
-		if _, err := io.ReadFull(r, b); err != nil {
+		if _, err := io.ReadFull(transfer.Reader(ctx, r, transfer.Receive, ""), b); err != nil {
 			return err
 		}
 		err = d.Put(ctx, k, b)

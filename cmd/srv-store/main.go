@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"srv/internal/offsite"
+	"srv/internal/transfer"
 )
 
 func main() {
@@ -19,7 +20,11 @@ func main() {
 		var s *offsite.Store
 		s, err = offsite.Open(offsite.Config{Directory: os.Args[2], EncryptionKey: os.Getenv("SRV_STORE_ENCRYPTION_KEY")})
 		if err == nil {
-			err = s.ExtractDump(context.Background(), os.Args[3], os.Stdout)
+			var ctx context.Context
+			ctx, err = transfer.StandaloneContext(context.Background())
+			if err == nil {
+				err = s.ExtractDump(ctx, os.Args[3], os.Stdout)
+			}
 		}
 	} else {
 		err = offsite.ServeSSH(os.Args[1], os.Args[2], os.Args[3], os.Getenv("SSH_ORIGINAL_COMMAND"), os.Stdin, os.Stdout)

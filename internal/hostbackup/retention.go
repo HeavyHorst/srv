@@ -109,7 +109,7 @@ func (a archive) recoverBackup(ctx context.Context, id, receipt string, target r
 	}
 	for _, g := range chain {
 		if a.store != nil {
-			err = a.extract(g, dir)
+			err = a.extract(ctx, g, dir)
 		} else {
 			err = verify(ctx, filepath.Join(dir, g.ID), g)
 		}

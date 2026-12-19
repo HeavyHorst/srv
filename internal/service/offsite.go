@@ -21,6 +21,7 @@ import (
 	"srv/internal/model"
 	"srv/internal/offsite"
 	"srv/internal/provision"
+	"srv/internal/transfer"
 )
 
 func isOffsiteBackup(args []string) bool {
@@ -31,6 +32,7 @@ type offsiteRequest struct {
 	action, store, name, id string
 	instanceID              string
 	freeze, wait, dryRun    bool
+	automatic               bool
 	freezeCommand           []string
 	days                    int
 	targets                 map[string]string
@@ -96,6 +98,8 @@ func parseOffsite(args []string) (offsiteRequest, error) {
 			r.wait = true
 		case flag == "--freeze" && !r.freeze && r.action == "create":
 			r.freeze = true
+		case flag == "--automatic" && !r.automatic && (r.action == "create" || r.action == "restore-test" || r.action == "vacuum"):
+			r.automatic = true
 		case flag == "--dry-run" && !r.dryRun && (r.action == "vacuum" || r.action == "purge"):
 			r.dryRun = true
 		case flag == "--confirm" && !confirm && r.action == "purge":
@@ -278,7 +282,7 @@ func (b *backupJobs) find(id string) *backupJob {
 	return nil
 }
 
-func (a *App) startBackupJob(r offsiteRequest, run func(context.Context, *backupResult) error) (*backupJob, error) {
+func (a *App) startBackupJob(parent context.Context, r offsiteRequest, run func(context.Context, *backupResult) error) (*backupJob, error) {
 	b := &a.backupJobs
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -298,7 +302,7 @@ func (a *App) startBackupJob(r offsiteRequest, run func(context.Context, *backup
 		}
 		b.jobs = slices.Delete(b.jobs, i, i+1)
 	}
-	ctx, j := b.beginLocked(context.Background())
+	ctx, j := b.beginLocked(context.WithoutCancel(parent))
 	j.initial = r.result()
 	j.initial.JobID = uuid.NewString()
 	b.jobs = append(b.jobs, j)
@@ -385,7 +389,7 @@ func (a *App) cmdOffsiteBackup(ctx context.Context, actor model.Actor, args []st
 	if r.wait {
 		return r.result().execute(ctx, run).render(format)
 	}
-	j, err := a.startBackupJob(r, run)
+	j, err := a.startBackupJob(ctx, r, run)
 	if err != nil {
 		return commandFailure(1, err)
 	}
@@ -409,6 +413,11 @@ func (r offsiteRequest) list(ctx context.Context, s *offsite.Store, format outpu
 }
 
 func (a *App) runOffsite(ctx context.Context, actor model.Actor, s *offsite.Store, r offsiteRequest, out *backupResult) error {
+	if r.action == "restore" {
+		ctx = transfer.WithPriority(ctx, transfer.Restore)
+	} else if r.automatic {
+		ctx = transfer.WithPriority(ctx, transfer.Backup)
+	}
 	if r.name != "" {
 		unlock := a.acquireInstance(r.name, false)
 		if unlock == nil {

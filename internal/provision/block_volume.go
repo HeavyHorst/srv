@@ -82,7 +82,7 @@ func (p *Provisioner) streamBlock(ctx context.Context, name string, v VolumeInfo
 }
 
 func (p *Provisioner) backupBlockSlot(ctx context.Context, name, dir string, v VolumeInfo) error {
-	ctx, release, err := storage.AcquirePayload(ctx, p.cfg.DataDirAbs())
+	ctx, release, err := p.acquirePayload(ctx, nil)
 	if err != nil {
 		return err
 	}

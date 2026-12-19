@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 // Opt in as root with COLDSTORE_TEST_SOURCE and COLDSTORE_TEST_REMOTE pointing
@@ -89,7 +90,16 @@ func testBtrfsTwoFilesystems(t *testing.T, compression string) {
 		if err != nil {
 			return err
 		}
-		return Serve(ctx, root, command, in, out)
+		call := ctx
+		if r.Operation == "get" {
+			call = transfer.WithGrant(ctx, func(_ context.Context, req transfer.Request) error {
+				if req.Priority != transfer.Restore {
+					return fmt.Errorf("get priority: %v", req.Priority)
+				}
+				return nil
+			}, "restore")
+		}
+		return Serve(call, root, command, in, out)
 	}
 	upload := func(o Object, p, parent string) {
 		t.Helper()

@@ -9,10 +9,44 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"srv/internal/model"
+	"srv/internal/transfer"
 	"srv/internal/vmrunner"
 )
+
+func TestTransferDuplicateBlockQuota(t *testing.T) {
+	const chunks = 17
+	v := VolumeInfo{ID: "db", SizeBytes: chunks * blockChunkSize}
+	var wire bytes.Buffer
+	if err := sendMigrationBlock(&wire, v, func(_ VolumeInfo, w io.Writer) error {
+		_, err := w.Write(make([]byte, v.SizeBytes))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.CreateTemp(t.TempDir(), "image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	synctest.Test(t, func(t *testing.T) {
+		s, err := transfer.New(transfer.Limits{Rates: [4]int64{transfer.Read: 128 << 20}}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if err := receiveMigrationBlock(s.Budget.Context(t.Context(), "restore"), &wire, f, v.SizeBytes, v.ID, nil); err != nil {
+			t.Fatal(err)
+		}
+		// 16 MiB of duplicates at 128 MiB/s, with at most one short final lease.
+		if d := time.Since(start); d < 100*time.Millisecond || d > 150*time.Millisecond {
+			t.Fatalf("duplicate reads took %v", d)
+		}
+	})
+}
 
 func TestMigrationBlockStream(t *testing.T) {
 	data := make([]byte, 4*blockChunkSize+512)

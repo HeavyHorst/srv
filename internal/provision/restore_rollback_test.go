@@ -70,7 +70,7 @@ func TestRestoreRollbackRestoresOriginalInodeAndRemovesNewFiles(t *testing.T) {
 	}
 	var staged []stagedRestoreFile
 	for _, path := range []string{dest, newDest} {
-		file, err := stageRestoreFile(path, 0o600, func(f *os.File) error { return copySparse(f, strings.NewReader("backup")) })
+		file, err := stageRestoreFile(path, 0o600, func(f *os.File) error { return copySparse(t.Context(), f, strings.NewReader("backup")) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,7 +111,7 @@ func TestRestoreCommitErrorsCleanUpOnlyAfterRollback(t *testing.T) {
 			} else if err := os.WriteFile(blocked, []byte("live disk"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			stage, err := stageRestoreFile(dest, 0o600, func(f *os.File) error { return copySparse(f, strings.NewReader("backup serial")) })
+			stage, err := stageRestoreFile(dest, 0o600, func(f *os.File) error { return copySparse(t.Context(), f, strings.NewReader("backup serial")) })
 			if err != nil {
 				t.Fatal(err)
 			}

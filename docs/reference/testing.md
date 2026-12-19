@@ -323,6 +323,14 @@ The frontend routes commands to two independent `srv` hosts, each with its own
 network helper, runner and jailed Firecracker guests. No external tailnet or
 host network bridge is involved.
 
+The two backends use asymmetric transfer limits. The `TRANSFER capped` line reports the first payload size and elapsed time for a delegated migration capped at 4 MiB/s. The test checks the cap again in the persisted job. On kernels with the I/O controller, `IO-PROBE` checks the configured write limit and the bytes charged to a disposable helper cgroup. The probe never moves a guest or the runner.
+
+Without the frontend, the driver stops a live receive helper while it holds the storage locks. It waits for a backup to stage its root image before starting a cold migration. The cutover must finish within 60 seconds without the driver releasing the helper. The test then retries the same pending generation, verifies the backup and inspects the migrated VM.
+
+Run `go test -race ./internal/{transfer,vmrunner,provision,service,offsite,hostbackup,coldstore} -run 'Transfer|ColdAndPreCopyMigrationOverSSH|SSHRemoteBudgetWait|Pipeline|ColdHydrateCutover|BackupJob'`. The SSH test sets the sending and receiving host limits in turn, with no job cap, and counts the payload at both ends. The runner writes and verifies three images under a virtual clock. Two pools share a disk budget while the third uses the default group. These tests use temporary files rather than physical LVs.
+
+`TestTransferQuotaLifetime` checks the last millisecond of a quota and a failed refill. `TestTransferQuotaThroughput` bounds both elapsed time and the number of requests for 4096 writes. Run `go test ./internal/vmrunner -run '^$' -bench BenchmarkTransferUnix -benchmem` to compare disabled, unrelated and active limits with 1, 4 and 16 jobs. The benchmark sends quota requests over a Unix socket and discards the payload. Compare time per 32 KiB write across runs. Use the cluster test to measure migration throughput.
+
 Use the `lifecycle` prerequisites, one guest kernel, the `net` firewall tools
 and modules, OpenSSH client and server tools, `zstd`, `setpriv` and `fallocate`.
 Allow 1536 MiB per QEMU host plus room for the build. Run separately from `all`:

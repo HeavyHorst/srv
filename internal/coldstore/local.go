@@ -94,6 +94,21 @@ func Clone(ctx context.Context, root string, o Object, dest string) error {
 	})
 }
 
+// CancelReceive fences a delayed stream when no receipt has been created.
+// Without a receipt we cannot authorize deletion of an existing object.
+func CancelReceive(ctx context.Context, root, id string) error {
+	if !validID(id) {
+		return errors.New("invalid object ID")
+	}
+	return withServer(ctx, root, func(s server) error {
+		if _, err := os.Lstat(s.path(id)); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("cannot cancel an unbound object")
+		}
+		_, err := s.deletionRecord(id, true)
+		return err
+	})
+}
+
 // Remove explicitly deletes an object, retaining all other objects. Referenced
 // parents cannot be removed. Like remote Delete, retries are safe and the ID
 // is permanently fenced against late receives, even when it was absent.

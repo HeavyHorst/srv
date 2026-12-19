@@ -332,6 +332,9 @@ func (p *Provisioner) diskMutationFence(ctx context.Context, inst model.Instance
 	if err := absentPath(filepath.Join(dir, "disk-migration.json")); err != nil {
 		return fmt.Errorf("disk migration recovery required before mutation: %w", err)
 	}
+	if err := p.store.RevokeMigrationStart(ctx, inst.ID); err != nil {
+		return err
+	}
 	return p.hydrateColdDisk(ctx, inst)
 }
 

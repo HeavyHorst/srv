@@ -37,9 +37,13 @@ func (c Config) Validate() error {
 			return fmt.Errorf("allowed_users must contain explicit login names")
 		}
 	}
+	return ValidateHosts(c.Hosts)
+}
+
+func ValidateHosts(hosts []Host) error {
 	seen := map[string]bool{}
 	valid := regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
-	for _, h := range c.Hosts {
+	for _, h := range hosts {
 		if !valid.MatchString(h.Name) || seen[h.Name] {
 			return fmt.Errorf("invalid or duplicate host name %q", h.Name)
 		}
@@ -243,13 +247,7 @@ func Serve(ctx context.Context, c Config) error {
 			s.Exit(1)
 			return
 		}
-		allowed := false
-		for _, u := range c.AllowedUsers {
-			if strings.EqualFold(u, actor.UserLogin) {
-				allowed = true
-			}
-		}
-		if !allowed {
+		if !c.allowed(actor.UserLogin) {
 			fmt.Fprintln(s.Stderr(), "user is not allowed")
 			s.Exit(1)
 			return

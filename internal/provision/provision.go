@@ -641,7 +641,7 @@ func (p *Provisioner) RestoreInstance(ctx context.Context, name string) error {
 }
 
 func (p *Provisioner) restoreInstance(ctx context.Context, inst model.Instance) error {
-	if err := p.migrationFence(ctx, inst.Name); err != nil {
+	if err := p.liveMigrationFence(ctx, inst); err != nil {
 		// Even a preparing transfer must not resurrect a previous runtime.
 		return err
 	}
@@ -1174,7 +1174,13 @@ func (p *Provisioner) Start(ctx context.Context, name string) (inst model.Instan
 type StartOptions struct{ DiscardState bool }
 
 func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts StartOptions) (inst model.Instance, err error) {
-	if err := p.migrationFence(ctx, name); err != nil {
+	// A live copy never owns the guest. A new start invalidates its start
+	// binding, while the stopped migration fence still forbids resurrection.
+	inst, err = p.store.GetInstance(ctx, name)
+	if err != nil {
+		return inst, err
+	}
+	if err := p.liveMigrationFence(ctx, inst); err != nil {
 		return inst, err
 	}
 	// Fence before reconciliation, hydration or recording a start attempt.
@@ -1222,11 +1228,11 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 		p.admissionMu.Lock()
 		defer p.admissionMu.Unlock()
 
-		if err := p.migrationFence(ctx, name); err != nil {
-			return err
-		}
 		current, err := p.store.GetInstance(ctx, name)
 		if err != nil {
+			return err
+		}
+		if err := p.liveMigrationFence(ctx, current); err != nil {
 			return err
 		}
 		if _, err := p.reconcileRuntime(ctx, current); err != nil {
@@ -1474,6 +1480,17 @@ func (p *Provisioner) prepareInstanceDir(ctx context.Context, name string) (stri
 	if existing != nil {
 		if err := p.cleanupColdForRemoval(ctx, *existing); err != nil {
 			return "", err
+		}
+		// Reuse removes the tombstone that authorizes deferred cold cleanup.
+		token, err := p.store.PendingColdTransfer(ctx, existing.ID)
+		if err != nil {
+			return "", err
+		}
+		if token != "" {
+			q := vmrunner.MigrationDiskRequest{Action: "cleanup", Name: name, InstanceID: existing.ID, Token: token}
+			if _, err := p.migrationDiskRPC(ctx, q, nil, nil); err != nil {
+				return "", fmt.Errorf("clean completed migration before reusing %s: %w", name, err)
+			}
 		}
 		if err := cleanupInstanceTree(ctx, instanceDir); err != nil {
 			return "", fmt.Errorf("remove instance directory %s: %w", instanceDir, err)

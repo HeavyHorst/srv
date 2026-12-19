@@ -1,5 +1,49 @@
 package model
 
+import "time"
+
+// PreCopySample measures one live round. Elapsed includes source hashing,
+// the direct stream and target receive verification, but not the second
+// verification at final publish.
+type PreCopySample struct {
+	Bytes    int64         `json:"bytes"`
+	Elapsed  time.Duration `json:"elapsed"`
+	Transfer time.Duration `json:"transfer"`
+}
+
+// PreCopy is the source's durable live transfer journal. The stopped migration
+// uses ID as its token, never a snapshot token.
+type PreCopy struct {
+	ID               string        `json:"id"`
+	Name             string        `json:"name"`
+	Owner            string        `json:"owner"`
+	InstanceID       string        `json:"instance_id"`
+	StartID          string        `json:"start_id"`
+	Target           string        `json:"target"`
+	HostKey          string        `json:"host_key"`
+	Pool             string        `json:"pool"`
+	Fixed            bool          `json:"fixed"`
+	Generation       int           `json:"generation"`
+	Confirmed        string        `json:"confirmed"`
+	ConfirmedAt      string        `json:"confirmed_at"`
+	Pending          string        `json:"pending"`
+	Retired          string        `json:"retired"`
+	Aborting         bool          `json:"aborting"`
+	Completed        bool          `json:"completed,omitempty"`
+	Interval         time.Duration `json:"interval,omitempty"`
+	Scheduler        string        `json:"scheduler,omitempty"`
+	Coordinator      string        `json:"coordinator,omitempty"`
+	CoordinatorLogin string        `json:"coordinator_login,omitempty"`
+	Budget           time.Duration `json:"budget,omitempty"`
+	RoundStarted     int64         `json:"round_started,omitempty"`
+	LastStarted      int64         `json:"last_started,omitempty"`
+	Sample           PreCopySample `json:"sample"`
+	BulkSample       PreCopySample `json:"bulk_sample"`
+	BulkConfirmedAt  string        `json:"bulk_confirmed_at,omitempty"`
+	Estimate         time.Duration `json:"estimate,omitempty"`
+	RemainingBytes   int64         `json:"remaining_bytes,omitempty"`
+}
+
 // Migration is host-local control-plane state, never part of a portable artifact.
 // Every phase except aborted permanently fences the source incarnation.
 type Migration struct {

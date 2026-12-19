@@ -230,6 +230,11 @@ def initramfs(args, base, mode):
     for name, binary in binaries.items():
         copy(binary, root / 'sbin' / name)
         libraries(binary, root)
+    # OpenSSH 9.8+ runs each session in separate executables.
+    if 'sshd' in binaries:
+        for helper in Path('/usr/lib/openssh').glob('sshd-*'):
+            copy(helper, root / helper.relative_to('/'))
+            libraries(helper, root)
     modules = args.modules.absolute()
     version = modules.name
     target = root / 'lib/modules' / version
@@ -468,7 +473,8 @@ def btrfs(args, archive, base):
                      'TestSnapshotBundleBtrfsIntegration', 'TestSubvolumeUnprivilegedIntegration',
                      'TestJailMountLifecycle', 'TestDrainFromSeparateMountNamespace',
                      'TestBtrfsTwoFilesystems/compression=', 'TestBtrfsTwoFilesystems/compression=zstd',
-                     'TestNativeMigrationFilesystemIntegration', 'TestPayloadBtrfsRunnerIntegration', 'TestHostBackupBtrfs',
+                     'TestNativeMigrationFilesystemIntegration', 'TestNativeMigrationFilesystemIntegration/pre-copy',
+                     'TestPayloadBtrfsRunnerIntegration', 'TestHostBackupBtrfs',
                      'TestCancelHostDump', 'TestCancelDumpProcessGroup', 'TestCancelRestoreReadback'):
             console.until(f'--- PASS: {name} (')
         console.until('SRV-PASS btrfs')

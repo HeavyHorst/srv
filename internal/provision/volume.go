@@ -206,7 +206,12 @@ func (p *Provisioner) volumeFence(ctx context.Context, name string) error {
 	if err := proof.VerifyInstanceIdle(ctx, name); err != nil {
 		return err
 	}
-	return p.coldDiskFence(ctx, inst, false)
+	if err := p.coldDiskFence(ctx, inst, false); err != nil {
+		return err
+	}
+	// Even a failed change or journal replay can publish a different disk
+	// set without changing UpdatedAt. Revoke before any filesystem writes.
+	return p.store.RevokeMigrationStart(ctx, inst.ID)
 }
 
 // ChangeVolume runs under the caller's instance lifecycle lock and command gate.
@@ -264,6 +269,9 @@ func (p *Provisioner) ChangeVolume(ctx context.Context, name, action, id string,
 			}
 			for _, v := range volumes {
 				if v.ID == id && v.Block.Storage != "" && !v.NeedsOfflineBackup() {
+					if err := p.store.RevokeMigrationStart(ctx, inst.ID); err != nil {
+						return err
+					}
 					return p.backupBlockSlot(ctx, name, filepath.Join(root, id), v)
 				}
 			}

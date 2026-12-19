@@ -317,6 +317,46 @@ func TestStoreListEventsDefaultsToTwentyNewestFirst(t *testing.T) {
 	}
 }
 
+func TestMigrationGrantLifetime(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := testInstance("imported", model.StateStopped, time.Now().UTC())
+	if err := s.CreateInstance(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	grant := func() error { return s.GrantMigrationStart(ctx, inst, "token", "peer", "owner") }
+	if err := grant(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE migration_starts SET expires=0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := grant(); err != nil {
+		t.Fatal("expired grant survived reopen", err)
+	}
+	if err := s.DeleteInstance(ctx, inst.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateInstance(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	if err := grant(); err != nil {
+		t.Fatal("deleted grant blocked reimport", err)
+	}
+}
+
 func TestStoreDeleteInstanceRemovesEvents(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)

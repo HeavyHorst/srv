@@ -89,6 +89,9 @@ func (p *Provisioner) Delete(ctx context.Context, name string) (model.Instance, 
 // Shared snapshots and project templates are outside this deletion's scope.
 func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, requestID, actor, backendID string, closeGateways func(context.Context, model.Instance) error) (model.CleanupReceipt, error) {
 	var r model.CleanupReceipt
+	if err := p.store.CheckPreCopyFence(ctx, inst.ID); err != nil {
+		return r, err
+	}
 	migration, err := p.store.GetMigration(ctx, inst.ID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return r, err

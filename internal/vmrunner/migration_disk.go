@@ -10,9 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
+	"time"
 
 	"srv/internal/coldstore"
+	"srv/internal/model"
 	"srv/internal/storage"
 )
 
@@ -24,34 +27,75 @@ type MigrationDisk struct {
 }
 
 type MigrationDiskRequest struct {
-	Action       string                    `json:"action"`
-	DirectBtrfs  bool                      `json:"direct_btrfs,omitempty"`
-	SourceID     string                    `json:"source_id,omitempty"`
-	Name         string                    `json:"name"`
-	InstanceID   string                    `json:"instance_id"`
-	Token        string                    `json:"token"`
-	ExpectedDisk storage.SubvolumeIdentity `json:"expected_disk"`
-	Transfer     MigrationDisk             `json:"transfer"`
+	Sample        *model.PreCopySample      `json:"sample,omitempty"`
+	Job           *model.PreCopy            `json:"job,omitempty"`
+	Action        string                    `json:"action"`
+	DirectBtrfs   bool                      `json:"direct_btrfs,omitempty"`
+	BoundReceipts bool                      `json:"bound_receipts,omitempty"`
+	PreCopy       bool                      `json:"pre_copy,omitempty"`
+	Previous      string                    `json:"previous,omitempty"`
+	ReceiverLogin string                    `json:"receiver_login,omitempty"`
+	ReceiverPeer  string                    `json:"receiver_peer,omitempty"`
+	ReceiverAdmin bool                      `json:"receiver_admin,omitempty"`
+	SourceID      string                    `json:"source_id,omitempty"`
+	Name          string                    `json:"name"`
+	InstanceID    string                    `json:"instance_id"`
+	Token         string                    `json:"token"`
+	ExpectedDisk  storage.SubvolumeIdentity `json:"expected_disk"`
+	Transfer      MigrationDisk             `json:"transfer"`
 }
 
 type MigrationDiskResult struct {
-	Transfer          MigrationDisk `json:"transfer"`
-	BasePresent       bool          `json:"base_present"`
-	SerializedPayload bool          `json:"serialized_payload"`
-	DirectBtrfs       bool          `json:"direct_btrfs"`
+	Sample            model.PreCopySample `json:"-"`
+	ScannedBytes      int64               `json:"scanned_bytes,omitempty"`
+	BudgetSupport     bool                `json:"budget_support,omitempty"`
+	PeerMigration     bool                `json:"peer_migration,omitempty"`
+	BoundReceipts     bool                `json:"bound_receipts,omitempty"`
+	Generations       bool                `json:"generations,omitempty"`
+	Transfer          MigrationDisk       `json:"transfer"`
+	PreCopy           bool                `json:"pre_copy,omitempty"`
+	StartRequestID    string              `json:"start_request_id,omitempty"`
+	BasePresent       bool                `json:"base_present"`
+	SerializedPayload bool                `json:"serialized_payload"`
+	DirectBtrfs       bool                `json:"direct_btrfs"`
 }
 
 type migrationDiskReceipt struct {
-	Name       string                    `json:"name,omitempty"`
-	InstanceID string                    `json:"instance_id"`
-	Transfer   MigrationDisk             `json:"transfer"`
-	LocalDisk  storage.SubvolumeIdentity `json:"local_disk"`
+	ReceiverLogin string                    `json:"receiver_login,omitempty"`
+	ReceiverPeer  string                    `json:"receiver_peer,omitempty"`
+	Name          string                    `json:"name,omitempty"`
+	InstanceID    string                    `json:"instance_id"`
+	Transfer      MigrationDisk             `json:"transfer"`
+	LocalDisk     storage.SubvolumeIdentity `json:"local_disk"`
+}
+
+// Admin status is checked afresh by the backend, never persisted. Even an
+// admin forwarded by one migration source cannot dispose of a different
+// peer's generation. Unbound legacy receipts require operator inspection.
+func (r migrationDiskReceipt) permitsReceiver(q MigrationDiskRequest) bool {
+	return r.ReceiverPeer != "" && r.ReceiverPeer == q.ReceiverPeer && r.ReceiverLogin != "" && strings.TrimSpace(q.ReceiverLogin) != "" &&
+		(q.ReceiverAdmin || strings.EqualFold(r.ReceiverLogin, q.ReceiverLogin))
+}
+
+// Older runners accept only POST and ignore receiver identity. Do not let
+// them silently stage or delete generations without authorization.
+func (q MigrationDiskRequest) method() string {
+	if q.Action == "drop-precopy" {
+		return http.MethodDelete
+	}
+	if q.PreCopy && q.Action == "receive-disk" {
+		return http.MethodPut
+	}
+	return http.MethodPost
 }
 
 // MigrationDisk is an internal streaming RPC. Only the trusted frontend's
 // migration path may supply its input through srv; public import never does.
 func (c *Client) MigrationDisk(ctx context.Context, q MigrationDiskRequest, in io.Reader, out io.Writer) (MigrationDiskResult, error) {
 	var result MigrationDiskResult
+	if q.Action == "check" {
+		q.BoundReceipts = true
+	}
 	metadata, err := json.Marshal(q)
 	if err != nil {
 		return result, err
@@ -61,7 +105,7 @@ func (c *Client) MigrationDisk(ctx context.Context, q MigrationDiskRequest, in i
 		// that session here would discard the command's exit status.
 		in = io.NopCloser(in)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/vm/migration-disk-v1", in)
+	req, err := http.NewRequestWithContext(ctx, q.method(), c.baseURL+"/vm/migration-disk-v1", in)
 	if err != nil {
 		return result, err
 	}
@@ -83,11 +127,36 @@ func (c *Client) MigrationDisk(ctx context.Context, q MigrationDiskRequest, in i
 	if err == nil && q.Action == "check" && (!result.SerializedPayload || !result.DirectBtrfs) {
 		err = errors.New("upgrade runner: migration requires direct Btrfs and serialized payload admission")
 	}
+	if err == nil && q.Action == "check" && !result.BoundReceipts {
+		err = errors.New("upgrade runner: migration requires authenticated disk receipts")
+	}
 	return result, err
 }
 
 func (s *Server) migrationSource(q MigrationDiskRequest) string {
-	return filepath.Join(s.config.MigrationStoreDir, "sources", receiptKey(q.Name), q.Token)
+	token := q.Token
+	if q.PreCopy {
+		token = "pre-" + token
+	}
+	return filepath.Join(s.config.MigrationStoreDir, "sources", receiptKey(q.Name), token)
+}
+
+// Live generations have separate source and receive receipts. Only the
+// stopped transfer can publish a disk, even if a token is reused.
+func (q MigrationDiskRequest) validGeneration() bool {
+	if q.Previous != "" && (!canonicalColdUUID(q.Previous) || q.Previous == q.Token) {
+		return false
+	}
+	if q.PreCopy {
+		switch q.Action {
+		case "prepare", "send-base", "send-disk", "base-present", "receive-base", "receive-disk":
+			return true
+		case "cleanup", "drop-precopy":
+			return q.Previous == ""
+		}
+		return false
+	}
+	return q.Action != "drop-precopy"
 }
 
 func (s *Server) migrationImportPath(name string) string {
@@ -107,7 +176,13 @@ func beginMigrationReceive(root, incoming string, receipt migrationDiskReceipt) 
 			return false, err
 		}
 		var existing migrationDiskReceipt
-		if json.Unmarshal(b, &existing) != nil || !reflect.DeepEqual(existing, receipt) {
+		if json.Unmarshal(b, &existing) != nil || !strings.EqualFold(existing.ReceiverLogin, receipt.ReceiverLogin) {
+			return false, errors.New("migration stage receiver mismatch")
+		}
+		// Login comparison follows service ownership semantics. Preserve the
+		// originally recorded spelling on disk even on an exact retry.
+		existing.ReceiverLogin = receipt.ReceiverLogin
+		if !reflect.DeepEqual(existing, receipt) {
 			return false, errors.New("migration stage already belongs to another transfer")
 		}
 		// Retry a possibly failed directory sync before receiving more data.
@@ -121,17 +196,40 @@ func beginMigrationReceive(root, incoming string, receipt migrationDiskReceipt) 
 	return false, atomicColdJSON(incoming+".intent", receipt, 0600)
 }
 
+// Serialize source generations (including incremental parents) independently
+// of VM lifecycle. Wait before taking the name lock, never behind a stream
+// while holding it. Storage children retain this flock across runner crashes.
+func (s *Server) lockMigrationSource(ctx context.Context, name string) (context.Context, func(), error) {
+	if s.config.JailerBaseDir == "" {
+		return ctx, nil, errors.New("jailer base directory required for migration locking")
+	}
+	dir := s.receiptDir(name)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return ctx, nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "migration-source.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return ctx, nil, err
+	}
+	if err := flockContext(ctx, f, syscall.LOCK_EX); err != nil {
+		f.Close()
+		return ctx, nil, err
+	}
+	return storage.WithInheritedLock(ctx, f), func() { _ = f.Close() }, nil
+}
+
 func (s *Server) handleMigrationDisk(w http.ResponseWriter, r *http.Request) {
 	var q MigrationDiskRequest
 	metadata := r.Header.Get("X-Srv-Migration")
-	if r.Method != http.MethodPost || len(metadata) > 8192 || json.Unmarshal([]byte(metadata), &q) != nil ||
-		!validName.MatchString(q.Name) || !canonicalColdUUID(q.InstanceID) || !canonicalColdUUID(q.Token) {
+	if len(metadata) > 8192 || json.Unmarshal([]byte(metadata), &q) != nil || r.Method != q.method() ||
+		!validName.MatchString(q.Name) || !canonicalColdUUID(q.InstanceID) || !canonicalColdUUID(q.Token) || !q.validGeneration() {
 		respondError(w, http.StatusBadRequest, errors.New("invalid native migration request"))
 		return
 	}
-	// A legacy backend cannot provide the source ID required at publish time.
-	if q.Action == "check" && !q.DirectBtrfs {
-		respondError(w, http.StatusConflict, errors.New("upgrade backend for direct Btrfs migration"))
+	// Direct Btrfs predates receiver binding. Reject either legacy backend
+	// before it stops the guest and tries to receive an unbound disk.
+	if q.Action == "check" && (!q.DirectBtrfs || !q.BoundReceipts) {
+		respondError(w, http.StatusConflict, errors.New("upgrade backend for direct Btrfs migration with authenticated disk receipts"))
 		return
 	}
 	if s.config.MigrationStoreDir == "" {
@@ -140,8 +238,18 @@ func (s *Server) handleMigrationDisk(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), coldstore.DefaultTimeout)
 	defer cancel()
-	receiving := q.Action == "receive-base" || q.Action == "receive-disk"
-	s.withDiskAdmission(ctx, w, q.Name, receiving, func(ctx context.Context) {
+	switch q.Action {
+	case "prepare", "send-base", "send-disk", "cleanup":
+		locked, release, err := s.lockMigrationSource(ctx, q.Name)
+		if err != nil {
+			respondError(w, http.StatusConflict, err)
+			return
+		}
+		defer release()
+		ctx = locked
+	}
+	receiving := q.Action == "receive-base" || q.Action == "receive-disk" || q.Action == "drop-precopy"
+	s.withDiskAdmission(ctx, w, q.Name, receiving, func(ctx context.Context, releaseName func() context.Context) {
 		if err := coldstore.ValidateRoot(s.config.MigrationStoreDir); err != nil {
 			respondError(w, http.StatusConflict, err)
 			return
@@ -160,17 +268,26 @@ func (s *Server) handleMigrationDisk(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusConflict, errors.New("migration store and instances must be on the same btrfs filesystem"))
 			return
 		}
-		// Capability checks precede stopping/fencing the source and are valid while
-		// it is running. Every operation that touches its disk still requires idle.
 		if q.Action == "check" {
-			_ = json.NewEncoder(w).Encode(MigrationDiskResult{SerializedPayload: true, DirectBtrfs: true})
+			_ = json.NewEncoder(w).Encode(MigrationDiskResult{SerializedPayload: true, DirectBtrfs: true, PreCopy: true, Generations: true, BoundReceipts: true})
 			return
 		}
-		if err = s.storageIdleLocked(q.Name); err != nil {
-			respondError(w, http.StatusConflict, err)
-			return
+		// Live sends only read snapshots. After the destination starts, its
+		// private pre-copy parent can be dropped without touching the VM.
+		if q.Action != "cleanup" && (!q.PreCopy || receiving && q.Action != "drop-precopy" || q.Action == "base-present") {
+			if err = s.storageIdleLocked(q.Name); err != nil {
+				respondError(w, http.StatusConflict, err)
+				return
+			}
 		}
-		result, stream, err := s.migrationDiskLocked(ctx, q, r.Body)
+		if q.PreCopy && q.Action != "prepare" {
+			ctx = releaseName()
+		}
+		result, stream, err := s.migrationDiskLocked(ctx, q, r.Body, releaseName)
+		if err == nil && q.PreCopy && q.Action == "cleanup" {
+			// An already authorized prepare may still be queued behind cleanup.
+			err = atomicColdJSON(s.preCopyDeletedPath(q), q.InstanceID, 0600)
+		}
 		if err != nil {
 			respondError(w, http.StatusConflict, err)
 			return
@@ -188,12 +305,73 @@ func (s *Server) handleMigrationDisk(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) migrationDiskLocked(ctx context.Context, q MigrationDiskRequest, in io.Reader) (MigrationDiskResult, func(io.Writer) error, error) {
+type preCopyIntent struct {
+	InstanceID, Token string
+	Disk              storage.SubvolumeIdentity
+}
+
+// Called under runner admission only after proving the manifest absent. Never
+// adopt a partially hashed snapshot or delete an unbound subvolume.
+func resetPreCopy(ctx context.Context, source string, q MigrationDiskRequest) error {
+	b, err := os.ReadFile(filepath.Join(source, "intent"))
+	if errors.Is(err, os.ErrNotExist) {
+		entries, err := os.ReadDir(source)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !strings.HasPrefix(entry.Name(), ".cold-state-") {
+				return errors.New("unbound pre-copy snapshot")
+			}
+			if err := os.Remove(filepath.Join(source, entry.Name())); err != nil {
+				return err
+			}
+		}
+		if err := os.Remove(source); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	var intent preCopyIntent
+	if err != nil || json.Unmarshal(b, &intent) != nil || intent.InstanceID != q.InstanceID || intent.Token != q.Token || intent.Disk.UUID == "" || (q.Action == "prepare" && intent.Disk != q.ExpectedDisk) {
+		return errors.New("pre-copy snapshot intent mismatch")
+	}
+	path := filepath.Join(source, "disk")
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		snap, err := storage.InspectSubvolume(ctx, path)
+		if err != nil || snap.ParentUUID != intent.Disk.UUID {
+			return errors.New("unrecognized pre-copy snapshot")
+		}
+		if err := storage.DeleteSubvolume(ctx, path, snap); err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll(source)
+}
+
+func (s *Server) preCopyDeletedPath(q MigrationDiskRequest) string {
+	return filepath.Join(s.receiptDir(q.Name), "precopy-deleted-"+q.Token)
+}
+
+var checkPreCopySpace = storage.CheckDiskSpace
+
+func (s *Server) migrationDiskLocked(ctx context.Context, q MigrationDiskRequest, in io.Reader, releaseName func() context.Context) (MigrationDiskResult, func(io.Writer) error, error) {
 	var result MigrationDiskResult
 	root := s.config.MigrationStoreDir
 	disk := filepath.Join(s.config.InstancesDir, q.Name, "disk")
 	source := s.migrationSource(q)
 	if q.Action == "prepare" {
+		if q.PreCopy {
+			if err := s.coldDeletionFence(ColdRequest{Name: q.Name, InstanceID: q.InstanceID}); err != nil {
+				return result, nil, err
+			}
+			if _, err := os.Lstat(s.preCopyDeletedPath(q)); !errors.Is(err, os.ErrNotExist) {
+				return result, nil, errors.New("pre-copy generation already cleaned up or inaccessible")
+			}
+		}
 		id, err := storage.ValidateDiskSubvolume(ctx, disk)
 		if err != nil || id != q.ExpectedDisk {
 			return result, nil, errors.New("source disk identity changed")
@@ -215,20 +393,52 @@ func (s *Server) migrationDiskLocked(ctx context.Context, q MigrationDiskRequest
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return result, nil, err
 		}
-		if err := os.MkdirAll(source, 0700); err != nil {
+		path := filepath.Join(source, "disk")
+		if q.PreCopy {
+			// A new snapshot pins extents as the guest writes, but doesn't
+			// copy the logical disk. Manifest retries need no new snapshot.
+			if err := checkPreCopySpace(disk, 0); err != nil {
+				return result, nil, err
+			}
+			if err := os.MkdirAll(filepath.Dir(source), 0700); err != nil {
+				return result, nil, err
+			}
+			if err := resetPreCopy(ctx, source, q); err != nil {
+				return result, nil, err
+			}
+			if err := os.Mkdir(source, 0700); err != nil {
+				return result, nil, err
+			}
+			if err := atomicColdJSON(filepath.Join(source, "intent"), preCopyIntent{q.InstanceID, q.Token, id}, 0600); err != nil {
+				return result, nil, err
+			}
+			// Only roll back our fresh generation. A manifest may already be
+			// visible even when the final directory sync failed.
+			defer func() {
+				if _, err := os.Lstat(filepath.Join(source, "manifest.json")); !errors.Is(err, os.ErrNotExist) {
+					return
+				}
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				_ = resetPreCopy(cleanup, source, q)
+			}()
+		} else if err := os.MkdirAll(source, 0700); err != nil {
 			return result, nil, err
 		}
-		path := filepath.Join(source, "disk")
 		// An interrupted snapshot without its manifest has no incarnation proof.
 		// Never silently adopt it; retain it for explicit recovery.
 		if err := storage.SnapshotSubvolume(ctx, disk, path, true); err != nil {
 			return result, nil, err
+		}
+		if q.PreCopy {
+			ctx = releaseName()
 		}
 		object, err := coldObject(ctx, q.Token, path)
 		if err != nil {
 			return result, nil, err
 		}
 		result.Transfer.Disk = object
+		result.ScannedBytes = object.Size
 		baseName, baseID, err := s.findColdBase(ctx, id.ParentUUID)
 		if err != nil {
 			return result, nil, err
@@ -270,6 +480,14 @@ func (s *Server) migrationDiskLocked(ctx context.Context, q MigrationDiskRequest
 	if q.Action == "send-base" || q.Action == "send-disk" || q.Action == "cleanup" {
 		var receipt migrationDiskReceipt
 		b, err := os.ReadFile(filepath.Join(source, "manifest.json"))
+		if q.Action == "cleanup" && errors.Is(err, os.ErrNotExist) {
+			if q.PreCopy {
+				return result, nil, resetPreCopy(ctx, source, q)
+			}
+			if _, statErr := os.Lstat(source); errors.Is(statErr, os.ErrNotExist) {
+				return result, nil, nil
+			}
+		}
 		if err != nil {
 			return result, nil, err
 		}
@@ -279,6 +497,9 @@ func (s *Server) migrationDiskLocked(ctx context.Context, q MigrationDiskRequest
 		}
 		if q.Action == "cleanup" {
 			path := filepath.Join(source, "disk")
+			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+				return result, nil, os.RemoveAll(source)
+			}
 			id, err := storage.InspectSubvolume(ctx, path)
 			if err != nil {
 				return result, nil, err
@@ -305,6 +526,24 @@ func (s *Server) migrationDiskLocked(ctx context.Context, q MigrationDiskRequest
 			}
 		}
 		object, path := receipt.Transfer.Disk, filepath.Join(source, "disk")
+		if q.Action == "send-disk" && q.Previous != "" {
+			previous := q
+			previous.PreCopy, previous.Token = true, q.Previous
+			stage := s.migrationSource(previous)
+			var prior migrationDiskReceipt
+			data, err := os.ReadFile(filepath.Join(stage, "manifest.json"))
+			if err != nil || json.Unmarshal(data, &prior) != nil || prior.InstanceID != q.InstanceID || prior.LocalDisk != receipt.LocalDisk || prior.Transfer.Disk.ID != q.Previous {
+				return result, nil, errors.New("pre-copy parent belongs to a different source disk")
+			}
+			parent = filepath.Join(stage, "disk")
+			id, err := storage.ValidateDiskSubvolume(ctx, parent)
+			if err != nil || id.UUID != prior.Transfer.Disk.UUID {
+				return result, nil, errors.New("pre-copy parent identity changed")
+			}
+			// Only the send stream depends on this temporary parent. The
+			// published object's provenance still names the shared image base.
+			object.Parent = q.Previous
+		}
 		if q.Action == "send-base" {
 			if receipt.Transfer.Base == nil {
 				return result, nil, errors.New("migration has no base")
@@ -314,16 +553,55 @@ func (s *Server) migrationDiskLocked(ctx context.Context, q MigrationDiskRequest
 		return result, func(out io.Writer) error { return coldstore.Send(ctx, object, path, parent, out) }, nil
 	}
 	transfer := q.Transfer
-	if transfer.Disk.ID != q.Token || (transfer.Disk.Parent == "") != (transfer.Base == nil) || transfer.Base != nil && transfer.Disk.Parent != transfer.Base.ID {
-		return result, nil, errors.New("invalid migration objects")
-	}
 	// The immutable Btrfs object proves content, not the authorizing source
 	// incarnation. Bind the two under the receive/import payload lock.
 	incoming := filepath.Join(root, ".incoming-"+q.Token)
+	other := filepath.Join(root, ".precopy-"+q.Token)
+	if q.PreCopy {
+		incoming, other = other, incoming
+	}
+	if (q.Action == "drop-precopy" || q.Action == "receive-disk") && (strings.TrimSpace(q.ReceiverLogin) == "" || q.ReceiverPeer == "") {
+		return result, nil, errors.New("migration requires an authenticated receiver")
+	}
+	// Both disk stages and shared bases use one object ID space. A pending
+	// intent must never grant deletion rights over a different transfer.
+	reserved := func(path string) bool {
+		_, err := os.Lstat(path)
+		_, intentErr := os.Lstat(path + ".intent")
+		return !errors.Is(err, os.ErrNotExist) || !errors.Is(intentErr, os.ErrNotExist)
+	}
+	if (q.Action == "receive-disk" || q.Action == "drop-precopy") && reserved(other) {
+		return result, nil, errors.New("migration token reserved by another stage")
+	}
+	if q.Action == "drop-precopy" && q.PreCopy {
+		path := incoming
+		b, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			path += ".intent"
+			b, err = os.ReadFile(path)
+			if errors.Is(err, os.ErrNotExist) {
+				return result, nil, coldstore.CancelReceive(ctx, root, q.Token)
+			}
+		}
+		var receipt migrationDiskReceipt
+		if err != nil || json.Unmarshal(b, &receipt) != nil || !receipt.permitsReceiver(q) || receipt.Name != q.Name || receipt.InstanceID != q.InstanceID || receipt.Transfer.Disk.ID != q.Token || (transfer.Disk.ID != "" && !reflect.DeepEqual(receipt.Transfer, transfer)) {
+			return result, nil, errors.New("pre-copy cleanup receipt mismatch")
+		}
+		if err := coldstore.Remove(ctx, root, q.Token); err != nil {
+			return result, nil, err
+		}
+		if err := os.Remove(path); err != nil {
+			return result, nil, err
+		}
+		return result, nil, storage.SyncPath(root)
+	}
+	if transfer.Disk.ID != q.Token || (transfer.Disk.Parent == "") != (transfer.Base == nil) || transfer.Base != nil && transfer.Disk.Parent != transfer.Base.ID {
+		return result, nil, errors.New("invalid migration objects")
+	}
 	if q.Action == "publish" || q.Action == "discard" {
 		var receipt migrationDiskReceipt
 		b, err := os.ReadFile(incoming)
-		if err != nil || json.Unmarshal(b, &receipt) != nil || receipt.Name != q.Name || receipt.InstanceID != q.SourceID || !reflect.DeepEqual(receipt.Transfer, transfer) {
+		if err != nil || json.Unmarshal(b, &receipt) != nil || !receipt.permitsReceiver(q) || receipt.Name != q.Name || receipt.InstanceID != q.SourceID || !reflect.DeepEqual(receipt.Transfer, transfer) {
 			return result, nil, errors.New("migration stage receipt mismatch")
 		}
 	}
@@ -346,6 +624,17 @@ func (s *Server) migrationDiskLocked(ctx context.Context, q MigrationDiskRequest
 		result.BasePresent = true
 	case "receive-base", "receive-disk":
 		object := transfer.Disk
+		if q.Action == "receive-disk" && q.Previous != "" {
+			var prior migrationDiskReceipt
+			data, err := os.ReadFile(filepath.Join(root, ".precopy-"+q.Previous))
+			if err != nil || json.Unmarshal(data, &prior) != nil || !prior.permitsReceiver(q) || prior.Name != q.Name || prior.InstanceID != q.InstanceID || prior.Transfer.Disk.ID != q.Previous {
+				return result, nil, errors.New("pre-copy receive receipt mismatch")
+			}
+			stored, err := coldstore.LocalStat(ctx, root, q.Previous)
+			if err != nil || stored != prior.Transfer.Disk {
+				return result, nil, errors.New("pre-copy receive parent missing or changed")
+			}
+		}
 		if q.Action == "receive-base" {
 			if transfer.Base == nil {
 				return result, nil, errors.New("migration has no base")
@@ -366,9 +655,12 @@ func (s *Server) migrationDiskLocked(ctx context.Context, q MigrationDiskRequest
 			return result, nil, errors.New("existing migration object differs from source")
 		}
 		if q.Action == "receive-base" {
+			if reserved(filepath.Join(root, ".precopy-"+object.ID)) || reserved(filepath.Join(root, ".incoming-"+object.ID)) {
+				return result, nil, errors.New("migration base reserved by a disk stage")
+			}
 			return result, nil, coldstore.Receive(ctx, root, object, in)
 		}
-		receipt := migrationDiskReceipt{Name: q.Name, InstanceID: q.InstanceID, Transfer: transfer}
+		receipt := migrationDiskReceipt{Name: q.Name, InstanceID: q.InstanceID, Transfer: transfer, ReceiverLogin: q.ReceiverLogin, ReceiverPeer: q.ReceiverPeer}
 		complete, err := beginMigrationReceive(root, incoming, receipt)
 		if err != nil {
 			return result, nil, err

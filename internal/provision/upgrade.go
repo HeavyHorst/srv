@@ -206,6 +206,9 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 	if inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
 		return inst, errors.New("kernel upgrade/rollback requires a stopped VM")
 	}
+	if err := p.store.RevokeMigrationStart(ctx, inst.ID); err != nil {
+		return inst, err
+	}
 	proof, ok := p.vmRunner.(interface {
 		VerifyInstanceIdle(context.Context, string) error
 	})

@@ -304,7 +304,7 @@ func (s *Store) DeleteInstance(ctx context.Context, name string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM instance_events WHERE instance_id = ?`, inst.ID); err != nil {
 		return fmt.Errorf("delete instance events for %s: %w", name, err)
 	}
-	for _, table := range []string{"migrations", "import_receipts"} {
+	for _, table := range []string{"migrations", "import_receipts", "migration_starts"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE instance_id = ?", inst.ID); err != nil {
 			return err
 		}
@@ -733,6 +733,18 @@ func (s *Store) migrate(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS cleanup_fences (instance_id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE REFERENCES lifecycle_requests(id));`,
 		`CREATE TABLE IF NOT EXISTS orb_bootstrap (instance_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, generation INTEGER NOT NULL);`,
 		`CREATE TABLE IF NOT EXISTS migrations (instance_id TEXT PRIMARY KEY, token TEXT NOT NULL, target TEXT NOT NULL, was_running INTEGER NOT NULL, phase TEXT NOT NULL);`,
+		`CREATE TABLE IF NOT EXISTS pre_copies (job_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, journal TEXT NOT NULL);`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS active_pre_copy ON pre_copies(instance_id) WHERE json_extract(journal,'$.aborting')=0;`,
+		// Terminal cutovers release the live fence atomically. Retain the
+		// generation tokens for cleanup even if the reply is lost.
+		`CREATE TRIGGER IF NOT EXISTS pre_copy_terminal AFTER UPDATE OF phase ON migrations
+		WHEN NEW.phase IN ('completed','aborted') BEGIN
+			UPDATE pre_copies SET journal=json_set(journal,'$.aborting',json('true'),'$.interval',0,
+				'$.completed',json(CASE NEW.phase WHEN 'completed' THEN 'true' ELSE 'false' END))
+			WHERE instance_id=NEW.instance_id AND job_id=NEW.token;
+		END;`,
+		`CREATE TABLE IF NOT EXISTS migration_starts (instance_id TEXT PRIMARY KEY, token TEXT NOT NULL, peer TEXT NOT NULL, login TEXT NOT NULL, imported_at TEXT NOT NULL, expires INTEGER NOT NULL);`,
+		`DELETE FROM migration_starts WHERE expires <= unixepoch();`,
 		`CREATE TABLE IF NOT EXISTS import_receipts (instance_id TEXT PRIMARY KEY, token TEXT NOT NULL DEFAULT '', source_instance_id TEXT NOT NULL, exported_at TEXT NOT NULL, phase TEXT NOT NULL);`,
 		`CREATE TABLE IF NOT EXISTS instances (
 			id TEXT PRIMARY KEY,
@@ -844,7 +856,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("run migration %q: %w", stmt, err)
 		}
 	}
-	for name, decl := range map[string]string{"memory_pool_name": "TEXT NOT NULL DEFAULT ''", "fixed_memory": "INTEGER NOT NULL DEFAULT 0"} {
+	for name, decl := range map[string]string{"memory_pool_name": "TEXT NOT NULL DEFAULT ''", "fixed_memory": "INTEGER NOT NULL DEFAULT 0", "snapshot_token": "TEXT NOT NULL DEFAULT ''"} {
 		if err := s.ensureColumn(ctx, "migrations", name, decl); err != nil {
 			return err
 		}

@@ -53,6 +53,28 @@ the kernel supplies it. This measures host block I/O, not guest read/write
 latency or percentiles. The exporter does not change `io.latency` policy or
 estimate latency from throughput, stall time or scrape duration.
 
+## Native migration
+
+These series cover the whole host. They have no VM, peer or token labels.
+Counters reset when the control plane restarts. Use
+`rate(srv_migration_sent_bytes_total[5m])` on the source for bytes per second.
+Adding the receiver's rate would count the same stream twice.
+
+| Series | Meaning |
+| --- | --- |
+| `srv_migration_transfers_active` | Local base and disk send or receive calls in progress, including time inside the runner. |
+| `srv_migration_transfers_queued` | Base and disk transfers waiting for a service instance lock. Excludes runner queues and scheduled timers. |
+| `srv_migration_sent_bytes_total`, `srv_migration_received_bytes_total` | Btrfs stream bytes written by the source or read by the destination, including retries and partial transfers. Excludes metadata, probes and SSH overhead. |
+| `srv_migration_full_scans_total{reason="source_snapshot"}`, `srv_migration_full_scan_bytes_total{reason="source_snapshot"}` | Fresh rootfs hashes and logical bytes hashed during successful source snapshot preparation. Omitted until the runner reports a scan. Cached manifests don't count. |
+| `srv_migration_precopy_jobs` | Source journals still in use, including jobs between rounds. Excludes cleanup. |
+| `srv_migration_oldest_confirmed_snapshot_age_seconds` | Time since the oldest active job's last confirmation, measured from confirmation rather than snapshot creation. Omitted if no active job has a confirmed generation. |
+
+For one VM, run `srv inspect NAME` on the source. A `migration-round` event
+records each confirmed round and its downtime estimate when available.
+`migration-cutover` records the coordinator's measured time from source
+preparation through successful target start. It does not measure guest
+readiness. A missing report does not mean zero downtime.
+
 ## Host storage
 
 `srv_btrfs_physical_free_bytes` covers the entire Btrfs filesystem containing

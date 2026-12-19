@@ -370,6 +370,9 @@ func (p *Provisioner) restoreImages(ctx context.Context, name, backupID string, 
 	if manifest.ID != backupID {
 		return model.Instance{}, BackupInfo{}, fmt.Errorf("backup directory %q contains manifest for backup %q", backupID, manifest.ID)
 	}
+	if err := p.store.RevokeMigrationStart(ctx, inst.ID); err != nil {
+		return model.Instance{}, BackupInfo{}, err
+	}
 	for id := range targets {
 		if !slices.ContainsFunc(manifest.Volumes, func(v VolumeInfo) bool { return v.ID == id }) {
 			return model.Instance{}, BackupInfo{}, fmt.Errorf("volume %q is not in backup %q", id, backupID)
@@ -852,6 +855,7 @@ type ImportOptions struct {
 	MemoryPoolName  string
 	FixedMemory     bool
 	RestoreVM       string
+	MigrationPeer   string
 	nativeMigration bool
 }
 
@@ -1166,8 +1170,14 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 		return model.Instance{}, info, err
 	}
 
+	var stage vmrunner.MigrationDiskRequest
 	if manifest.NativeDisk != nil {
-		if _, err := p.migrationDiskRPC(ctx, vmrunner.MigrationDiskRequest{Action: "publish", Name: imported.Name, InstanceID: imported.ID, SourceID: manifest.Instance.ID, Token: manifest.MigrationToken, Transfer: *manifest.NativeDisk}, nil, nil); err != nil {
+		stage = vmrunner.MigrationDiskRequest{
+			Action: "publish", Name: imported.Name, InstanceID: imported.ID, SourceID: manifest.Instance.ID,
+			Token: manifest.MigrationToken, Transfer: *manifest.NativeDisk,
+			ReceiverLogin: actor.UserLogin, ReceiverPeer: opts.MigrationPeer,
+		}
+		if _, err := p.migrationDiskRPC(ctx, stage, nil, nil); err != nil {
 			return model.Instance{}, PortableArtifactInfo{}, err
 		}
 	}
@@ -1223,7 +1233,8 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 	if manifest.NativeDisk != nil {
 		// Publication and the SQLite receipt are durable. Cleanup failure must
 		// not turn the committed import into an uncommitted result.
-		if _, err := p.migrationDiskRPC(ctx, vmrunner.MigrationDiskRequest{Action: "discard", Name: imported.Name, InstanceID: imported.ID, SourceID: manifest.Instance.ID, Token: manifest.MigrationToken, Transfer: *manifest.NativeDisk}, nil, nil); err != nil {
+		stage.Action = "discard"
+		if _, err := p.migrationDiskRPC(ctx, stage, nil, nil); err != nil {
 			p.log.Warn("committed migration retains transfer object; administrator cleanup required", "name", imported.Name, "token", manifest.MigrationToken, "err", err)
 		}
 	}

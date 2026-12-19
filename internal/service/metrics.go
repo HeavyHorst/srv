@@ -92,7 +92,12 @@ func (a *App) collectMetrics(ctx context.Context) (metricFamilies, error) {
 	if err != nil {
 		return nil, err
 	}
+	jobs, oldest, err := a.store.MigrationSnapshotStats(ctx)
+	if err != nil {
+		return nil, err
+	}
 	metrics := metricFamilies{}
+	a.migrationMetrics.collect(metrics, jobs, oldest)
 	metrics.btrfs(a.cfg.DataDirAbs())
 	perVM := make([]metricFamilies, len(instances))
 	var group errgroup.Group

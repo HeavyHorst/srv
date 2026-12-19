@@ -2,13 +2,16 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -115,6 +118,25 @@ func newCacheStopReconcileFixture(t *testing.T, ctx context.Context) *cacheStopR
 	}
 	f.a, f.st, f.i, f.actor = a, st, i, actor
 	return f
+}
+
+func TestPreCopyRejectsExitedGuestBeforeFence(t *testing.T) {
+	ctx := t.Context()
+	f := newCacheStopReconcileFixture(t, ctx)
+	i := serviceTestInstance("demo", model.StateReady, time.Now().UTC())
+	i.ID, i.Kind = uuid.NewString(), model.KindVM
+	i.StartRequestID, i.StartBootID, i.FirecrackerPID = uuid.NewString(), uuid.NewString(), os.Getpid()
+	if err := f.st.CreateInstance(ctx, i); err != nil {
+		t.Fatal(err)
+	}
+	f.guestExited.Store(true)
+	args := []string{"migration", "prepare", i.Name, "target", uuid.NewString(), "--expect", i.ID, "--expect-start", i.StartRequestID}
+	if _, err := f.a.cmdMigration(ctx, f.actor, args, ""); err == nil || !strings.Contains(err.Error(), "VM stopped or restarted") {
+		t.Fatalf("prepare: %v", err)
+	}
+	if m, err := f.st.GetMigration(ctx, i.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unexpected migration: %+v, %v", m, err)
+	}
 }
 
 func TestReconcileCancelsBlockedCacheStopProof(t *testing.T) {

@@ -27,7 +27,11 @@ func (a *App) resolveCommandActor(ctx context.Context, sess gssh.Session, args [
 	}
 	if len(args) > 0 && args[0] == "forward" {
 		nodeID := string(who.Node.StableID)
-		if nodeID == "" || !slices.Contains(a.cfg.TrustedFrontends, nodeID) {
+		if nodeID != "" && slices.Contains(a.cfg.MigrationSources, nodeID) {
+			if len(args) < 3 || !incomingMigration(args[2:]) {
+				return model.Actor{}, nil, "", errors.New("migration source may only run incoming migration commands")
+			}
+		} else if nodeID == "" || !slices.Contains(a.cfg.TrustedFrontends, nodeID) {
 			return model.Actor{}, nil, "", errors.New("identity forwarding requires a trusted frontend node")
 		}
 		if len(args) < 3 || len(args[1]) > 8192 {

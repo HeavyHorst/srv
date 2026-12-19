@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -185,7 +186,7 @@ func TestPayloadBtrfsRunnerIntegration(t *testing.T) {
 	if err := coldstore.Send(ctx, object, snapshot, "", &stream); err != nil {
 		t.Fatal(err)
 	}
-	q := MigrationDiskRequest{Name: "native-target", InstanceID: uuid.NewString(), Token: token, Action: "receive-disk", Transfer: MigrationDisk{Disk: object}}
+	q := MigrationDiskRequest{Name: "native-target", InstanceID: uuid.NewString(), Token: token, Action: "receive-disk", Transfer: MigrationDisk{Disk: object}, ReceiverPeer: "source", ReceiverLogin: "alice@example.com"}
 	invoke := func(ctx context.Context, q MigrationDiskRequest, payload *bytes.Reader) *httptest.ResponseRecorder {
 		t.Helper()
 		wire, _ := json.Marshal(q)
@@ -205,11 +206,12 @@ func TestPayloadBtrfsRunnerIntegration(t *testing.T) {
 	stop()
 	check := q
 	check.Action = "check"
-	legacy := invoke(ctx, check, bytes.NewReader(nil))
 	check.DirectBtrfs = true
+	legacy := invoke(ctx, check, bytes.NewReader(nil))
+	check.BoundReceipts = true
 	capability := invoke(ctx, check, bytes.NewReader(nil))
 	release()
-	if legacy.Code != 409 {
+	if legacy.Code != 409 || !strings.Contains(legacy.Body.String(), "upgrade backend") {
 		t.Fatalf("legacy migration check: %d %s", legacy.Code, legacy.Body.String())
 	}
 	if w.Code == 200 || payload.Len() != stream.Len() || capability.Code != 200 {
@@ -239,16 +241,37 @@ func TestPayloadBtrfsRunnerIntegration(t *testing.T) {
 	// Reserve space only on the disposable 2 GiB guest disk. Prove a fresh
 	// copy would be denied while the published object's retry still succeeds.
 	if cmdline, _ := os.ReadFile("/proc/cmdline"); bytes.Contains(cmdline, []byte("srv.mode=btrfs")) {
+		current, err := storage.ValidateDiskSubvolume(ctx, disk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		live := MigrationDiskRequest{Action: "prepare", PreCopy: true, Name: name, InstanceID: instanceID, Token: uuid.NewString(), ExpectedDisk: current}
+		parent := invoke(ctx, live, bytes.NewReader(nil))
+		if parent.Code != 200 {
+			t.Fatal("prepare live parent:", parent.Body.String())
+		}
 		filler, err := os.Create(filepath.Join(data, "filler"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer filler.Close()
 		const chunk = 64 << 20
-		for offset := int64(0); offset < 1<<30 && storage.CheckDiskSpace(data, object.Size) == nil; offset += chunk {
+		for offset := int64(0); offset < 1<<30 && storage.CheckDiskSpace(data, 0) == nil; offset += chunk {
 			if err := unix.Fallocate(int(filler.Fd()), 0, offset, chunk); err != nil {
 				t.Fatal(err)
 			}
+		}
+		next := live
+		next.Previous, next.Token = live.Token, uuid.NewString()
+		if w := invoke(ctx, next, bytes.NewReader(nil)); w.Code != 409 || !strings.Contains(w.Body.String(), "available disk") {
+			t.Fatalf("low-space live prepare: %d %s", w.Code, w.Body.String())
+		}
+		var initial, retry MigrationDiskResult
+		if w := invoke(ctx, live, bytes.NewReader(nil)); w.Code != 200 || json.Unmarshal(parent.Body.Bytes(), &initial) != nil ||
+			json.Unmarshal(w.Body.Bytes(), &retry) != nil || initial.Transfer.Disk.ID != live.Token ||
+			initial.ScannedBytes <= 0 || initial.ScannedBytes != initial.Transfer.Disk.Size || retry.ScannedBytes != 0 ||
+			!reflect.DeepEqual(initial.Transfer, retry.Transfer) {
+			t.Fatalf("low-space parent retry: %d %s", w.Code, w.Body.String())
 		}
 		fresh := q
 		fresh.Token = uuid.NewString()

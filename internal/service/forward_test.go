@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,7 +53,7 @@ func TestForwardedCommandsPreserveUserIsolation(t *testing.T) {
 	}))
 	defer server.Close()
 	app := &App{
-		cfg:   config.Config{TrustedFrontends: []string{"front-node"}, AllowedUsers: []string{"alice@example.com"}},
+		cfg:   config.Config{TrustedFrontends: []string{"front-node"}, MigrationSources: []string{"source-node"}, AllowedUsers: []string{"alice@example.com"}},
 		store: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		localAPI: &local.Client{Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
@@ -65,6 +66,10 @@ func TestForwardedCommandsPreserveUserIsolation(t *testing.T) {
 	}{
 		{name: "trusted tagged frontend", node: "front-node", user: "alice@example.com", command: []string{"--json", "list"}},
 		{name: "spoofed frontend", node: "other-node", user: "alice@example.com", command: []string{"--json", "list"}, wantError: "trusted frontend"},
+		{name: "migration peer cannot list", node: "source-node", user: "alice@example.com", command: []string{"--json", "list"}, wantError: "incoming migration"},
+		{name: "migration peer cannot send", node: "source-node", user: "alice@example.com", command: []string{"migration-disk", base64.RawURLEncoding.EncodeToString([]byte(`{"action":"send-disk","name":"alice"}`))}, wantError: "incoming migration"},
+		{name: "migration peer cannot start arbitrary VM", node: "source-node", user: "alice@example.com", command: []string{"start", "alice"}, wantError: "incoming migration"},
+		{name: "migration peer needs import receipt", node: "source-node", user: "alice@example.com", command: []string{"start", "alice", "--migration-token", "wrong"}, wantError: "matching migration receipt"},
 		{name: "backend allowlist still applies", node: "front-node", user: "bob@example.com", command: []string{"--json", "list"}, wantError: "not authorized"},
 		{name: "admin not inherited", node: "front-node", user: "alice@example.com", command: []string{"--json", "status"}, wantError: "SRV_ADMIN_USERS"},
 		{name: "nested forwarding", node: "front-node", user: "alice@example.com", command: []string{"forward", "anything", "list"}, wantError: "nested"},
@@ -146,7 +151,7 @@ func TestMigrationStreamTicketIsSingleUse(t *testing.T) {
 // Exercise the real frontend protocol against two SSH backends, SQLite stores,
 // and native disk/metadata streams. Tailnet identity and the privileged runner
 // are substituted; no hypervisor is needed to migrate an already stopped VM.
-func TestFrontendColdMigrationOverSSH(t *testing.T) {
+func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 	createSubvolume, requireBtrfs, inspect := storage.CreateSubvolume, storage.RequireBtrfs, storage.InspectSubvolume
 	acquirePayload := storage.AcquirePayload
 	t.Cleanup(func() {
@@ -172,32 +177,48 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 		_, err := os.Stat(path)
 		return storage.SubvolumeIdentity{UUID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(path)).String(), ID: "256"}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+	var direct atomic.Bool
 	who := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("addr") == "remote" {
+			_ = json.NewEncoder(w).Encode(apitype.WhoIsResponse{Node: &tailcfg.Node{StableID: "laptop"}, UserProfile: &tailcfg.UserProfile{LoginName: "alice@example.com"}})
+			return
+		}
+		if direct.Load() {
+			_ = json.NewEncoder(w).Encode(apitype.WhoIsResponse{Node: &tailcfg.Node{StableID: "source-node", Tags: []string{"tag:srv"}}})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(apitype.WhoIsResponse{Node: &tailcfg.Node{StableID: "front-node", Tags: []string{"tag:srv-front"}}})
 	}))
 	defer who.Close()
 	localAPI := &local.Client{Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", who.Listener.Addr().String())
 	}}
-	// Both guests stay stopped. Exercise real delete orchestration against
-	// disposable helper endpoints, never the orb's host services.
+	// Exercise real delete orchestration against disposable helper endpoints.
 	helperDir, err := os.MkdirTemp("", "srv-migration-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(helperDir) })
-	helperSocket := filepath.Join(helperDir, "helper.sock")
-	helperListener, err := net.Listen("unix", helperSocket)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var apps []*App
-	var sourceDisks, receivedDisks sync.Map
-	helper := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var sourceDisks, receivedDisks, bindings sync.Map
+	var halted atomic.Bool
+	var slowReceiver atomic.Bool
+	var interruptCleanup atomic.Bool
+	var legacyRunner atomic.Value
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/vm/stop", "/vm/cleanup-proof-v2", "/network/cleanup-v2", "/network/finalize-v1":
+		case "/vm/start-result":
+			if halted.Load() {
+				_ = json.NewEncoder(w).Encode(vmrunner.StartResponse{Outcome: vmrunner.StartAbsent})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(vmrunner.StartResponse{Outcome: vmrunner.StartRunning, PID: os.Getpid()})
+		case "/vm/stop":
+			halted.Store(true)
+			_, _ = io.WriteString(w, "{}")
+		case "/vm/cleanup-proof-v2", "/network/cleanup-v2", "/network/finalize-v1":
 			_, _ = io.WriteString(w, "{}")
 		case "/vm/cold-disk-v1":
 			var q vmrunner.ColdRequest
@@ -213,9 +234,31 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 				http.Error(w, err.Error(), 400)
 				return
 			}
-			result := vmrunner.MigrationDiskResult{SerializedPayload: true, DirectBtrfs: true}
+			runner := filepath.Base(r.Context().Value(http.LocalAddrContextKey).(net.Addr).String())
+			result := vmrunner.MigrationDiskResult{SerializedPayload: true, DirectBtrfs: true, PreCopy: true, Generations: true, BoundReceipts: legacyRunner.Load() != runner}
+			binding := [2]string{q.ReceiverPeer, strings.ToLower(q.ReceiverLogin)}
+			if q.Action == "receive-disk" || q.Action == "drop-precopy" || q.Action == "publish" || q.Action == "discard" {
+				token := q.Token
+				if q.Action == "receive-disk" {
+					token = q.Previous
+				}
+				prior, exists := bindings.Load(token)
+				if binding[0] == "" || binding[1] == "" || token != "" && (!exists || prior != binding) {
+					http.Error(w, "receiver binding mismatch", 409)
+					return
+				}
+			}
 			switch q.Action {
-			case "check", "cleanup", "discard":
+			case "check":
+			case "cleanup":
+				if interruptCleanup.Swap(false) {
+					http.Error(w, "interrupted cleanup", 409)
+					return
+				}
+				sourceDisks.Delete(q.Token)
+			case "drop-precopy", "discard":
+				bindings.Delete(q.Token)
+				receivedDisks.Delete(q.Token)
 			case "prepare":
 				for _, a := range apps {
 					inst, err := a.store.GetInstance(r.Context(), q.Name)
@@ -236,10 +279,17 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 				_, _ = w.Write(data.([]byte))
 				return
 			case "receive-disk":
+				if prior, _ := bindings.LoadOrStore(q.Token, binding); prior != binding {
+					http.Error(w, "different receiver on retry", 409)
+					return
+				}
 				data, err := io.ReadAll(r.Body)
 				if err != nil {
 					http.Error(w, err.Error(), 409)
 					return
+				}
+				if slowReceiver.Load() {
+					time.Sleep(100 * time.Millisecond)
 				}
 				receivedDisks.Store(q.Token, data)
 			case "publish":
@@ -265,17 +315,30 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 			t.Errorf("unexpected helper operation: %s", r.URL.Path)
 			http.Error(w, "unexpected operation", 400)
 		}
-	})}
-	helperDone := make(chan struct{})
-	go func() { defer close(helperDone); _ = helper.Serve(helperListener) }()
-	t.Cleanup(func() { _ = helper.Close(); <-helperDone })
+	})
 	var hosts []front.Host
 	for _, name := range []string{"a", "b"} {
+		helperSocket := filepath.Join(helperDir, name)
+		helperListener, err := net.Listen("unix", helperSocket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		helper := &http.Server{Handler: handler}
+		helperDone := make(chan struct{})
+		go func() { defer close(helperDone); _ = helper.Serve(helperListener) }()
+		t.Cleanup(func() { _ = helper.Close(); <-helperDone })
 		cfg := loadServiceTestConfig(t, nil)
 		cfg.VMRunnerSocketPath, cfg.NetHelperSocketPath, cfg.OutboundInterface = helperSocket, helperSocket, "fixture0"
 		cfg.Hostname = name
 		cfg.TrustedFrontends = []string{"front-node"}
+		if name == "b" {
+			cfg.MigrationSources = []string{"source-node"}
+		}
+		cfg.MigrationHostsFile = filepath.Join(cfg.DataDirAbs(), "migration-hosts.json")
 		cfg.AdminUsers = []string{"ops@example.com"}
+		if name == "a" {
+			cfg.AdminUsers = append(cfg.AdminUsers, "local-admin@example.com")
+		}
 		cfg.BaseKernelPath = filepath.Join(cfg.DataDirAbs(), "kernel")
 		cfg.BaseRootFSPath = filepath.Join(cfg.DataDirAbs(), "base.img")
 		cfg.BaseInitrdPath = ""
@@ -393,8 +456,234 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 	if _, err := apps[0].store.GetMigration(ctx, source.ID); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("failed preflight created a migration fence: %v", err)
 	}
+	var cleanupID string
+	t.Run("persistent live generations", func(t *testing.T) {
+		live := source
+		live.Kind, live.State, live.StartRequestID, live.StartBootID, live.FirecrackerPID = model.KindVM, model.StateReady, uuid.NewString(), uuid.NewString(), os.Getpid()
+		if err := apps[0].store.UpdateInstance(ctx, live); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := apps[0].store.UpdateInstance(ctx, source); err != nil {
+				t.Error(err)
+			}
+		}()
+		run := func(args ...string) string {
+			t.Helper()
+			var stdout, progress bytes.Buffer
+			r := front.Router{Hosts: hosts, Transport: router.Transport}
+			if err := r.Run(ctx, actor, append([]string{"migrate"}, args...), nil, &stdout, &progress); err != nil {
+				t.Fatalf("%v: %v %s", args, err, &progress)
+			}
+			return stdout.String()
+		}
+		for _, host := range []string{"a", "b"} {
+			legacyRunner.Store(host)
+			err := router.Run(ctx, actor, []string{"migrate", "a/demo", "--to", "b", "--cold"}, nil, io.Discard, io.Discard)
+			legacyRunner.Store("")
+			if err == nil || !strings.Contains(err.Error(), "host "+host+" native migration unavailable (source not prepared)") || !strings.Contains(err.Error(), "authenticated disk receipts") {
+				t.Fatalf("expected legacy runner refusal on %s: %v", host, err)
+			}
+			if _, err := apps[0].store.GetMigration(ctx, live.ID); !errors.Is(err, sql.ErrNoRows) || halted.Load() {
+				t.Fatalf("legacy runner on %s fenced or stopped the source: %v", host, err)
+			}
+		}
+		localAdmin := model.Actor{UserLogin: "local-admin@example.com"}
+		if err := router.Run(ctx, localAdmin, []string{"migrate", "a/demo", "--to", "b", "--prepare"}, nil, &out, &stderr); err == nil || !strings.Contains(err.Error(), "artifact owner") || halted.Load() {
+			t.Fatalf("target did not reject foreign owner before preparation: %v %s", err, &stderr)
+		}
+		run("a/demo", "--to", "b", "--prepare")
+		status := newServiceTestSession(ctx, "", false, []string{"migrate", "status", "demo"})
+		apps[0].handleSession(status)
+		if status.exitCode != 0 || apps[0].migrations != nil || !strings.Contains(status.stdout.String(), "token=") {
+			t.Fatal("cannot discover job without source router", &status.stdout, &status.stderr)
+		}
+		_, suffix, _ := strings.Cut(status.stdout.String(), "token=")
+		id, _, _ := strings.Cut(suffix, " ")
+		if _, err := apps[0].cmdMigration(ctx, localAdmin, []string{"migration", "cancel-precopy", "demo", id}, ""); err != nil {
+			t.Fatal(err)
+		}
+		run("abort", "a/demo", "--job-id", id)
+		direct.Store(true)
+		defer direct.Store(false)
+		data, err := json.Marshal(hosts[1:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(apps[0].cfg.MigrationHostsFile, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		start := func() (*front.Router, func()) {
+			stop, err := apps[0].startMigrations(ctx, hosts[0].HostKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return apps[0].migrations, stop
+		}
+		_, stop := start()
+		sess := newServiceTestSession(ctx, "", false, []string{"migrate", "demo", "--to", "b", "--prepare", "--sync-interval", "1s", "--max-downtime", "1h"})
+		apps[0].handleSession(sess)
+		stop()
+		if sess.exitCode != 0 || !strings.Contains(sess.stdout.String(), "generation=1") {
+			t.Fatal(sess.exitCode, &sess.stderr, &sess.stdout)
+		}
+		r, stop := start()
+		defer stop()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			job, err := apps[0].store.PreCopy(ctx, source.ID)
+			if err != nil || time.Now().After(deadline) || halted.Load() {
+				t.Fatal(job, err, "expected periodic sync without cutover")
+			}
+			if job.Generation >= 2 && job.Retired == "" {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if err := r.Run(ctx, actor, []string{"migrate", "abort", "a/demo"}, nil, &out, &stderr); err != nil {
+			t.Fatal(err)
+		}
+		// Small buffered writes cannot price a full volume, even with a generous budget.
+		archive := filepath.Join(apps[0].cfg.InstancesDir(), source.Name, "volumes/archive/data.img")
+		if err := os.Truncate(archive, 2<<20); err != nil {
+			t.Fatal(err)
+		}
+		slowReceiver.Store(true)
+		err = r.Run(ctx, actor, []string{"migrate", "demo", "--to", "b", "--max-downtime", "1h"}, nil, &out, &stderr)
+		slowReceiver.Store(false)
+		if err == nil || !strings.Contains(err.Error(), "no usable downtime estimate") || halted.Load() {
+			t.Fatal("buffered sample allowed shutdown", err, &stderr)
+		}
+		if job, err := apps[0].store.PreCopy(ctx, source.ID); err != nil || job.Estimate != 0 || job.RemainingBytes != (2<<20)+2048 || job.Sample.Elapsed < 100*time.Millisecond {
+			t.Fatal(job, err)
+		}
+		if err := r.Run(ctx, actor, []string{"migrate", "abort", "demo"}, nil, &out, &stderr); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(archive, 512); err != nil {
+			t.Fatal(err)
+		}
+		err = r.Run(ctx, actor, []string{"migrate", "a/demo", "--to", "b", "--max-downtime", "1ns"}, nil, &out, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "budget not met") || halted.Load() {
+			t.Fatal(err, &stderr)
+		}
+		refused, err := apps[0].store.PreCopy(ctx, source.ID)
+		if err != nil || refused.Generation != 6 || refused.Estimate <= 0 || refused.RemainingBytes != 2560 || refused.Sample.Bytes <= 0 {
+			t.Fatal(refused, err)
+		}
+		for _, args := range [][]string{{"migrate", "abort", "demo"}, {"migrate", "demo", "--to", "b", "--prepare", "--sync-interval", "1h", "--max-downtime", "1ns"}} {
+			if err := r.Run(ctx, actor, args, nil, &out, &stderr); err != nil {
+				t.Fatal(err, &stderr)
+			}
+		}
+		before, err := apps[0].store.PreCopy(ctx, source.ID)
+		if err != nil || before.Interval != time.Hour {
+			t.Fatal(before, err)
+		}
+		direct.Store(false)
+		for _, op := range []string{"commit", "abort", "sync"} {
+			err := router.Run(ctx, actor, []string{"migrate", op, "a/demo"}, nil, &out, &stderr)
+			if err == nil || !strings.Contains(err.Error(), "original coordinator") {
+				t.Fatalf("foreign coordinator %s: %v", op, err)
+			}
+			if after, err := apps[0].store.PreCopy(ctx, source.ID); err != nil || after != before {
+				t.Fatal("foreign coordinator changed journal or timer", after, err)
+			}
+			if _, ok := receivedDisks.Load(before.Confirmed); !ok {
+				t.Fatal("foreign coordinator dropped confirmed disk")
+			}
+		}
+		direct.Store(true)
+		if err := r.Run(ctx, actor, []string{"migrate", "commit", "demo"}, nil, &out, &stderr); err == nil || !strings.Contains(err.Error(), "budget not met") || halted.Load() {
+			t.Fatal(err, &stderr)
+		}
+		if err := r.Run(ctx, actor, []string{"migrate", "sync", "demo"}, nil, &out, &stderr); err != nil {
+			t.Fatal(err, &stderr)
+		}
+		if j, err := apps[0].store.PreCopy(ctx, source.ID); err != nil || j.Interval != 0 || j.Generation != 7 || j.Budget != time.Nanosecond || halted.Load() {
+			t.Fatal("manual sync after refused commit", j, err)
+		}
+		if err := r.Run(ctx, actor, []string{"migrate", "abort", "demo"}, nil, &out, &stderr); err != nil {
+			t.Fatal(err)
+		}
+		direct.Store(false)
+		run("a/demo", "--to", "b", "--prepare")
+		first, err := apps[0].store.PreCopy(ctx, source.ID)
+		if err != nil || first.Generation != 1 || first.HostKey != hosts[1].HostKey {
+			t.Fatal(first, err)
+		}
+		for _, host := range []string{"a", "b"} {
+			legacyRunner.Store(host)
+			for _, op := range []string{"sync", "commit"} {
+				err := router.Run(ctx, actor, []string{"migrate", op, "a/demo"}, nil, io.Discard, io.Discard)
+				if err == nil || !strings.Contains(err.Error(), "authenticated disk receipts") || halted.Load() {
+					t.Fatalf("%s after downgrade on %s: %v", op, host, err)
+				}
+				if job, err := apps[0].store.PreCopy(ctx, source.ID); err != nil || job != first {
+					t.Fatal("downgrade changed confirmed job", job, err)
+				}
+				if _, ok := receivedDisks.Load(first.Confirmed); !ok {
+					t.Fatal("downgrade removed confirmed parent")
+				}
+			}
+			legacyRunner.Store("")
+		}
+		if _, err := apps[0].cmdRestart(ctx, actor, []string{"restart", "demo"}, outputFormatJSON); err == nil || !strings.Contains(err.Error(), "active pre-copy") || halted.Load() {
+			t.Fatal("restart touched live source", err)
+		}
+		run("sync", "a/demo")
+		if got := run("status", "a/demo"); !strings.Contains(got, "generation=2") {
+			t.Fatal(got)
+		}
+		second, err := apps[0].store.PreCopy(ctx, source.ID)
+		if err != nil || second.Confirmed == first.Confirmed || second.Retired != "" {
+			t.Fatal(second, err)
+		}
+		for _, disks := range []*sync.Map{&sourceDisks, &receivedDisks} {
+			if _, ok := disks.Load(first.Confirmed); ok {
+				t.Fatal("old parent retained")
+			}
+			if _, ok := disks.Load(second.Confirmed); !ok {
+				t.Fatal("new parent missing")
+			}
+		}
+		offline := front.Router{Hosts: hosts[:1], Transport: router.Transport}
+		if err := offline.Run(ctx, actor, []string{"migrate", "abort", "a/demo"}, nil, &out, &stderr); err == nil || !strings.Contains(err.Error(), "cleanup pending") {
+			t.Fatal(err)
+		}
+		if err := apps[0].store.CheckPreCopyFence(ctx, source.ID); err != nil {
+			t.Fatal("unavailable target blocked source", err)
+		}
+		if _, ok := sourceDisks.Load(second.Confirmed); ok {
+			t.Fatal("source not cleaned")
+		}
+		if _, ok := receivedDisks.Load(second.Confirmed); !ok {
+			t.Fatal("unexpected remote cleanup")
+		}
+		cleanupID = second.ID
+		if status := run("status", "a/demo"); !strings.Contains(status, "migrate abort a/demo --job-id "+cleanupID) {
+			t.Fatal("cleanup ID lost after abort", status)
+		}
+		run("a/demo", "--to", "b", "--prepare")
+		replanned, err := apps[0].store.PreCopy(ctx, source.ID)
+		if err != nil || replanned.ID == cleanupID || replanned.Generation != 1 {
+			t.Fatal("pending cleanup blocked a new job", replanned, err)
+		}
+		if status := run("status", "a/demo"); !strings.Contains(status, "token="+replanned.ID) || !strings.Contains(status, "--job-id "+cleanupID) {
+			t.Fatal("missing active or retired job", status)
+		}
+		var other bytes.Buffer
+		if err := router.Run(ctx, model.Actor{UserLogin: "bob@example.com"}, []string{"migrate", "status", "a/demo"}, nil, &other, &stderr); err == nil || other.Len() != 0 {
+			t.Fatal("another user saw the journals", err, &other)
+		}
+		run("abort", "a/demo")
+		if _, err := apps[0].store.GetMigration(ctx, source.ID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal("live phase stopped source", err)
+		}
+	})
 	out.Reset()
 	stderr.Reset()
+	interruptCleanup.Store(true)
 	if err := router.Run(ctx, actor, []string{"migrate", "a/demo", "--to", "b"}, nil, &out, &stderr); err != nil {
 		t.Fatalf("migration: %v\nstdout=%s\nstderr=%s", err, &out, &stderr)
 	}
@@ -410,6 +699,9 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 	migration, err := apps[0].store.GetMigration(ctx, source.ID)
 	if err != nil || migration.Phase != "completed" || migration.Target != "b" {
 		t.Fatalf("source migration: %+v %v", migration, err)
+	}
+	if _, ok := sourceDisks.Load(migration.Token); !ok || !strings.Contains(stderr.String(), "source transfer snapshot needs cleanup") {
+		t.Fatal("expected interrupted source cleanup", &stderr)
 	}
 	out.Reset()
 	stderr.Reset()
@@ -444,6 +736,9 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 		t.Fatalf("return migration: %v %s", err, &stderr)
 	}
 	returned, err := apps[0].store.GetInstance(ctx, source.Name)
+	if _, ok := sourceDisks.Load(migration.Token); ok {
+		t.Fatal("reusing the name orphaned the original source snapshot")
+	}
 	checkVolumes(0)
 	if err != nil || returned.State != model.StateStopped || returned.CreatedByUser != source.CreatedByUser {
 		t.Fatalf("returned instance: %+v %v", returned, err)
@@ -471,4 +766,102 @@ func TestFrontendColdMigrationOverSSH(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &inspected); err != nil || inspected.Instance.RootFSPath != returned.RootFSPath || inspected.Instance.MigrationPhase != "" {
 		t.Fatalf("wrong return short-name destination: %s %v", &out, err)
 	}
+	t.Run("commit after return", func(t *testing.T) {
+		if err := router.Run(ctx, actor, []string{"delete", "b/demo"}, nil, &out, &stderr); err != nil {
+			t.Fatal(err, &stderr)
+		}
+		old, err := apps[0].store.PreCopyByID(ctx, cleanupID)
+		if err != nil || !old.Aborting || source.ID == returned.ID {
+			t.Fatal(old, err)
+		}
+		retry := []string{"migrate", "abort", "a/demo", "--job-id", cleanupID}
+		if err := router.Run(ctx, model.Actor{UserLogin: "bob@example.com"}, retry, nil, &out, &stderr); err == nil {
+			t.Fatal("other user cleaned up old job")
+		}
+		if err := router.Run(ctx, actor, retry, nil, &out, &stderr); err != nil {
+			t.Fatal(err, &stderr)
+		}
+		if _, ok := receivedDisks.Load(old.Confirmed); ok {
+			t.Fatal("cleanup retry missed destination")
+		}
+		if current, err := apps[0].store.GetInstance(ctx, "demo"); err != nil || current.ID != returned.ID || current.State != model.StateStopped {
+			t.Fatal("replacement changed", current, err)
+		}
+		halted.Store(false)
+		returned.State, returned.StartRequestID, returned.StartBootID, returned.FirecrackerPID = model.StateReady, uuid.NewString(), uuid.NewString(), os.Getpid()
+		if err := apps[0].store.UpdateInstance(ctx, returned); err != nil {
+			t.Fatal(err)
+		}
+		direct.Store(true)
+		transport := &migrationStartRecorder{Transport: migrationTransport{apps[0]}}
+		r := front.Router{LocalHost: "a", Hosts: hosts, Transport: transport}
+		for _, args := range [][]string{{"migrate", "demo", "--to", "b", "--prepare", "--max-downtime", "1h"}, {"migrate", "sync", "demo"}} {
+			stderr.Reset()
+			if err := r.Run(ctx, actor, args, nil, &out, &stderr); err != nil {
+				t.Fatalf("%v: %v %s", args, err, &stderr)
+			}
+		}
+		stderr.Reset()
+		if err := r.Run(ctx, actor, []string{"migrate", "commit", "demo"}, nil, &out, &stderr); !errors.Is(err, errTargetBoot) {
+			t.Fatal(err, &stderr)
+		}
+		m, err := apps[0].store.GetMigration(ctx, returned.ID)
+		if err != nil || m.Phase != "completed" || !m.WasRunning || !halted.Load() || transport.start != "b/demo" || transport.token != m.Token || !strings.Contains(stderr.String(), "live delta") || !strings.Contains(stderr.String(), "final delta") {
+			t.Fatal(m, err, transport.start, &stderr)
+		}
+		if err := apps[0].store.CheckPreCopyFence(ctx, returned.ID); err != nil {
+			t.Fatal(err, &stderr)
+		}
+		if j, err := apps[0].store.PreCopyByID(ctx, m.Token); err != nil || j.ID != "" {
+			t.Fatal("failed boot left a pending cleanup", j, err, &stderr)
+		}
+		imported, err := apps[1].store.GetInstance(ctx, "demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		consume := func(peer string) error {
+			return apps[1].store.ConsumeMigrationStart(ctx, imported, m.Token, peer, actor.UserLogin)
+		}
+		if consume("other-node") == nil {
+			t.Fatal("another source claimed the start")
+		}
+		if err := consume("source-node"); err != nil {
+			t.Fatal(err)
+		}
+		if consume("source-node") == nil {
+			t.Fatal("replayed start accepted")
+		}
+		if receipt, err := apps[1].store.GetImportReceipt(ctx, imported.ID); err != nil || receipt.Token != m.Token {
+			t.Fatal(receipt, err)
+		}
+		if err := apps[1].store.DeleteInstance(ctx, imported.Name); err != nil {
+			t.Fatal(err)
+		}
+		replacement := imported
+		replacement.ID = uuid.NewString()
+		if err := apps[1].store.CreateInstance(ctx, replacement); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := apps[1].cmdStart(ctx, actor, []string{"start", imported.Name, "--migration-token", m.Token}, outputFormatJSON, "source-node"); err == nil || !strings.Contains(err.Error(), "matching migration receipt") {
+			t.Fatal("stale start reached replacement", err)
+		}
+	})
+}
+
+var errTargetBoot = errors.New("target boot unavailable")
+
+// Stop at the guest boot boundary; this fixture has no Firecracker process.
+type migrationStartRecorder struct {
+	front.Transport
+	start string
+	token string
+}
+
+func (r *migrationStartRecorder) Run(ctx context.Context, h front.Host, a model.Actor, args []string, in io.Reader, out, stderr io.Writer) error {
+	if len(args) == 4 && args[0] == "start" && args[2] == "--migration-token" && args[3] != "" {
+		r.start = h.Name + "/" + args[1]
+		r.token = args[3]
+		return errTargetBoot
+	}
+	return r.Transport.Run(ctx, h, a, args, in, out, stderr)
 }

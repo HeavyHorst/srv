@@ -76,8 +76,8 @@ Four storage models check each generated step against expected data or ownership
 | Model | What must hold |
 | --- | --- |
 | `TestRestoreStateMachine` | An interrupted restore blocks start. Recovery keeps the generation chosen by SQLite, even after a second interruption. Retrying cleanup preserves newer writes. |
-| `TestVolumeStateMachine` | Attach, detach, backup, restore and delete preserve volume contents and runner claims across release failures. |
-| `TestMigrationStateMachine` | At most one host can start the guest, including after reopening both databases, retrying or presenting a stale token. |
+| `TestVolumeStateMachine` | Volume changes respect the pre-copy fence across reopens, revoke migration start grants and preserve data and runner claims across release failures. |
+| `TestMigrationStateMachine` | At most one host can start the guest. Live rounds preserve the confirmed parent across lost acknowledgements and database reopens. A stale commit cannot override an abort or a failed budget check. |
 | `TestBackupGCStateMachine` | Purging one VM or expiring a generation keeps every referenced object readable. A successful sweep removes unreachable objects. |
 
 The models use small local files, SQLite and a simulated block runner. They
@@ -315,7 +315,7 @@ the RAW device with its contents unchanged. The hosts use an isolated TCP link
 and preconfigured TAPs. This suite skips frontend SSH routing, NAT and systemd
 unit ordering.
 
-### Native migration through the frontend
+### Native migration with and without the frontend
 
 `cluster` runs four QEMU hosts with separate Btrfs disks on a private Ethernet
 hub. The storage host runs the SSH cold store, test tailnet and SSH client.
@@ -333,12 +333,46 @@ python3 test/qemu/run.py cluster --kernel "$QEMU_KERNEL" --modules "$MODULE_DIR"
     --guest-kernel "$VMLINUX_A" --logs /tmp/srv-cluster-logs
 ```
 
-The test compares source NIC bytes for two migrations from the same image.
+For a faster check, run `go test ./internal/service -run TestColdAndPreCopyMigrationOverSSH`.
+It uses real SSH and SQLite with a simulated runner. It checks owner permissions,
+timer restart, coordinator identity, budget refusal with delayed acknowledgements,
+cleanup after a failed target start and a stale start against a reused name. The
+`btrfs` suite requires the `TestNativeMigrationFilesystemIntegration/pre-copy`
+subtest to pass. It compares whole disk contents after incremental sends,
+including overwritten regions, punched holes and truncation.
+
+The cluster test compares source NIC bytes for two migrations from the same image.
 The second transfer must skip the shared base. The guest checks its data by
 printing SHA-256 digests and a boot ID on each boot. The suite also exercises
 return migration with a volume, pooled and fixed memory, migration from cold
 storage, placement, duplicate names, capacity limits and a backend that dies
 during creation.
+
+The staged frontend case checks three distinct generations, including a fresh
+live delta during commit. The delegated case checks that the source timer
+advances after the frontend disconnects and the next session can commit.
+The direct case runs with the frontend down. It
+interrupts live sync, checks the source boot ID and retries the pending round.
+The harness also kills the source daemon after it records a new generation
+but before it deletes the previous parent. Two more syncs must advance the
+journal while the guest keeps writing. The test checks timer progress, refusal
+of a 1 ms budget, cleanup of journals and snapshots, and rejection of a replayed
+start. A separate Go test varies the write rate under the same 25 s budget
+to exercise both decisions without relying on host speed.
+
+The harness compares the writer's last digest from the source serial log
+with the data read on the target's first boot. It compares independent hashes
+of both full root disks before boot for a stopped VM and live migrations
+with and without a shared base. The crash case hashes the attached volume,
+its backup slot and a detached volume before and after recovery. The guest
+must read the shutdown marker written to the volume after the last live sync.
+The harness interrupts a one-shot job and
+overlaps sync with commit. Cold, one-shot and staged runs with a cached base
+use the same guest writer. Source events must match the confirmed rounds
+and record one successful cutover.
+Cold must send at least 8 MiB. Each pre-copy final stream must stay below
+4 MiB and half the cold stream. Compare the guest probe gap, phase times and NIC bytes from those runs.
+The gap includes probe latency. A single run does not establish a speedup.
 
 The receiver pauses after 256 KiB so the harness can fill the target, cut
 connectivity or kill the frontend, source or target. After each host crash
@@ -448,7 +482,10 @@ anchor, build/setup failure or timeout
 fails the audit. Store checks cover pool resize request IDs, cache-stop commands,
 cleanup fences and TAP identity, deleting-state commits, request rebinding,
 begin-phase gating, import collisions, and the phase and publication of import
-receipts. The audit also checks migration and deletion policy and verifies that
+receipts. Migration mutants change the confirmed parent, ignore the downtime
+budget or projected writes, keep a terminal fence active, skip grant revocation on volume writes
+and let another peer consume the start grant. The audit also checks
+migration and deletion policy and verifies that
 only srv's explicit create refusal (exit status 3) releases a `creating` fence
 in the dispatcher. The original worktree is not modified.
 

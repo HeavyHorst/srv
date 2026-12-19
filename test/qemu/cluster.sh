@@ -22,7 +22,7 @@ if [ "$1" = store ]; then
     exec /front.test -test.v -test.run '^TestClusterClient$' -test.timeout=25m
 fi
 echo WAIT-CONTROL
-read -r TS_CONTROL_URL login trusted
+read -r TS_CONTROL_URL login trusted source
 export TS_CONTROL_URL
 if [ "$1" = front ]; then
     cp /front /disk/ssh_host_ed25519_key
@@ -34,6 +34,11 @@ if [ "$1" = front ]; then
         echo DONE bytes
     done
     exit 1
+fi
+if [ "$1" = a ]; then
+    export SRV_MIGRATION_HOSTS_FILE=/migration.json
+else
+    export SRV_MIGRATION_SOURCES=${source:?}
 fi
 for module in $(cat /drivers) loop "$(cat /module)"; do modprobe "$module"; done
 mount -t cgroup2 none /sys/fs/cgroup
@@ -58,15 +63,77 @@ chmod 755 /receive
 ln -s /receive /run/btrfs
 PATH=/run:$PATH /runner -client-group root -firecracker-bin /firecracker -jailer-bin /jailer -cgroup-root /runner &
 timeout 8 sh -c 'until [ -S /run/runner.sock ] && [ -S /run/net.sock ]; do sleep .1; done'
-/sbin/setpriv --regid 101 --clear-groups /srv -hostname "node-$1" -admin-users "$login" -allowed-users "$login" -trusted-frontends "$trusted" &
-daemon=$!
+start_srv() {
+    /sbin/setpriv --regid 101 --clear-groups /srv -hostname "node-$1" -admin-users "$login" -allowed-users "$login" -trusted-frontends "$trusted" &
+    daemon=$!
+}
+start_srv "$1"
 echo NODE-UP
 while read -r action; do
     case "$action" in
         local-disk) test -f /disk/data/instances/cold/disk/rootfs.img ;;
         evicted) test ! -e /disk/data/instances/cold/disk/rootfs.img ;;
         bytes) echo BYTES "$(cat /sys/class/net/eth0/statistics/tx_bytes)" ;;
-        clean) test -z "$(find /disk/transfer -name '.stage-*')" ;;
+        probe)
+            # During the comparison each host has at most one VM. Don't
+            # send probes via the default route when its tap is absent.
+            progress=
+            if ip route get 172.28.0.2 | grep -q 'dev tap'; then
+                progress=$(wget -T 1 -qO- http://172.28.0.2:8080/progress || :)
+            fi
+            echo PROBE "$progress" ;;
+        journal-clean) /front.test -test.v -test.run '^TestClusterClean$' ;;
+        hide-base) mv /disk/data/image-bases /disk/data/hidden-bases ;;
+        restore-base) mv /disk/data/hidden-bases /disk/data/image-bases ;;
+        no-base\ *|shared-base\ *)
+            manifest=$(echo /disk/transfer/sources/*/pre-"${action#* }"/manifest.json)
+            grep -q '"transfer"' "$manifest"
+            case "$action" in
+                shared-base\ *) grep -q '"base"' "$manifest" ;;
+                no-base\ *) if grep -q '"base"' "$manifest"; then exit 1; fi ;;
+            esac ;;
+        root-hash\ *)
+            digest=$(sha256sum "/disk/data/instances/${action#root-hash }/disk/rootfs.img")
+            echo ROOT-HASH "${digest%% *}" ;;
+        volume-hash\ *)
+            digest=$(sha256sum "/disk/data/instances/durable/volumes/${action#volume-hash }")
+            echo VOLUME-HASH "${digest%% *}" ;;
+        shutdown-load\ *)
+            grep '^shutdown-load ' "/disk/data/instances/${action#shutdown-load }/serial.log" | tail -1 ;;
+        cut-prune\ *) echo "$daemon ${action#cut-prune }" >/run/cut-prune ;;
+        kill-source) kill -9 "$daemon" ;;
+        restart-source)
+            wait "$daemon" || test "$?" = 137
+            start_srv "$1" ;;
+        replay\ *)
+            kill "$daemon"
+            wait "$daemon" || :
+            LOGIN="$login" TOKEN="${action#replay }" /front.test -test.v -test.run '^TestClusterReplay$' ;;
+        parent\ *)
+            token=${action#parent }
+            if [ "$1" = a ]; then
+                test -f /disk/transfer/sources/*/pre-"$token"/manifest.json
+                test -f /disk/transfer/sources/*/pre-"$token"/disk/rootfs.img
+            else
+                test -f "/disk/transfer/.precopy-$token"
+                test -f "/disk/transfer/objects/$token/disk/rootfs.img"
+            fi ;;
+        pending\ *)
+            token=${action#pending }
+            test -f "/disk/transfer/.precopy-$token.intent"
+            test ! -e "/disk/transfer/.precopy-$token"
+            test ! -e "/disk/transfer/objects/$token" ;;
+        gone\ *)
+            token=${action#gone }
+            test ! -e "/disk/transfer/objects/$token"
+            test ! -e "/disk/transfer/.precopy-$token"
+            test ! -e "/disk/transfer/.precopy-$token.intent"
+            test -f "/disk/transfer/deleted/$token" ;;
+        source-gone\ *)
+            for path in /disk/transfer/sources/*/"${action#source-gone }"; do
+                test ! -e "$path"
+            done ;;
+        clean) test -z "$(find /disk/transfer -name '.stage-*' -o -name 'pre-*' -o -name '.precopy-*')" ;;
         lose-create)
             timeout 20 sh -c 'until grep -q "starting Firecracker" /disk/data/instances/uncertain/serial.log 2>/dev/null; do sleep .05; done'
             kill -9 "$daemon"
@@ -91,6 +158,21 @@ EOF
             rm /run/hold ;;
         free) rm -f /disk/filler /disk/tail; sync ;;
         hold) touch /run/hold ;;
+        hold-live) touch /run/live /run/hold ;;
+        truncate) touch /run/truncate; rm /run/hold ;;
+        lose-ack)
+            intent=$(echo /disk/transfer/.precopy-*.intent)
+            test -f "$intent"
+            receipt=${intent%.intent}
+            echo "$daemon" >/run/lose-ack
+            rm /run/hold
+            timeout 30 sh -c 'until test -f "$1"; do sleep .05; done' sh "$receipt"
+            grep -q '^State:.*T (stopped)' "/proc/$daemon/status"
+            kill -9 "$daemon"
+            wait "$daemon" || :
+            rm /run/lose-ack
+            echo ACK-LOST "${receipt##*.precopy-}"
+            start_srv "$1" ;;
         release) rm /run/hold ;;
         block-import)
             mkdir /disk/data/instances/risk

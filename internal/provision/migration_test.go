@@ -69,6 +69,115 @@ func TestNativeMigrationRejectsCorruptTrailerAfterVolume(t *testing.T) {
 	}
 }
 
+func TestColdCleanupAfterSourceDeletion(t *testing.T) {
+	ctx := t.Context()
+	cfg := loadProvisionTestConfig(t, nil)
+	p := &Provisioner{cfg: cfg, store: newProvisionTestStore(t, cfg), vmRunner: migrationRunner{}}
+	inst := provisionTestInstance(cfg, "source", model.StateStopped, time.Now().UTC())
+	if err := p.store.CreateInstance(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	m := model.Migration{InstanceID: inst.ID, Token: "final", Phase: "prepared"}
+	if err := p.store.PutMigration(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	q := vmrunner.MigrationDiskRequest{Name: inst.Name, Action: "cleanup", InstanceID: inst.ID, Token: m.Token}
+	if _, err := p.TransferMigrationDisk(ctx, q, nil, nil); err == nil {
+		t.Fatal("removed the final disk before commit")
+	}
+	m.Phase = "completed"
+	if err := p.store.PutMigration(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	// The operator deletes the completed source while target start is pending.
+	inst.State = model.StateDeleted
+	if err := p.store.UpdateInstance(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.TransferMigrationDisk(ctx, q, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	q.Token = "unrelated"
+	if _, err := p.TransferMigrationDisk(ctx, q, nil, nil); err == nil {
+		t.Fatal("removed an unrelated snapshot")
+	}
+}
+
+func TestPreCopyJournalRecovery(t *testing.T) {
+	ctx := t.Context()
+	cfg := loadProvisionTestConfig(t, nil)
+	p := &Provisioner{cfg: cfg, store: newProvisionTestStore(t, cfg)}
+	i := provisionTestInstance(cfg, "source", model.StateReady, time.Now().UTC())
+	i.StartRequestID = "boot"
+	if err := p.store.CreateInstance(ctx, i); err != nil {
+		t.Fatal(err)
+	}
+	advance := func(action string, seen model.PreCopy) model.PreCopy {
+		t.Helper()
+		j, err := p.AdvancePreCopy(ctx, i, action, seen, nil)
+		if err != nil {
+			t.Fatal(action, err)
+		}
+		return j
+	}
+	initial := advance("pre-create", model.PreCopy{InstanceID: i.ID, Target: "b", HostKey: "pinned"})
+	if _, err := p.PrepareMigration(ctx, i.Name, "b", "other"); err == nil {
+		t.Fatal("cold migration bypassed active job")
+	}
+	first := advance("pre-confirm", initial)
+	pending := advance("pre-sync", first)
+	p = &Provisioner{cfg: cfg, store: newProvisionTestStore(t, cfg)}
+	got := advance("pre-status", model.PreCopy{})
+	if got != pending || got.Pending == first.Confirmed || got.Confirmed != initial.Pending || got.Generation != 1 || got.ConfirmedAt == "" {
+		t.Fatalf("lost generation: %+v", got)
+	}
+	pending = advance("pre-sync", got)
+	if pending.Pending != got.Pending || pending.RoundStarted != 0 {
+		t.Fatal("retry replaced pending snapshot or retained unreliable timing")
+	}
+	if _, err := p.PreparePreCopy(ctx, i.Name, "b", first.ID, first.Confirmed, ImportOptions{}); err == nil {
+		t.Fatal("cutover during pending sync")
+	}
+	second := advance("pre-confirm", pending)
+	if second.Generation != 2 || second.Retired != first.Confirmed || second.Confirmed != pending.Pending {
+		t.Fatal(second)
+	}
+	if _, err := p.AdvancePreCopy(ctx, i, "pre-confirm", pending, nil); err == nil {
+		t.Fatal("stale acknowledgement accepted")
+	}
+	second = advance("pre-prune", second)
+	i.StartRequestID = "replacement"
+	if _, err := p.AdvancePreCopy(ctx, i, "pre-sync", second, nil); err == nil {
+		t.Fatal("restarted source accepted")
+	}
+	m := model.Migration{InstanceID: i.ID, Target: "b", Token: second.ID, Phase: "preparing"}
+	if err := p.store.PutMigration(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.AdvancePreCopy(ctx, i, "pre-abort", second, nil); err == nil {
+		t.Fatal("abort raced cutover")
+	}
+	m.Phase = "completed"
+	if err := p.store.PutMigration(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	// Lose the completion reply before the coordinator can request cleanup.
+	p = &Provisioner{cfg: cfg, store: newProvisionTestStore(t, cfg), vmRunner: migrationRunner{}}
+	if err := p.store.CheckPreCopyFence(ctx, i.ID); err != nil {
+		t.Fatal("completed source still has a live fence", err)
+	}
+	if cleanup := advance("pre-status", model.PreCopy{ID: second.ID, Aborting: true}); !cleanup.Aborting || !cleanup.Completed || cleanup.Confirmed != second.Confirmed {
+		t.Fatal("lost pending cleanup", cleanup)
+	}
+	advance("pre-remove", advance("pre-abort", second))
+	if err := p.store.CheckPreCopyFence(ctx, i.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.migrationFence(ctx, i.Name); err == nil {
+		t.Fatal("cleanup released completed migration fence")
+	}
+}
+
 func TestUnknownMigrationPhaseRetainsSourceFence(t *testing.T) {
 	ctx := context.Background()
 	cfg := loadProvisionTestConfig(t, nil)

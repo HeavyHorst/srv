@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -184,7 +185,7 @@ func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(request.Context(), timeout)
 	defer cancel()
-	s.withDiskAdmission(ctx, w, q.Name, q.Action == "hydrate", func(ctx context.Context) {
+	s.withDiskAdmission(ctx, w, q.Name, q.Action == "hydrate", func(ctx context.Context, _ func() context.Context) {
 		result, err := s.coldDiskLocked(ctx, q)
 		if err != nil {
 			respondError(w, http.StatusConflict, err)
@@ -195,8 +196,9 @@ func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
 	})
 }
 
-// Hold the locks through the response, including any migration stream.
-func (s *Server) withDiskAdmission(ctx context.Context, w http.ResponseWriter, name string, needPayload bool, serve func(context.Context)) {
+// A live transfer can release lifecycle admission early. Use the returned
+// context so subprocesses no longer inherit the closed name lock descriptor.
+func (s *Server) withDiskAdmission(ctx context.Context, w http.ResponseWriter, name string, needPayload bool, serve func(context.Context, func() context.Context)) {
 	// Payload waiters must not block drain: deletion can own payload while it
 	// still needs runner admission.
 	if needPayload {
@@ -215,13 +217,17 @@ func (s *Server) withDiskAdmission(ctx context.Context, w http.ResponseWriter, n
 		respondError(w, http.StatusServiceUnavailable, errors.New("runner is draining"))
 		return
 	}
-	ctx, unlock, err := s.lockNameInherited(ctx, name)
+	locked, unlock, err := s.lockNameInherited(ctx, name)
 	if err != nil {
 		respondError(w, http.StatusConflict, err)
 		return
 	}
-	defer unlock()
-	serve(ctx)
+	releaseName := sync.OnceValue(func() context.Context {
+		unlock()
+		return ctx
+	})
+	defer releaseName()
+	serve(locked, releaseName)
 }
 
 func canonicalColdUUID(value string) bool {

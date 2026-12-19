@@ -36,6 +36,7 @@ import (
 
 	"srv/internal/config"
 	"srv/internal/format"
+	"srv/internal/front"
 	"srv/internal/host"
 	"srv/internal/model"
 	"srv/internal/provision"
@@ -51,7 +52,9 @@ type App struct {
 	provisioner        *provision.Provisioner
 	tailscale          *tsnet.Server
 	migrationTickets   sync.Map // one-shot direct streams, owned by trusted frontend commands
+	migrationMetrics   migrationMetrics
 	migrationDial      func(context.Context, string, string) (net.Conn, error)
+	migrations         *front.Router
 	localAPI           *local.Client
 	sshServer          *gssh.Server
 	zenGateway         *zenGatewayManager
@@ -92,6 +95,7 @@ const (
 type commandRequest struct {
 	args   []string
 	format outputFormat
+	via    string
 }
 
 type commandActionJSON struct {
@@ -342,7 +346,7 @@ func maybeUnsupportedJSONCommand(command string, format outputFormat) (commandRe
 		return commandResult{}, nil, false
 	}
 	switch command {
-	case "logs", "export", "import", "snapshot", "external-backup", "top":
+	case "logs", "export", "import", "snapshot", "external-backup", "top", "migrate":
 		result, err := unsupportedJSONResult(command)
 		return result, err, true
 	default:
@@ -579,6 +583,16 @@ func (a *App) Run(ctx context.Context) error {
 	}
 
 	a.migrationDial = a.tailscale.Dial
+	if status.Self != nil {
+		a.log.Info("migration source identity", "node_id", status.Self.ID)
+	}
+	if a.cfg.MigrationHostsFile != "" {
+		stop, err := a.startMigrations(ctx, string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
+		if err != nil {
+			return fmt.Errorf("configure migrations: %w", err)
+		}
+		defer stop()
+	}
 	listener, err := a.tailscale.Listen("tcp", a.cfg.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", a.cfg.ListenAddr, err)
@@ -902,6 +916,7 @@ func (a *App) handleSession(sess gssh.Session) {
 		return
 	}
 	command = req.args[0]
+	req.via = via
 	audit.Command = command
 
 	allowed, reason := a.authorize(actor, command)
@@ -942,8 +957,30 @@ func (a *App) handleSession(sess gssh.Session) {
 	}
 	stopKeepAlive := startCommandKeepAlive(sess, req.args, 30*time.Second)
 	defer stopKeepAlive()
+	if command == "migrate" {
+		err := rejectPTY(sess, command)
+		router := a.migrations
+		if router == nil && len(req.args) == 3 && req.args[1] == "status" {
+			// Frontend-only sources still need to expose the local recovery ID.
+			router = &front.Router{LocalHost: a.cfg.Hostname, Hosts: []front.Host{{Name: a.cfg.Hostname}}, Transport: migrationTransport{a}}
+		}
+		if err == nil && router == nil {
+			err = errors.New("configure SRV_MIGRATION_HOSTS_FILE on the source host")
+		}
+		if err == nil {
+			err = router.Run(sess.Context(), actor, req.args, nil, sess, sess.Stderr())
+		}
+		code := 0
+		if err != nil {
+			code = 1
+			fmt.Fprintln(sess.Stderr(), err)
+		}
+		finalize(actor, true, reason, err)
+		_ = sess.Exit(code)
+		return
+	}
 	if command == "migration-disk" {
-		code, err := a.handleMigrationDisk(sess, actor, req.args)
+		code, err := a.handleMigrationDisk(sess, actor, req.args, via)
 		if err != nil {
 			_, _ = io.WriteString(sess.Stderr(), err.Error()+"\n")
 		}
@@ -1059,7 +1096,7 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 		return func() {}
 	}
 	switch args[0] {
-	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "snapshot", "external-backup", "restore", "export", "migration", "project-template":
+	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "snapshot", "external-backup", "restore", "export", "migration", "migrate", "project-template":
 	case "orb":
 		if len(args) < 2 || args[1] != "bootstrap" {
 			return func() {}
@@ -1101,7 +1138,7 @@ func (a *App) dispatch(ctx context.Context, actor model.Actor, req commandReques
 	case "placement", "import-placement":
 		return a.cmdPlacement(ctx, actor, req.args)
 	case "migration":
-		return a.cmdMigration(ctx, actor, req.args, req.format)
+		return a.cmdMigration(ctx, actor, req.args, req.via)
 	case "new":
 		return a.cmdNew(ctx, actor, req.args, req.format)
 	case "orb":
@@ -1153,7 +1190,7 @@ func (a *App) dispatch(ctx context.Context, actor model.Actor, req commandReques
 	case "restore":
 		return a.cmdRestore(ctx, actor, req.args, req.format)
 	case "start":
-		return a.cmdStart(ctx, actor, req.args, req.format)
+		return a.cmdStart(ctx, actor, req.args, req.format, req.via)
 	case "stop":
 		return a.cmdStop(ctx, actor, req.args, req.format)
 	case "restart":
@@ -2612,10 +2649,10 @@ func (a *App) handleExportSession(sess gssh.Session, actor model.Actor, args []s
 }
 
 func (a *App) handleImportSession(sess gssh.Session, actor model.Actor, args []string) (int, error) {
-	return a.handleImportSessionMode(sess, actor, args, false)
+	return a.handleImportSessionMode(sess, actor, args, "", false)
 }
 
-func (a *App) handleImportSessionMode(sess gssh.Session, actor model.Actor, args []string, native bool) (int, error) {
+func (a *App) handleImportSessionMode(sess gssh.Session, actor model.Actor, args []string, peer string, grantStart bool) (int, error) {
 	opts, err := parseImportOptions(args)
 	if err != nil {
 		_, _ = io.WriteString(sess.Stderr(), err.Error()+"\n")
@@ -2647,8 +2684,12 @@ func (a *App) handleImportSessionMode(sess gssh.Session, actor model.Actor, args
 	reporter := newImportProgressReporter(sess.Stderr(), 350*time.Millisecond)
 	var inst model.Instance
 	var info provision.PortableArtifactInfo
-	if native {
+	if peer != "" {
+		opts.MigrationPeer = peer
 		inst, info, err = a.provisioner.ImportNativeMetadata(sess.Context(), actor, stream, opts)
+		if err == nil && grantStart {
+			err = a.store.GrantMigrationStart(sess.Context(), inst, info.MigrationToken, peer, actor.UserLogin)
+		}
 	} else {
 		inst, info, err = a.provisioner.ImportInstanceWithOptions(sess.Context(), actor, stream, opts, reporter.Update)
 	}
@@ -2829,7 +2870,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"help [COMMAND [ACTION]]", "Show command syntax, permissions and JSON support."},
 				{"new <name> [--image NAME] [--template ID] [--cpus N] [--ram SIZE] [--pool NAME] [--rootfs-size SIZE] [--integration NAME] [--guest-network tailnet|host|external-only]", "Create a VM (default image: arch). Only admins may use --integration."},
 				{"placement <name> [new options]", "Check capacity for a new VM without creating it."},
-				{"import-placement <name> [new options]", "Check import capacity without importing."},
+				{"import-placement <name> [new options] --remaining-bytes N [--artifact-owner LOGIN]", "Check import capacity and ownership without importing."},
 				{"list [--all]", "List VMs; --all includes Orb workloads."},
 				{"orb new <name> [options]", "Create an Orb workload using the new command options."},
 				{"orb list", "List Orb workloads."},
@@ -2876,10 +2917,14 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"restore <name> <backup-id>" + volumeTargetUsage, "Restore a normal VM, not an Orb. Block volumes and --volume-storage require admin access. POOL is a pool alias, btrfs or raw:ALIAS (requires --confirm-raw-overwrite)."},
 				{"export <name>", "Export instance as a portable archive to stdout."},
 				{"import [--pool POOL | --fixed-memory]", "Import a portable archive from stdin as a stopped instance."},
+				{"migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION]", "Migrate from this host to a pinned destination."},
+				{"migrate status|sync|commit|abort NAME", "Manage pre-copy on this host."},
+				{"migrate abort NAME --job-id ID", "Retry a pending cleanup from migrate status."},
 				{"migration status NAME", "Inspect source migration state."},
 				{"migration receipt NAME", "Read the destination import receipt."},
 				{"migration prepare NAME TARGET TOKEN [--pool POOL | --fixed-memory]", "Fence the stopped source for migration."},
 				{"migration complete NAME TOKEN", "Complete the migration after verifying the destination."},
+				{"migration cancel-precopy NAME JOB_ID", "Direct source only: retire a pre-copy after coordinator or login loss. Remote stages remain for cleanup."},
 				{"migration abort NAME TOKEN --confirm-destination-destroyed", "Release the source only after destroying every destination copy."},
 			},
 		},
@@ -2947,6 +2992,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 			}
 			allowed, _ := a.authorize(actor, cmd)
 			admin := group.header == "ADMIN COMMANDS" || adminCommand(cmd) || strings.HasPrefix(e.synopsis, "migration abort ") ||
+				strings.HasPrefix(e.synopsis, "migration cancel-precopy ") ||
 				strings.HasPrefix(e.synopsis, "volume grow ") || strings.HasPrefix(e.synopsis, "volume policy ") || strings.HasPrefix(e.synopsis, "volume move ")
 			_, _, unsupported := maybeUnsupportedJSONCommand(cmd, outputFormatJSON)
 			entry := commandHelp{Command: cmd, Synopsis: e.synopsis, Description: e.description, AdminOnly: admin, Allowed: allowed && (!admin || a.isAdmin(actor)), SupportsJSON: !unsupported && !strings.HasPrefix(e.synopsis, "orb bootstrap ")}
@@ -3355,7 +3401,11 @@ func (a *App) cmdRestore(ctx context.Context, actor model.Actor, args []string, 
 	return commandResult{stdout: stdout, exitCode: 0}, nil
 }
 
-func (a *App) cmdStart(ctx context.Context, actor model.Actor, args []string, outFormat outputFormat) (commandResult, error) {
+func (a *App) cmdStart(ctx context.Context, actor model.Actor, args []string, outFormat outputFormat, via string) (commandResult, error) {
+	var migrationToken string
+	if len(args) == 4 && args[2] == "--migration-token" && args[3] != "" {
+		migrationToken, args = args[3], args[:2]
+	}
 	discardState := len(args) > 2 && args[2] == "--discard-state"
 	if discardState {
 		args = append(args[:2:2], args[3:]...)
@@ -3374,6 +3424,11 @@ func (a *App) cmdStart(ctx context.Context, actor model.Actor, args []string, ou
 	current, err := a.lookupVisibleInstance(ctx, actor, args[1])
 	if err != nil {
 		return missingInstanceResult("start", args[1], err)
+	}
+	if migrationToken != "" {
+		if err := a.store.ConsumeMigrationStart(ctx, current, migrationToken, via, actor.UserLogin); err != nil {
+			return commandFailure(1, err)
+		}
 	}
 	if err := a.beginOrbOperation(ctx, actor, current, "start", args[2:], false); err != nil {
 		return cleanupError(err)
@@ -3516,8 +3571,12 @@ func (a *App) cmdRestart(ctx context.Context, actor model.Actor, args []string, 
 		a.syncManagedGatewaysBestEffort()
 	}()
 
-	if _, err := a.lookupVisibleInstance(ctx, actor, args[1]); err != nil {
+	current, err := a.lookupVisibleInstance(ctx, actor, args[1])
+	if err != nil {
 		return missingInstanceResult("restart", args[1], err)
+	}
+	if err := a.store.CheckPreCopyFence(ctx, current.ID); err != nil {
+		return commandResult{stderr: err.Error() + "\n", exitCode: 1}, err
 	}
 
 	if _, err := a.provisioner.Stop(ctx, args[1]); err != nil && !strings.Contains(err.Error(), "already stopped") {

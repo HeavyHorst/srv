@@ -1,7 +1,9 @@
 package vmrunner
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -767,6 +769,111 @@ func TestNativeMigrationSnapshotAndIncarnation(t *testing.T) {
 	}
 }
 
+func TestPreCopySourceRuntimeFloor(t *testing.T) {
+	f := newColdFixture(t)
+	f.s.config.MigrationStoreDir = t.TempDir()
+	id := f.volume(f.disk, []byte("live"), "", "")
+	q := MigrationDiskRequest{Action: "prepare", Name: f.q.Name, InstanceID: f.q.InstanceID, Token: uuid.NewString(), ExpectedDisk: id, PreCopy: true}
+	old := checkPreCopySpace
+	t.Cleanup(func() { checkPreCopySpace = old })
+	available := storage.DiskRuntimeFloorBytes - 1
+	checkPreCopySpace = func(path string, payload int64) error {
+		if path != f.disk || payload != 0 {
+			t.Fatalf("snapshot admission: path=%s payload=%d", path, payload)
+		}
+		return storage.CheckAvailableSpace(available, payload)
+	}
+	prepare := func(req MigrationDiskRequest) (MigrationDiskResult, error) {
+		result, _, err := f.s.migrationDiskLocked(t.Context(), req, nil, t.Context)
+		return result, err
+	}
+	denied := func(req MigrationDiskRequest) {
+		t.Helper()
+		if _, err := prepare(req); err == nil || !strings.Contains(err.Error(), "available disk") {
+			t.Fatalf("low-space prepare: %v", err)
+		}
+		if _, err := os.Lstat(f.s.migrationSource(req)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("denied generation staged: %v", err)
+		}
+	}
+	denied(q)
+	available++
+	parent, err := prepare(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	available--
+	next := q
+	next.Previous, next.Token = q.Token, uuid.NewString()
+	denied(next)
+	if retry, err := prepare(q); err != nil || retry.Transfer.Disk != parent.Transfer.Disk {
+		t.Fatalf("parent retry changed: %+v %v", retry, err)
+	}
+	snap, err := storage.ValidateDiskSubvolume(t.Context(), filepath.Join(f.s.migrationSource(q), "disk"))
+	if err != nil || snap.UUID != parent.Transfer.Disk.UUID {
+		t.Fatalf("parent snapshot changed: %+v %v", snap, err)
+	}
+}
+
+func TestPreCopyCancelledBeforeManifest(t *testing.T) {
+	f := newColdFixture(t)
+	f.s.config.MigrationStoreDir = t.TempDir()
+	id := f.volume(f.disk, []byte("live"), "", "")
+	q := MigrationDiskRequest{Action: "prepare", Name: f.q.Name, InstanceID: f.q.InstanceID, Token: uuid.NewString(), ExpectedDisk: id, PreCopy: true}
+	ctx, release, err := f.s.lockMigrationSource(t.Context(), q.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	storage.RequireReadonly = func(context.Context, string) error {
+		checkPreCopyLocks(t, f.s, q.Name)
+		cancel()
+		return ctx.Err()
+	}
+	w := httptest.NewRecorder()
+	f.s.withDiskAdmission(ctx, w, q.Name, false, func(locked context.Context, releaseName func() context.Context) {
+		if _, _, err := f.s.migrationDiskLocked(locked, q, nil, releaseName); !errors.Is(err, context.Canceled) {
+			t.Fatalf("prepare: %v", err)
+		}
+	})
+	if w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	if _, err := os.Stat(f.s.migrationSource(q)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("live snapshot left behind: %v", err)
+	}
+}
+
+func checkPreCopyLocks(t *testing.T, s *Server, name string) {
+	t.Helper()
+	for file, want := range map[string]error{"lock": nil, "migration-source.lock": unix.EWOULDBLOCK} {
+		f, err := os.Open(filepath.Join(s.receiptDir(name), file))
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		f.Close()
+		if !errors.Is(err, want) {
+			t.Errorf("live transfer lock %s: got %v, want %v", file, err, want)
+		}
+	}
+}
+
+type preCopyResponse struct {
+	*httptest.ResponseRecorder
+	check func()
+}
+
+func (w preCopyResponse) Write(p []byte) (int, error) {
+	if w.Body.Len() == 0 {
+		w.check()
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
 func TestColdOffloadOriginalImageBase(t *testing.T) {
 	for _, scenario := range []string{"template-collected", "base-missing", "base-replaced", "base-writable", "base-received", "base-received-local", "legacy"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -850,19 +957,89 @@ func TestColdOffloadOriginalImageBase(t *testing.T) {
 	}
 }
 
+func TestPreCopyReceiveOwner(t *testing.T) {
+	root := t.TempDir()
+	q := MigrationDiskRequest{Action: "drop-precopy", Name: "demo", PreCopy: true, InstanceID: uuid.NewString(), Token: uuid.NewString(), ReceiverPeer: "source", ReceiverLogin: "alice@example.com"}
+	path := filepath.Join(root, ".precopy-"+q.Token)
+	bound := migrationDiskReceipt{Name: q.Name, InstanceID: q.InstanceID, ReceiverPeer: q.ReceiverPeer, ReceiverLogin: q.ReceiverLogin, Transfer: MigrationDisk{Disk: coldstore.Object{ID: q.Token}}}
+	if _, err := beginMigrationReceive(root, path, bound); err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(nil, ServerConfig{MigrationStoreDir: root})
+	for _, complete := range []bool{false, true} {
+		if complete {
+			if err := os.Rename(path+".intent", path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, change := range []func(*MigrationDiskRequest){
+			func(r *MigrationDiskRequest) { r.ReceiverLogin = "bob@example.com" },
+			func(r *MigrationDiskRequest) { r.ReceiverPeer = "other" },
+			func(r *MigrationDiskRequest) { r.ReceiverPeer, r.ReceiverAdmin = "other", true },
+		} {
+			other := q
+			change(&other)
+			if _, _, err := s.migrationDiskLocked(t.Context(), other, nil, nil); err == nil || !strings.Contains(err.Error(), "cleanup receipt mismatch") {
+				t.Fatalf("foreign cleanup (complete=%t): %v", complete, err)
+			}
+			forged := bound
+			forged.ReceiverLogin, forged.ReceiverPeer = other.ReceiverLogin, other.ReceiverPeer
+			if _, err := beginMigrationReceive(root, path, forged); err == nil {
+				t.Fatal("foreign retry rebound the receiver")
+			}
+		}
+		stopped := q
+		stopped.Action, stopped.PreCopy = "receive-disk", false
+		if _, _, err := s.migrationDiskLocked(t.Context(), stopped, nil, nil); err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("stopped receive claimed live token: %v", err)
+		}
+		retry := bound
+		retry.ReceiverLogin = strings.ToUpper(bound.ReceiverLogin)
+		if ready, err := beginMigrationReceive(root, path, retry); err != nil || ready != complete {
+			t.Fatalf("owner retry: ready=%t err=%v", ready, err)
+		}
+	}
+	q.ReceiverLogin = "ALICE@example.com"
+	if !bound.permitsReceiver(q) {
+		t.Fatal("rejected original login")
+	}
+	q.ReceiverLogin, q.ReceiverAdmin = "admin@example.com", true
+	if !bound.permitsReceiver(q) || (migrationDiskReceipt{}).permitsReceiver(q) {
+		t.Fatal("admin must still have a bound receipt")
+	}
+}
+
 func TestNativeMigrationRejectsLegacyCheck(t *testing.T) {
 	s := NewServer(nil, ServerConfig{})
 	q := MigrationDiskRequest{Action: "check", Name: "legacy", InstanceID: uuid.NewString(), Token: uuid.NewString()}
-	metadata, err := json.Marshal(q)
-	if err != nil {
-		t.Fatal(err)
+	// The direct-Btrfs backend already advertised direct_btrfs, but did not
+	// bind receipts. Send its wire request without the current client.
+	for _, direct := range []bool{false, true} {
+		q.DirectBtrfs = direct
+		metadata, err := json.Marshal(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/vm/migration-disk-v1", nil)
+		req.Header.Set("X-Srv-Migration", string(metadata))
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "upgrade backend") {
+			t.Fatalf("legacy check direct=%t: HTTP %d: %s", direct, w.Code, w.Body.String())
+		}
 	}
-	req := httptest.NewRequest(http.MethodPost, "/vm/migration-disk-v1", nil)
-	req.Header.Set("X-Srv-Migration", string(metadata))
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, req)
-	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "upgrade backend") {
-		t.Fatalf("legacy check: HTTP %d: %s", w.Code, w.Body.String())
+	for _, bound := range []bool{false, true} {
+		c := receiptHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req MigrationDiskRequest
+			if json.Unmarshal([]byte(r.Header.Get("X-Srv-Migration")), &req) != nil || !req.BoundReceipts {
+				t.Error("client omitted bound receipts request")
+			}
+			_ = json.NewEncoder(w).Encode(MigrationDiskResult{SerializedPayload: true, DirectBtrfs: true, BoundReceipts: bound})
+		}))
+		_, err := c.MigrationDisk(t.Context(), q, nil, nil)
+		if bound && err != nil || !bound && (err == nil || !strings.Contains(err.Error(), "upgrade runner")) {
+			t.Fatalf("runner check bound=%t: %v", bound, err)
+		}
 	}
 }
 
@@ -893,7 +1070,7 @@ func TestNativeMigrationFilesystemIntegration(t *testing.T) {
 		code  int
 	}{{source, http.StatusOK}, {other, http.StatusConflict}} {
 		s.config.MigrationStoreDir = tc.store
-		q := MigrationDiskRequest{Action: "check", DirectBtrfs: true, Name: "filesystem-check", InstanceID: uuid.NewString(), Token: uuid.NewString()}
+		q := MigrationDiskRequest{Action: "check", DirectBtrfs: true, BoundReceipts: true, Name: "filesystem-check", InstanceID: uuid.NewString(), Token: uuid.NewString()}
 		metadata, err := json.Marshal(q)
 		if err != nil {
 			t.Fatal(err)
@@ -905,5 +1082,222 @@ func TestNativeMigrationFilesystemIntegration(t *testing.T) {
 		if w.Code != tc.code || tc.code == http.StatusConflict && !strings.Contains(w.Body.String(), "same btrfs filesystem") {
 			t.Fatalf("store %s: HTTP %d: %s", tc.store, w.Code, w.Body.String())
 		}
+	}
+	t.Run("pre-copy", func(t *testing.T) {
+		preCopyBetweenFilesystems(t, source, other)
+	})
+}
+
+func preCopyBetweenFilesystems(t *testing.T, source, other string) {
+	ctx := context.Background()
+	host := func(fs string) *Server {
+		dir, err := os.MkdirTemp(fs, "pre-copy-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := storage.RemoveTree(ctx, dir); err != nil {
+				t.Error(err)
+			}
+		})
+		for _, sub := range []string{"instances/demo", "migration", ".host-locks", "jailer"} {
+			if err := os.MkdirAll(filepath.Join(dir, sub), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lock := filepath.Join(dir, ".host-locks/payload.lock")
+		if err := os.WriteFile(lock, nil, 0660); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lock, 0660); err != nil {
+			t.Fatal(err)
+		}
+		s, _, _ := newRunnerShutdownTestServer(t)
+		s.config.InstancesDir = filepath.Join(dir, "instances")
+		s.config.MigrationStoreDir = filepath.Join(dir, "migration")
+		s.config.JailerBaseDir = filepath.Join(dir, "jailer")
+		return s
+	}
+	src, dst := host(source), host(other)
+	disk := filepath.Join(src.config.InstancesDir, "demo/disk")
+	if err := storage.CreateSubvolume(ctx, disk); err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, 4<<20)
+	rand.Read(want)
+	image := filepath.Join(disk, "rootfs.img")
+	if err := os.WriteFile(image, want, 0600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := storage.ValidateDiskSubvolume(ctx, disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(s *Server, q MigrationDiskRequest, action string, body []byte, status int) []byte {
+		t.Helper()
+		q.Action = action
+		wire, _ := json.Marshal(q)
+		req := httptest.NewRequest(q.method(), "/vm/migration-disk-v1", bytes.NewReader(body))
+		req.Header.Set("X-Srv-Migration", string(wire))
+		w := httptest.NewRecorder()
+		if q.PreCopy && action == "send-disk" && status == 200 {
+			s.handleMigrationDisk(preCopyResponse{w, func() { checkPreCopyLocks(t, s, q.Name) }}, req)
+		} else {
+			s.handleMigrationDisk(w, req)
+		}
+		if w.Code != status {
+			t.Fatalf("%s: HTTP %d: %.256s", action, w.Code, w.Body.Bytes())
+		}
+		return w.Body.Bytes()
+	}
+	prepare := func(q MigrationDiskRequest) MigrationDiskRequest {
+		var result MigrationDiskResult
+		if err := json.Unmarshal(call(src, q, "prepare", nil, 200), &result); err != nil {
+			t.Fatal(err)
+		}
+		q.Transfer = result.Transfer
+		return q
+	}
+	live := MigrationDiskRequest{Name: "demo", InstanceID: uuid.NewString(), Token: uuid.NewString(), ExpectedDisk: id, PreCopy: true, ReceiverLogin: "alice@example.com", ReceiverPeer: "source"}
+	stage := src.migrationSource(live)
+	if err := os.MkdirAll(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	call(src, live, "cleanup", nil, 200)
+	call(src, live, "prepare", nil, 409) // cleanup won against a delayed prepare
+	live.Token = uuid.NewString()
+	stage = src.migrationSource(live)
+	live = prepare(live)
+	// Crash after snapshot but before manifest publication.
+	if err := os.Remove(filepath.Join(stage, "manifest.json")); err != nil {
+		t.Fatal(err)
+	}
+	foreign := live
+	foreign.InstanceID = uuid.NewString()
+	call(src, foreign, "cleanup", nil, 409)
+	oldUUID := live.Transfer.Disk.UUID
+	live = prepare(live)
+	if live.Transfer.Disk.UUID == oldUUID {
+		t.Fatal("adopted incomplete snapshot")
+	}
+	full := call(src, live, "send-disk", nil, 200)
+	late := live
+	late.Token = uuid.NewString()
+	late.Transfer.Disk.ID = late.Token
+	call(dst, late, "drop-precopy", nil, 200)
+	call(dst, late, "receive-disk", full, 409)
+	if _, err := os.Stat(filepath.Join(dst.config.MigrationStoreDir, ".precopy-"+late.Token+".intent")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("late receive created intent", err)
+	}
+	call(dst, live, "receive-disk", full, 200)
+	// No binding is not authority to delete a published object. Once the
+	// receipt is restored, the original login can resume the next round.
+	receipt := filepath.Join(dst.config.MigrationStoreDir, ".precopy-"+live.Token)
+	if err := os.Rename(receipt, receipt+".lost"); err != nil {
+		t.Fatal(err)
+	}
+	call(dst, live, "drop-precopy", nil, 409)
+	if err := os.Rename(receipt+".lost", receipt); err != nil {
+		t.Fatal(err)
+	}
+	foreign = live
+	foreign.ReceiverLogin = "replacement@example.com"
+	call(dst, foreign, "drop-precopy", nil, 409)
+	call(dst, foreign, "receive-disk", full, 409)
+	foreign.ReceiverLogin, foreign.ReceiverPeer = live.ReceiverLogin, "different-source"
+	call(dst, foreign, "drop-precopy", nil, 409)
+	forged := live
+	forged.PreCopy, forged.SourceID = false, live.InstanceID
+	call(dst, forged, "publish", nil, 409)
+	f, err := os.OpenFile(image, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []int{0, len(want) / 2, len(want) - 1} {
+		want[off] ^= 0xff
+		if _, err := f.WriteAt(want[off:off+1], int64(off)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Existing random bytes must not survive a newly punched hole or a
+	// truncate followed by sparse extension, even with a populated parent.
+	if err := unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, 1<<20, 128<<10); err != nil {
+		t.Fatal(err)
+	}
+	clear(want[1<<20 : 1<<20+128<<10])
+	if err := f.Truncate(int64(len(want) - 65536)); err != nil {
+		t.Fatal(err)
+	}
+	want = want[:len(want)-65536]
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next := prepare(MigrationDiskRequest{Name: live.Name, InstanceID: live.InstanceID, Token: uuid.NewString(), ExpectedDisk: id, PreCopy: true, Previous: live.Token, ReceiverLogin: live.ReceiverLogin, ReceiverPeer: live.ReceiverPeer})
+	round := call(src, next, "send-disk", nil, 200)
+	if len(round) >= len(full)/2 {
+		t.Fatal("live round did not reuse the confirmed snapshot")
+	}
+	call(dst, next, "receive-disk", round, 200)
+	got, err := os.ReadFile(filepath.Join(dst.config.MigrationStoreDir, "objects", next.Token, "disk/rootfs.img"))
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("live rootfs differs after hole punch and truncate", err)
+	}
+	// Lost confirmation: replay the same immutable generation after restart.
+	src, dst = NewServer(nil, src.config), NewServer(nil, dst.config)
+	call(dst, next, "receive-disk", call(src, prepare(next), "send-disk", nil, 200), 200)
+	live.Transfer = MigrationDisk{}
+	for range 2 {
+		call(src, live, "cleanup", nil, 200)
+		call(dst, live, "drop-precopy", nil, 200)
+	}
+	live = next
+	live.Previous = ""
+	want[4096] ^= 0xff
+	f, err = os.OpenFile(image, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(want[4096:4097], 4096); err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, make([]byte, 65536)...)
+	want[len(want)-1] = 0x5a
+	if _, err := f.WriteAt(want[len(want)-1:], int64(len(want)-1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	final := prepare(MigrationDiskRequest{Name: live.Name, InstanceID: live.InstanceID, Token: uuid.NewString(), ExpectedDisk: id, Previous: live.Token, ReceiverLogin: live.ReceiverLogin, ReceiverPeer: live.ReceiverPeer})
+	wrong := final
+	wrong.Previous = uuid.NewString()
+	call(src, wrong, "send-disk", nil, 409)
+	delta := call(src, final, "send-disk", nil, 200)
+	t.Logf("full=%d live=%d delta=%d bytes", len(full), len(round), len(delta))
+	if len(delta) >= len(full)/2 {
+		t.Fatal("final send did not reuse pre-copy")
+	}
+	call(dst, wrong, "receive-disk", delta, 409)
+	call(dst, final, "receive-disk", delta, 200)
+	for _, change := range []func(*MigrationDiskRequest){
+		func(q *MigrationDiskRequest) { q.ReceiverPeer = "other" },
+		func(q *MigrationDiskRequest) { q.ReceiverLogin = "other@example.com" },
+	} {
+		foreign := final
+		change(&foreign)
+		foreign.Previous = "" // Exercise the final receipt without checking the live parent first.
+		call(dst, foreign, "receive-disk", delta, 409)
+		foreign.SourceID, foreign.InstanceID = live.InstanceID, uuid.NewString()
+		call(dst, foreign, "publish", nil, 409)
+		call(dst, foreign, "discard", nil, 409)
+	}
+	call(src, live, "cleanup", nil, 200)
+	live.ReceiverLogin, live.ReceiverAdmin = "admin@example.com", true
+	call(dst, live, "drop-precopy", nil, 200)
+	final.SourceID, final.InstanceID = live.InstanceID, uuid.NewString()
+	call(dst, final, "publish", nil, 200)
+	got, err = os.ReadFile(filepath.Join(dst.config.InstancesDir, "demo/disk/rootfs.img"))
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("final rootfs differs after pre-copy removal", err)
 	}
 }

@@ -4,6 +4,7 @@ package front
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -29,9 +30,10 @@ import (
 var errNoEligibleHost = errors.New("no eligible host")
 
 type Host struct {
-	Name    string `json:"name"`
-	Address string `json:"address"`
-	HostKey string `json:"host_key"`
+	Name             string `json:"name"`
+	Address          string `json:"address"`
+	HostKey          string `json:"host_key"`
+	SourceMigrations bool   `json:"source_migrations,omitempty"`
 }
 type Config struct {
 	Hostname      string             `json:"hostname"`
@@ -47,9 +49,13 @@ type Transport interface {
 	Run(context.Context, Host, model.Actor, []string, io.Reader, io.Writer, io.Writer) error
 }
 type Router struct {
-	Hosts     []Host
-	Transport Transport
-	Timeout   time.Duration
+	LocalHost        string
+	Hosts            []Host
+	Transport        Transport
+	Timeout          time.Duration
+	LocalInstance    func(context.Context, model.Actor, string) (model.Instance, error)
+	activeMigrations sync.Map
+	schedules        *syncSchedules
 }
 type Result struct {
 	Host  string          `json:"host"`
@@ -277,7 +283,10 @@ backup list NAME --store STORE       Require --host or HOST/NAME
 backup %s  Require --host
 disk status|offload|hydrate|purge NAME Manage optional cold storage
 export NAME / import --host HOST      Stream portable VM artifacts
-migrate NAME --to HOST                Cold migration (no --json)
+migrate NAME --to HOST [--cold | --pre-copy | --max-downtime DURATION]
+migrate NAME --to HOST --prepare [--sync-interval DURATION] [--max-downtime DURATION]
+migrate status|sync|commit|abort HOST/NAME         Manage staged rootfs generations
+migrate abort HOST/NAME --job-id ID               Retry a pending cleanup from migrate status
 pool / integration / snapshot         Require --host
 external-backup                       Admin only, requires --host
 project-template create|delete        Require --host
@@ -302,7 +311,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 		if orb {
 			queryArgs = append([]string{"--json", "orb"}, args...)
 		}
-		queryRouter := *r
+		queryRouter := r
 		if cmd == "node" {
 			if len(args) != 2 || args[1] != "list" {
 				return fmt.Errorf("usage: node list [--host HOST] [--json]")
@@ -313,7 +322,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 				if err != nil {
 					return err
 				}
-				queryRouter.Hosts = []Host{h}
+				queryRouter = &Router{Hosts: []Host{h}, Transport: r.Transport, Timeout: r.Timeout}
 			}
 		}
 		results := queryRouter.all(ctx, a, queryArgs)
@@ -326,7 +335,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 					requiresHost = append(requiresHost, "backup "+action)
 				}
 				response["frontend"] = map[string]any{
-					"commands":      []string{"node list [--host HOST]", "migrate NAME --to HOST [--pool POOL | --fixed-memory] (no --json)"},
+					"commands":      []string{"node list [--host HOST]", "migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--pool POOL | --fixed-memory] (no --json)", "migrate status|sync|commit|abort HOST/NAME", "migrate abort HOST/NAME --job-id ID"},
 					"requires_host": requiresHost,
 					"direct_only":   []string{"top", "migration prepare", "migration complete", "migration abort", "placement", "import-placement"},
 				}
@@ -349,7 +358,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 		if asJSON {
 			return fmt.Errorf("migrate does not support --json")
 		}
-		return r.migrate(ctx, a, args, hostName, out, stderr)
+		return r.migrate(ctx, a, args, hostName, out, stderr, nil)
 	}
 	var h Host
 	var err error
@@ -448,11 +457,82 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 	}
 	return nil
 }
-func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, override string, out, stderr io.Writer) (err error) {
-	if len(args) < 4 || args[2] != "--to" {
-		return fmt.Errorf("usage: migrate NAME --to HOST [--pool TARGET_POOL | --fixed-memory]")
+func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, override string, out, stderr io.Writer, scheduled *syncTask) (err error) {
+	var operation, reference, destination, cleanupID string
+	var expectedTarget string
+	var interval, budget time.Duration
+	var cold bool
+	var policy []string
+	if len(args) == 5 && args[1] == "abort" && args[3] == "--job-id" && args[4] != "" {
+		operation, reference, cleanupID = args[1], args[2], args[4]
+	} else if len(args) == 3 && slices.Contains([]string{"status", "sync", "commit", "abort"}, args[1]) && args[2] != "--to" {
+		operation, reference = args[1], args[2]
+	} else if len(args) >= 4 && args[2] == "--to" {
+		reference, destination = args[1], args[3]
+		for i := 4; i < len(args); i++ {
+			flag := args[i]
+			switch flag {
+			case "--expect-target-key":
+				i++
+				if r.LocalHost == "" || i == len(args) || args[i] == "" || expectedTarget != "" {
+					return errors.New("invalid expected destination key")
+				}
+				expectedTarget = args[i]
+			case "--prepare", "--pre-copy", "--cold":
+				if cold || operation != "" {
+					return errors.New("choose one migration mode")
+				}
+				if flag == "--prepare" {
+					operation = "prepare"
+				} else if flag == "--pre-copy" {
+					operation = "auto"
+				} else {
+					cold = true
+				}
+			case "--sync-interval", "--max-downtime":
+				i++
+				if i == len(args) {
+					return fmt.Errorf("%s requires a duration", flag)
+				}
+				value, e := time.ParseDuration(args[i])
+				if e != nil || value <= 0 {
+					return fmt.Errorf("%s requires a positive duration", flag)
+				}
+				if flag == "--sync-interval" {
+					if interval != 0 || value < time.Second || value > 30*24*time.Hour {
+						return errors.New("specify --sync-interval once, between 1s and 720h")
+					}
+					interval = value
+				} else {
+					if budget != 0 {
+						return errors.New("duplicate --max-downtime")
+					}
+					budget = value
+				}
+			case "--pool":
+				i++
+				if i == len(args) {
+					return errors.New("--pool requires a name")
+				}
+				policy = append(policy, flag, args[i])
+			case "--fixed-memory":
+				policy = append(policy, flag)
+			default:
+				return fmt.Errorf("unknown migration option %s", flag)
+			}
+		}
+		if interval != 0 && operation != "prepare" {
+			return errors.New("--sync-interval requires --prepare")
+		}
+		if budget != 0 && cold {
+			return errors.New("--cold cannot enforce --max-downtime")
+		}
+		if budget != 0 && operation == "" {
+			operation = "auto"
+		}
+	} else {
+		return fmt.Errorf("usage: migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--pool TARGET_POOL | --fixed-memory] or migrate status|sync|commit|abort HOST/NAME")
 	}
-	policy := args[4:]
 	pool := ""
 	fixed := false
 	if len(policy) == 1 && policy[0] == "--fixed-memory" {
@@ -462,7 +542,12 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	} else if len(policy) != 0 {
 		return fmt.Errorf("specify either --pool TARGET_POOL or --fixed-memory")
 	}
-	reference := args[1]
+	if r.LocalHost != "" {
+		if override != "" && override != r.LocalHost {
+			return errors.New("migration must run on the source host")
+		}
+		override = r.LocalHost
+	}
 	if override != "" && !strings.Contains(reference, "/") {
 		reference = override + "/" + reference
 	}
@@ -473,12 +558,96 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if override != "" && override != source.Name {
 		return fmt.Errorf("conflicting source host")
 	}
-	target, err := r.host(args[3])
+	// Delegated commands queue only at the source, alongside scheduled syncs.
+	if r.LocalHost == "" && source.SourceMigrations {
+		forward := slices.Clone(args)
+		if destination != "" {
+			target, err := r.host(destination)
+			if err != nil {
+				return err
+			}
+			forward[1] = name
+			forward = append(forward, "--expect-target-key", target.pinDigest())
+		} else {
+			forward[2] = name
+		}
+		return r.Transport.Run(ctx, source, a, forward, nil, out, stderr)
+	}
+	if interval != 0 && r.schedules == nil {
+		return errors.New("periodic sync requires migration on the source host")
+	}
+	session := preCopySession{router: r, actor: a, source: source, name: name}
+	if cleanupID != "" {
+		session.job = model.PreCopy{ID: cleanupID, Aborting: true}
+	}
+	if operation == "status" {
+		return session.list(ctx, out)
+	}
+	existing := operation == "sync" || operation == "commit" || operation == "abort"
+	if scheduled == nil {
+		var bind *preCopySession
+		if existing {
+			bind = &session
+		}
+		unlock, e := r.lockMigration(ctx, source.Name+"/"+name, bind)
+		if e != nil {
+			return e
+		}
+		defer unlock()
+	}
+	if existing {
+		if err := session.advance(ctx, "pre-status"); err != nil {
+			return err
+		}
+		if scheduled != nil && (session.job.ID != scheduled.ID || session.job.Interval == 0 || session.job.Aborting) {
+			return r.schedules.remove(scheduled.ID)
+		}
+		if operation != "abort" && session.job.Interval > 0 {
+			if r.schedules == nil || session.job.Scheduler != r.schedules.binding(&session) {
+				return errors.New("resume periodic sync on the source host with the original login")
+			}
+			if err := r.checkScheduledStart(ctx, &session); err != nil {
+				return err
+			}
+		}
+		if operation == "commit" && session.job.Interval > 0 {
+			if err := session.advance(ctx, "pre-pause"); err != nil {
+				return err
+			}
+			if r.schedules != nil {
+				if err := r.schedules.remove(session.job.ID); err != nil {
+					return err
+				}
+			}
+		}
+		budget = session.job.Budget
+		destination, pool, fixed = session.job.Target, session.job.Pool, session.job.Fixed
+		if fixed {
+			policy = []string{"--fixed-memory"}
+		} else if pool != "" {
+			policy = []string{"--pool", pool}
+		}
+	}
+	if operation == "abort" {
+		if err := session.remove(ctx); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "pre-copy removed: %s/%s\n", source.Name, name)
+		return nil
+	}
+	target, err := r.host(destination)
 	if err != nil {
 		return err
 	}
 	if source.Name == target.Name {
 		return fmt.Errorf("source and target are identical")
+	}
+	if expectedTarget != "" && expectedTarget != target.pinDigest() {
+		return errors.New("frontend and source disagree on destination host key")
+	}
+	session.target = target
+	if session.job.ID != "" && session.job.HostKey != target.HostKey {
+		return errors.New("pre-copy target host key changed")
 	}
 	data, err := r.query(ctx, source, a, []string{"--json", "inspect", name})
 	if err != nil {
@@ -487,6 +656,9 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	var inspect struct {
 		Instance struct {
 			ID    string `json:"id"`
+			Owner string `json:"created_by_user"`
+			State string `json:"state"`
+			Kind  string `json:"kind"`
 			Image string `json:"image"`
 			CPUs  int64  `json:"vcpu_count"`
 			RAM   int64  `json:"memory_mib"`
@@ -500,6 +672,12 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		return err
 	}
 	v := inspect.Instance
+	if operation != "" && (v.State != model.StateReady || v.Kind != model.KindVM) {
+		return errors.New("pre-copy requires a ready VM")
+	}
+	if session.job.ID != "" && session.job.InstanceID != v.ID {
+		return errors.New("pre-copy source changed")
+	}
 	if len(inspect.Integrations) > 0 {
 		return fmt.Errorf("migration of integrations is not supported")
 	}
@@ -513,19 +691,39 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if pool != "" {
 		preflight = append(preflight, "--pool", pool)
 	}
-	data, err = r.query(ctx, target, a, preflight)
-	if err != nil {
-		return err
-	}
-	var p placement
-	if err = json.Unmarshal(data, &p); err != nil {
-		return err
-	}
-	if !p.Eligible {
-		return fmt.Errorf("target ineligible: %s", p.Reason)
-	}
 	token := uuid.NewString()
-	q := vmrunner.MigrationDiskRequest{Action: "check", DirectBtrfs: true, Name: name, InstanceID: v.ID, Token: token}
+	q := vmrunner.MigrationDiskRequest{Action: "check", DirectBtrfs: true, BoundReceipts: true, Name: name, InstanceID: v.ID, Token: token}
+	checkPlacement := func() error {
+		measure := q
+		measure.Action = "remaining-bytes"
+		data, err := r.query(ctx, source, a, migrationDiskArgs(measure))
+		if err != nil {
+			return err
+		}
+		var remaining int64 = -1
+		if json.Unmarshal(data, &remaining) != nil || remaining < 0 {
+			return errors.New("invalid source migration payload size")
+		}
+		args := append(preflight, "--remaining-bytes", fmt.Sprint(remaining))
+		if v.Owner != "" {
+			args = append(args, "--artifact-owner", v.Owner)
+		}
+		data, err = r.query(ctx, target, a, args)
+		if err != nil {
+			return err
+		}
+		var p placement
+		if err := json.Unmarshal(data, &p); err != nil {
+			return err
+		}
+		if !p.Eligible {
+			return fmt.Errorf("target ineligible: %s", p.Reason)
+		}
+		return nil
+	}
+	if err := checkPlacement(); err != nil {
+		return fmt.Errorf("migration placement failed (source not prepared): %w", err)
+	}
 	for _, h := range []Host{source, target} {
 		capabilities, err := r.commandJSON(ctx, h, a, migrationDiskArgs(q))
 		if err != nil {
@@ -535,13 +733,53 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		if json.Unmarshal(capabilities, &result) != nil || !result.DirectBtrfs || !result.SerializedPayload {
 			return fmt.Errorf("host %s requires direct Btrfs migration support (source not prepared)", h.Name)
 		}
+		if !result.PeerMigration || !result.BoundReceipts {
+			return fmt.Errorf("host %s lacks authenticated migration start support (source not prepared)", h.Name)
+		}
+		if operation != "" && (!result.PreCopy || !result.Generations || (budget != 0 || interval != 0) && !result.BudgetSupport) {
+			return fmt.Errorf("host %s lacks Btrfs pre-copy support (source not prepared)", h.Name)
+		}
 	}
 	// Frontend reachability does not imply the source can dial the destination.
 	// Exercise the same pinned SSH path and one-use ticket as a real transfer.
 	probeSend, probeReceive := q, q
 	probeSend.Action, probeReceive.Action = "send-probe", "receive-probe"
-	if err := r.migrationStream(ctx, a, source, target, migrationDiskArgs(probeSend), migrationDiskArgs(probeReceive), stderr); err != nil {
+	if err := r.migrationStream(ctx, a, source, target, migrationDiskArgs(probeSend), migrationDiskArgs(probeReceive), io.Discard, stderr); err != nil {
 		return fmt.Errorf("direct migration check %s -> %s failed (source not prepared): %w", source.Name, target.Name, err)
+	}
+	if operation != "" {
+		if operation == "prepare" || operation == "auto" {
+			session.job = model.PreCopy{InstanceID: v.ID, Target: target.Name, HostKey: target.HostKey, Pool: pool, Fixed: fixed, Interval: interval, Budget: budget}
+			if interval > 0 {
+				session.job.Scheduler = r.schedules.binding(&session)
+			}
+		}
+		// Commit takes one fresh live delta to check both parents and the
+		// direct path before entering the stopped migration protocol.
+		if operation == "commit" && (session.job.Pending != "" || session.job.Confirmed == "") {
+			return errors.New("finish pending pre-copy with migrate sync before commit")
+		}
+		if err := session.runRounds(ctx, operation, stderr); err != nil {
+			return fmt.Errorf("pre-copy failed (source not prepared); check migrate status %s/%s: %w", source.Name, name, err)
+		}
+		if operation == "auto" {
+			operation = "commit"
+		}
+		if operation != "commit" {
+			session.status(out)
+			return nil
+		}
+		token = session.job.ID
+		q.Token, q.Previous = token, session.job.Confirmed
+	}
+	prepare := []string{"--json", "migration", "prepare", name, target.Name, token, "--expect", v.ID}
+	if operation == "commit" {
+		prepare = append(prepare, "--expect-start", session.job.StartID, "--expect-generation", q.Previous)
+	}
+	// A live round can consume target space while logs continue to grow.
+	// Recheck both hosts before fencing, including for cold migrations.
+	if err := checkPlacement(); err != nil {
+		return fmt.Errorf("migration placement failed (source not prepared): %w", err)
 	}
 	defer func() {
 		if err != nil {
@@ -549,7 +787,8 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		}
 	}()
 	fmt.Fprintf(stderr, "migration %s/%s -> %s token=%s: prepare\n", source.Name, name, target.Name, token)
-	data, err = r.commandJSON(ctx, source, a, append([]string{"--json", "migration", "prepare", name, target.Name, token, "--expect", v.ID}, policy...))
+	cutover := time.Now()
+	data, err = r.commandJSON(ctx, source, a, append(prepare, policy...))
 	if err != nil {
 		return err
 	}
@@ -566,49 +805,24 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if prepared.InstanceID != v.ID || prepared.Token != token || prepared.Target != target.Name || prepared.Phase != "prepared" {
 		return fmt.Errorf("prepare response mismatch")
 	}
-	q.Action, q.InstanceID = "prepare", prepared.InstanceID
-	data, err = r.commandJSON(ctx, source, a, migrationDiskArgs(q))
+	fmt.Fprintf(stderr, "migration: source preparation %s\n", time.Since(cutover))
+	final, err := r.copyMigrationDisk(ctx, a, source, target, q, stderr)
 	if err != nil {
 		return err
 	}
-	var transfer vmrunner.MigrationDiskResult
-	if err = json.Unmarshal(data, &transfer); err != nil {
-		return err
-	}
-	if transfer.Transfer.Disk.ID != token {
-		return fmt.Errorf("native source transfer token mismatch")
-	}
-	q.Transfer = transfer.Transfer
-	q.Action = "base-present"
-	data, err = r.commandJSON(ctx, target, a, migrationDiskArgs(q))
-	if err != nil {
-		return err
-	}
-	var base vmrunner.MigrationDiskResult
-	if err = json.Unmarshal(data, &base); err != nil {
-		return err
-	}
-	if q.Transfer.Base != nil && !base.BasePresent {
-		fmt.Fprintln(stderr, "migration: transferring shared base")
-		q.Action = "send-base"
-		receive := q
-		receive.Action = "receive-base"
-		if err = r.migrationStream(ctx, a, source, target, migrationDiskArgs(q), migrationDiskArgs(receive), stderr); err != nil {
-			return err
-		}
-	}
-	fmt.Fprintln(stderr, "migration: transferring disk snapshot directly with Btrfs")
-	q.Action = "send-disk"
-	receive := q
-	receive.Action = "receive-disk"
-	if err = r.migrationStream(ctx, a, source, target, migrationDiskArgs(q), migrationDiskArgs(receive), stderr); err != nil {
-		return err
-	}
+	q.Transfer = final.Transfer
+	q.Previous = ""
+	importStart := time.Now()
 	q.Action = "metadata"
-	if err = r.migrationStream(ctx, a, source, target, migrationDiskArgs(q), append([]string{"migration-disk", "import"}, policy...), stderr); err != nil {
+	importArgs := []string{"migration-disk", "import"}
+	if prepared.WasRunning {
+		importArgs = append(importArgs, "--grant-start")
+	}
+	if err = r.migrationStream(ctx, a, source, target, migrationDiskArgs(q), append(importArgs, policy...), io.Discard, stderr); err != nil {
 		return err
 	}
-	data, err = r.query(ctx, target, a, []string{"--json", "migration", "receipt", name})
+	receiptArgs := []string{"--json", "migration", "receipt", name, token}
+	data, err = r.query(ctx, target, a, receiptArgs)
 	if err != nil {
 		return err
 	}
@@ -623,23 +837,119 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if prepared.InstanceID == "" || receipt.SourceInstanceID != prepared.InstanceID || receipt.Token != prepared.Token || receipt.Phase != "imported" {
 		return fmt.Errorf("target import receipt mismatch")
 	}
+	fmt.Fprintf(stderr, "migration: import and receipt %s\n", time.Since(importStart))
 	fmt.Fprintln(stderr, "migration: completing source")
 	_, err = r.commandJSON(ctx, source, a, []string{"--json", "migration", "complete", name, token})
 	if err != nil {
+		if operation == "commit" {
+			fmt.Fprintf(stderr, "if source completion is confirmed, retry cleanup with migrate abort %s/%s --job-id %s\n", source.Name, name, token)
+		}
 		return err
 	}
-	q.Action = "cleanup"
-	if _, cleanupErr := r.commandJSON(ctx, source, a, migrationDiskArgs(q)); cleanupErr != nil {
-		fmt.Fprintf(stderr, "migration committed; source transfer snapshot needs cleanup: %v\n", cleanupErr)
-	}
+	// Don't spend the target's start grant on snapshot removal. For staged
+	// migrations pre-remove cleans the final snapshot before retiring the job.
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		if operation == "commit" {
+			if cleanupErr := session.remove(cleanupCtx); cleanupErr != nil {
+				fmt.Fprintf(stderr, "migration committed; retry pre-copy cleanup with migrate abort %s/%s --job-id %s: %v\n", source.Name, name, token, cleanupErr)
+			}
+			return
+		}
+		q.Action = "cleanup"
+		if _, cleanupErr := r.commandJSON(cleanupCtx, source, a, migrationDiskArgs(q)); cleanupErr != nil {
+			fmt.Fprintf(stderr, "migration committed; source transfer snapshot needs cleanup: %v\n", cleanupErr)
+		}
+	}()
 	if prepared.WasRunning {
-		err = r.Transport.Run(ctx, target, a, []string{"start", name}, nil, out, stderr)
+		start := time.Now()
+		startArgs := []string{"start", name, "--migration-token", token}
+		err = r.Transport.Run(ctx, target, a, startArgs, nil, out, stderr)
 		if err != nil {
 			return err
+		}
+		elapsed := time.Since(cutover)
+		fmt.Fprintf(stderr, "migration: target start %s, cutover %s\n", time.Since(start), elapsed)
+		report := vmrunner.MigrationDiskRequest{Action: "cutover-report", Name: name, InstanceID: v.ID, Token: token, Sample: &model.PreCopySample{Elapsed: elapsed}}
+		if _, reportErr := r.commandJSON(ctx, source, a, migrationDiskArgs(report)); reportErr != nil {
+			fmt.Fprintf(stderr, "migration committed; could not record cutover: %v\n", reportErr)
 		}
 	}
 	fmt.Fprintf(out, "migrated: %s/%s\n", target.Name, name)
 	return nil
+}
+
+func (r *Router) copyMigrationDisk(ctx context.Context, a model.Actor, source, target Host, q vmrunner.MigrationDiskRequest, stderr io.Writer) (vmrunner.MigrationDiskResult, error) {
+	var transfer vmrunner.MigrationDiskResult
+	roundStart := time.Now()
+	started := roundStart
+	q.Action = "prepare"
+	data, err := r.commandJSON(ctx, source, a, migrationDiskArgs(q))
+	if err != nil {
+		return transfer, err
+	}
+	if err := json.Unmarshal(data, &transfer); err != nil {
+		return transfer, err
+	}
+	if transfer.Transfer.Disk.ID != q.Token {
+		return transfer, fmt.Errorf("native source transfer token mismatch")
+	}
+	if q.PreCopy && transfer.StartRequestID == "" {
+		return transfer, errors.New("missing pre-copy start binding")
+	}
+	fmt.Fprintf(stderr, "migration: snapshot and hashing %s\n", time.Since(started))
+	started = time.Now()
+	q.Transfer = transfer.Transfer
+	receive := q
+	receive.Job = nil // The source journal is private to the source.
+	receive.Action = "base-present"
+	data, err = r.commandJSON(ctx, target, a, migrationDiskArgs(receive))
+	if err != nil {
+		return transfer, err
+	}
+	var base vmrunner.MigrationDiskResult
+	if err := json.Unmarshal(data, &base); err != nil {
+		return transfer, err
+	}
+	if q.Transfer.Base != nil && !base.BasePresent {
+		fmt.Fprintln(stderr, "migration: transferring shared base")
+		q.Action = "send-base"
+		receive.Action = "receive-base"
+		if err := r.migrationStream(ctx, a, source, target, migrationDiskArgs(q), migrationDiskArgs(receive), io.Discard, stderr); err != nil {
+			return transfer, err
+		}
+	}
+	if q.PreCopy && q.Previous != "" {
+		fmt.Fprintln(stderr, "migration: transferring live delta directly with Btrfs")
+	} else if q.Previous != "" {
+		fmt.Fprintln(stderr, "migration: transferring final delta directly with Btrfs")
+	} else {
+		fmt.Fprintln(stderr, "migration: transferring disk snapshot directly with Btrfs")
+	}
+	q.Action = "send-disk"
+	receive.Action = "receive-disk"
+	var report bytes.Buffer
+	if err := r.migrationStream(ctx, a, source, target, migrationDiskArgs(q), migrationDiskArgs(receive), &report, stderr); err != nil {
+		return transfer, err
+	}
+	if report.Len() > 0 {
+		if err := json.Unmarshal(report.Bytes(), &transfer.Sample); err != nil {
+			return transfer, err
+		}
+		transfer.Sample.Elapsed = time.Since(roundStart)
+		if q.PreCopy {
+			fmt.Fprintf(stderr, "migration: rootfs stream %d bytes\n", transfer.Sample.Bytes)
+		} else {
+			fmt.Fprintf(stderr, "migration: final-stream=%d bytes\n", transfer.Sample.Bytes)
+		}
+	}
+	fmt.Fprintf(stderr, "migration: transfer and verification %s\n", time.Since(started))
+	return transfer, nil
+}
+
+func (h Host) pinDigest() string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(h.HostKey))))
 }
 
 func migrationDiskArgs(q vmrunner.MigrationDiskRequest) []string {
@@ -647,7 +957,7 @@ func migrationDiskArgs(q vmrunner.MigrationDiskRequest) []string {
 	return []string{"migration-disk", base64.RawURLEncoding.EncodeToString(data)}
 }
 
-func (r *Router) migrationStream(ctx context.Context, actor model.Actor, source, target Host, send, receive []string, stderr io.Writer) error {
+func (r *Router) migrationStream(ctx context.Context, actor model.Actor, source, target Host, send, receive []string, report, stderr io.Writer) error {
 	streamErrors := &lockedWriter{writer: stderr}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -666,7 +976,7 @@ func (r *Router) migrationStream(ctx context.Context, actor model.Actor, source,
 		}
 		done <- err
 	}()
-	err := r.Transport.Run(ctx, source, actor, send, io.MultiReader(bytes.NewReader(append(peer, '\n')), rd), io.Discard, streamErrors)
+	err := r.Transport.Run(ctx, source, actor, send, io.MultiReader(bytes.NewReader(append(peer, '\n')), rd), report, streamErrors)
 	rd.CloseWithError(err)
 	if err != nil {
 		cancel()

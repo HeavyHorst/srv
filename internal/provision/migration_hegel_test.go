@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +35,28 @@ type migrationMachine struct {
 	attempt                       int
 	token, stale                  string
 	prepared, reserved, committed bool
+	job                           model.PreCopy
+}
+
+// At cutover the runner can already prove the online guest has exited.
+type migrationRunner struct {
+	noopVMRunner
+	diskErr error
+}
+
+func (r migrationRunner) ColdDisk(context.Context, vmrunner.ColdRequest) (vmrunner.ColdStatus, error) {
+	return vmrunner.ColdStatus{Phase: "hot"}, r.diskErr
+}
+
+func (r migrationRunner) MigrationDisk(_ context.Context, q vmrunner.MigrationDiskRequest, _ io.Reader, _ io.Writer) (vmrunner.MigrationDiskResult, error) {
+	if q.Action != "cleanup" || q.PreCopy || q.Token == "" || q.InstanceID == "" {
+		return vmrunner.MigrationDiskResult{}, errors.New("expected final snapshot cleanup")
+	}
+	return vmrunner.MigrationDiskResult{}, r.diskErr
+}
+
+func (migrationRunner) ResolveInstanceStart(context.Context, vmrunner.StartResultRequest) (vmrunner.StartResponse, error) {
+	return vmrunner.StartResponse{Outcome: vmrunner.StartAbsent}, nil
 }
 
 func (m *migrationMachine) RuleReopen(tc hegel.TestCase) {
@@ -47,10 +70,150 @@ func (m *migrationMachine) RuleReopen(tc hegel.TestCase) {
 		if err != nil {
 			tc.Errorf("open %s: %v", name, err)
 		}
-		return &Provisioner{cfg: cfg, store: st, vmRunner: noopVMRunner{}}
+		return &Provisioner{cfg: cfg, store: st, vmRunner: migrationRunner{}, networkHelper: noopNetworkHelper{}}
 	}
 	m.src = open("source", m.srcCfg, m.src)
 	m.dst = open("destination", m.dstCfg, m.dst)
+	if m.job.ID != "" {
+		m.checkJob(tc)
+		tc.Event("migration-live-reopen")
+	}
+}
+
+func (m *migrationMachine) checkJob(tc hegel.TestCase) {
+	if got, err := m.src.store.PreCopy(m.ctx, m.inst.ID); err != nil || got != m.job {
+		tc.Errorf("want pre-copy %+v, got %+v: %v", m.job, got, err)
+	}
+}
+
+func (m *migrationMachine) liveRound(tc hegel.TestCase) {
+	j := m.job
+	if j.Retired != "" {
+		got, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-prune", j, nil)
+		j.Retired = ""
+		if err != nil || got != j {
+			tc.Errorf("prune changed live parent: %+v: %v", got, err)
+		}
+	}
+	if j.Pending == "" {
+		got, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-sync", j, nil)
+		if err != nil || got.Pending == "" || got.Pending == j.Confirmed || got.Confirmed != j.Confirmed || got.Generation != j.Generation {
+			tc.Errorf("invalid live round: %+v: %v", got, err)
+		}
+		m.job = got
+		return
+	}
+	// Lose the confirmation response, then recover solely from durable status.
+	sample := model.PreCopySample{Bytes: 1 << 20, Transfer: time.Millisecond, Elapsed: time.Second}
+	if _, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-confirm", j, &sample); err != nil {
+		tc.Errorf("confirm: %v", err)
+	}
+	got, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-status", model.PreCopy{}, nil)
+	if err != nil || got.Generation != j.Generation+1 || got.Confirmed != j.Pending || got.Pending != "" || got.Retired != j.Confirmed || got.Sample != sample {
+		tc.Errorf("wrong generation after lost acknowledgement")
+	}
+	if _, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-confirm", j, &sample); err == nil {
+		tc.Errorf("replayed confirmation succeeded")
+	}
+	m.job = got
+	m.checkJob(tc)
+	tc.Event("migration-live-lost-ack")
+	if got.Generation > 1 {
+		tc.Event("migration-live-delta")
+	}
+}
+
+func (m *migrationMachine) cleanupJob(tc hegel.TestCase) {
+	if m.job.ID == "" {
+		return
+	}
+	// Lose the terminal reply and crash before the coordinator can clean up.
+	// The active fence must already be gone, independently of pre-abort.
+	old := m.job
+	m.job = model.PreCopy{}
+	for range 2 {
+		m.RuleReopen(tc)
+		m.checkJob(tc)
+		got, err := m.src.store.PreCopyByID(m.ctx, old.ID)
+		if err != nil || !got.Aborting || got.Completed != m.committed || got.Confirmed != old.Confirmed || got.Pending != old.Pending {
+			tc.Errorf("lost cleanup journal after terminal transition: %+v: %v", got, err)
+		}
+	}
+	tc.Event("migration-live-terminal-recovery")
+	j, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-abort", old, nil)
+	if err != nil || !j.Aborting {
+		tc.Errorf("cancel: %v", err)
+	}
+	if m.committed {
+		interrupted := errors.New("runner interrupted during final cleanup")
+		m.src.vmRunner = migrationRunner{diskErr: interrupted}
+		if _, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-remove", j, nil); !errors.Is(err, interrupted) {
+			tc.Errorf("lost final cleanup failure: %v", err)
+		}
+		m.RuleReopen(tc)
+		if got, err := m.src.store.PreCopyByID(m.ctx, old.ID); err != nil || got != j {
+			tc.Errorf("lost final cleanup identity: %+v %v", got, err)
+		}
+	}
+	if _, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-remove", j, nil); err != nil {
+		tc.Errorf("remove: %v", err)
+	}
+	m.checkJob(tc)
+}
+
+// The service serializes competing commands. Exercise both possible orders.
+func (m *migrationMachine) liveCutover(tc hegel.TestCase) {
+	j := m.job
+	if j.Pending != "" || j.Generation < 2 {
+		m.liveRound(tc)
+		return
+	}
+	if hegel.Draw(tc, hegel.Booleans()) {
+		cancelled, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-abort", j, nil)
+		if err != nil || !cancelled.Aborting {
+			tc.Errorf("abort before commit: %v", err)
+		}
+		if _, err := m.src.PreparePreCopy(m.ctx, m.inst.Name, j.Target, j.ID, j.Confirmed, ImportOptions{}); err == nil {
+			tc.Errorf("commit won after abort")
+		}
+		// Replan before delayed cleanup, which must not remove the new job.
+		m.startJob(tc)
+		m.RuleReopen(tc)
+		if _, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-remove", cancelled, nil); err != nil {
+			tc.Errorf("delayed cleanup: %v", err)
+		}
+		m.checkJob(tc)
+		tc.Event("migration-live-abort-first")
+		return
+	}
+	journal, err := m.src.PreparePreCopy(m.ctx, m.inst.Name, j.Target, j.ID, j.Confirmed, ImportOptions{})
+	if j.Budget != 0 {
+		if err == nil || !strings.Contains(err.Error(), "downtime estimate") {
+			tc.Errorf("cutover ignored downtime budget")
+		}
+		tc.Event("migration-live-budget")
+		return
+	}
+	if err != nil || journal.Phase != "prepared" || !journal.WasRunning {
+		tc.Errorf("live cutover: %+v: %v", journal, err)
+	}
+	if _, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-abort", j, nil); err == nil {
+		tc.Errorf("abort won after cutover")
+	}
+	m.stale, m.token, m.prepared, m.owner = m.token, j.ID, true, ""
+	tc.Event("migration-live-commit-first")
+}
+
+func (m *migrationMachine) startJob(tc hegel.TestCase) {
+	plan := model.PreCopy{InstanceID: m.inst.ID, Target: "destination"}
+	if hegel.Draw(tc, hegel.Booleans()) {
+		plan.Budget = time.Second // less than the fixed shutdown allowance
+	}
+	j, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-create", plan, nil)
+	if err != nil || j.ID == "" || j.Generation != 0 || j.Pending == "" || j.Confirmed != "" || j.StartID != m.inst.StartRequestID || j.Budget != plan.Budget {
+		tc.Errorf("create live job: %+v: %v", j, err)
+	}
+	m.job, m.owner = j, "source"
 }
 
 func (m *migrationMachine) begin(tc hegel.TestCase) {
@@ -60,11 +223,9 @@ func (m *migrationMachine) begin(tc hegel.TestCase) {
 	// Interrupt after the durable fence but before the disk is available.
 	interrupted := errors.New("disk unavailable")
 	if hegel.Draw(tc, hegel.Booleans()) {
-		m.src.vmRunner = coldTestRunner{call: func(vmrunner.ColdRequest) (vmrunner.ColdStatus, error) {
-			return vmrunner.ColdStatus{}, interrupted
-		}}
+		m.src.vmRunner = migrationRunner{diskErr: interrupted}
 		_, err := m.src.PrepareMigration(m.ctx, m.inst.Name, "destination", m.token)
-		m.src.vmRunner = noopVMRunner{}
+		m.src.vmRunner = migrationRunner{}
 		if !errors.Is(err, interrupted) {
 			tc.Errorf("expected interrupted preparation: %v", err)
 		}
@@ -82,6 +243,8 @@ func (m *migrationMachine) prepare(tc hegel.TestCase) {
 
 func (m *migrationMachine) RuleAdvance(tc hegel.TestCase) {
 	switch {
+	case m.job.ID != "" && !m.prepared:
+		m.liveRound(tc)
 	case m.owner == "source":
 		m.begin(tc)
 	case !m.prepared:
@@ -107,16 +270,45 @@ func (m *migrationMachine) RuleAdvance(tc hegel.TestCase) {
 			tc.Errorf("finalize: %v", err)
 		}
 		m.owner = "destination"
+		m.checkStartGrant(tc)
 	default:
 		if _, err := m.src.FinishMigration(m.ctx, m.inst.Name, m.token, false); err != nil {
 			tc.Errorf("commit: %v", err)
 		}
 		m.committed = true
+		m.cleanupJob(tc)
 	}
 }
 
+func (m *migrationMachine) checkStartGrant(tc hegel.TestCase) {
+	inst, err := m.dst.store.GetInstance(m.ctx, m.inst.Name)
+	if err != nil {
+		tc.Errorf("imported guest: %v", err)
+	}
+	if err := m.dst.store.GrantMigrationStart(m.ctx, inst, m.token, "source", inst.CreatedByUser); err != nil {
+		tc.Errorf("grant: %v", err)
+	}
+	m.RuleReopen(tc)
+	consume := func(peer string) error {
+		return m.dst.store.ConsumeMigrationStart(m.ctx, inst, m.token, peer, inst.CreatedByUser)
+	}
+	if consume("other") == nil {
+		tc.Errorf("foreign peer consumed start grant")
+	}
+	if err := consume("source"); err != nil {
+		tc.Errorf("consume: %v", err)
+	}
+	if consume("source") == nil {
+		tc.Errorf("reused start grant")
+	}
+	tc.Event("migration-start-grant")
+}
+
 func (m *migrationMachine) RuleRetry(tc hegel.TestCase) {
-	if m.owner == "source" || m.committed {
+	if m.job.ID != "" && !m.prepared {
+		m.liveCutover(tc)
+		return
+	} else if m.owner == "source" || m.committed {
 		if _, err := m.src.FinishMigration(m.ctx, m.inst.Name, m.token, !m.committed); err != nil {
 			tc.Errorf("repeat finish: %v", err)
 		}
@@ -127,6 +319,12 @@ func (m *migrationMachine) RuleRetry(tc hegel.TestCase) {
 }
 
 func (m *migrationMachine) RuleStale(tc hegel.TestCase) {
+	if m.job.ID != "" && !m.prepared {
+		if _, err := m.src.PreparePreCopy(m.ctx, m.inst.Name, m.job.Target, m.job.ID, "obsolete", ImportOptions{}); err == nil {
+			tc.Errorf("cutover accepted obsolete generation")
+		}
+		return
+	}
 	token := m.stale
 	if m.owner == "source" {
 		token = m.token // Cannot restart an aborted attempt.
@@ -140,6 +338,10 @@ func (m *migrationMachine) RuleStale(tc hegel.TestCase) {
 }
 
 func (m *migrationMachine) RuleAbort(tc hegel.TestCase) {
+	if m.job.ID != "" && !m.prepared {
+		m.liveCutover(tc)
+		return
+	}
 	// The caller must establish absence independently of the source journal.
 	if m.reserved {
 		if err := m.dst.store.DeleteInstance(m.ctx, m.inst.Name); err != nil {
@@ -163,6 +365,7 @@ func (m *migrationMachine) RuleAbort(tc hegel.TestCase) {
 		tc.Errorf("abort: %v", err)
 	}
 	m.owner, m.prepared = "source", false
+	m.cleanupJob(tc)
 }
 
 func (m *migrationMachine) checkFencedStart(tc hegel.TestCase, p *Provisioner, reason string) {
@@ -199,6 +402,19 @@ func (m *migrationMachine) InvariantDestination(tc hegel.TestCase) {
 
 func (m *migrationMachine) InvariantOwnership(tc hegel.TestCase) {
 	journal, err := m.src.MigrationStatus(m.ctx, m.inst.Name)
+	if m.job.ID != "" {
+		m.checkJob(tc)
+		if !m.prepared {
+			inst, readErr := m.src.store.GetInstance(m.ctx, m.inst.Name)
+			if !errors.Is(err, sql.ErrNoRows) || readErr != nil || inst.State != model.StateReady || inst.StartRequestID != m.inst.StartRequestID || m.src.liveMigrationFence(m.ctx, inst) != nil {
+				tc.Errorf("live round lost running source: %+v: %v journal=%+v: %v", inst, readErr, journal, err)
+			}
+			if m.src.store.CheckPreCopyFence(m.ctx, inst.ID) == nil || m.reserved {
+				tc.Errorf("live round lost exclusive migration fence")
+			}
+			return
+		}
+	}
 	want := "preparing"
 	switch {
 	case m.owner == "source":
@@ -211,7 +427,7 @@ func (m *migrationMachine) InvariantOwnership(tc hegel.TestCase) {
 	if err != nil || journal.Token != m.token || journal.Phase != want || journal.Target != "destination" {
 		tc.Errorf("want %s %s, got %+v: %v", m.token, want, journal, err)
 	}
-	srcErr := m.src.migrationFence(m.ctx, m.inst.Name)
+	srcErr := m.src.liveMigrationFence(m.ctx, m.inst)
 	if srcErr != nil && !strings.Contains(srcErr.Error(), "fenced by migration") {
 		tc.Errorf("unexpected source error: %v", srcErr)
 	}
@@ -250,10 +466,18 @@ func TestMigrationStateMachine(t *testing.T) {
 		m := &migrationMachine{ctx: t.Context(), dir: ht.TempDir(), srcCfg: srcCfg, dstCfg: dstCfg, inst: inst, token: "obsolete"}
 		m.RuleReopen(ht)
 		defer func() { m.src.store.Close(); m.dst.store.Close() }()
-		if err := m.src.store.CreateInstance(m.ctx, inst); err != nil {
+		live := hegel.Draw(ht, hegel.Booleans())
+		if live {
+			m.inst.State, m.inst.StartRequestID = model.StateReady, "running"
+		}
+		if err := m.src.store.CreateInstance(m.ctx, m.inst); err != nil {
 			ht.Fatal(err)
 		}
-		m.begin(ht)
+		if live {
+			m.startJob(ht)
+		} else {
+			m.begin(ht)
+		}
 		hegel.RunStateful(ht, m, hegel.WithStatefulStepCount(steps), hegel.WithAlwaysCheckInvariants("InvariantOwnership", "InvariantDestination"))
 	}, opts...)
 }

@@ -171,6 +171,68 @@ func TestVolumeLimitsAndPaths(t *testing.T) {
 	}
 }
 
+func TestVolumeMigrationStartGrant(t *testing.T) {
+	p, dir := volumeFixture(t)
+	ctx := t.Context()
+	inst, err := p.store.GetInstance(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := model.ImportReceipt{InstanceID: inst.ID, Token: "transfer", Phase: "imported"}
+	if err := p.store.PutImportReceipt(ctx, receipt); err != nil {
+		t.Fatal(err)
+	}
+	vol := filepath.Join(dir, "volumes", "data")
+	if err := os.MkdirAll(vol, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"data.img", "attached"} {
+		if err := os.WriteFile(filepath.Join(vol, file), make([]byte, 512), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grant := func() {
+		t.Helper()
+		if err := p.store.GrantMigrationStart(ctx, inst, receipt.Token, "source", inst.CreatedByUser); err != nil {
+			t.Fatal(err)
+		}
+	}
+	consume := func() error {
+		return p.store.ConsumeMigrationStart(ctx, inst, receipt.Token, "source", inst.CreatedByUser)
+	}
+	grant()
+	if _, err := p.ListVolumes(inst.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := consume(); err != nil {
+		t.Fatalf("read-only inventory revoked grant: %v", err)
+	}
+	original := reflinkCloneFile
+	t.Cleanup(func() { reflinkCloneFile = original })
+	reflinkCloneFile = func(_ context.Context, src, dst string) error {
+		if consume() == nil {
+			t.Fatal("peer grant still valid during disk copy")
+		}
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, 0600)
+	}
+	for _, action := range []string{"detach", "attach", "backup", "restore", "detach", "delete"} {
+		grant()
+		if err := p.ChangeVolume(ctx, inst.Name, action, "data", 0); err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+		if consume() == nil {
+			t.Fatalf("peer grant survived %s", action)
+		}
+		if got, err := p.store.GetImportReceipt(ctx, inst.ID); err != nil || got != receipt {
+			t.Fatalf("%s changed permanent receipt: %+v, %v", action, got, err)
+		}
+	}
+}
+
 func TestVolumeFences(t *testing.T) {
 	for _, scenario := range []string{"running", "pid", "orb", "idle", "ram-state", "disk-migration.json", "migration", "format"} {
 		t.Run(scenario, func(t *testing.T) {

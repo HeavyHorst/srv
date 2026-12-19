@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 
 	"srv/internal/model"
-	"srv/internal/storage"
 	"srv/internal/vmrunner"
 )
 
@@ -23,34 +21,72 @@ func (p *Provisioner) migrationDiskRPC(ctx context.Context, q vmrunner.Migration
 	return runner.MigrationDisk(ctx, q, in, out)
 }
 
-// TransferMigrationDisk is called under the service's instance lock, only for
-// native commands from an authenticated trusted frontend. Source operations
-// additionally require the durable prepared migration fence and its token.
+// The service binds the disk under its instance lock before releasing live
+// transfers. The final generation requires the durable fence and its token.
 func (p *Provisioner) TransferMigrationDisk(ctx context.Context, q vmrunner.MigrationDiskRequest, in io.Reader, out io.Writer) (vmrunner.MigrationDiskResult, error) {
 	switch q.Action {
 	case "prepare", "send-base", "send-disk", "cleanup":
-		inst, err := p.requireStoppedInstance(ctx, q.Name)
-		if err != nil {
-			return vmrunner.MigrationDiskResult{}, err
+		var inst model.Instance
+		var err error
+		if q.PreCopy && q.Action == "cleanup" && q.Job != nil && q.Job.Aborting {
+			// The service verified the cancelled journal, not the current VM.
+			break
 		}
-		m, err := p.store.GetMigration(ctx, inst.ID)
-		if err != nil {
-			return vmrunner.MigrationDiskResult{}, err
-		}
-		if inst.ID != q.InstanceID || m.Token != q.Token || (m.Phase != "prepared" && !(q.Action == "cleanup" && m.Phase == "completed")) {
-			return vmrunner.MigrationDiskResult{}, errors.New("native transfer requires the matching prepared migration")
-		}
-		if q.Action == "prepare" {
-			q.ExpectedDisk, err = storage.ValidateDiskSubvolume(ctx, filepath.Dir(inst.RootFSPath))
+		if q.PreCopy {
+			inst, err = p.store.GetInstance(ctx, q.Name)
 			if err != nil {
 				return vmrunner.MigrationDiskResult{}, err
 			}
+			if inst.ID != q.InstanceID || inst.KindName() != model.KindVM {
+				return vmrunner.MigrationDiskResult{}, errors.New("pre-copy requires the original VM")
+			}
+			j, err := p.store.PreCopy(ctx, inst.ID)
+			if err != nil || q.Job == nil || j.ID == "" || j != *q.Job || j.Aborting || q.Token == "" {
+				return vmrunner.MigrationDiskResult{}, errors.New("pre-copy journal changed")
+			}
+			if q.Action == "cleanup" {
+				if j.Retired != q.Token {
+					return vmrunner.MigrationDiskResult{}, errors.New("generation is not retired")
+				}
+			} else {
+				if inst.State != model.StateReady || j.Pending != q.Token || j.Confirmed != q.Previous || j.StartID != inst.StartRequestID {
+					return vmrunner.MigrationDiskResult{}, errors.New("pre-copy round or VM start changed")
+				}
+				if err := p.liveMigrationFence(ctx, inst); err != nil {
+					return vmrunner.MigrationDiskResult{}, err
+				}
+			}
+		} else {
+			phase := "prepared"
+			if q.Action == "cleanup" {
+				// The source may already be a tombstone after the target boot.
+				// Only the completed transfer owns this private snapshot.
+				phase = "completed"
+				inst, err = p.store.GetInstance(ctx, q.Name)
+			} else {
+				inst, err = p.requireStoppedInstance(ctx, q.Name)
+			}
+			if err != nil {
+				return vmrunner.MigrationDiskResult{}, err
+			}
+			m, err := p.store.GetMigration(ctx, inst.ID)
+			if err != nil {
+				return vmrunner.MigrationDiskResult{}, err
+			}
+			if inst.ID != q.InstanceID || m.Token != q.Token || m.Phase != phase {
+				return vmrunner.MigrationDiskResult{}, fmt.Errorf("native transfer requires the matching %s migration", phase)
+			}
 		}
-	case "check", "base-present", "receive-base", "receive-disk":
+	case "check", "base-present", "receive-base", "receive-disk", "drop-precopy":
 	default:
 		return vmrunner.MigrationDiskResult{}, errors.New("unsupported native transfer action")
 	}
-	return p.migrationDiskRPC(ctx, q, in, out)
+	q.Job = nil
+	result, err := p.migrationDiskRPC(ctx, q, in, out)
+	if err == nil && !q.PreCopy && q.Previous == "" && (q.Action == "prepare" || q.Action == "cleanup") {
+		err = p.store.SetColdTransferSnapshot(ctx, q.InstanceID, q.Token, q.Action == "prepare")
+	}
+	return result, err
 }
 
 func (p *Provisioner) MigrationStatus(ctx context.Context, name string) (model.Migration, error) {
@@ -73,6 +109,21 @@ func (p *Provisioner) migrationOnlyFence(ctx context.Context, name string) error
 	if err != nil {
 		return err
 	}
+	if err := p.store.CheckPreCopyFence(ctx, inst.ID); err != nil {
+		return err
+	}
+	return p.stoppedMigrationFence(ctx, inst)
+}
+
+func (p *Provisioner) liveMigrationFence(ctx context.Context, inst model.Instance) error {
+	if err := p.upgradeFence(inst.Name); err != nil {
+		return err
+	}
+	return p.stoppedMigrationFence(ctx, inst)
+}
+
+func (p *Provisioner) stoppedMigrationFence(ctx context.Context, inst model.Instance) error {
+	name := inst.Name
 	if err := p.store.CheckCleanupFence(ctx, inst.ID); err != nil {
 		return err
 	}
@@ -134,6 +185,14 @@ func migrationTransition(phase, command string) (string, error) {
 // PrepareMigration requires the caller's instance lock. Admission serializes the
 // durable fence with runtime admission; a failed/cancelled stop leaves it fenced.
 func (p *Provisioner) PrepareMigration(ctx context.Context, name, target, token string, options ...ImportOptions) (model.Migration, error) {
+	return p.prepareMigration(ctx, name, target, token, "", options...)
+}
+
+func (p *Provisioner) PreparePreCopy(ctx context.Context, name, target, token, generation string, opts ImportOptions) (model.Migration, error) {
+	return p.prepareMigration(ctx, name, target, token, generation, opts)
+}
+
+func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token, generation string, options ...ImportOptions) (model.Migration, error) {
 	if _, err := p.AttachedVolumes(name); err != nil {
 		return model.Migration{}, err
 	}
@@ -175,7 +234,18 @@ func (p *Provisioner) PrepareMigration(ctx context.Context, name, target, token 
 		}
 	}
 	if newAttempt {
-		if err := p.migrationFence(ctx, name); err != nil {
+		if generation != "" {
+			j, err := p.store.PreCopy(ctx, inst.ID)
+			if err != nil || j.ID != token || j.Target != target || j.Confirmed != generation || j.Pending != "" || j.Aborting || j.StartID != inst.StartRequestID || inst.State != model.StateReady || j.Pool != opts.MemoryPoolName || j.Fixed != opts.FixedMemory {
+				return m, errors.New("pre-copy changed before cutover")
+			}
+			if err := p.checkDowntime(inst, j); err != nil {
+				return m, err
+			}
+			if err := p.liveMigrationFence(ctx, inst); err != nil {
+				return m, err
+			}
+		} else if err := p.migrationFence(ctx, name); err != nil {
 			return m, err
 		}
 		pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID)

@@ -1,16 +1,39 @@
 #!/bin/sh
 set -eu
-# Hold a real Btrfs receive after the SSH stream has started. Only the test
-# runner on the destination sees this wrapper; all other calls pass through.
+# Only the test runners use this wrapper. Kill source srv at the first
+# attempt to delete the retired parent, after the journal has advanced.
+if [ "$1" = subvolume ] && [ "$2" = delete ] && [ -f /run/cut-prune ]; then
+    read -r daemon token </run/cut-prune
+    case "$3" in
+        /disk/transfer/sources/*/pre-"$token"/disk)
+            rm /run/cut-prune
+            echo "CUT-PRUNE $token" >/dev/ttyS0
+            kill -9 "$daemon"
+            exit 1 ;;
+    esac
+fi
+# Hold a real Btrfs receive after the SSH stream has started.
 if [ "$1" = receive ] && [ -f /run/hold ]; then
     {
-        dd bs=64K count=4 iflag=fullblock of=/run/prefix 2>/dev/null
-        test "$(wc -c </run/prefix)" -eq 262144
+        # A live delta can be smaller than the 256 KiB cold fault prefix.
+        size=262144
+        if [ -f /run/live ]; then size=32; rm /run/live; fi
+        dd bs=$size count=1 iflag=fullblock of=/run/prefix 2>/dev/null
+        test "$(wc -c </run/prefix)" -eq "$size"
         cat /run/prefix
         echo RECEIVING >/dev/ttyS0
         while [ -f /run/hold ]; do sleep .1; done
+        if [ -f /run/truncate ]; then
+            rm /run/truncate
+            exit 1
+        fi
         cat
     } | /sbin/btrfs "$@"
+    if [ -f /run/lose-ack ]; then
+        # The stream was consumed. Freeze only srv before returning to the
+        # runner, so the runner can publish but srv cannot ACK the receive.
+        kill -STOP "$(cat /run/lose-ack)"
+    fi
 else
     exec /sbin/btrfs "$@"
 fi

@@ -165,6 +165,9 @@ func (m *volumeMachine) change(tc hegel.TestCase, id, action string, interrupt b
 			}
 		}
 		checkPending()
+		m.fenceChange(tc, apply)
+		checkPending()
+		tc.Event("volume-precopy-recovery")
 		if lost {
 			tc.Event("volume-lost-ack")
 			// Another claimant has reused the same name and ID. The old
@@ -207,6 +210,68 @@ func (m *volumeMachine) RuleChange(tc hegel.TestCase) {
 	}
 	action := hegel.Draw(tc, hegel.SampledFrom([]string{"detach", "attach", "backup", "restore", "delete", "claim"}))
 	m.change(tc, id, action, false)
+}
+
+// Model a VM that stopped with a live transfer still outstanding. Aborting
+// releases the mutation fence even before remote cleanup finishes.
+func (m *volumeMachine) fenceChange(tc hegel.TestCase, apply func() error) {
+	ctx := context.Background()
+	inst, err := m.p.store.GetInstance(ctx, m.r.name)
+	if err != nil {
+		tc.Errorf("load instance: %v", err)
+	}
+	j := model.PreCopy{ID: "transfer", InstanceID: inst.ID, Name: inst.Name, Target: "destination"}
+	if err := m.p.store.SavePreCopy(ctx, j); err != nil {
+		tc.Errorf("save pre-copy: %v", err)
+	}
+	if err := apply(); err == nil || !strings.Contains(err.Error(), "active pre-copy") {
+		tc.Errorf("disk mutation bypassed active pre-copy: %v", err)
+	}
+	if _, err := m.p.AdvancePreCopy(ctx, inst, "pre-abort", j, nil); err != nil {
+		tc.Errorf("abort pre-copy: %v", err)
+	}
+}
+
+func (m *volumeMachine) RuleMigrationGrant(tc hegel.TestCase) {
+	if len(m.live) == 0 {
+		return
+	}
+	ctx := context.Background()
+	inst, err := m.p.store.GetInstance(ctx, m.r.name)
+	if err != nil {
+		tc.Errorf("load instance: %v", err)
+	}
+	id := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.live))))
+	v := m.live[id]
+	actions := []string{"backup"}
+	if v.attached {
+		actions = append(actions, "detach")
+	} else {
+		actions = append(actions, "attach", "delete")
+	}
+	if v.slot != "" {
+		actions = append(actions, "restore")
+	}
+	action := hegel.Draw(tc, hegel.SampledFrom(actions))
+	m.fenceChange(tc, func() error { return m.p.ChangeVolume(ctx, inst.Name, action, id, 0) })
+	m.InvariantVolumes(tc)
+	tc.Event("volume-precopy-fence")
+
+	r := model.ImportReceipt{InstanceID: inst.ID, Token: "import", Phase: "imported"}
+	if err := m.p.store.PutImportReceipt(ctx, r); err != nil {
+		tc.Errorf("import receipt: %v", err)
+	}
+	if err := m.p.store.GrantMigrationStart(ctx, inst, r.Token, "source", inst.CreatedByUser); err != nil {
+		tc.Errorf("grant peer start: %v", err)
+	}
+	m.change(tc, id, action, false)
+	if err := m.p.store.ConsumeMigrationStart(ctx, inst, r.Token, "source", inst.CreatedByUser); err == nil {
+		tc.Errorf("peer grant survived %s", action)
+	}
+	if got, err := m.p.store.GetImportReceipt(ctx, inst.ID); err != nil || got != r {
+		tc.Errorf("lost import receipt: %+v, %v", got, err)
+	}
+	tc.Event("volume-grant-revoked")
 }
 
 func (m *volumeMachine) RuleWrite(tc hegel.TestCase) {

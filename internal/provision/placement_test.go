@@ -84,21 +84,49 @@ func TestImportPlacementAllowsDeletedSourceWithoutRootFSTemplate(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := CreateOptions{VCPUCount: 2, MemoryMiB: 1024, RootFSSizeBytes: 2 * format.GiB}
-	if got := p.ImportPlacement(ctx, inst.Name, opts); !got.Eligible || got.DiskLeftBytes != 7*format.GiB-2*portableLogMaxSize {
+	source, dir := volumeFixture(t)
+	vm := model.Instance{Name: "demo", SerialLogPath: filepath.Join(dir, "serial"), LogPath: filepath.Join(dir, "log")}
+	for path, size := range map[string]int64{
+		vm.SerialLogPath: portableLogMaxSize + 1,
+		vm.LogPath:       13,
+		filepath.Join(dir, "volumes", "active", "attached"):     0,
+		filepath.Join(dir, "volumes", "active", "data.img"):     format.GiB,
+		filepath.Join(dir, "volumes", "detached", "data.img"):   format.GiB,
+		filepath.Join(dir, "volumes", "detached", "backup.img"): format.GiB,
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	measured, err := source.remainingMigrationBytes(vm, false)
+	if err != nil || measured != 3*format.GiB+portableLogMaxSize+13 {
+		t.Fatalf("remaining migration bytes = %d, err = %v", measured, err)
+	}
+	remaining, err := source.MigrationAdmissionBytes(vm)
+	if err != nil || remaining != 3*format.GiB+2*portableLogMaxSize {
+		t.Fatalf("import reservation = %d, err = %v", remaining, err)
+	}
+	if got := p.ImportPlacement(ctx, inst.Name, opts, remaining); !got.Eligible || got.DiskLeftBytes != 7*format.GiB-remaining {
 		t.Fatalf("return migration must use incoming disk and allow deleted completed source: %+v", got)
 	}
-	diskAvailable = hostDiskReserveBytes + opts.RootFSSizeBytes + 2*portableLogMaxSize
-	if got := p.ImportPlacement(ctx, inst.Name, opts); !got.Eligible || got.DiskLeftBytes != 0 {
+	diskAvailable = hostDiskReserveBytes + opts.RootFSSizeBytes + remaining
+	if got := p.ImportPlacement(ctx, inst.Name, opts, remaining); !got.Eligible || got.DiskLeftBytes != 0 {
 		t.Fatalf("exact portable payload plus floor should fit: %+v", got)
 	}
 	diskAvailable--
-	if got := p.ImportPlacement(ctx, inst.Name, opts); got.Eligible || !strings.Contains(got.Reason, "available disk") {
-		t.Fatalf("portable import must include both bounded logs: %+v", got)
+	if got := p.ImportPlacement(ctx, inst.Name, opts, remaining); got.Eligible || !strings.Contains(got.Reason, "available disk") {
+		t.Fatalf("import must include logs, volumes and backup slots: %+v", got)
 	}
 	diskAvailable = 10 * format.GiB
 	overflowOpts := opts
 	overflowOpts.RootFSSizeBytes = math.MaxInt64
-	if got := p.ImportPlacement(ctx, inst.Name, overflowOpts); got.Eligible || !strings.Contains(got.Reason, "overflows") {
+	if got := p.ImportPlacement(ctx, inst.Name, overflowOpts, remaining); got.Eligible || !strings.Contains(got.Reason, "overflows") {
 		t.Fatalf("portable budget overflow must fail closed: %+v", got)
 	}
 	if got := p.Placement(ctx, inst.Name, opts); got.Eligible {
@@ -114,7 +142,7 @@ func TestImportPlacementAllowsDeletedSourceWithoutRootFSTemplate(t *testing.T) {
 	if err := st.PutMigration(ctx, m); err != nil {
 		t.Fatal(err)
 	}
-	if got := p.ImportPlacement(ctx, inst.Name, opts); got.Eligible || !strings.Contains(got.Reason, "fenced") {
+	if got := p.ImportPlacement(ctx, inst.Name, opts, remaining); got.Eligible || !strings.Contains(got.Reason, "fenced") {
 		t.Fatalf("unfinished migration must remain fenced: %+v", got)
 	}
 }

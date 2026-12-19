@@ -223,6 +223,9 @@ func (p *Provisioner) ColdDisk(ctx context.Context, name, action string) (vmrunn
 	if inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
 		return vmrunner.ColdStatus{}, errors.New("cold disk operation requires a stopped instance")
 	}
+	if err := p.store.RevokeMigrationStart(ctx, inst.ID); err != nil {
+		return vmrunner.ColdStatus{}, err
+	}
 	if action == "offload" {
 		if p.cfg.ColdStorageHost == "" {
 			return vmrunner.ColdStatus{}, errors.New("cold storage is disabled")

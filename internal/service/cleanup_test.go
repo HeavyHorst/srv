@@ -544,7 +544,7 @@ func testServiceResumesBoundCacheStop(t *testing.T, offload, background bool) {
 	if err := st.CheckCleanupFence(ctx, i.ID); err != nil {
 		t.Fatal("refused delete fenced the original stop", err)
 	}
-	_, err = a.cmdMigration(ctx, actor, []string{"migration", "prepare", i.Name, "target", "migration-token"}, outputFormatJSON)
+	_, err = a.cmdMigration(ctx, actor, []string{"migration", "prepare", i.Name, "target", "migration-token"}, "")
 	if err == nil {
 		t.Fatal("migration took ownership of a pending cache stop")
 	}
@@ -555,7 +555,7 @@ func testServiceResumesBoundCacheStop(t *testing.T, offload, background bool) {
 	if err := st.PutMigration(ctx, aborted); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.cmdMigration(ctx, actor, []string{"migration", "prepare", i.Name, "target", "fresh-token"}, outputFormatJSON); err == nil {
+	if _, err := a.cmdMigration(ctx, actor, []string{"migration", "prepare", i.Name, "target", "fresh-token"}, ""); err == nil {
 		t.Fatal("migration replaced an aborted intent while the cache stop was pending")
 	}
 	if migration, err := st.GetMigration(ctx, i.ID); err != nil || migration != aborted {

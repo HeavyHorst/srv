@@ -148,6 +148,9 @@ func (s *Store) CommitCleanup(ctx context.Context, r model.CleanupReceipt) error
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return fmt.Errorf("cleanup identity changed: %v", err)
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM migration_starts WHERE instance_id=?`, r.InstanceID); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO cleanup_receipts(request_id,actor,receipt) VALUES(?,?,?)`, r.RequestID, r.Actor, string(data)); err != nil {
 		return err
 	}

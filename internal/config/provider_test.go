@@ -2,6 +2,24 @@ package config
 
 import "testing"
 
+func TestMigrationTrust(t *testing.T) {
+	resetFlagsForTest(t, []string{"srv.test"})
+	t.Setenv("SRV_MIGRATION_HOSTS_FILE", "/etc/srv/targets.json")
+	t.Setenv("SRV_MIGRATION_SOURCES", "n-one,n-two")
+	t.Setenv("SRV_TRUSTED_FRONTENDS", "n-front")
+	t.Setenv("SRV_PROVIDER_NODES", `{"n-provider":"amp"}`)
+	cfg, err := Load()
+	if err != nil || cfg.MigrationHostsFile != "/etc/srv/targets.json" || len(cfg.MigrationSources) != 2 {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"*", "n-front", "n-provider"} {
+		cfg.MigrationSources = []string{id}
+		if cfg.Validate() == nil {
+			t.Fatalf("accepted %q as migration source", id)
+		}
+	}
+}
+
 func TestProviderConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		name, env, cli string

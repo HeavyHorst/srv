@@ -59,7 +59,8 @@ jobs:
           fi
           for event in begin-request-succeeded begin-cache-stop-succeeded commit-succeeded finalize-succeeded interrupt reserve-collision contender/foreign-resume \
                        restore-cut/{intent,copy,prepared,root,exchange,commit,cleanup} restore-retry restore-interrupted-rollback \
-                       volume-retry volume-lost-ack migration-retry gc-shared-purge; do
+                       volume-{retry,lost-ack,grant-revoked,precopy-fence,precopy-recovery} migration-retry migration-start-grant \
+                       migration-live-{delta,lost-ack,reopen,abort-first,commit-first,budget,terminal-recovery} gc-shared-purge; do
             if ! grep -Eq "^[[:space:]]+\\* $event: [0-9.]*[1-9][0-9.]*% of test cases$" lifecycle.log; then
               echo "::error::No lifecycle cases exercised $event"
               status=1

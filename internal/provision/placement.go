@@ -24,19 +24,19 @@ type Placement struct {
 }
 
 func (p *Provisioner) Placement(ctx context.Context, name string, opts CreateOptions) (result Placement) {
-	return p.placement(ctx, name, opts, false)
+	return p.placement(ctx, name, opts, false, 0)
 }
 
 // ImportPlacement checks the incoming disk, not the destination rootfs template.
 // The local kernel/initrd must still exist; compatibility is operator-managed.
 // This preflight also fronts native transfers, but its inputs do not identify
-// incremental stream bytes. Estimate conservatively as a portable rootfs plus
-// both bounded logs; the receiver must still measure its actual write budget.
-func (p *Provisioner) ImportPlacement(ctx context.Context, name string, opts CreateOptions) Placement {
-	return p.placement(ctx, name, opts, true)
+// incremental stream bytes. Charge a full rootfs plus the source's measured
+// logs and volume images; the receiver must still measure its write budget.
+func (p *Provisioner) ImportPlacement(ctx context.Context, name string, opts CreateOptions, remainingBytes int64) Placement {
+	return p.placement(ctx, name, opts, true, remainingBytes)
 }
 
-func (p *Provisioner) placement(ctx context.Context, name string, opts CreateOptions, importing bool) (result Placement) {
+func (p *Provisioner) placement(ctx context.Context, name string, opts CreateOptions, importing bool, remainingBytes int64) (result Placement) {
 	err := func() error {
 		if !validName.MatchString(name) {
 			return fmt.Errorf("invalid instance name %q", name)
@@ -120,10 +120,10 @@ func (p *Provisioner) placement(ctx context.Context, name string, opts CreateOpt
 				}
 				var payload int64
 				if importing {
-					if resolved.RootFSSizeBytes > math.MaxInt64-2*portableLogMaxSize {
+					if remainingBytes < 0 || resolved.RootFSSizeBytes > math.MaxInt64-remainingBytes {
 						return errors.New("import disk payload estimate overflows")
 					}
-					payload = resolved.RootFSSizeBytes + 2*portableLogMaxSize
+					payload = resolved.RootFSSizeBytes + remainingBytes
 				}
 				if err := storage.CheckAvailableSpace(resource.Filesystem.Available, payload); err != nil {
 					return err

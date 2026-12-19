@@ -4,8 +4,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,21 +17,80 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"tailscale.com/tsnet"
 	"tailscale.com/types/key"
 
 	"srv/internal/front"
 	"srv/internal/model"
 )
 
+func TestClusterClean(t *testing.T) {
+	if os.Getenv("SRV_DATA_DIR") != "/disk/data" {
+		t.Skip("cluster backend only")
+	}
+	tables := map[string]string{"app": "pre_copies", "precopy": "schedules"}
+	if os.Getenv("SRV_MIGRATION_SOURCES") != "" {
+		tables = map[string]string{"app": "migration_starts"}
+	}
+	for file, table := range tables {
+		db, err := sql.Open("sqlite", "file:/disk/data/state/"+file+".db?mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM " + table).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("%s: %d rows, err=%v", table, count, err)
+		}
+	}
+}
+
+// After stopping srv on A, reuse its actual tsnet state. A replay from the
+// ordinary cluster client would be denied even with an unused grant.
+func TestClusterReplay(t *testing.T) {
+	if os.Getenv("TOKEN") == "" {
+		t.Skip("cluster replay only")
+	}
+	peer := &tsnet.Server{Dir: "/disk/data/state/tsnet", Hostname: "node-a", ControlURL: os.Getenv("TS_CONTROL_URL")}
+	defer peer.Close()
+	status, err := peer.Up(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile("/migration.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hosts []front.Host
+	if err := json.Unmarshal(data, &hosts); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	tr := front.SSHTransport{Dial: peer.Dial}
+	err = tr.Run(t.Context(), hosts[0], model.Actor{UserLogin: os.Getenv("LOGIN")}, []string{"start", "direct", "--migration-token", os.Getenv("TOKEN")}, nil, io.Discard, &stderr)
+	if err == nil || !strings.Contains(stderr.String(), "unused peer grant") {
+		t.Fatalf("replay: %v: %s", err, stderr.String())
+	}
+	fmt.Println("REPLAY-DENIED", status.Self.ID, stderr.String())
+}
+
 // Stop the real router after receipt validation, before the completion RPC
 // can leave the guest. Observing SSH progress alone would race that RPC.
-type cutBeforeComplete struct{ front.SSHTransport }
+type cutBeforeComplete struct {
+	front.SSHTransport
+	resume *bufio.Scanner
+}
 
 func (tr cutBeforeComplete) Run(ctx context.Context, h front.Host, a model.Actor, args []string, in io.Reader, out, stderr io.Writer) error {
 	if h.Name == "a" && len(args) == 5 && strings.Join(args[:3], " ") == "--json migration complete" {
 		fmt.Println("BEFORE-COMPLETE", args[3], args[4])
-		<-ctx.Done()
-		return ctx.Err()
+		if tr.resume == nil {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		if !tr.resume.Scan() || tr.resume.Text() != "resume "+args[4] {
+			return errors.New("missing migration resume")
+		}
 	}
 	return tr.SSHTransport.Run(ctx, h, a, args, in, out, stderr)
 }
@@ -82,6 +144,30 @@ func TestClusterClient(t *testing.T) {
 			return nil, err
 		}
 		defer s.Close()
+		if command, overlap := strings.CutPrefix(cmd, "overlap "); overlap {
+			var first, second bytes.Buffer
+			s.Stderr = &first
+			if err := s.Start(command); err != nil {
+				return nil, err
+			}
+			// The driver waits for B to hold the first receive before
+			// requesting another command on a separate SSH channel.
+			if !scanner.Scan() {
+				t.Fatal("expected concurrent command")
+			}
+			other, err := c.NewSession()
+			if err != nil {
+				return nil, err
+			}
+			defer other.Close()
+			other.Stderr = &second
+			if err := other.Start(scanner.Text()); err != nil {
+				return nil, err
+			}
+			fmt.Println("OVERLAP", scanner.Text())
+			firstErr, secondErr := s.Wait(), other.Wait()
+			return append(first.Bytes(), second.Bytes()...), errors.Join(firstErr, secondErr)
+		}
 		if command, cut := strings.CutPrefix(cmd, "interrupt "); cut {
 			if err := s.Start(command); err != nil {
 				return nil, err
@@ -133,24 +219,47 @@ func TestClusterClient(t *testing.T) {
 			fmt.Println("DONE", action)
 			continue
 		}
-		if command, cut := strings.CutPrefix(scanner.Text(), "cut-complete "); cut {
-			data, err := os.ReadFile("/front.json")
-			if err != nil {
-				t.Fatal(err)
+		host, cmd, ok := strings.Cut(scanner.Text(), " ")
+		if !ok {
+			t.Fatal("missing command", host)
+		}
+		var data []byte
+		switch host {
+		case "router", "delegated":
+			// Use the store's stable forwarding identity for every generation,
+			// including the cleanup after the control plane has restarted.
+			config, readErr := os.ReadFile("/front.json")
+			if readErr != nil {
+				t.Fatal(readErr)
 			}
 			var cfg front.Config
-			if err := json.Unmarshal(data, &cfg); err != nil {
+			if err := json.Unmarshal(config, &cfg); err != nil {
 				t.Fatal(err)
 			}
-			router := front.Router{Hosts: cfg.Hosts, Transport: cutBeforeComplete{front.SSHTransport{Dial: client.Dial}}}
-			err = router.Run(t.Context(), model.Actor{UserLogin: login}, strings.Fields(command), nil, os.Stdout, os.Stderr)
-			t.Fatalf("migration returned before crash: %v", err)
-		}
-		host, cmd, ok := strings.Cut(scanner.Text(), " ")
-		if !ok || (host != "front" && host != "node-a" && host != "node-b") {
+			tr := front.SSHTransport{Dial: client.Dial}
+			cfg.Hosts[0].SourceMigrations = host == "delegated"
+			router := front.Router{Hosts: cfg.Hosts, Transport: tr}
+			actor := model.Actor{UserLogin: login}
+			if command, cut := strings.CutPrefix(cmd, "cut-complete "); cut {
+				router.Transport = cutBeforeComplete{SSHTransport: tr}
+				err = router.Run(t.Context(), actor, strings.Fields(command), nil, os.Stdout, os.Stderr)
+				t.Fatalf("migration returned before crash: %v", err)
+			}
+			if command, hold := strings.CutPrefix(cmd, "hold-complete "); hold {
+				router.Transport = cutBeforeComplete{SSHTransport: tr, resume: scanner}
+				cmd = command
+			}
+			var out, progress bytes.Buffer
+			err = router.Run(t.Context(), actor, strings.Fields(cmd), nil, &out, &progress)
+			if err != nil {
+				fmt.Fprintln(&progress, err)
+			}
+			data = append(progress.Bytes(), out.Bytes()...)
+		case "front", "node-a", "node-b":
+			data, err = run(host, cmd)
+		default:
 			t.Fatal("unexpected command", host)
 		}
-		data, err := run(host, cmd)
 		result, _ := json.Marshal([]string{fmt.Sprint(err), string(data)})
 		fmt.Printf("RESULT %s\n", result)
 	}

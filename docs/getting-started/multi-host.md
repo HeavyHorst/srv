@@ -9,6 +9,8 @@ Each backend still owns VM state, permissions, admission, images, pools, and
 backups. An unavailable frontend does not stop VMs; direct backend SSH remains
 available. There is no HA failover, replication, or automatic rebalancing.
 
+For migration alone, skip frontend setup and [configure the two hosts](#migrate-without-srv-front).
+
 ## Configure trust and start the frontend
 
 Upgrade the backends to a version supporting forwarding, placement, and
@@ -140,19 +142,66 @@ failure the original create may already have succeeded. Inspect that host before
 retrying. `--host` bypasses automatic selection, not backend permissions or
 admission checks.
 
+## Migrate without srv-front
+
+`srv` on the source can coordinate cold migration, pre-copy, scheduled sync
+and cutover. Neither host needs a frontend or a `SRV_TRUSTED_FRONTENDS` entry.
+First [enable native transfer](#enable-native-transfer) on both hosts. Allow
+the source's tsnet node to reach the destination's SSH port.
+
+For a migration from `srv-a` to `srv-b`, use the values logged by each `srv`
+at startup. Verify the node ID and public key on the respective hosts.
+
+1. On `srv-b`, set `SRV_MIGRATION_SOURCES` to the stable Tailscale node ID
+   logged as `migration source identity` by `srv-a`. Separate multiple IDs
+   with commas. Do not add the node as a provider or trusted frontend.
+2. On `srv-a`, set `SRV_MIGRATION_HOSTS_FILE=/etc/srv/migration-hosts.json`.
+   Create this administrator-controlled file with the destination's public
+   SSH host key. Do not list the source itself.
+
+   ```json
+   [
+     {"name":"b", "address":"srv-b:22", "host_key":"ssh-ed25519 REPLACE_WITH_PUBLIC_KEY"}
+   ]
+   ```
+
+3. Restart `srv` on both hosts. Configure the reverse direction separately
+   if needed. Run the commands on the source:
+
+   ```bash
+   ssh srv-a migrate demo --to b --prepare --sync-interval 5m --max-downtime 30s
+   ssh srv-a migrate status demo
+   ssh srv-a migrate commit demo
+   ```
+
+**Trust only hosts you administer.** A listed source can assert user identities
+for incoming migrations and send native Btrfs streams. The destination checks
+its own user policy and ownership. It rejects unrelated forwarded commands,
+including exports and deletes. For a running VM, the destination grants the
+source node and original login one start attempt within five minutes of
+import. If that attempt fails or expires, verify source completion and the
+destination receipt before starting the VM directly on the destination.
+
+If you also use `srv-front`, set `"source_migrations": true` on its `srv-a`
+host entry to forward `migrate` to that backend. The source resolves `--to`
+using its own file and rejects a different destination key for the same
+alias. Without this setting the frontend keeps its existing
+coordination path, which does not run timers. In the examples below, replace
+`ssh srv migrate a/demo` with `ssh srv-a migrate demo` for direct access.
+
 ## Cold migration
 
 ```bash
 ssh srv migrate a/demo --to b
 ```
 
-Before stopping or fencing the source, the frontend checks destination placement,
+Before stopping or fencing the source, the coordinator checks destination placement,
 both runners and the direct SSH route from source to destination. The source
-uses the destination address and host key pinned in the frontend configuration.
+uses the destination address and host key pinned by the coordinator.
 If the route check fails, correct DNS, tailnet access or the host key and retry.
 
 After preparation, the source runner takes a readonly disk snapshot. The source
-sends the Btrfs streams and VM metadata directly to the destination. The frontend
+sends the Btrfs streams and VM metadata directly to the destination. The coordinator
 passes a one-use ticket for each connection, not the disk contents. No additional
 host-to-host SSH key is needed.
 
@@ -181,14 +230,138 @@ backup copies in full. RAW and LVM devices arrive as images, not device bindings
 A root-owned receipt binds this writable incarnation to its retained original base so onward
 and return migrations can remain incremental. The existing SQLite import receipt
 still fences incomplete imports. Only after the destination commits does the
-frontend complete the source, clean up its export snapshot, and start the
-destination if the source was previously running. An already stopped VM stays
+coordinator complete the source and start the destination if the source was
+previously running. Snapshot cleanup follows the start attempt so it cannot
+delay boot or use up the start grant. An already stopped VM stays
 stopped. `migrate` reports text and progress, and rejects `--json` before doing
 any work. Downtime includes hashing, transfer and startup.
 
+### Opt in to one Btrfs pre-copy pass
+
+```bash
+ssh srv migrate a/demo --to b --pre-copy
+```
+
+Upgrade both backends, both runners and any coordinating frontend together.
+The preflight requires peer-bound disk receipts before shutdown.
+Use pre-copy on a ready VM.
+Ordinary `migrate` and explicit `--cold` use cold migration.
+With `--pre-copy` alone, shutdown follows the first successful pass.
+
+While the guest runs, the source sends a read-only rootfs snapshot. The
+destination verifies it but cannot boot it. A first-pass transfer failure
+does not request shutdown. The source checks the VM ID and start request
+again before fencing. It then stops the guest and sends a final Btrfs delta
+against that snapshot. Only the stopped generation can be imported.
+
+The source checks for 1 GiB free before each new live snapshot. This check
+does not reserve space for guest writes or Btrfs metadata. Even a one-shot
+transfer records its job in SQLite and blocks conflicting lifecycle changes.
+If a live pass fails, use `migrate status`, then `sync` and `commit` or
+`abort` with the original coordinator and login. Volumes and their local backup copies still move
+in full after shutdown. Both passes hash the rootfs, so a small delta does
+not guarantee less downtime. Progress timings measure command phases, not
+application readiness. A failed cutover requires the same recovery checks
+as cold migration. A coordinator crash can leave private pre-copy snapshots;
+keep the pre-copy token for inspection. Never boot an intermediate snapshot.
+
+### Stage a migration across SSH sessions
+
+Use `--prepare` instead of `--pre-copy` to choose when to stop the VM:
+
+```bash
+ssh srv migrate a/demo --to b --prepare
+ssh srv migrate status a/demo
+ssh srv migrate sync a/demo
+ssh srv migrate commit a/demo
+```
+
+Specify any target RAM policy on `--prepare`. The source saves it in SQLite
+with the destination host key, VM and start IDs, and generation tokens.
+The target checks import permissions against the VM's original owner. Admin
+rights on the source do not grant admin rights on the target. Before copying
+and again before shutdown, the target checks space for the rootfs, volume
+images, volume backup slots and 256 MiB per existing log, just as import does.
+The downtime estimate uses actual log lengths up to that limit. The check
+does not reserve space.
+`--prepare` sends the first rootfs snapshot and leaves the guest running.
+Run `sync` as often as needed. Each round sends changes since the last
+confirmed snapshot. Both hosts retain that snapshot until the source records
+the new confirmation. Jobs do not expire automatically.
+
+`status` shows the confirmed generation and time. If `pending` contains a
+token after a disconnect, run `sync` to finish that round. A retry can resend
+the snapshot from the beginning. `retired` means cleanup of the previous
+generation is due. The next sync retries cleanup before taking a snapshot.
+
+`commit` ends periodic sync and requires a confirmed generation without a
+pending transfer. It sends a fresh live delta and checks the original VM
+start and any saved budget before stopping the guest for the final delta.
+After shutdown begins, use [migration recovery](#interrupted-migrations) on failure.
+
+### Schedule syncs or set a downtime budget
+
+Choose one of these commands for a ready VM:
+
+```bash
+# Sync every five minutes. Only an explicit commit can stop the guest.
+ssh srv-a migrate demo --to b --prepare --sync-interval 5m --max-downtime 30s
+# Start now and cut over automatically if the estimate fits.
+ssh srv-a migrate demo --to b --max-downtime 30s
+```
+
+`--sync-interval` requires `--prepare` and accepts 1s to 720h. The source
+stores the timer in `state/precopy.db` under its data directory. It runs
+one background transfer at a time and counts the interval from the end of
+each round. Closing SSH or restarting `srv` preserves the schedule.
+`migrate status demo` shows the next attempt. Retries start at 30s and
+double until the fifth failure pauses the timer. Fix the cause and run
+`ssh srv-a migrate sync demo` with the original login to resume. This also
+restores a missing timer if the source crashed during registration. If a
+scheduled sync finds a stopped guest or a different boot, it pauses on that
+attempt. Abort the job and run `--prepare` again once the VM is ready.
+
+If the original login or coordinator is permanently lost, a source admin
+can run `ssh srv-a migration cancel-precopy demo JOB_ID` directly on the
+source. Get the exact job token with `ssh srv-a migrate status demo`, even
+if the source has no outbound migration hosts file. Cancellation releases the
+live fence and disables scheduled sync. It preserves the cleanup journal
+and remote snapshots for the original peer. It cannot override a cutover.
+
+`--max-downtime` allows up to five live deltas per cutover attempt. The
+source uses the last stream size and measured transfer and verification
+times. It estimates the minimum time between snapshots from the previous
+confirmation to the next request. A delayed first capture therefore cannot
+make a busy guest appear quiet. Retries cannot refresh the throughput
+estimate. For at least 1 MiB of remaining files it requires a
+confirmed stream of at least 1 MiB within the past minute. Small writes can
+fit in SSH buffers, so the estimate prices extra bytes using the full time
+to acknowledgement. It includes full copies of attached and detached
+volumes, their backup slots and logs, adds 50% to transfer time and reserves
+15s for shutdown, import and boot. The target reads the entire rootfs again
+before publishing it. The estimate charges one additional measured round for
+that read. **The budget gates
+shutdown; it cannot guarantee when the application will be ready.**
+
+If the estimate is missing, stale or too high, the guest stays online.
+There is no cold fallback. Check `migrate status a/demo`, retry `commit`
+when load drops, or `abort` and prepare again to change the budget.
+
+Before cutover, `ssh srv migrate abort a/demo` cancels the job without
+stopping the guest. If the target is unreachable or its key changed, the
+source releases the live migration lock and remembers the cleanup tokens.
+You can prepare a new migration immediately. If you lost the abort reply,
+`migrate status a/demo` lists pending cleanups alongside the active job.
+Retry `migrate abort a/demo --job-id ID` when the original target returns.
+Use the same coordinator and login that received the transfer.
+The job ID selects only that cleanup, even if the VM name has since been reused.
+Cleanup never releases a stopped migration fence. While staging,
+`restart` is refused before shutdown. If the guest stops independently,
+you can start it again, but must abort the old job and prepare a new one.
+
 ### Enable native transfer
 
-Upgrade `srv-front`, `srv` and `srv-vm-runner` on the participating hosts before
+Upgrade `srv` and `srv-vm-runner` on both hosts, and `srv-front` if used, before
 migrating any VM. Direct transfers do not fall back to the old frontend relay.
 
 Set `SRV_MIGRATION_STORE` in each backend's `/etc/srv/srv.env`, then restart its
@@ -306,6 +479,13 @@ recorded durably on the destination. Only after verifying the destination receip
 belongs to the intended transfer may an operator complete the source and start
 the destination. A completed source cannot be aborted.
 
+For staged migrations, completion also retires the live job. If the coordinator
+lost the reply or failed during cleanup, use `ssh srv-a migrate abort demo
+--job-id TOKEN` with the **completed** migration token even if you already
+deleted the source. This removes live snapshots and cleans up the final source
+snapshot. This command cannot undo the migration or start the source. If the
+target failed to boot, fix the target and start it there.
+
 | Source phase | Destination observation | Safe next action |
 | --- | --- | --- |
 | No migration record | No transfer started | Inspect both hosts before issuing a fresh migration. |
@@ -335,6 +515,11 @@ on the source removes the fence without starting the VM:
 ```bash
 ssh srv-a migration abort demo TOKEN --confirm-destination-destroyed
 ```
+
+This releases the active pre-copy fence too. For a staged or one-shot job,
+use the original coordinator and login to run `migrate status demo` and
+`migrate abort demo --job-id TOKEN` to remove retained snapshots. Qualify
+the name as `a/demo` when using the frontend.
 
 This confirmation is an operator assertion, not a distributed proof. Do not use
 it merely because the destination is unreachable. Preserve the source until the

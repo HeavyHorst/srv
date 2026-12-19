@@ -52,6 +52,8 @@ type Config struct {
 	AllowedUsers           []string
 	AdminUsers             []string
 	TrustedFrontends       []string
+	MigrationHostsFile     string
+	MigrationSources       []string
 	ProviderNodes          identity.Providers
 
 	BaseKernelPath           string
@@ -133,6 +135,8 @@ func Load() (Config, error) {
 	allowedUsers := flag.String("allowed-users", getenv("SRV_ALLOWED_USERS", ""), "comma separated tailscale user logins allowed to invoke commands")
 	adminUsers := flag.String("admin-users", getenv("SRV_ADMIN_USERS", ""), "comma separated tailscale user logins allowed to view and manage every instance")
 	trustedFrontends := flag.String("trusted-frontends", getenv("SRV_TRUSTED_FRONTENDS", ""), "comma separated stable Tailscale node IDs allowed to forward user identities")
+	flag.StringVar(&cfg.MigrationHostsFile, "migration-hosts-file", os.Getenv("SRV_MIGRATION_HOSTS_FILE"), "JSON file of pinned migration destinations")
+	migrationSources := flag.String("migration-sources", os.Getenv("SRV_MIGRATION_SOURCES"), "comma separated stable Tailscale node IDs trusted for incoming migrations")
 	advertiseTags := flag.String("advertise-tags", getenv("SRV_ADVERTISE_TAGS", ""), "comma separated tailscale tags to advertise for the control-plane node")
 
 	flag.StringVar(&cfg.BaseKernelPath, "base-kernel", getenv("SRV_BASE_KERNEL", ""), "path to the Firecracker kernel image")
@@ -172,6 +176,7 @@ func Load() (Config, error) {
 	cfg.AllowedUsers = splitCSV(*allowedUsers)
 	cfg.AdminUsers = splitCSV(*adminUsers)
 	cfg.TrustedFrontends = splitCSV(*trustedFrontends)
+	cfg.MigrationSources = splitCSV(*migrationSources)
 	cfg.TailscaleAdvertiseTags = splitCSV(*advertiseTags)
 	cfg.VMDNSServers = splitCSV(*vmDNS)
 	cfg.ExternalUplinks = splitCSV(*externalUplinks)
@@ -234,6 +239,16 @@ func (c Config) Validate() error {
 	}
 	if err := c.ProviderNodes.Validate(c.AdminUsers); err != nil {
 		return err
+	}
+	for _, node := range c.MigrationSources {
+		if _, provider := c.ProviderNodes[node]; provider || node == "*" {
+			return errors.New("migration sources require explicit non-provider node IDs")
+		}
+		for _, frontend := range c.TrustedFrontends {
+			if node == frontend {
+				return errors.New("migration sources cannot also be trusted frontends")
+			}
+		}
 	}
 	for _, node := range c.TrustedFrontends {
 		if _, provider := c.ProviderNodes[node]; provider {

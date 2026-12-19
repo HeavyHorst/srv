@@ -77,10 +77,11 @@ func freezeGuest(ctx context.Context, name string, argv []string) (func() error,
 // CaptureOffsite runs under the caller's instance lock. Each save must consume
 // its stream synchronously. Without freeze, live captures are per disk only.
 func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []string, save offsite.SaveDisk) (_ json.RawMessage, retErr error) {
-	if _, err := p.requireBackupVM(ctx, name); err != nil {
+	vm, err := p.requireBackupVM(ctx, name)
+	if err != nil {
 		return nil, err
 	}
-	if err := p.migrationFence(ctx, name); err != nil {
+	if err := p.liveMigrationFence(ctx, vm); err != nil {
 		return nil, err
 	}
 	if err := p.ensureHostDiskCapacity(ctx, "", 0); err != nil {

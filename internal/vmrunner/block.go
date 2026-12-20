@@ -28,16 +28,17 @@ type BlockVolume struct {
 }
 
 type BlockRequest struct {
-	OperationID string      `json:"operation_id,omitempty"`
-	Name        string      `json:"name"`
-	ID          string      `json:"id"`
-	Action      string      `json:"action"`
-	Storage     string      `json:"storage"`
-	Device      string      `json:"device"`
-	FS          string      `json:"fs"`
-	Image       bool        `json:"image,omitempty"` // Allocate for a full image write, not mkfs.
-	SizeBytes   int64       `json:"size_bytes"`
-	Block       BlockVolume `json:"block"`
+	OperationID string       `json:"operation_id,omitempty"`
+	Name        string       `json:"name"`
+	ID          string       `json:"id"`
+	Action      string       `json:"action"`
+	Storage     string       `json:"storage"`
+	Device      string       `json:"device"`
+	FS          string       `json:"fs"`
+	Image       bool         `json:"image,omitempty"` // Allocate for a full image write, not mkfs.
+	SizeBytes   int64        `json:"size_bytes"`
+	Block       BlockVolume  `json:"block"`
+	Source      *BlockVolume `json:"source,omitempty"`
 }
 
 const blockEndpoint = "/vm/block-volume-v1"
@@ -130,7 +131,7 @@ func (c *Client) openBlockStream(ctx context.Context, endpoint string, req any, 
 
 func (s *Server) handleBlockVolume(w http.ResponseWriter, r *http.Request) {
 	var q BlockRequest
-	if r.Method != http.MethodPost || json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&q) != nil || !validName.MatchString(q.Name) || !dataVolumeID.MatchString(q.ID) {
+	if r.Method != http.MethodPost || json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&q) != nil || !q.validBlockRequest() || q.Action == "target" {
 		respondError(w, http.StatusBadRequest, errors.New("invalid block request"))
 		return
 	}
@@ -221,7 +222,8 @@ type blockClaim struct {
 	Name, ID, Target   string
 	OperationID, State string
 	RequestedBytes     int64
-	Image              bool `json:",omitempty"`
+	GrowFrom           int64 `json:",omitempty"`
+	Image              bool  `json:",omitempty"`
 	Block              BlockVolume
 	Identity           string
 	Partition          bool
@@ -313,6 +315,9 @@ func (claims blockClaims) lookup(p blockPolicy, q BlockRequest) (blockClaim, err
 	// A previous grow may have committed here before the frontend could
 	// publish device.json. Only grow may reconcile an older size.
 	if (q.Action == "grow" || q.Action == "inspect-grow") && q.Block.SizeBytes > 0 && q.Block.SizeBytes < c.Block.SizeBytes {
+		if rootID(q.ID) && (q.Block.SizeBytes != c.GrowFrom || q.SizeBytes != c.Block.SizeBytes) {
+			return blockClaim{}, errors.New("stale root grow request")
+		}
 		q.Block.SizeBytes = c.Block.SizeBytes
 	}
 	if !ok || c.Name != q.Name || c.ID != q.ID || c.Block != q.Block || c.Identity == "" || c.Block.SizeBytes <= 0 {
@@ -332,9 +337,18 @@ func (claims blockClaims) lookup(p blockPolicy, q BlockRequest) (blockClaim, err
 }
 
 func (claims blockClaims) available(c blockClaim) error {
+	move := false
 	for _, other := range claims {
-		if other.Name == c.Name && other.ID == c.ID ||
-			c.Block.Device != "" && c.Block.Device == other.Block.Device ||
+		if other.Name == c.Name && other.ID == c.ID {
+			// Only one extra allocation for an offline root move. Aliases
+			// resolving to the same underlying pool do not count.
+			if move || !rootID(c.ID) || !c.Image || other.State != "" || c.RequestedBytes != other.Block.SizeBytes ||
+				c.Target == other.Target || c.Block.Storage == other.Block.Storage {
+				return errors.New("volume already claimed")
+			}
+			move = true
+		}
+		if c.Block.Device != "" && c.Block.Device == other.Block.Device ||
 			c.Rdev != 0 && c.BootID == other.BootID && other.Rdev == c.Rdev {
 			return errors.New("volume or block device already claimed")
 		}
@@ -349,37 +363,77 @@ func (claims blockClaims) available(c blockClaim) error {
 }
 
 // Caller holds the VM lifecycle lock. Serialize registry mutations across
-// names and runner processes, but not the subsequent HTTP copy.
+// names and runner processes, but not filesystem tools or HTTP copies.
 func blockLocked(ctx context.Context, q BlockRequest) (BlockVolume, io.ReadCloser, error) {
+	if q.Action == "root-capacity" {
+		var b BlockVolume
+		policy, err := readBlockPolicy()
+		if err != nil {
+			return b, nil, err
+		}
+		target, err := policy.target(BlockVolume{Storage: q.Storage})
+		if err != nil {
+			return b, nil, err
+		}
+		c := blockClaim{Target: target}
+		return b, nil, c.rootCapacity(ctx, q.SizeBytes)
+	}
+	if q.Action == "copy-root" {
+		return q.Block, nil, copyRoot(ctx, q)
+	}
+	return (blockRegistry{blockDir, loadBlockState}).apply(ctx, q)
+}
+
+type blockRegistry struct {
+	dir  string
+	load func(bool) (blockPolicy, blockClaims, error)
+}
+
+func (r blockRegistry) apply(ctx context.Context, q BlockRequest) (BlockVolume, io.ReadCloser, error) {
 	var b BlockVolume
-	var stream *os.File
+	var pin *os.File
 	policy := q.Action != "cancel" && !(q.Action == "release" && q.Block.Device != "")
-	err := withBlockRegistry(ctx, unix.LOCK_EX, policy, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+	err := r.withLock(ctx, unix.LOCK_EX, policy, func(locked context.Context, p blockPolicy, claims blockClaims) error {
 		var err error
-		b, stream, err = claims.apply(ctx, p, q, blockDir+"/claims.json")
+		b, pin, err = claims.apply(locked, p, q, filepath.Join(r.dir, "claims.json"))
 		return err
 	})
-	if stream == nil {
+	if err != nil {
+		if pin != nil {
+			pin.Close()
+		}
 		return b, nil, err
+	}
+	if pin == nil {
+		return b, nil, nil
+	}
+	if q.Action == "check" || q.Action == "grow" {
+		// Only the VM lock and verified device may outlive the runner here.
+		defer pin.Close()
+		return b, nil, rootFilesystem(ctx, pin, q.Action == "grow")
 	}
 	// Both offline copies and pinned snapshots read the claimed pool.
 	return b, struct {
 		io.Reader
 		io.Closer
-	}{transfer.Reader(ctx, stream, transfer.Read, b.Storage), stream}, err
+	}{transfer.Reader(ctx, pin, transfer.Read, b.Storage), pin}, nil
 }
 
 func withBlockRegistry(ctx context.Context, lock int, policy bool, fn func(context.Context, blockPolicy, blockClaims) error) error {
+	return (blockRegistry{blockDir, loadBlockState}).withLock(ctx, lock, policy, fn)
+}
+
+func (r blockRegistry) withLock(ctx context.Context, lock int, policy bool, fn func(context.Context, blockPolicy, blockClaims) error) error {
 	if lock == unix.LOCK_EX {
-		if err := os.Mkdir(blockDir, 0700); err == nil {
-			if err := syncDirectory(filepath.Dir(blockDir)); err != nil {
+		if err := os.Mkdir(r.dir, 0700); err == nil {
+			if err := syncDirectory(filepath.Dir(r.dir)); err != nil {
 				return err
 			}
 		} else if !errors.Is(err, os.ErrExist) {
 			return err
 		}
 	}
-	dir, err := storage.OpenNoSymlinks(blockDir, unix.O_RDONLY|unix.O_DIRECTORY)
+	dir, err := storage.OpenNoSymlinks(r.dir, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return err
 	}
@@ -396,7 +450,7 @@ func withBlockRegistry(ctx context.Context, lock int, policy bool, fn func(conte
 	if err := dir.Sync(); err != nil {
 		return err
 	}
-	p, claims, err := loadBlockState(policy)
+	p, claims, err := r.load(policy)
 	if err != nil {
 		return err
 	}
@@ -405,15 +459,26 @@ func withBlockRegistry(ctx context.Context, lock int, policy bool, fn func(conte
 
 func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockRequest, registry string) (BlockVolume, *os.File, error) {
 	var empty BlockVolume
+	if !q.validBlockRequest() {
+		return empty, nil, errors.New("invalid block request")
+	}
 	var c blockClaim
 	var err error
 	switch q.Action {
 	case "claim", "create", "cancel":
 		b, err := claims.provision(ctx, p, q, registry)
 		return b, nil, err
-	case "grow", "inspect-grow", "release", "copy", "snapshot":
+	case "grow", "inspect-grow", "release", "copy", "snapshot", "check", "verify-root":
 		if _, ok := claims[q.Block.Token]; !ok && q.Action == "release" && q.Block.Token != "" {
 			// A lost release response must not strand migration cleanup.
+			if rootID(q.ID) {
+				for _, other := range claims {
+					if other.Name == q.Name && other.ID == q.ID && other.Block.Storage == q.Block.Storage {
+						return empty, nil, errors.New("different root token in the same pool")
+					}
+				}
+				return q.Block, nil, nil
+			}
 			return q.Block, nil, claims.available(blockClaim{Name: q.Name, ID: q.ID})
 		}
 		c, err = claims.lookup(p, q)
@@ -429,6 +494,17 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 			f, err := claims.createSnapshot(ctx, c, registry)
 			return c.Block, f, err
 		}
+		if q.Action == "check" {
+			pin, err := c.pinRoot(ctx)
+			return c.Block, pin, err
+		}
+		if q.Action == "verify-root" {
+			f, err := c.open(ctx, false)
+			if err != nil {
+				return empty, nil, err
+			}
+			return c.Block, nil, f.Close()
+		}
 		if q.Action == "grow" || q.Action == "inspect-grow" {
 			if c.Block.Device != "" || q.SizeBytes <= q.Block.SizeBytes || q.SizeBytes%512 != 0 {
 				return empty, nil, errors.New("grow requires a larger sector-aligned LV size")
@@ -438,6 +514,9 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 			}
 			if err := c.growLV(ctx, q.SizeBytes); err != nil {
 				return empty, nil, err
+			}
+			if rootID(q.ID) {
+				c.GrowFrom = q.Block.SizeBytes
 			}
 			break
 		}
@@ -450,11 +529,22 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 		return empty, nil, errors.New("unknown block action")
 	}
 	claims[c.Block.Token] = c
-	return c.Block, nil, atomicColdJSON(registry, claims, 0600)
+	// Never repeat zeroing after resize2fs may have used the new extents.
+	if err := atomicColdJSON(registry, claims, 0600); err != nil {
+		return c.Block, nil, err
+	}
+	if rootID(q.ID) {
+		pin, err := c.pinRoot(ctx)
+		return c.Block, pin, err
+	}
+	return c.Block, nil, nil
 }
 
 func (claims blockClaims) provision(ctx context.Context, p blockPolicy, q BlockRequest, registry string) (BlockVolume, error) {
 	var empty BlockVolume
+	if rootID(q.ID) && q.FS == "" {
+		q.FS = "ext4"
+	}
 	op, err := uuid.Parse(q.OperationID)
 	raw := validName.MatchString(q.Device) && q.Storage == "" && q.SizeBytes == 0 && q.FS == "" && !q.Image && q.Action != "create"
 	validFS := q.FS == "ext4" || q.FS == "xfs" || q.Image && q.FS == "unknown"
@@ -519,7 +609,7 @@ func (claims blockClaims) provision(ctx context.Context, p blockPolicy, q BlockR
 		} else if present {
 			return empty, errors.New("LV name already exists")
 		}
-		if err := c.checkThinZeroing(ctx, true); err != nil {
+		if err := c.checkPool(ctx, q.SizeBytes); err != nil {
 			return empty, err
 		}
 		c.State = "creating"

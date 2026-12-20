@@ -17,6 +17,9 @@ func cleanupError(err error) (commandResult, error) {
 }
 
 func (a *App) checkDeleteVolumeAccess(ctx context.Context, actor model.Actor, inst model.Instance) error {
+	if inst.RootFSBinding.Managed() && !a.isAdmin(actor) {
+		return errBlockAdmin
+	}
 	// An unfinished import can contain partial images, never block claims.
 	// Match DeleteWithProof's exception only for this exact incarnation.
 	receipt, err := a.store.GetImportReceipt(ctx, inst.ID)

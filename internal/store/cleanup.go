@@ -95,7 +95,8 @@ func (s *Store) BeginCleanup(ctx context.Context, requestID, actor string, inst 
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return fmt.Errorf("cleanup request cannot begin or resume: %v", err)
 	}
-	result, err = tx.ExecContext(ctx, `UPDATE instances SET state='deleting',updated_at=? WHERE id=? AND name=? AND created_at=? AND created_by_user=? AND created_by_node=? AND tailnet_node_id=? AND state IN `+states, timeString(time.Now().UTC()), inst.ID, inst.Name, timeString(inst.CreatedAt), inst.CreatedByUser, inst.CreatedByNode, inst.TailnetNodeID)
+	result, err = tx.ExecContext(ctx, `UPDATE instances SET state='deleting',updated_at=? WHERE id=? AND name=? AND created_at=? AND created_by_user=? AND created_by_node=? AND tailnet_node_id=?
+		AND rootfs_pool=? AND rootfs_token=? AND rootfs_move='' AND state IN `+states, timeString(time.Now().UTC()), inst.ID, inst.Name, timeString(inst.CreatedAt), inst.CreatedByUser, inst.CreatedByNode, inst.TailnetNodeID, inst.RootFSBinding.Pool, inst.RootFSBinding.Token)
 	if err != nil {
 		return err
 	}

@@ -187,6 +187,9 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 	if err != nil {
 		return inst, err
 	}
+	if err := requireImageRoot(inst); err != nil {
+		return inst, err
+	}
 	if err := p.migrationOnlyFence(ctx, name); err != nil {
 		return inst, err
 	}
@@ -257,7 +260,7 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 	if loops, err := loopDevicesForPath(inst.RootFSPath); err != nil || loops != "" {
 		return inst, fmt.Errorf("kernel upgrade requires an unattached disk (loops=%q): %v", loops, err)
 	}
-	if err := p.ensureHostDiskCapacity(ctx, "", 0); err != nil {
+	if err := p.checkDiskBudget(0); err != nil {
 		return inst, err
 	}
 	dir, err := p.instanceDir(name)

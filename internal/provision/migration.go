@@ -229,6 +229,9 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 	if target == "" || token == "" || inst.State == model.StateDeleted || inst.State == model.StateDeleting {
 		return model.Migration{}, fmt.Errorf("invalid migration source, target or token")
 	}
+	if err := requireImageRoot(inst); err != nil {
+		return model.Migration{}, err
+	}
 	if err := opts.Validate(inst.UsesMemoryPool()); err != nil {
 		return model.Migration{}, err
 	}

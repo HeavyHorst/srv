@@ -12,6 +12,9 @@ $bb mount -t proc proc /proc
 $bb mount -t tmpfs tmpfs /run
 export LD_LIBRARY_PATH=/lib PYTHONHOME=/usr
 /usr/bin/python3 -BS /agent.py --initialize
+if $bb grep -qw shared /proc/cmdline; then
+    echo "$($bb cat /proc/sys/kernel/random/boot_id)" >/proof
+fi
 if $bb grep -qw seed /proc/cmdline; then
     $bb dd if=/dev/urandom of=/proof bs=1M count=8
     # Keep anonymous guest pages resident while Firecracker writes its RAM image.

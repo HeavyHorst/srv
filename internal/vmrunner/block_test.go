@@ -304,6 +304,49 @@ func TestBlockPartitionIdentity(t *testing.T) {
 	}
 }
 
+func TestRootLVStart(t *testing.T) {
+	r := receiptRequest(t)
+	r.Kind = "vm"
+	r.Volumes = []string{"rootfs"}
+	b := BlockVolume{Storage: "thin", Token: uuid.NewString(), SizeBytes: 4 << 30, FS: "ext4"}
+	r.RootFS = &b
+	if err := r.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	p := blockPolicy{Pools: map[string]string{"thin": "vg/pool"}}
+	c := blockClaim{Name: r.Name, ID: RootClaimID(r.InstanceID), Block: b, Target: "vg/pool", Identity: "dm/uuid:LVM-test"}
+	claims := blockClaims{b.Token: c}
+	if dataVolumeID.MatchString(c.ID) {
+		t.Fatal("root claim reachable as a data volume")
+	}
+	for _, id := range []string{"rootfs", RootClaimID("other")} {
+		if _, err := claims.lookup(p, BlockRequest{Name: r.Name, ID: id, Block: b}); err == nil {
+			t.Fatalf("accepted claim as %q", id)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/vm/start-root-lv-v1" {
+			t.Errorf("unsafe fallback: %s", req.URL.Path)
+		}
+		http.NotFound(w, req)
+	}))
+	defer srv.Close()
+	client := Client{baseURL: srv.URL, httpClient: srv.Client()}
+	if _, err := client.StartInstanceVM(t.Context(), r); err == nil {
+		t.Fatal("legacy runner accepted LV start")
+	}
+	r.Volumes = nil
+	r.Kind = "orb"
+	if r.Validate() == nil {
+		t.Fatal("orb accepted LV rootfs")
+	}
+	r.Kind = "vm"
+	b.Device = "raw"
+	if r.Validate() == nil {
+		t.Fatal("accepted raw device for drive 0")
+	}
+}
+
 func TestBlockClaims(t *testing.T) {
 	p := blockPolicy{Pools: map[string]string{"fast": "vg", "thin": "vg/pool", "invalid": "-x", "btrfs": "vg"}, Devices: map[string]string{"db": "/dev/vdb"}}
 	b := BlockVolume{Storage: "fast", Token: "token", SizeBytes: 4096, FS: "ext4"}

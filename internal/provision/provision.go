@@ -117,6 +117,7 @@ type tailnetDeviceSnapshot struct {
 }
 
 type CreateOptions struct {
+	Storage         string
 	Image           string
 	Template        string
 	Kind            string
@@ -330,6 +331,9 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 	if opts.Kind != model.KindVM && opts.Kind != model.KindOrb {
 		return model.Instance{}, errors.New("invalid instance kind")
 	}
+	if opts.Storage != "" && (opts.Kind != model.KindVM || !validName.MatchString(opts.Storage)) {
+		return model.Instance{}, errors.New("storage requires a VM and a pool alias")
+	}
 	if !model.ValidGuestNetwork(opts.GuestNetwork) || (opts.GuestNetwork != model.GuestNetworkTailnet && opts.Kind != model.KindVM) {
 		return model.Instance{}, errors.New("guest network must be tailnet, host or external-only on an ordinary VM")
 	}
@@ -374,6 +378,9 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 	if err := p.ensureCreatePrereqs(ctx, needsResize, image, model.Instance{Kind: opts.Kind, GuestNetwork: opts.GuestNetwork}); err != nil {
 		return model.Instance{}, err
 	}
+	if err := p.checkRootPool(ctx, name, opts.Storage, resolved.RootFSSizeBytes); err != nil {
+		return model.Instance{}, fmt.Errorf("%w: %w", ErrCreateRejected, err)
+	}
 	var pool model.MemoryPool
 	err = func() error {
 		p.admissionMu.Lock()
@@ -393,7 +400,7 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 				return fmt.Errorf("%w: %w", ErrCreateRejected, err)
 			}
 		}
-		if err := p.ensureHostDiskCapacity(ctx, "", resolved.RootFSSizeBytes); err != nil {
+		if err := p.checkDiskBudget(rootStagingBytes(opts.Storage, baseRootFSSize, resolved.RootFSSizeBytes)); err != nil {
 			return fmt.Errorf("%w: %w", ErrCreateRejected, err)
 		}
 
@@ -482,17 +489,10 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 	p.recordEvent(inst.ID, "create", "instance record created", nil)
 
 	cleanup := true
-	var mintedKeyID string
 	defer func() {
-		if errors.Is(err, errStartUncertain) {
-			cleanup = false
-		}
-		if cleanup {
+		if cleanup && inst.FirecrackerPID == 0 && !errors.Is(err, errStartUncertain) {
 			_ = p.cleanupNetworking(context.Background(), inst)
 			_ = p.removeInstanceDir(inst.Name)
-			if mintedKeyID != "" {
-				_ = p.deleteAuthKey(context.Background(), mintedKeyID)
-			}
 			inst.State = model.StateFailed
 			inst.LastError = firstNonEmpty(inst.LastError, "provisioning failed")
 			inst.UpdatedAt = time.Now().UTC()
@@ -516,14 +516,37 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 		inst.LastError = err.Error()
 		return inst, err
 	}
+	if opts.Storage != "" && opts.Storage != "btrfs" {
+		if err := p.store.MarkRootCreate(ctx, inst.ID); err != nil {
+			return inst, err
+		}
+		inst.State = model.StateStopped
+		if err := p.store.UpdateInstance(ctx, inst); err != nil {
+			return inst, err
+		}
+		// A lost reply can leave either disk authoritative. Recovery now
+		// belongs to disk move, never to the create directory rollback.
+		cleanup = false
+		inst, err = p.MoveRootFS(ctx, name, opts.Storage)
+		if err != nil {
+			return inst, err
+		}
+		// Stopping released the reservation. Use the same admission and
+		// durable provisioning transition as an explicit recovery start.
+		return p.Start(ctx, name)
+	}
+	return p.firstBoot(ctx, inst, pool, false)
+}
 
+func (p *Provisioner) firstBoot(ctx context.Context, initial model.Instance, pool model.MemoryPool, discardState bool) (inst model.Instance, err error) {
+	inst = initial
 	if err := p.setupNetworking(ctx, inst); err != nil {
 		inst.LastError = err.Error()
 		return inst, err
 	}
 	p.recordEvent(inst.ID, "network", "tap device and NAT configured", map[string]any{"tap": inst.TapDevice, "network": inst.NetworkCIDR})
 
-	guestAuthTags := p.guestAuthTagsForUser(actor.UserLogin)
+	guestAuthTags := p.guestAuthTagsForUser(inst.CreatedByUser)
 	var authKey string
 	if inst.GuestTailnet() {
 		var keyID string
@@ -532,7 +555,11 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 			inst.LastError = err.Error()
 			return inst, err
 		}
-		mintedKeyID = keyID
+		defer func() {
+			if err == nil || (inst.FirecrackerPID == 0 && !errors.Is(err, errStartUncertain)) {
+				_ = p.deleteAuthKey(context.Background(), keyID)
+			}
+		}()
 		if err := p.store.RecordEnrollmentKey(ctx, inst.ID, keyID); err != nil {
 			return inst, fmt.Errorf("persist enrollment key identity: %w", err)
 		}
@@ -560,12 +587,11 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 	}
 	p.recordEvent(inst.ID, "bootstrap", "guest bootstrap metadata written", map[string]any{"tailscale_tags": guestAuthTags})
 
-	pid, err := p.startFirecracker(ctx, &inst, pool, bootstrap, false)
+	pid, err := p.startFirecracker(ctx, &inst, pool, bootstrap, discardState)
 	if err != nil {
 		inst.LastError = err.Error()
 		return inst, err
 	}
-	cleanup = false
 	inst.FirecrackerPID = pid
 	inst.State = awaitingState(inst)
 	inst.UpdatedAt = time.Now().UTC()
@@ -599,11 +625,6 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 	}
 	p.recordEvent(inst.ID, "tailnet", "guest joined the tailnet", map[string]any{"tailscale_name": inst.TailscaleName, "tailscale_ip": tailscaleIP})
 	p.requestMonitoring(inst.Name)
-
-	cleanup = false
-	if mintedKeyID != "" {
-		_ = p.deleteAuthKey(context.Background(), mintedKeyID)
-	}
 	return inst, nil
 }
 
@@ -938,6 +959,9 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	// A persisted stop is retried as a plain shutdown by reconciliation.
 	// Reject unsupported strict saves before recording any stop intent.
 	if opts.SaveState && inst.KindName() == model.KindVM {
+		if err := requireImageRoot(inst); err != nil {
+			return inst, err
+		}
 		volumes, err := p.ListVolumes(name)
 		if err != nil {
 			return inst, err
@@ -971,7 +995,7 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 		// start attempt's boot nonce.
 		return inst, fmt.Errorf("instance %q uses guest network %s; stop --save-state is not supported", name, inst.GuestNetwork)
 	}
-	if inst.GuestNetwork != model.GuestNetworkTailnet {
+	if inst.GuestNetwork != model.GuestNetworkTailnet || inst.RootFSBinding.Managed() {
 		opts.CacheState = false
 	}
 
@@ -1029,6 +1053,10 @@ func (p *Provisioner) CheckRootFS(ctx context.Context, name string) (model.Insta
 		return inst, fmt.Errorf("instance %q must be stopped before fsck", name)
 	}
 	if err := p.diskMutationFence(ctx, inst); err != nil {
+		return inst, err
+	}
+	if inst.RootFSBinding.Managed() {
+		_, err := p.blockRequest(ctx, rootVolume(inst, inst.RootFSBinding).blockRequest(name, "check"))
 		return inst, err
 	}
 	// The caller retains the lifecycle lock while hydration waits for payload.
@@ -1108,7 +1136,16 @@ func (p *Provisioner) Resize(ctx context.Context, name string, opts CreateOption
 		// Import/delete take payload before admission. Never wait for the
 		// runner's payload lock while holding admission; lifecycle stays locked.
 		p.admissionMu.Unlock()
-		hydrateErr := p.diskMutationFence(ctx, current)
+		// Only the identical grow can resume a partially extended LV.
+		fenced := current
+		if current.RootFSBinding.Managed() && opts.RootFSSizeBytes > current.RootFSSizeBytes && current.RootFSMove == growIntent(opts.RootFSSizeBytes) {
+			fenced.RootFSMove = ""
+		}
+		hydrateErr := p.diskMutationFence(ctx, fenced)
+		if hydrateErr == nil && current.RootFSBinding.Managed() && opts.RootFSSizeBytes > 0 {
+			hydrateErr = p.growRootLV(ctx, current, opts.RootFSSizeBytes)
+			resized.RootFSSizeBytes = opts.RootFSSizeBytes
+		}
 		p.admissionMu.Lock()
 		if hydrateErr != nil {
 			return hydrateErr
@@ -1124,7 +1161,7 @@ func (p *Provisioner) Resize(ctx context.Context, name string, opts CreateOption
 				return err
 			}
 		}
-		if opts.RootFSSizeBytes > 0 {
+		if opts.RootFSSizeBytes > 0 && !current.RootFSBinding.Managed() {
 			currentFileSize, err := p.rootFSSize(resized.RootFSPath)
 			if err != nil {
 				return err
@@ -1137,7 +1174,7 @@ func (p *Provisioner) Resize(ctx context.Context, name string, opts CreateOption
 				if err := ensureRootFSResizeTools("resize with a larger rootfs"); err != nil {
 					return err
 				}
-				if err := p.ensureHostDiskCapacity(ctx, current.Name, opts.RootFSSizeBytes); err != nil {
+				if err := p.checkDiskBudget(0); err != nil {
 					return err
 				}
 				if err := p.growRootFS(resized.RootFSPath, opts.RootFSSizeBytes); err != nil {
@@ -1225,6 +1262,7 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 		return inst, err
 	}
 	var pool model.MemoryPool
+	var firstBoot bool
 	err = func() error {
 		p.admissionMu.Lock()
 		defer p.admissionMu.Unlock()
@@ -1248,11 +1286,13 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 		if current.State == model.StateProvisioning {
 			return fmt.Errorf("instance %q is already starting", name)
 		}
-		if err := p.ensureHostDiskCapacity(ctx, current.Name, current.RootFSSizeBytes); err != nil {
+		if err := p.checkDiskBudget(0); err != nil {
 			return fmt.Errorf("%w: %w", ErrStartRejected, err)
 		}
-		if err := p.ensureDiskLayout(ctx, &current); err != nil {
-			return err
+		if !current.RootFSBinding.Managed() {
+			if err := p.ensureDiskLayout(ctx, &current); err != nil {
+				return err
+			}
 		}
 		inst = current
 		if err := p.ensureStartPrereqs(current); err != nil {
@@ -1260,6 +1300,16 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 		}
 		if current.FirecrackerPID > 0 && processExists(current.FirecrackerPID) {
 			return fmt.Errorf("instance %q is already running", name)
+		}
+		if current.KindName() == model.KindVM && current.State == model.StateStopped && current.FirecrackerPID == 0 &&
+			current.StartRequestID == "" && current.StartBootID == "" && !hasTailnetIdentity(current) {
+			firstBoot, err = p.store.PendingRootCreate(ctx, current.ID)
+			if err != nil {
+				return err
+			}
+			if firstBoot && current.GuestTailnet() && len(p.cfg.GuestAuthTags) == 0 {
+				return fmt.Errorf("%w: first boot requires SRV_GUEST_AUTH_TAGS", ErrStartRejected)
+			}
 		}
 		if current.UsesMemoryPool() {
 			resolvedPool, err := p.requireMemoryPoolForInstance(ctx, current)
@@ -1311,7 +1361,7 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 	}
 	var previousDevice tailnetDeviceSnapshot
 	var hadPreviousDevice bool
-	if inst.GuestTailnet() {
+	if inst.GuestTailnet() && !firstBoot {
 		previousDevice, hadPreviousDevice, err = p.currentDeviceSnapshot(ctx, inst.Name)
 		if err != nil {
 			return inst, err
@@ -1334,6 +1384,11 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 		return inst, err
 	}
 	p.recordEvent(inst.ID, "start", "start requested", nil)
+	if firstBoot {
+		inst, err = p.firstBoot(ctx, inst, pool, opts.DiscardState)
+		cleanup = inst.FirecrackerPID == 0
+		return inst, err
+	}
 
 	if err := p.setupNetworking(ctx, inst); err != nil {
 		inst.LastError = err.Error()
@@ -1479,6 +1534,9 @@ func (p *Provisioner) prepareInstanceDir(ctx context.Context, name string) (stri
 		return "", err
 	}
 	if existing != nil {
+		if existing.RootFSMove != "" || existing.State != model.StateDeleted && existing.RootFSBinding.Managed() {
+			return "", errors.New("delete the managed rootfs before reusing this name")
+		}
 		if err := p.cleanupColdForRemoval(ctx, *existing); err != nil {
 			return "", err
 		}
@@ -1671,7 +1729,11 @@ func (p *Provisioner) ensureStartPrereqs(inst model.Instance) error {
 	if inst.GuestTailnet() && p.tsClient == nil {
 		return errors.New("start requires TS_TAILNET and TS_CLIENT_SECRET so the control plane can observe guest tailnet readiness")
 	}
-	for _, path := range []string{inst.KernelPath, inst.RootFSPath} {
+	files := []string{inst.KernelPath}
+	if !inst.RootFSBinding.Managed() {
+		files = append(files, inst.RootFSPath)
+	}
+	for _, path := range files {
 		if path == "" {
 			return fmt.Errorf("instance %q is missing required runtime paths", inst.Name)
 		}
@@ -1856,15 +1918,13 @@ func (p *Provisioner) ensureHostMemoryReservationCapacity(ctx context.Context, e
 	return nil
 }
 
-// ensureHostDiskCapacity checks the runtime free-space floor, not lifetime virtual
-// rootfs commitments. Keep the legacy arguments for callers; payload writes must
-// additionally check their own operation-specific space budget.
-func (p *Provisioner) ensureHostDiskCapacity(_ context.Context, _ string, _ int64) error {
+// Charge the runtime floor plus physical staging, never lifetime virtual sizes.
+func (p *Provisioner) checkDiskBudget(payload int64) error {
 	filesystemUsage, _, err := p.filesystemUsage(p.cfg.InstancesDir())
 	if err != nil {
 		return fmt.Errorf("read filesystem status for %s: %w", p.cfg.InstancesDir(), err)
 	}
-	if err := storage.CheckAvailableSpace(filesystemUsage.Available, 0); err != nil {
+	if err := storage.CheckAvailableSpace(filesystemUsage.Available, payload); err != nil {
 		return fmt.Errorf("host disk capacity in %s: %w", p.cfg.InstancesDir(), err)
 	}
 	return nil
@@ -2022,6 +2082,9 @@ func e2fsckExitCodeAllowsContinue(code int) bool {
 }
 
 func (p *Provisioner) ensureInstanceRuntimePermissions(inst model.Instance) error {
+	if inst.RootFSBinding.Managed() {
+		return nil
+	}
 	instanceDir := filepath.Dir(inst.RootFSPath)
 	if err := os.Chmod(instanceDir, 0o770); err != nil {
 		return fmt.Errorf("set instance directory permissions: %w", err)
@@ -2260,8 +2323,14 @@ func (p *Provisioner) startFirecracker(ctx context.Context, inst *model.Instance
 	if inst.KindName() == model.KindVM && !inst.GuestTailnet() {
 		bootstrap.BootNonce = inst.StartRequestID
 	}
+	var root *vmrunner.BlockVolume
+	if b := inst.RootFSBinding; b.Managed() {
+		volume := rootVolume(*inst, b)
+		root = &volume.Block
+	}
 	resp, err := p.vmRunner.StartInstanceVM(ctx, vmrunner.StartRequest{
 		InstanceID: inst.ID, RequestID: inst.StartRequestID, HostBootID: inst.StartBootID,
+		RootFS:                 root,
 		ShutdownTimeoutSeconds: policy.ShutdownSeconds,
 		Volumes:                volumes,
 		DiscardState:           discardState,

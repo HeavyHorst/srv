@@ -88,6 +88,9 @@ func (p *Provisioner) placement(ctx context.Context, name string, opts CreateOpt
 		if err != nil {
 			return err
 		}
+		if err := p.checkRootPool(ctx, name, opts.Storage, resolved.RootFSSizeBytes); err != nil {
+			return err
+		}
 		if resolved.MemoryPoolName != "" {
 			pool, err := p.requireMemoryPoolByName(ctx, resolved.MemoryPoolName)
 			if err != nil {
@@ -99,7 +102,7 @@ func (p *Provisioner) placement(ctx context.Context, name string, opts CreateOpt
 		} else if err := p.ensureHostMemoryCapacity(ctx, "", resolved.MemoryMiB); err != nil {
 			return err
 		}
-		if err := p.ensureHostDiskCapacity(ctx, "", resolved.RootFSSizeBytes); err != nil {
+		if err := p.checkDiskBudget(0); err != nil {
 			return err
 		}
 		summary, err := p.CapacitySummary(ctx)
@@ -118,7 +121,7 @@ func (p *Provisioner) placement(ctx context.Context, name string, opts CreateOpt
 				if resource.Filesystem == nil {
 					return errors.New("disk placement requires measured filesystem availability")
 				}
-				var payload int64
+				payload := rootStagingBytes(opts.Storage, baseSize, resolved.RootFSSizeBytes)
 				if importing {
 					if remainingBytes < 0 || resolved.RootFSSizeBytes > math.MaxInt64-remainingBytes {
 						return errors.New("import disk payload estimate overflows")

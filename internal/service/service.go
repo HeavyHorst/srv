@@ -153,6 +153,7 @@ type inspectInstanceJSON struct {
 	MemoryPool          string          `json:"memory_pool,omitempty"`
 	HostReservation     string          `json:"host_reservation,omitempty"`
 	RootFSPath          string          `json:"rootfs_path"`
+	RootFSStorage       string          `json:"rootfs_storage"`
 	RootFSSizeBytes     int64           `json:"rootfs_size_bytes,omitempty"`
 	FirecrackerPID      int             `json:"firecracker_pid"`
 	TapDevice           string          `json:"tap_device,omitempty"`
@@ -419,6 +420,7 @@ func (a *App) inspectPayload(inst model.Instance, poolName string, integrations 
 			MemoryPool:        poolName,
 			HostReservation:   hostReservation,
 			RootFSPath:        inst.RootFSPath,
+			RootFSStorage:     inst.RootFSBinding.Storage(),
 			RootFSSizeBytes:   effectiveInstanceRootFSSizeBytes(inst),
 			FirecrackerPID:    inst.FirecrackerPID,
 			TapDevice:         inst.TapDevice,
@@ -1159,7 +1161,7 @@ func (a *App) dispatch(ctx context.Context, actor model.Actor, req commandReques
 		return a.cmdPlacement(ctx, actor, req.args)
 	case "migration":
 		return a.cmdMigration(ctx, actor, req.args, req.via)
-	case "new":
+	case "new", "create":
 		return a.cmdNew(ctx, actor, req.args, req.format)
 	case "orb":
 		if len(req.args) >= 2 {
@@ -1235,6 +1237,14 @@ func (a *App) cmdNew(ctx context.Context, actor model.Actor, args []string, outF
 	if err != nil {
 		return commandResult{stderr: err.Error() + "\n", exitCode: 2}, err
 	}
+	if opts.Storage != "" {
+		if kind != model.KindVM {
+			return commandFailure(2, errors.New("--storage is only supported for VMs"))
+		}
+		if !a.isAdmin(actor) {
+			return commandFailure(1, errBlockAdmin)
+		}
+	}
 	if len(integrations) > 0 && !a.isAdmin(actor) {
 		err := fmt.Errorf("new with --integration requires admin access")
 		return commandResult{stderr: err.Error() + "\n", exitCode: 1}, err
@@ -1308,8 +1318,10 @@ func (a *App) cmdResize(ctx context.Context, actor model.Actor, args []string, o
 	unlock := a.lockInstance(name)
 	defer unlock()
 
-	if _, err := a.lookupVisibleInstance(ctx, actor, name); err != nil {
+	if current, err := a.lookupVisibleInstance(ctx, actor, name); err != nil {
 		return missingInstanceResult("resize", name, err)
+	} else if opts.RootFSSizeBytes > 0 && current.RootFSBinding.Managed() && !a.isAdmin(actor) {
+		return commandFailure(1, errBlockAdmin)
 	}
 
 	inst, err := a.provisioner.Resize(ctx, name, opts)
@@ -1348,8 +1360,10 @@ func (a *App) cmdFSCK(ctx context.Context, actor model.Actor, args []string, out
 	unlock := a.lockInstance(name)
 	defer unlock()
 
-	if _, err := a.lookupVisibleInstance(ctx, actor, name); err != nil {
+	if current, err := a.lookupVisibleInstance(ctx, actor, name); err != nil {
 		return missingInstanceResult("fsck", name, err)
+	} else if current.RootFSBinding.Managed() && !a.isAdmin(actor) {
+		return commandFailure(1, errBlockAdmin)
 	}
 
 	inst, err := a.provisioner.CheckRootFS(ctx, name)
@@ -1659,6 +1673,7 @@ func (a *App) cmdInspect(ctx context.Context, actor model.Actor, args []string, 
 		fmt.Fprintf(&b, "host-reservation: dedicated\n")
 	}
 	fmt.Fprintf(&b, "rootfs: %s\n", inst.RootFSPath)
+	fmt.Fprintf(&b, "rootfs-storage: %s\n", inst.RootFSBinding.Storage())
 	if size := effectiveInstanceRootFSSizeBytes(inst); size > 0 {
 		fmt.Fprintf(&b, "rootfs-size: %s\n", format.BinarySize(size))
 	}
@@ -2890,11 +2905,12 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 			header: "INSTANCE COMMANDS",
 			entries: []helpEntry{
 				{"help [COMMAND [ACTION]]", "Show command syntax, permissions and JSON support."},
-				{"new <name> [--image NAME] [--template ID] [--cpus N] [--ram SIZE] [--pool NAME] [--rootfs-size SIZE] [--integration NAME] [--guest-network tailnet|host|external-only]", "Create a VM (default image: arch). Only admins may use --integration."},
+				{"new " + newOptions, "Create a VM (default image: arch). Only admins may use --integration or --storage."},
+				{"create " + newOptions, "Alias for new. Only admins may use --integration or --storage."},
 				{"placement <name> [new options]", "Check capacity for a new VM without creating it."},
 				{"import-placement <name> [new options] --remaining-bytes N [--artifact-owner LOGIN]", "Check import capacity and ownership without importing."},
 				{"list [--all]", "List VMs; --all includes Orb workloads."},
-				{"orb new <name> [options]", "Create an Orb workload using the new command options."},
+				{"orb new <name> [options]", "Create an Orb workload using the new command options except --storage."},
 				{"orb list", "List Orb workloads."},
 				{"orb bootstrap NAME --expect REQUEST_ID UUID CREATED_AT BACKEND_ID IMAGE", "Send JSON credentials and generation on stdin, never as arguments."},
 				{"inspect <name>", "Show instance details and recent events."},
@@ -2915,6 +2931,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"resize <name> [--cpus N] [--ram SIZE] [--pool NAME | --fixed-memory] [--rootfs-size SIZE]", "Change instance resources (must be stopped)."},
 				{"upgrade <name> [--rollback | --finalize]", "Upgrade/rollback a stopped VM; finalize permanently discards its rollback disk, even while running."},
 				{"fsck <name>", "Force-check and repair a stopped instance's rootfs."},
+				{"disk move NAME --storage POOL|btrfs", "Move a stopped VM's system disk to an LVM pool or back to a Btrfs image."},
 				{"disk status NAME", "Inspect cold storage state."},
 				{"disk offload NAME", "Move a stopped instance's disk to cold storage (admin required for Orbs)."},
 				{"disk hydrate NAME", "Retrieve a stopped instance's disk (admin required for Orbs)."},
@@ -2979,7 +2996,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"pool inspect <name>", "Show memory pool details and member VMs."},
 				{"pool delete <name>", "Delete an empty memory pool."},
 				{"status", "Show host capacity and allocation summary."},
-				{"snapshot create [--automatic]", "Create a read-only btrfs data snapshot. --automatic uses scheduled backup priority. Stop VMs with offline volumes or non-excluded raw disks first."},
+				{"snapshot create [--automatic]", "Create a read-only btrfs data snapshot. Requires image system disks and no pending disk moves. --automatic uses scheduled backup priority. Stop VMs with offline volumes or non-excluded raw disks first."},
 				{"backup create NAME --store STORE [--freeze] [--wait]", "Start an offsite backup job. Use --wait to return the result instead of a job ID. --freeze fails without guaranteed guest thaw."},
 				{"backup list NAME --store STORE", "List offsite backups and instance UUIDs even if the VM no longer exists."},
 				{"backup restore ID NEWNAME --store STORE" + volumeTargetUsage + " [--wait]", "Restore a new stopped VM. A raw:ALIAS target requires --confirm-raw-overwrite."},
@@ -2989,7 +3006,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"backup purge --store STORE --instance-id UUID (--dry-run | --confirm) [--wait]", "Preview or permanently delete all offsite generations for one instance UUID, including the last. Local backups are untouched."},
 				{"backup status JOB", "Show the current state or result of a recent offsite job on this server."},
 				{"backup watch JOB", "Wait for an offsite job and return its result or failure."},
-				{"external-backup run", "Back up the host and wait for the vault receipt."},
+				{"external-backup run", "Back up the host and wait for the vault receipt. The same restrictions as snapshot create apply."},
 				{"external-backup status", "Show the last acknowledged checkpoint."},
 				{"external-backup list", "List generation IDs and receipts."},
 				{"external-backup verify ID RECEIPT", "Verify all file hashes in the selected generation."},
@@ -3015,6 +3032,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 			allowed, _ := a.authorize(actor, cmd)
 			admin := group.header == "ADMIN COMMANDS" || adminCommand(cmd) || strings.HasPrefix(e.synopsis, "migration abort ") ||
 				strings.HasPrefix(e.synopsis, "migration cancel-precopy ") ||
+				strings.HasPrefix(e.synopsis, "disk move ") ||
 				strings.HasPrefix(e.synopsis, "volume grow ") || strings.HasPrefix(e.synopsis, "volume policy ") || strings.HasPrefix(e.synopsis, "volume move ")
 			_, _, unsupported := maybeUnsupportedJSONCommand(cmd, outputFormatJSON)
 			entry := commandHelp{Command: cmd, Synopsis: e.synopsis, Description: e.description, AdminOnly: admin, Allowed: allowed && (!admin || a.isAdmin(actor)), SupportsJSON: !unsupported && !strings.HasPrefix(e.synopsis, "orb bootstrap ")}
@@ -3047,7 +3065,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 	if format == outputFormatJSON {
 		return jsonResult(map[string]any{"commands": commands, "admin": a.isAdmin(actor), "scope": "Command permissions only. Ownership, configuration and VM state still apply."})
 	}
-	if len(topic) > 0 && topic[0] != "new" && topic[0] != "resize" {
+	if len(topic) > 0 && topic[0] != "new" && topic[0] != "create" && topic[0] != "resize" {
 		return commandResult{stdout: b.String()}, nil
 	}
 
@@ -3082,6 +3100,8 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 	fmt.Fprintln(&b, "        reclaimed; use fixed mode for databases, JVMs, and caches.")
 	fmt.Fprintln(&b, "    --rootfs-size SIZE")
 	fmt.Fprintln(&b, "        Root filesystem size (e.g. 4g, 10g).")
+	fmt.Fprintln(&b, "    --storage POOL|btrfs")
+	fmt.Fprintln(&b, "        Select system disk storage during VM creation (admin only, default: btrfs).")
 	fmt.Fprintln(&b, "    --integration NAME")
 	fmt.Fprintln(&b, "        Enable an existing integration during create (admin only).")
 
@@ -3501,6 +3521,9 @@ func (a *App) cmdStop(ctx context.Context, actor model.Actor, args []string, out
 	if err != nil {
 		return missingInstanceResult("stop", args[1], err)
 	}
+	if current.RootFSBinding.Managed() {
+		offload = false
+	}
 	var stopID string
 	if resume {
 		if err := a.checkCacheStopResume(ctx, actor, current, args[2:]); err != nil {
@@ -3551,9 +3574,15 @@ func (a *App) cmdStop(ctx context.Context, actor model.Actor, args []string, out
 }
 
 func (a *App) cmdDisk(ctx context.Context, actor model.Actor, args []string, outFormat outputFormat) (commandResult, error) {
-	if len(args) != 3 || (args[1] != "status" && args[1] != "offload" && args[1] != "hydrate" && args[1] != "purge") {
-		err := errors.New("usage: disk <status|offload|hydrate|purge> <name>")
-		return commandResult{stderr: err.Error() + "\n", exitCode: 2}, err
+	if len(args) >= 2 && args[1] == "move" {
+		if len(args) != 5 || args[3] != "--storage" || !validIntegrationName.MatchString(args[4]) {
+			return commandFailure(2, errors.New("usage: disk move NAME --storage POOL|btrfs"))
+		}
+		if !a.isAdmin(actor) {
+			return commandFailure(1, errBlockAdmin)
+		}
+	} else if len(args) != 3 || (args[1] != "status" && args[1] != "offload" && args[1] != "hydrate" && args[1] != "purge") {
+		return commandFailure(2, errors.New("usage: disk <status|offload|hydrate|purge> <name> | disk move NAME --storage POOL|btrfs"))
 	}
 	// Status is an advisory journal read and must remain available during a
 	// transfer. Mutations still serialize with all other instance operations.
@@ -3564,6 +3593,20 @@ func (a *App) cmdDisk(ctx context.Context, actor model.Actor, args []string, out
 	inst, err := a.lookupVisibleInstance(ctx, actor, args[2])
 	if err != nil {
 		return missingInstanceResult("disk", args[2], err)
+	}
+	if args[1] == "move" {
+		if inst.KindName() != model.KindVM || inst.State != model.StateStopped {
+			return commandFailure(1, errors.New("disk move requires a stopped VM"))
+		}
+		moved, err := a.provisioner.MoveRootFS(ctx, inst.Name, args[4])
+		if err != nil {
+			return commandFailure(1, fmt.Errorf("disk move %s: %w", inst.Name, err))
+		}
+		storage := moved.RootFSBinding.Storage()
+		if outFormat == outputFormatJSON {
+			return jsonResult(map[string]string{"name": moved.Name, "rootfs_storage": storage})
+		}
+		return commandResult{stdout: fmt.Sprintf("disk: %s\nrootfs-storage: %s\n", moved.Name, storage)}, nil
 	}
 	// Native Orb mutations normally require expectations. Only an admin may
 	// use this explicit recovery path outside the operation protocol.
@@ -3908,8 +3951,10 @@ func importUsage() string {
 	return "usage: import [--pool TARGET_POOL | --fixed-memory]"
 }
 
+const newOptions = "<name> [--image NAME] [--template ID] [--cpus N] [--ram SIZE] [--pool NAME] [--rootfs-size SIZE] [--integration NAME] [--guest-network tailnet|host|external-only] [--storage POOL|btrfs]"
+
 func newUsage() string {
-	return "usage: new <name> [--image NAME] [--template ID] [--cpus N] [--ram SIZE] [--pool NAME] [--rootfs-size SIZE] [--integration NAME] [--guest-network tailnet|host|external-only]"
+	return "usage: new " + newOptions
 }
 
 func resizeUsage() string {

@@ -20,9 +20,16 @@ import (
 var poolNameRE = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*(/[a-zA-Z0-9_][a-zA-Z0-9_.+-]*)?$`)
 
 func blockCommand(ctx context.Context, name string, args ...string) (string, error) {
+	return blockCommandFD(ctx, nil, name, args...)
+}
+
+func blockCommandFD(ctx context.Context, pin *os.File, name string, args ...string) (string, error) {
 	path, err := exec.LookPath(name)
 	if err != nil {
 		return "", err
+	}
+	if pin != nil {
+		args = append(args, "/proc/self/fd/3")
 	}
 	// LVM closes inherited descriptors on entry. Keep a waiting shell as
 	// their owner even if the runner dies. The explicit exit prevents tail
@@ -30,6 +37,9 @@ func blockCommand(ctx context.Context, name string, args ...string) (string, err
 	// before launch, but never kill the waiter out from under a running tool.
 	cmd := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c", `"$@"; exit $?`, "srv-block", path}, args...)...)
 	cmd.Cancel = nil
+	if pin != nil {
+		cmd.ExtraFiles = []*os.File{pin}
+	}
 	storage.InheritLocks(ctx, cmd)
 	out, err := cmd.Output()
 	if err != nil {
@@ -50,24 +60,27 @@ func (c blockClaim) lv() string {
 // A partial write in a non-zeroing thin pool can expose the rest of a
 // recycled chunk. Before creation check the pool, then check the actual
 // thin LV on each writable open. Read-only recovery/removal must still work.
-func (c blockClaim) checkThinZeroing(ctx context.Context, creating bool) error {
-	_, pool, thin := strings.Cut(c.Target, "/")
-	if c.Block.Device != "" || !thin {
-		return nil
-	}
-	name, column, kind := c.lv(), "pool_lv", byte('V')
-	if creating {
-		name, column, kind = c.Target, "lv_name", 't'
-	}
-	report, err := blockCommand(ctx, "lvs", "--noheadings", "--separator", ":", "-o", column+",lv_attr", name)
-	if err != nil {
-		return err
-	}
+func (c blockClaim) checkThinZeroing(report string, kind byte) error {
+	_, pool, _ := strings.Cut(c.Target, "/")
 	got, attr, _ := strings.Cut(report, ":")
 	if got != pool || len(attr) != 10 || attr[0] != kind || attr[7] != 'z' {
 		return fmt.Errorf("expected LVM thin pool %s with zeroing enabled", c.Target)
 	}
 	return nil
+}
+
+func (c blockClaim) checkPool(ctx context.Context, size int64) error {
+	if rootID(c.ID) {
+		return c.rootCapacity(ctx, size)
+	}
+	if !strings.Contains(c.Target, "/") {
+		return nil
+	}
+	report, err := blockCommand(ctx, "lvs", "--noheadings", "--separator", ":", "-o", "lv_name,lv_attr", c.Target)
+	if err != nil {
+		return err
+	}
+	return c.checkThinZeroing(report, 't')
 }
 
 func (c *blockClaim) createLV(ctx context.Context, size int64, claims blockClaims) (err error) {
@@ -94,8 +107,8 @@ func (c *blockClaim) createLV(ctx context.Context, size int64, claims blockClaim
 	if err := claims.available(*c); err != nil {
 		return err
 	}
-	if c.Block.SizeBytes < size {
-		return errors.New("undersized new LV")
+	if c.Block.SizeBytes < size || rootID(c.ID) && c.Block.SizeBytes != size {
+		return errors.New("unexpected new LV size")
 	}
 	return c.initializeLV(ctx, f)
 }
@@ -158,7 +171,7 @@ func (c blockClaim) removeLV(ctx context.Context) error {
 	if c.Block.Device != "" || c.Block.Storage == "" || c.Block.Token == "" {
 		return errors.New("not a managed LV")
 	}
-	if err := c.verifyLV(ctx, c.Rdev); err != nil {
+	if err := c.verifyLV(ctx, c.Rdev, false); err != nil {
 		return err
 	}
 	_, err := blockCommand(ctx, "lvremove", "-y", c.lv())
@@ -167,15 +180,23 @@ func (c blockClaim) removeLV(ctx context.Context) error {
 
 // LVM names alone are reusable. Match both the ownership tag and the kernel
 // device of the active LV, then pin its DM UUID in the registry.
-func (c blockClaim) verifyLV(ctx context.Context, dev uint64) error {
-	report, err := blockCommand(ctx, "lvs", "--noheadings", "--separator", ":", "-o", "lv_kernel_major,lv_kernel_minor,lv_tags", c.lv())
+func (c blockClaim) verifyLV(ctx context.Context, dev uint64, writable bool) error {
+	columns := "lv_kernel_major,lv_kernel_minor,lv_tags"
+	checkPool := writable && strings.Contains(c.Target, "/")
+	if checkPool {
+		columns += ",pool_lv,lv_attr"
+	}
+	report, err := blockCommand(ctx, "lvs", "--noheadings", "--separator", ":", "-o", columns, c.lv())
 	if err != nil {
 		return err
 	}
-	fields := strings.Split(report, ":")
-	if len(fields) != 3 || dev != 0 && (strings.TrimSpace(fields[0]) != fmt.Sprint(unix.Major(dev)) || strings.TrimSpace(fields[1]) != fmt.Sprint(unix.Minor(dev))) ||
+	fields := strings.SplitN(report, ":", 4)
+	if len(fields) < 3 || (len(fields) == 4) != checkPool || dev != 0 && (strings.TrimSpace(fields[0]) != fmt.Sprint(unix.Major(dev)) || strings.TrimSpace(fields[1]) != fmt.Sprint(unix.Minor(dev))) ||
 		!slices.Contains(strings.Split(strings.TrimSpace(fields[2]), ","), "srv."+c.Block.Token) {
 		return errors.New("LV does not match expected device and ownership tag")
+	}
+	if checkPool {
+		return c.checkThinZeroing(fields[3], 'V')
 	}
 	return nil
 }
@@ -195,11 +216,19 @@ func (c *blockClaim) growLV(ctx context.Context, size int64) error {
 	if c.Block.SizeBytes < old {
 		return errors.New("LV shrank unexpectedly")
 	}
+	if rootID(c.ID) && c.Block.SizeBytes != old && c.Block.SizeBytes != size {
+		return errors.New("unexpected root LV size during grow")
+	}
 	if c.Block.SizeBytes >= size {
 		if c.Block.SizeBytes == old {
 			return nil
 		}
 		return c.zeroThick(f, old)
+	}
+	if rootID(c.ID) {
+		if err := c.rootCapacity(ctx, size-old); err != nil {
+			return err
+		}
 	}
 	if err := f.Close(); err != nil {
 		return err
@@ -213,7 +242,7 @@ func (c *blockClaim) growLV(ctx context.Context, size int64) error {
 		return err
 	}
 	defer f.Close()
-	if c.Block.SizeBytes < size {
+	if c.Block.SizeBytes < size || rootID(c.ID) && c.Block.SizeBytes != size {
 		return errors.New("LV did not reach requested size")
 	}
 	return c.zeroThick(f, old)
@@ -288,20 +317,14 @@ func (c *blockClaim) open(ctx context.Context, writable bool) (*os.File, error) 
 	if err != nil {
 		return nil, fmt.Errorf("open idle device: %w", err)
 	}
-	if err := c.inspect(ctx, int(f.Fd()), st.Rdev, true); err != nil {
+	if err := c.inspect(ctx, int(f.Fd()), st.Rdev, true, writable); err != nil {
 		f.Close()
 		return nil, err
-	}
-	if writable {
-		if err := c.checkThinZeroing(ctx, false); err != nil {
-			f.Close()
-			return nil, err
-		}
 	}
 	return f, nil
 }
 
-func (c *blockClaim) inspect(ctx context.Context, fd int, expected uint64, idle bool) error {
+func (c *blockClaim) inspect(ctx context.Context, fd int, expected uint64, idle, writable bool) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		return err
@@ -332,7 +355,7 @@ func (c *blockClaim) inspect(ctx context.Context, fd int, expected uint64, idle 
 		if c.Partition || !strings.HasPrefix(c.Identity, "dm/uuid:LVM-") {
 			return errors.New("not an LVM device")
 		}
-		return c.verifyLV(ctx, dev)
+		return c.verifyLV(ctx, dev, writable)
 	}
 	return nil
 }

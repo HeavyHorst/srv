@@ -85,7 +85,7 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 	if err := p.liveMigrationFence(ctx, vm); err != nil {
 		return nil, err
 	}
-	if err := p.ensureHostDiskCapacity(ctx, "", 0); err != nil {
+	if err := p.checkDiskBudget(0); err != nil {
 		return nil, err
 	}
 	inst, err := p.requireExistingInstance(ctx, name)

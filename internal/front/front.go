@@ -249,6 +249,9 @@ func (r *Router) Run(ctx context.Context, a model.Actor, args []string, in io.Re
 		return fmt.Errorf("command required")
 	}
 	cmd := args[0]
+	if cmd == "create" {
+		cmd, args[0] = "new", "new"
+	}
 	orb := cmd == "orb"
 	if orb {
 		if len(args) < 2 || (args[1] != "new" && args[1] != "list" && args[1] != "bootstrap") {
@@ -270,7 +273,8 @@ help [COMMAND [ACTION]] --host HOST   Backend syntax and your permissions
 --json help                           Discover commands and permissions per host
 node list                            Server CPU, RAM and disk overview
 list / status                        Query all hosts
-new NAME [sizing/image options]       Automatically choose a host
+new NAME [--storage POOL|btrfs] ...   Automatically choose a host (alias: create; --storage requires admin)
+disk move NAME --storage POOL|btrfs   Move a stopped VM's system disk (admin only)
 inspect / start / stop / restart NAME Route to the owning host
 resize / fsck / delete NAME           Manage a VM
 policy NAME [options]                 Show or change VM restart and shutdown policy
@@ -366,6 +370,9 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 	switch cmd {
 	case "new":
 		for _, arg := range args[1:] {
+			if orb && (arg == "--storage" || strings.HasPrefix(arg, "--storage=")) {
+				return fmt.Errorf("--storage is only supported for VMs")
+			}
 			if (arg == "--template" || strings.HasPrefix(arg, "--template=")) && hostName == "" {
 				return fmt.Errorf("new --template requires --host; templates are host-local")
 			}

@@ -2443,6 +2443,19 @@ func TestEnsureStartPrereqsAllowsStoppedInstanceWithoutStoredTailnetIdentity(t *
 	if err := p.ensureStartPrereqs(inst); err != nil {
 		t.Fatalf("ensureStartPrereqs() with prior tailnet identity: %v", err)
 	}
+	if err := os.Remove(inst.RootFSPath); err != nil {
+		t.Fatal(err)
+	}
+	if p.ensureStartPrereqs(inst) == nil {
+		t.Fatal("missing image accepted")
+	}
+	inst.RootFSBinding = model.RootFSBinding{Pool: "thin", Token: "59a91679-dc44-40b6-809b-7f336d0a73d1"}
+	if err := p.ensureStartPrereqs(inst); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ensureInstanceRuntimePermissions(inst); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestEnsureStartPrereqsRejectsDeletingInstance(t *testing.T) {
@@ -3657,7 +3670,6 @@ func TestEnsureHostDiskCapacityUsesMeasuredAvailabilityIncludingRetainedDeletedF
 		t.Fatalf("CreateInstance(deleted): %v", err)
 	}
 
-	requestedBytes := int64(1024 * format.GiB)
 	available := hostDiskReserveBytes - 1
 	p := &Provisioner{
 		cfg:   cfg,
@@ -3668,17 +3680,17 @@ func TestEnsureHostDiskCapacityUsesMeasuredAvailabilityIncludingRetainedDeletedF
 		},
 	}
 
-	if err := p.ensureHostDiskCapacity(ctx, "", requestedBytes); err == nil || !strings.Contains(err.Error(), "insufficient available disk space") {
-		t.Fatalf("ensureHostDiskCapacity() error = %v", err)
+	if err := p.checkDiskBudget(0); err == nil || !strings.Contains(err.Error(), "insufficient available disk space") {
+		t.Fatalf("checkDiskBudget() error = %v", err)
 	}
 	available = hostDiskReserveBytes
-	if err := p.ensureHostDiskCapacity(ctx, "", requestedBytes); err != nil {
+	if err := p.checkDiskBudget(0); err != nil {
 		t.Fatalf("virtual request and retained file must not be added to measured usage: %v", err)
 	}
 	// Admission does not consult the instance database at all, so virtual
 	// commitments cannot turn into a lifetime rootfs reservation ledger.
 	p.store = nil
-	if err := p.ensureHostDiskCapacity(ctx, "anything", math.MaxInt64); err != nil {
+	if err := p.checkDiskBudget(0); err != nil {
 		t.Fatalf("disk admission should require only measured availability: %v", err)
 	}
 }
@@ -3688,7 +3700,7 @@ func TestDiskCapacityFailsClosedWithoutAvailableMeasurement(t *testing.T) {
 	p := &Provisioner{cfg: cfg, store: newProvisionTestStore(t, cfg),
 		readFilesystemBytes: func(string) (int64, error) { return 128 * format.GiB, nil },
 	}
-	if err := p.ensureHostDiskCapacity(context.Background(), "", 1); err == nil || !strings.Contains(err.Error(), "available bytes") {
+	if err := p.checkDiskBudget(0); err == nil || !strings.Contains(err.Error(), "available bytes") {
 		t.Fatalf("total-only measurement must not admit writes: %v", err)
 	}
 	if _, err := p.CapacitySummary(context.Background()); err == nil || !strings.Contains(err.Error(), "available bytes") {

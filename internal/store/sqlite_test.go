@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -559,6 +560,87 @@ func TestStoreRecordAuditRows(t *testing.T) {
 	}
 }
 
+func TestRootCheckpointCommitFailure(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	image := testInstance("demo", model.StateStopped, time.Now().UTC())
+	if err := s.CreateInstance(ctx, image); err != nil {
+		t.Fatal(err)
+	}
+	// A rollback-journal reader lets UPDATE produce a row but blocks commit.
+	s.db.SetMaxOpenConns(2)
+	reader, err := s.db.QueryContext(ctx, `SELECT id FROM instances`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if !reader.Next() {
+		t.Fatal("missing reader lock", reader.Err())
+	}
+	prev := image
+	if err := s.UpdateRootFS(ctx, &prev, image.RootFSBinding, "pending", image.RootFSSizeBytes); err == nil || prev != image {
+		t.Fatal("advanced uncommitted checkpoint", prev, err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetInstance(ctx, image.Name)
+	if err != nil || got.RootFSMove != "" || !got.UpdatedAt.Equal(image.UpdatedAt) {
+		t.Fatal("failed checkpoint changed storage", got, err)
+	}
+}
+
+func TestSwitchRootFS(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	image := testInstance("demo", model.StateStopped, time.Now().UTC())
+	thin := model.RootFSBinding{Pool: "thin", Token: "59a91679-dc44-40b6-809b-7f336d0a73d1"}
+	thick := model.RootFSBinding{Pool: "fast", Token: "eaa057a9-6532-43f6-aa5e-d616acda07c1"}
+	if err := s.CreateInstance(ctx, image); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []model.RootFSBinding{{Pool: "thin"}, {Token: thin.Token}, {Pool: "/dev/vda", Token: thin.Token}, {Pool: "btrfs", Token: thin.Token}} {
+		if err := s.UpdateRootFS(ctx, &image, bad, "", image.RootFSSizeBytes); err == nil {
+			t.Fatalf("accepted %+v", bad)
+		}
+	}
+	prev := image
+	for _, next := range []model.RootFSBinding{thin, thick, {}} {
+		stale := prev
+		if err := s.UpdateRootFS(ctx, &prev, next, "", prev.RootFSSizeBytes); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpdateInstance(ctx, stale); err == nil {
+			t.Fatal("accepted stale instance")
+		}
+		got, err := s.GetInstance(ctx, image.Name)
+		if err != nil || got.RootFSBinding != next || got.RootFSPath != image.RootFSPath || got != prev {
+			t.Fatalf("binding: %+v, %v", got, err)
+		}
+		all, err := s.ListInstances(ctx, false)
+		if err != nil || len(all) != 1 || all[0].RootFSBinding != next {
+			t.Fatalf("list: %+v, %v", all, err)
+		}
+		wire, err := json.Marshal(got)
+		var portable model.Instance
+		if err != nil || json.Unmarshal(wire, &portable) != nil || portable.RootFSBinding != (model.RootFSBinding{}) {
+			t.Fatal("portable instance carried local claim")
+		}
+	}
+	if err := s.UpdateRootFS(ctx, &image, thin, "", image.RootFSSizeBytes); err == nil {
+		t.Fatal("accepted stale image after round trip")
+	}
+	for _, state := range []string{model.StateReady, model.StateStopped} {
+		prev.State, prev.FirecrackerPID = state, 123
+		if err := s.UpdateInstance(ctx, prev); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpdateRootFS(ctx, &prev, thin, "", prev.RootFSSizeBytes); err == nil {
+			t.Fatal("switched a live VM")
+		}
+	}
+}
+
 func TestOpenMigratesExistingInstancesTable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state", "app.db")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -662,7 +744,7 @@ func TestOpenMigratesExistingInstancesTable(t *testing.T) {
 	if err != nil || inst.ID != "vm-17" || inst.CreatedByUser != "alice" || inst.CreatedByNode != "node-a" || inst.State != model.StateStopped || inst.RootFSPath != "/disk" {
 		t.Fatalf("migrated instance: %+v, %v", inst, err)
 	}
-	if inst.Kind != model.KindVM || inst.MemoryMode != "fixed" || inst.MemoryPoolID != "" || inst.MemoryMiB != 0 || inst.VCPUCount != 0 || inst.RootFSSizeBytes != 0 {
+	if inst.Kind != model.KindVM || inst.MemoryMode != "fixed" || inst.MemoryPoolID != "" || inst.MemoryMiB != 0 || inst.VCPUCount != 0 || inst.RootFSSizeBytes != 0 || inst.RootFSBinding != (model.RootFSBinding{}) {
 		t.Fatalf("unexpected legacy defaults: %+v", inst)
 	}
 	// Pool membership queries use the stored ID, not GetInstance's normalized view.

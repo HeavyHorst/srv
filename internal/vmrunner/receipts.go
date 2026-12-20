@@ -76,6 +76,7 @@ type startReceipt struct {
 	Ticks        uint64
 	ResumeConfig string   `json:",omitempty"`
 	Volumes      []string `json:",omitempty"`
+	RootLV       bool     `json:",omitempty"`
 	SaveState    bool     `json:",omitempty"`
 	// With SaveState: the save is best-effort and falls back to a plain stop.
 	RAMCache bool `json:",omitempty"`
@@ -577,6 +578,7 @@ func (s *Server) receiptStart(ctx context.Context, req StartRequest) (StartRespo
 	}
 	r.State = "accepted"
 	r.ResumeConfig = resumeConfig(req)
+	r.RootLV = req.RootFS != nil
 	r.Volumes = slices.Clone(req.Volumes) // Validated in drive order before acceptance.
 	r.ShutdownTimeoutSeconds = req.ShutdownTimeoutSeconds
 	if err := s.writeReceipt(*r); err != nil {

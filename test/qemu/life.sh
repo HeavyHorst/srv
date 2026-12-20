@@ -7,7 +7,7 @@ mkdir /sys/fs/cgroup/runner
 mount -t btrfs /dev/vda /disk
 chmod 755 /
 ip link set lo up
-if [ "$1" = first ] || [ "$1" = volumes ] || [ "$1" = import ]; then
+if [ "$1" = first ] || [ "$1" = volumes ] || [ "$1" = import ] || [ "$1" = shared ]; then
     modprobe dummy numdummies=1
     ip addr add 192.0.2.1/24 dev dummy0
     ip link set dummy0 up
@@ -95,6 +95,12 @@ test_phase() {
     }
 }
 runner
+if [ "$1" = volumes ]; then
+    test_phase rootfs
+    # Keep the later snapshot fixture's only nested disk at disk-000000.
+    btrfs subvolume delete "$SRV_DATA_DIR"/image-bases/*/disk
+    rm -r "$SRV_DATA_DIR/image-bases"
+fi
 test_phase "$1"
 if [ "$1" = volumes ]; then
     for id in db thin; do

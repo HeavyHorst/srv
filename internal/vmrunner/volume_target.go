@@ -1,7 +1,6 @@
 package vmrunner
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -46,7 +45,7 @@ func (s *Server) handleVolumeTarget(w http.ResponseWriter, r *http.Request) {
 	var q BlockRequest
 	meta := r.Header.Get("Srv-Volume")
 	if r.Method != http.MethodPost || len(meta) > 8192 || json.Unmarshal([]byte(meta), &q) != nil ||
-		!validName.MatchString(q.Name) || !dataVolumeID.MatchString(q.ID) || q.Action != "target" ||
+		!q.validBlockRequest() || q.Action != "target" ||
 		q.SizeBytes <= 0 || q.SizeBytes != r.ContentLength || q.SizeBytes != q.Block.SizeBytes {
 		respondError(w, http.StatusBadRequest, errors.New("invalid volume target or stream length"))
 		return
@@ -85,7 +84,7 @@ func openVolumeTarget(ctx context.Context, q BlockRequest) (*os.File, error) {
 
 func (claims blockClaims) volumeTarget(p blockPolicy, q BlockRequest) (blockClaim, error) {
 	id, err := uuid.Parse(q.OperationID)
-	if err != nil || id == uuid.Nil || id.String() != q.OperationID || q.Action != "target" ||
+	if err != nil || id == uuid.Nil || id.String() != q.OperationID || q.Action != "target" || !q.validBlockRequest() ||
 		q.Device != q.Block.Device || q.Storage != q.Block.Storage || q.SizeBytes != q.Block.SizeBytes {
 		return blockClaim{}, errors.New("invalid volume target")
 	}
@@ -93,10 +92,55 @@ func (claims blockClaims) volumeTarget(p blockPolicy, q BlockRequest) (blockClai
 	if err != nil {
 		return blockClaim{}, err
 	}
-	if c.OperationID != q.OperationID {
+	if c.OperationID != q.OperationID || rootID(q.ID) && (!c.Image || c.RequestedBytes != q.SizeBytes) {
 		return blockClaim{}, errors.New("volume target operation does not match claim")
 	}
 	return c, nil
+}
+
+// Both drives belong to the same locked VM. Pin them together but never
+// hold the global claims lock while waiting for transfer grants.
+func copyRoot(ctx context.Context, q BlockRequest) error {
+	var src, dst *os.File
+	err := withBlockRegistry(ctx, unix.LOCK_SH, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+		from, to, err := claims.rootMove(p, q)
+		if err != nil {
+			return err
+		}
+		src, err = from.open(ctx, false)
+		if err != nil {
+			return err
+		}
+		dst, err = to.open(ctx, true)
+		if err != nil {
+			src.Close()
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	image := transfer.Reader(ctx, src, transfer.Read, q.Source.Storage)
+	return errors.Join(writeVerifiedImage(ctx, dst, image, q.Block), dst.Close(), src.Close())
+}
+
+func (claims blockClaims) rootMove(p blockPolicy, q BlockRequest) (blockClaim, blockClaim, error) {
+	if q.Action != "copy-root" || !q.validBlockRequest() {
+		return blockClaim{}, blockClaim{}, errors.New("invalid root move")
+	}
+	from, err := claims.lookup(p, BlockRequest{Name: q.Name, ID: q.ID, Action: "copy", Block: *q.Source})
+	if err != nil {
+		return blockClaim{}, blockClaim{}, err
+	}
+	q.Action, q.Source = "target", nil
+	to, err := claims.volumeTarget(p, q)
+	if err != nil {
+		return blockClaim{}, blockClaim{}, err
+	}
+	if from.Target == to.Target || from.Identity == to.Identity {
+		return blockClaim{}, blockClaim{}, errors.New("root move requires distinct devices and pools")
+	}
+	return from, to, nil
 }
 
 func writeVerifiedImage(ctx context.Context, f *os.File, image io.Reader, b BlockVolume) error {
@@ -108,13 +152,5 @@ func writeVerifiedImage(ctx context.Context, f *os.File, image io.Reader, b Bloc
 	if err := f.Sync(); err != nil {
 		return err
 	}
-	got := sha256.New()
-	src := transfer.Reader(ctx, io.NewSectionReader(f, 0, b.SizeBytes), transfer.Read, b.Storage)
-	if _, err := io.CopyN(got, src, b.SizeBytes); err != nil {
-		return err
-	}
-	if !bytes.Equal(got.Sum(nil), want.Sum(nil)) {
-		return errors.New("volume target verification failed")
-	}
-	return nil
+	return transfer.VerifyReadback(ctx, f, b.SizeBytes, b.Storage, want.Sum(nil))
 }

@@ -144,6 +144,12 @@ func coldDiskRootFSPresent(inst model.Instance) error {
 }
 
 func (p *Provisioner) hydrateColdDisk(ctx context.Context, inst model.Instance) error {
+	if inst.RootFSMove != "" {
+		return rootPending(inst)
+	}
+	if inst.RootFSBinding.Managed() {
+		return p.coldDiskFence(ctx, inst, true)
+	}
 	m, err := p.coldMarker(inst)
 	if err != nil {
 		return err
@@ -199,6 +205,9 @@ func (p *Provisioner) cleanupColdForRemoval(ctx context.Context, inst model.Inst
 func (p *Provisioner) ColdDisk(ctx context.Context, name, action string) (vmrunner.ColdStatus, error) {
 	inst, err := p.store.GetInstance(ctx, name)
 	if err != nil {
+		return vmrunner.ColdStatus{}, err
+	}
+	if err := requireImageRoot(inst); err != nil {
 		return vmrunner.ColdStatus{}, err
 	}
 	if _, err := p.coldMarker(inst); err != nil {

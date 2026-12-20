@@ -181,6 +181,14 @@ func (p *Provisioner) volumeFence(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
+	if inst.RootFSMove != "" {
+		return rootPending(inst)
+	}
+	return p.offlineStorageFence(ctx, inst, false)
+}
+
+func (p *Provisioner) offlineStorageFence(ctx context.Context, inst model.Instance, movingRoot bool) error {
+	name := inst.Name
 	if inst.KindName() != model.KindVM || inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
 		return errors.New("volume changes require a stopped VM")
 	}
@@ -206,7 +214,7 @@ func (p *Provisioner) volumeFence(ctx context.Context, name string) error {
 	if err := proof.VerifyInstanceIdle(ctx, name); err != nil {
 		return err
 	}
-	if err := p.coldDiskFence(ctx, inst, false); err != nil {
+	if err := p.coldDiskFence(ctx, inst, movingRoot); err != nil {
 		return err
 	}
 	// Even a failed change or journal replay can publish a different disk
@@ -329,7 +337,7 @@ func (p *Provisioner) ChangeVolume(ctx context.Context, name, action, id string,
 				return err
 			}
 			defer release()
-			if err := p.ensureHostDiskCapacity(ctx, name, 0); err != nil {
+			if err := p.checkDiskBudget(0); err != nil {
 				return err
 			}
 		}

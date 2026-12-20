@@ -89,6 +89,9 @@ func (p *Provisioner) Delete(ctx context.Context, name string) (model.Instance, 
 // Shared snapshots and project templates are outside this deletion's scope.
 func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, requestID, actor, backendID string, closeGateways func(context.Context, model.Instance) error) (model.CleanupReceipt, error) {
 	var r model.CleanupReceipt
+	if inst.RootFSMove != "" {
+		return r, rootPending(inst)
+	}
 	if err := p.store.CheckPreCopyFence(ctx, inst.ID); err != nil {
 		return r, err
 	}
@@ -185,6 +188,9 @@ func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, 
 		return r, err
 	}
 	if err := runtimeProof.VerifyInstanceAbsent(ctx, vmrunner.StartResultRequest{Name: inst.Name, InstanceID: inst.ID, RequestID: inst.StartRequestID, HostBootID: inst.StartBootID}); err != nil {
+		return r, err
+	}
+	if err := p.releaseBlock(ctx, inst.Name, rootVolume(inst, inst.RootFSBinding)); err != nil {
 		return r, err
 	}
 	if moved {

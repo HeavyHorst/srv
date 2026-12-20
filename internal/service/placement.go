@@ -34,6 +34,9 @@ func (a *App) cmdPlacement(ctx context.Context, actor model.Actor, args []string
 		return commandResult{stderr: err.Error() + "\n", exitCode: 2}, err
 	}
 	if args[0] == "import-placement" {
+		if opts.Storage != "" {
+			return jsonResult(provision.Placement{Reason: "import placement does not support --storage"})
+		}
 		unlock := a.lockInstance(name)
 		defer unlock()
 		if err := a.authorizeReplacement(ctx, actor, name, owner); err != nil {
@@ -43,6 +46,9 @@ func (a *App) cmdPlacement(ctx context.Context, actor model.Actor, args []string
 			return jsonResult(provision.Placement{Reason: "import placement does not support integrations"})
 		}
 		return jsonResult(a.provisioner.ImportPlacement(ctx, name, opts, remainingBytes))
+	}
+	if opts.Storage != "" && !a.isAdmin(actor) {
+		return commandFailure(1, errBlockAdmin)
 	}
 	if len(integrations) > 0 && !a.isAdmin(actor) {
 		err := errors.New("new with --integration requires admin access")

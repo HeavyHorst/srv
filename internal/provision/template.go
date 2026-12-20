@@ -141,7 +141,7 @@ func (p *Provisioner) createTemplate(ctx context.Context, name, templateID strin
 	if mustExist {
 		return errors.New("published template is missing; refusing to recreate it")
 	}
-	if err := p.ensureHostDiskCapacity(ctx, "", 0); err != nil {
+	if err := p.checkDiskBudget(0); err != nil {
 		return err
 	}
 	if err := p.ensureDiskLayout(ctx, &inst); err != nil {

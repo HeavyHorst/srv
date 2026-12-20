@@ -78,13 +78,17 @@ func TestBlockThinZeroing(t *testing.T) {
 	t.Setenv("PATH", dir)
 	script := `#!/bin/sh
 case "$*" in
-*lv_name,lv_attr\ vg/pool|*pool_lv,lv_attr\ vg/srv-test) echo "$REPORT";;
+*lv_name,lv_attr\ vg/pool) echo "$REPORT";;
+*lv_kernel_major,lv_kernel_minor,lv_tags,pool_lv,lv_attr\ vg/srv-test) echo "$IDENTITY:$REPORT";;
+*lv_kernel_major,lv_kernel_minor,lv_tags\ vg/srv-test) echo "253:1:srv.test";;
 *) exit 1;;
 esac`
 	if err := os.WriteFile(filepath.Join(dir, "lvs"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	c := blockClaim{Target: "vg/pool", Block: BlockVolume{Token: "test", Storage: "thin"}}
+	dev := unix.Mkdev(253, 1)
+	t.Setenv("IDENTITY", "253:1:srv.test")
 	for _, tc := range []struct {
 		report       string
 		create, open bool
@@ -94,10 +98,21 @@ esac`
 		{"other:Vwi-a-tz--", false, false}, {"", false, false},
 	} {
 		t.Setenv("REPORT", tc.report)
-		for creating, ok := range map[bool]bool{true: tc.create, false: tc.open} {
-			if err := c.checkThinZeroing(t.Context(), creating); (err == nil) != ok {
-				t.Fatalf("report %q, creating=%t: %v", tc.report, creating, err)
-			}
+		if err := c.checkPool(t.Context(), 512); (err == nil) != tc.create {
+			t.Fatalf("create: report %q: %v", tc.report, err)
+		}
+		if err := c.verifyLV(t.Context(), dev, true); (err == nil) != tc.open {
+			t.Fatalf("write: report %q: %v", tc.report, err)
+		}
+		if err := c.verifyLV(t.Context(), dev, false); err != nil {
+			t.Fatal("read-only recovery", err)
+		}
+	}
+	t.Setenv("REPORT", "pool:Vwi-a-tz--")
+	for _, identity := range []string{"253:2:srv.test", "253:1:srv.other"} {
+		t.Setenv("IDENTITY", identity)
+		if c.verifyLV(t.Context(), dev, true) == nil {
+			t.Fatal("accepted wrong thin LV", identity)
 		}
 	}
 }

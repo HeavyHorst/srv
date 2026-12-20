@@ -2,7 +2,10 @@
 package transfer
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"io"
 	"time"
 
@@ -220,6 +223,19 @@ type reader struct {
 type writer struct {
 	*meter
 	dst io.Writer
+}
+
+// VerifyReadback charges the destination pool for reading the synced image.
+func VerifyReadback(ctx context.Context, dst io.ReaderAt, size int64, pool string, digest []byte) error {
+	got := sha256.New()
+	src := Reader(ctx, io.NewSectionReader(dst, 0, size), Read, pool)
+	if _, err := io.CopyN(got, src, size); err != nil {
+		return err
+	}
+	if !bytes.Equal(got.Sum(nil), digest) {
+		return errors.New("volume target verification failed")
+	}
+	return nil
 }
 
 func Reader(ctx context.Context, src io.Reader, d Direction, pool string) io.Reader {

@@ -78,6 +78,9 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
+	if inst.RootFSBinding != (model.RootFSBinding{}) || inst.RootFSMove != "" {
+		return errors.New("new instances must start with a rootfs image")
+	}
 	if !model.ValidGuestNetwork(inst.GuestNetwork) {
 		return fmt.Errorf("invalid guest network %q", inst.GuestNetwork)
 	}
@@ -140,6 +143,40 @@ func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
 	return tx.Commit()
 }
 
+// UpdateRootFS advances the caller's checkpoint only if the stopped VM still
+// matches it. RETURNING supplies the exact version for the next compare-and-swap.
+func (s *Store) UpdateRootFS(ctx context.Context, prev *model.Instance, next model.RootFSBinding, journal string, size int64) error {
+	if !next.Valid() || size <= 0 || size%512 != 0 {
+		return errors.New("invalid rootfs switch")
+	}
+	if size != prev.RootFSSizeBytes {
+		legacy := !prev.RootFSBinding.Managed() && prev.RootFSSizeBytes == 0 && prev.RootFSMove == "" && journal != ""
+		grown := prev.RootFSBinding.Managed() && size > prev.RootFSSizeBytes && prev.RootFSMove == fmt.Sprintf("grow:%d", size) && journal == ""
+		if next != prev.RootFSBinding || !(legacy || grown) {
+			return errors.New("unexpected rootfs size change")
+		}
+	}
+	row := s.db.QueryRowContext(ctx, `UPDATE instances SET rootfs_pool=?, rootfs_token=?, rootfs_move=?, rootfs_size_bytes=?, updated_at=?
+		WHERE id=? AND name=? AND kind='vm' AND state='stopped' AND firecracker_pid=0
+		AND rootfs_path=? AND rootfs_size_bytes=? AND rootfs_pool=? AND rootfs_token=? AND rootfs_move=? AND updated_at=? RETURNING `+instanceColumns,
+		next.Pool, next.Token, journal, size, timeString(time.Now().UTC()), prev.ID, prev.Name, prev.RootFSPath, prev.RootFSSizeBytes,
+		prev.RootFSBinding.Pool, prev.RootFSBinding.Token, prev.RootFSMove, timeString(prev.UpdatedAt))
+	current, err := scanInstance(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("instance %q changed or is not a stopped VM", prev.Name)
+	}
+	if err != nil {
+		return err
+	}
+	// Cancellation can close RETURNING rows asynchronously during commit.
+	// On an uncertain result, recovery must reload the binding from disk.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	*prev = current
+	return nil
+}
+
 func (s *Store) UpdateInstance(ctx context.Context, inst model.Instance) error {
 	return s.updateInstance(ctx, inst, nil)
 }
@@ -166,7 +203,8 @@ func (s *Store) updateInstance(ctx context.Context, inst model.Instance, restore
 			guest_addr = ?, gateway_addr = ?, firecracker_pid = ?, tailscale_name = ?,
 			tailscale_ip = ?, last_error = ?, deleted_at = ?, start_request_id = ?, start_boot_id = ?, tailnet_node_id = ?, image = ?, kind = ?,
 			restore_operation = COALESCE(?, restore_operation)
-		WHERE name = ? AND (? IS NULL OR id = ?)
+		WHERE name = ? AND (? IS NULL OR id = ?) AND rootfs_pool = ? AND rootfs_token = ? AND rootfs_move = ''
+		AND (rootfs_token = '' OR rootfs_size_bytes = ?)
 	`,
 		inst.State,
 		timeString(inst.UpdatedAt),
@@ -193,19 +231,17 @@ func (s *Store) updateInstance(ctx context.Context, inst model.Instance, restore
 		inst.LastError,
 		nullableTime(inst.DeletedAt),
 		inst.StartRequestID, inst.StartBootID, inst.TailnetNodeID, inst.Image, inst.KindName(),
-		restore, inst.Name, restore, inst.ID,
+		restore, inst.Name, restore, inst.ID, inst.RootFSBinding.Pool, inst.RootFSBinding.Token, inst.RootFSSizeBytes,
 	)
 	if err != nil {
 		return fmt.Errorf("update instance %s: %w", inst.Name, err)
 	}
-	if restore != nil {
-		n, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n != 1 {
-			return fmt.Errorf("instance %q changed during restore", inst.Name)
-		}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("instance %q changed during update", inst.Name)
 	}
 	return nil
 }
@@ -233,21 +269,16 @@ func (s *Store) UpdateInstanceRuntime(ctx context.Context, observed, updated mod
 	return nil
 }
 
-func (s *Store) GetInstance(ctx context.Context, name string) (model.Instance, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, state, created_at, updated_at, created_by_user, created_by_node,
-			vcpu_count, memory_mib, memory_mode, memory_pool_id, rootfs_size_bytes,
+const instanceColumns = `id, name, state, created_at, updated_at, created_by_user, created_by_node,
+			vcpu_count, memory_mib, memory_mode, memory_pool_id, rootfs_size_bytes, rootfs_pool, rootfs_token, rootfs_move,
 			rootfs_path, kernel_path, initrd_path, socket_path, log_path, serial_log_path,
 			tap_device, guest_mac, network_cidr, host_addr, guest_addr, gateway_addr,
-			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network
-		FROM instances
-		WHERE name = ?
-	`, name)
-	inst, err := scanInstance(row.Scan)
-	if err != nil {
-		return model.Instance{}, err
-	}
-	return inst, nil
+			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network`
+
+const selectInstances = `SELECT ` + instanceColumns + ` FROM instances`
+
+func (s *Store) GetInstance(ctx context.Context, name string) (model.Instance, error) {
+	return scanInstance(s.db.QueryRowContext(ctx, selectInstances+` WHERE name = ?`, name).Scan)
 }
 
 func (s *Store) FindInstance(ctx context.Context, name string) (model.Instance, bool, error) {
@@ -316,14 +347,7 @@ func (s *Store) DeleteInstance(ctx context.Context, name string) error {
 }
 
 func (s *Store) ListInstances(ctx context.Context, includeDeleted bool) ([]model.Instance, error) {
-	query := `
-		SELECT id, name, state, created_at, updated_at, created_by_user, created_by_node,
-			vcpu_count, memory_mib, memory_mode, memory_pool_id, rootfs_size_bytes,
-			rootfs_path, kernel_path, initrd_path, socket_path, log_path, serial_log_path,
-			tap_device, guest_mac, network_cidr, host_addr, guest_addr, gateway_addr,
-			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network
-		FROM instances
-	`
+	query := selectInstances
 	if !includeDeleted {
 		query += ` WHERE state <> 'deleted'`
 	}
@@ -870,6 +894,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		{name: "memory_mode", decl: "TEXT NOT NULL DEFAULT 'fixed'"},
 		{name: "memory_pool_id", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "rootfs_size_bytes", decl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "rootfs_pool", decl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "rootfs_token", decl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "rootfs_move", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "start_request_id", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "start_boot_id", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "restore_operation", decl: "TEXT NOT NULL DEFAULT ''"},
@@ -1000,6 +1027,7 @@ func scanInstance(scan func(dest ...any) error) (model.Instance, error) {
 		&inst.MemoryMode,
 		&inst.MemoryPoolID,
 		&inst.RootFSSizeBytes,
+		&inst.RootFSBinding.Pool, &inst.RootFSBinding.Token, &inst.RootFSMove,
 		&inst.RootFSPath,
 		&inst.KernelPath,
 		&inst.InitrdPath,
@@ -1023,6 +1051,9 @@ func scanInstance(scan func(dest ...any) error) (model.Instance, error) {
 			return model.Instance{}, err
 		}
 		return model.Instance{}, fmt.Errorf("scan instance: %w", err)
+	}
+	if !inst.RootFSBinding.Valid() || inst.RootFSBinding.Managed() && inst.KindName() != model.KindVM {
+		return model.Instance{}, fmt.Errorf("invalid rootfs binding for %q", inst.Name)
 	}
 	var err error
 	inst.CreatedAt, err = parseTime(createdAt)

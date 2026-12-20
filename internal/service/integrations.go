@@ -598,6 +598,11 @@ func parseNewArgs(args []string) (string, provision.CreateOptions, []string, err
 				return "", provision.CreateOptions{}, nil, fmt.Errorf("invalid memory pool name %q\n%s", poolName, newUsage())
 			}
 			opts.MemoryPoolName = poolName
+		case "--storage":
+			if opts.Storage != "" || !validIntegrationName.MatchString(value) {
+				return "", provision.CreateOptions{}, nil, errors.New("--storage requires one pool alias or btrfs")
+			}
+			opts.Storage = value
 		case "--rootfs-size":
 			if seenRootFSSize {
 				return "", provision.CreateOptions{}, nil, fmt.Errorf("%s specified more than once\n%s", key, newUsage())

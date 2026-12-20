@@ -184,6 +184,33 @@ func TestAggregatePartialAndUnsafeResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestRootFSStorageRouting(t *testing.T) {
+	var mutations []string
+	r := router(func(h front.Host, args []string, _ io.Reader, out io.Writer) error {
+		command := strings.Join(args, " ")
+		if strings.HasPrefix(command, "--json placement ") {
+			if command != "--json placement pg --pool memory --storage thin" {
+				t.Errorf("unexpected placement: %s", command)
+			}
+			_, err := fmt.Fprintf(out, `{"eligible":%t}`, h.Name == "b")
+			return err
+		}
+		mutations = append(mutations, h.Name+": "+command)
+		return nil
+	})
+	for _, cmd := range []string{"create pg --pool memory --storage thin", "--json disk move b/pg --storage btrfs"} {
+		if _, _, err := run(r, strings.Fields(cmd)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := run(r, "orb", "new", "pg", "--storage=thin"); err == nil {
+		t.Fatal("accepted Orb storage selection")
+	}
+	if !reflect.DeepEqual(mutations, []string{"b: new pg --pool memory --storage thin", "b: --json disk move pg --storage btrfs"}) {
+		t.Fatal(mutations)
+	}
+}
+
 func TestPlacementEligibilityAndNoRetry(t *testing.T) {
 	var mu sync.Mutex
 	var creates []string

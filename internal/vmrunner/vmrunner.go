@@ -119,27 +119,28 @@ type Metadata struct {
 }
 
 type StartRequest struct {
-	Volumes             []string  `json:"volumes,omitempty"`
-	DiscardState        bool      `json:"discard_state,omitempty"`
-	Kind                string    `json:"kind,omitempty"`
-	KernelPath          string    `json:"kernel_path,omitempty"`
-	InitrdPath          string    `json:"initrd_path,omitempty"`
-	InstanceID          string    `json:"instance_id"`
-	RequestID           string    `json:"request_id"`
-	HostBootID          string    `json:"host_boot_id"`
-	Name                string    `json:"name"`
-	TapDevice           string    `json:"tap_device"`
-	GuestMAC            string    `json:"guest_mac"`
-	GuestAddr           string    `json:"guest_addr"`
-	GatewayAddr         string    `json:"gateway_addr"`
-	Nameservers         []string  `json:"nameservers,omitempty"`
-	VCPUCount           int64     `json:"vcpu_count"`
-	MemoryMiB           int64     `json:"memory_mib"`
-	MemoryMode          string    `json:"memory_mode,omitempty"`
-	MemoryPoolName      string    `json:"memory_pool_name,omitempty"`
-	MemoryPoolSizeBytes int64     `json:"memory_pool_size_bytes,omitempty"`
-	KernelArgs          string    `json:"kernel_args,omitempty"`
-	Bootstrap           Bootstrap `json:"bootstrap"`
+	RootFS              *BlockVolume `json:"rootfs,omitempty"`
+	Volumes             []string     `json:"volumes,omitempty"`
+	DiscardState        bool         `json:"discard_state,omitempty"`
+	Kind                string       `json:"kind,omitempty"`
+	KernelPath          string       `json:"kernel_path,omitempty"`
+	InitrdPath          string       `json:"initrd_path,omitempty"`
+	InstanceID          string       `json:"instance_id"`
+	RequestID           string       `json:"request_id"`
+	HostBootID          string       `json:"host_boot_id"`
+	Name                string       `json:"name"`
+	TapDevice           string       `json:"tap_device"`
+	GuestMAC            string       `json:"guest_mac"`
+	GuestAddr           string       `json:"guest_addr"`
+	GatewayAddr         string       `json:"gateway_addr"`
+	Nameservers         []string     `json:"nameservers,omitempty"`
+	VCPUCount           int64        `json:"vcpu_count"`
+	MemoryMiB           int64        `json:"memory_mib"`
+	MemoryMode          string       `json:"memory_mode,omitempty"`
+	MemoryPoolName      string       `json:"memory_pool_name,omitempty"`
+	MemoryPoolSizeBytes int64        `json:"memory_pool_size_bytes,omitempty"`
+	KernelArgs          string       `json:"kernel_args,omitempty"`
+	Bootstrap           Bootstrap    `json:"bootstrap"`
 	// Zero preserves the default and the payload digest of pre-timeout starts.
 	ShutdownTimeoutSeconds int `json:"shutdown_timeout_seconds,omitempty"`
 }
@@ -234,6 +235,9 @@ func (c *Client) StartInstanceVM(ctx context.Context, req StartRequest) (StartRe
 	// without its data drives or with a shorter shutdown deadline.
 	if len(req.Volumes) > 0 || req.ShutdownTimeoutSeconds != 0 {
 		endpoint = "/vm/start-managed-v1"
+	}
+	if req.RootFS != nil {
+		endpoint = "/vm/start-root-lv-v1"
 	}
 	if err := c.post(ctx, endpoint, req, &resp); err != nil {
 		return StartResponse{}, err
@@ -441,6 +445,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/start-v2", s.handleStart)
 	mux.HandleFunc("/vm/start-state-v1", s.handleStart)
 	mux.HandleFunc("/vm/start-managed-v1", s.handleStart)
+	mux.HandleFunc("/vm/start-root-lv-v1", s.handleStart)
 	mux.HandleFunc("/vm/boot-artifacts-v1", s.handleBootArtifacts)
 	mux.HandleFunc("/vm/start-result", s.handleStartResult)
 	mux.HandleFunc("/vm/stop", s.handleStop)
@@ -858,6 +863,10 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, errors.New("image-aware start requires a kernel path"))
 		return
 	}
+	if (r.URL.Path == "/vm/start-root-lv-v1") != (req.RootFS != nil) {
+		respondError(w, http.StatusBadRequest, errors.New("rootfs binding does not match start endpoint"))
+		return
+	}
 	s.startAdmission.RLock()
 	defer s.startAdmission.RUnlock()
 	if s.draining {
@@ -970,7 +979,7 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 	if err != nil {
 		return StartResponse{}, err
 	}
-	if err := validateStartRuntimeFiles(bootConfig, paths); err != nil {
+	if err := validateStartRuntimeFiles(bootConfig, paths, req.RootFS == nil); err != nil {
 		return StartResponse{}, err
 	}
 	resume, err := s.checkRAMState(ctx, req)
@@ -1462,6 +1471,11 @@ func liveProcessPIDs(pids []int) []int {
 var dataVolumeID = model.VolumeID
 
 func (r StartRequest) Validate() error {
+	if b := r.RootFS; b != nil {
+		if r.Kind != model.KindVM || r.RequestID == "" || !rootInstance.MatchString(r.InstanceID) || !b.validRoot() {
+			return errors.New("rootfs requires a managed VM and an ext4 LV claim")
+		}
+	}
 	if len(r.Volumes) > 8 || (len(r.Volumes) > 0 && (r.Kind != "vm" || r.RequestID == "")) {
 		return errors.New("data drives require a managed VM with at most eight volumes")
 	}
@@ -1796,13 +1810,16 @@ func validateHostSocketPaths(cfg ServerConfig, name, kind string) error {
 	return nil
 }
 
-func validateStartRuntimeFiles(cfg ServerConfig, paths instanceRuntimePaths) error {
-	for label, path := range map[string]string{
+func validateStartRuntimeFiles(cfg ServerConfig, paths instanceRuntimePaths, image bool) error {
+	files := map[string]string{
 		"firecracker binary": cfg.FirecrackerBinary,
 		"jailer binary":      cfg.JailerBinary,
 		"kernel":             cfg.KernelPath,
-		"rootfs":             paths.RootFSPath,
-	} {
+	}
+	if image {
+		files["rootfs"] = paths.RootFSPath
+	}
+	for label, path := range files {
 		if _, err := os.Stat(path); err != nil {
 			return fmt.Errorf("stat %s %s: %w", label, path, err)
 		}

@@ -59,6 +59,12 @@ All instance state, event history, command audits, and authorization decisions a
 
 When a new VM or Orb is created, the base rootfs is reflink-cloned on btrfs into a dedicated `instances/<name>/disk` subvolume. This gives each instance its own writable `rootfs.img` while initially sharing data extents. All base rootfs images must be on the same btrfs filesystem as the data-root subvolume. Legacy stopped instances migrate automatically on start using a durable journal; see [storage migration](operations.md#storage-layout-migration).
 
+For an optional [managed system disk](ssh-commands.md#vm-system-disks), the runner
+copies the prepared image to a thin or thick LV and checks the flushed bytes
+against the source digest. SQLite records the local pool and claim token together
+with the move journal. Only the runner opens the device. It maps drive zero
+separately from data volumes, even one named `rootfs`.
+
 ### Network helper
 
 A root-only helper process owns all TAP device creation, iptables MASQUERADE rules, and FORWARD rules. The main `srv` process communicates with it over a unix socket.

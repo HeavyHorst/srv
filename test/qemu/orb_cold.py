@@ -35,6 +35,13 @@ def prepare_orb(base, root, libraries):
 
 
 def run(base, guest, args, archive):
+    shared = base / 'shared'
+    with shared.open('xb') as f:
+        f.truncate(4 << 30)
+    subprocess.run(['mkfs.btrfs', '-q', shared], check=True)
+    with guest(args, archive, base / 'shared.log', 'life-shared', disk=shared) as a:
+        a.until('ORB-SHARED ')
+        a.until('SRV-PASS shared')
     source, vault = base / 'source', base / 'vault'
     # The second offload needs space for both the retained base and the new disk.
     for disk, size in ((source, 4 << 30), (vault, 512 << 20)):

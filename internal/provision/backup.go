@@ -144,7 +144,7 @@ func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo
 	if _, err := p.requireBackupVM(ctx, name); err != nil {
 		return BackupInfo{}, err
 	}
-	if err := p.ensureHostDiskCapacity(ctx, "", 0); err != nil {
+	if err := p.checkDiskBudget(0); err != nil {
 		return BackupInfo{}, err
 	}
 	inst, err := p.requireExistingInstance(ctx, name)
@@ -349,7 +349,7 @@ func (p *Provisioner) restoreImages(ctx context.Context, name, backupID string, 
 	if _, err := p.requireBackupVM(ctx, name); err != nil {
 		return model.Instance{}, BackupInfo{}, err
 	}
-	if err := p.ensureHostDiskCapacity(ctx, "", 0); err != nil {
+	if err := p.checkDiskBudget(0); err != nil {
 		return model.Instance{}, BackupInfo{}, err
 	}
 	if err := p.migrationFence(ctx, name); err != nil {
@@ -536,6 +536,9 @@ func (p *Provisioner) requireExistingInstance(ctx context.Context, name string) 
 	}
 	if inst.State == model.StateStopping || inst.State == model.StateDeleting {
 		return model.Instance{}, fmt.Errorf("instance %q has unfinished lifecycle cleanup (%s)", name, inst.State)
+	}
+	if err := requireImageRoot(inst); err != nil {
+		return model.Instance{}, err
 	}
 	// Callers hold the lifecycle lock through hydration and disk consumption.
 	// Running backups may use a hot disk, but must never restore over a runtime.

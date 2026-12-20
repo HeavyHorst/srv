@@ -52,6 +52,9 @@ func (p *Provisioner) AdvancePreCopy(ctx context.Context, inst model.Instance, a
 		return j, nil
 	}
 	if action == "pre-create" {
+		if err := requireImageRoot(inst); err != nil {
+			return j, err
+		}
 		if j.ID != "" || seen.InstanceID != inst.ID || seen.Target == "" || inst.KindName() != model.KindVM || inst.StartRequestID == "" {
 			return j, errors.New("pre-copy already exists or source is not a bound VM")
 		}

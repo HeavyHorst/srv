@@ -290,6 +290,13 @@ python3 test/qemu/run.py lifecycle --kernel "$QEMU_KERNEL" --modules "$MODULE_DI
 ```
 
 The mixed-volume host uses two disposable virtual disks for RAW and LVM.
+It first boots VMs from thin and thick root LVs. Each guest checks ext4 growth,
+its filesystem UUID and a random payload after moves through Btrfs and the other
+pool. A full VG must leave the original bootable. Deletion must leave only the
+thin pool. The provision tests inject lost replies during allocation, copy,
+release and growth. The `orb-cold` suite boots twelve Orbs from one shared base
+and reports filesystem usage and mean time to readiness as `ORB-SHARED`.
+
 Its Firecracker guest mounts an XFS LV, an ext4 thin LV, a raw device and a
 Btrfs-backed image. It checks persistence and growth, then boots after volume
 and VM restores. The test releases a RAW claim with the alias configuration

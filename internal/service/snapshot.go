@@ -182,6 +182,12 @@ func (a *App) cmdSnapshot(ctx context.Context, args []string, lease *commandGate
 }
 
 func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) {
+	// External backups also enter here via snapshot create. Check after the
+	// command drain so no rootfs move can race the image-only capture.
+	instances, err := a.provisioner.SnapshotInstances(ctx)
+	if err != nil {
+		return dataSnapshotInfo{}, err
+	}
 	dataDir := a.cfg.DataDirAbs()
 	if err := ensureBtrfsSubvolume(dataDir); err != nil {
 		return dataSnapshotInfo{}, err
@@ -201,10 +207,6 @@ func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) 
 	paths, err := inventorySnapshotDisks(dataDir, snapshotSubvolume)
 	if err != nil {
 		return dataSnapshotInfo{}, err
-	}
-	instances, err := a.store.ListInstances(ctx, false)
-	if err != nil {
-		return dataSnapshotInfo{}, fmt.Errorf("snapshot instance inventory: %w", err)
 	}
 	inventory := make(map[string]bool, len(paths))
 	for _, path := range paths {

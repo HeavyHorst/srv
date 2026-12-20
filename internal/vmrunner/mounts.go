@@ -114,25 +114,36 @@ func (s *Server) blockDrives(req StartRequest) (map[int]*blockDrive, error) {
 	blocks := make(map[int]*blockDrive)
 	var p blockPolicy
 	var claims blockClaims
+	bind := func(index int, id string, b BlockVolume) error {
+		if claims == nil {
+			var err error
+			p, claims, err = readBlockState()
+			if err != nil {
+				return err
+			}
+		}
+		c, err := claims.lookup(p, BlockRequest{Name: req.Name, ID: id, Block: b})
+		if err != nil {
+			return err
+		}
+		blocks[index] = &blockDrive{blockClaim: c}
+		return nil
+	}
+	if req.RootFS != nil {
+		if err := bind(0, RootClaimID(req.InstanceID), *req.RootFS); err != nil {
+			return nil, err
+		}
+	}
 	for i, id := range req.Volumes {
 		b, err := readBlockBinding(filepath.Join(s.config.InstancesDir, req.Name, "volumes", id))
 		if err != nil {
 			return nil, err
 		}
-		if b == nil {
-			continue
-		}
-		if claims == nil {
-			p, claims, err = readBlockState()
-			if err != nil {
+		if b != nil {
+			if err := bind(i+1, id, *b); err != nil {
 				return nil, err
 			}
 		}
-		c, err := claims.lookup(p, BlockRequest{Name: req.Name, ID: id, Block: *b})
-		if err != nil {
-			return nil, err
-		}
-		blocks[i+1] = &blockDrive{blockClaim: c}
 	}
 	return blocks, nil
 }
@@ -203,7 +214,7 @@ func (c *blockDrive) verifyAttached(ctx context.Context, pid int) error {
 		if seq != c.seq {
 			return errors.New("disk changed during Firecracker attachment")
 		}
-		return c.inspect(ctx, fd, c.Rdev, false)
+		return c.inspect(ctx, fd, c.Rdev, false, true)
 	}
 	return errors.New("Firecracker has not opened the block device")
 }

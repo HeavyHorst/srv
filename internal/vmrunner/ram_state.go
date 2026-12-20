@@ -171,6 +171,9 @@ func (s *Server) discardRAMState(name string) error {
 // Probe the actual rename boundary, including distinct mounts of one device
 // and Btrfs subvolumes. Reject unsupported layouts before recording save intent.
 func (s *Server) checkRAMStateLayout(r *startReceipt) error {
+	if r.RootLV {
+		return errors.New("cannot verify RAM snapshot against an LV rootfs")
+	}
 	name := r.Name
 	jail, err := resolveJailerRuntimePaths(s.config.JailerBaseDir, s.config.FirecrackerBinary, name)
 	if err != nil {

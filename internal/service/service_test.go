@@ -1069,6 +1069,7 @@ func TestCmdInspectFormatsInstanceAndEvents(t *testing.T) {
 		"created-by: alice@example.com via laptop\n",
 		"vcpus: 4\n",
 		"memory: 4096 MiB\n",
+		"rootfs-storage: btrfs\n",
 		"rootfs-size: 8.0 GiB\n",
 		"tailscale-name: alpha.tailnet\n",
 		"tailscale-ip: 100.64.0.10\n",
@@ -1566,6 +1567,7 @@ func TestDispatchHelpPermissions(t *testing.T) {
 		topic       string
 		admin, json bool
 	}{
+		{"disk move", true, true}, {"create", false, true},
 		{"volume grow", true, true}, {"volume create", false, true}, {"volume attach", false, true},
 		{"volume policy", true, true}, {"volume move", true, true},
 		{"volume delete", false, true}, {"migration abort", true, true}, {"integration list", true, true}, {"orb bootstrap", false, false}, {"external-backup restore-vm", true, false}, {"help", false, true},

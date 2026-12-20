@@ -48,6 +48,8 @@ Use `help volume --host HOST` or `--json help --host HOST` for one backend.
 | `new <name> --ram <size>` | Create with custom memory (`2G`, `512M`, or MiB integer) |
 | `new <name> --pool <name> --ram <size>` | Create a pooled-memory VM in an existing memory pool |
 | `new <name> --rootfs-size <size>` | Create with custom rootfs size |
+| `new <name> --storage <pool>` | Admin: create with a managed ext4 root LV. `create` is an alias for `new`. |
+| `disk move <name> --storage <pool>` | Admin: move a stopped VM's system disk to a pool or back to `btrfs`. |
 | `list` | Show visible VMs (all for admins, own for regular users) |
 | `orb list` | Show visible Orbs only |
 | `list --all` | Show both workload kinds, still subject to ownership rules |
@@ -256,6 +258,31 @@ the source itself. Host snapshots still require explicit hydration and purge. Se
 All flags can be combined except `--pool` and `--fixed-memory`, which are mutually exclusive. Omitted flags keep the current value.
 
 For pooled VMs, `resize --ram` keeps the VM in the same pool unless `--pool` or `--fixed-memory` is also supplied. The VM or Orb must be stopped, and the final guest-visible RAM must fit within the target pool's reservation when using a pool. Both `resize --pool` and `resize --fixed-memory` without `--ram` preserve the current RAM size. Fixed-memory host capacity is checked on the next start; leaving a pool does not delete it or release its reservation.
+
+## VM system disks
+
+VMs default to Btrfs. Orbs always share their Btrfs base. For a VM, use a pool
+alias from the runner's `/etc/srv/volumes.json`. `--pool` still selects RAM.
+The guest sees the same ext4 filesystem on `/dev/vda` after a move. Data volumes
+do not move. `inspect` shows the active pool as `rootfs-storage`.
+
+Stop the VM before moving, growing or checking the filesystem. LV growth and
+`fsck` require admin access. Sizes must match whole VG extents. Thin pools need
+zeroing enabled and space for the copy, including metadata. Keep room on Btrfs
+for staging when creating a VM or moving back.
+
+After an interruption repeat `disk move` with the same target, or `resize` with
+the same size. Before the switch, selecting the source pool cancels the move.
+After the switch, retrying only releases the old disk. If creation stopped during
+conversion, finish the move and start the existing VM.
+If ext4 repair fails during growth, leave the VM stopped. Have the host admin
+repair the verified LV offline, then retry the same resize. Never shrink the LV
+or clear the pending operation by hand.
+
+Move back to `btrfs` before backups, migration, cold offload, templates or
+kernel upgrades. A managed root LV or a pending move blocks **host-wide**
+snapshots, including scheduled external backups. Use a test host until your
+backup workflow supports these disks.
 
 ## VM data volumes
 

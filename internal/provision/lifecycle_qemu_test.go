@@ -133,6 +133,55 @@ func TestQEMULifecycle(t *testing.T) {
 		}
 	}
 	switch *phase {
+	case "shared":
+		// Keep all clones on disk, but boot in sequence so a small nested
+		// KVM host can run the same test as a production-sized machine.
+		p.cfg.VMNetworkCIDR = "10.0.0.0/26"
+		p.cfg.ExtraKernelArgs = "quiet shared"
+		var fs syscall.Statfs_t
+		used := func() int64 {
+			must(exec.Command("btrfs", "filesystem", "sync", "/disk").Run())
+			must(syscall.Statfs("/disk", &fs))
+			return int64(fs.Blocks-fs.Bfree) * fs.Bsize
+		}
+		before := used()
+		const count = 12
+		var elapsed time.Duration
+		var parent string
+		for n := range count {
+			name := fmt.Sprintf("shared-%d", n)
+			tap := tapName(name)
+			must(exec.Command("ip", "tuntap", "add", "dev", tap, "mode", "tap", "user", "101").Run())
+			must(exec.Command("ip", "link", "set", tap, "up").Run())
+			started := time.Now()
+			vm, err := p.Create(ctx, name, model.Actor{UserLogin: "admin"}, CreateOptions{Kind: model.KindOrb, MemoryMiB: 256, VCPUCount: 1})
+			must(err)
+			elapsed += time.Since(started)
+			if vm.State != model.StateReady {
+				t.Fatal(name, vm.State)
+			}
+			id, err := storage.ValidateDiskSubvolume(ctx, filepath.Dir(vm.RootFSPath))
+			must(err)
+			if id.ParentUUID == "" || n > 0 && id.ParentUUID != parent {
+				t.Fatal("different image ancestry", id)
+			}
+			parent = id.ParentUUID
+			_, err = p.Stop(ctx, name)
+			must(err)
+		}
+		delta := used() - before
+		fmt.Printf("ORB-SHARED count=%d bytes=%d mean_create_ms=%d\n", count, delta, (elapsed / count).Milliseconds())
+		if delta >= count*(128<<20)/2 {
+			t.Fatal("unexpected physical usage", delta)
+		}
+	case "rootfs":
+		if !strings.Contains(string(cmdline), "srv.mode=life-volumes") {
+			t.Fatal("rootfs tests require the disposable volumes host")
+		}
+		p.SetCleanup("source", func(context.Context, model.Instance) error { return nil })
+		for _, pool := range []string{"thin", "fast"} {
+			t.Run("rootfs-"+pool, func(t *testing.T) { testRootFSLifecycle(t, p, pool) })
+		}
 	case "orb", "wake":
 		vm := provisionTestInstance(cfg, name, model.StateStopped, time.Now())
 		if *phase == "orb" {

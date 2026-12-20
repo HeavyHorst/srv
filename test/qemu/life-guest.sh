@@ -16,7 +16,19 @@ $bb ip route add 169.254.169.254/32 dev eth0
 nonce=$($bb wget -qO- http://169.254.169.254/srv/boot_nonce)
 echo "$nonce" >/attempt
 dirs='/ /db /log'
-if $bb grep -qw mixed /proc/cmdline; then
+if $bb grep -qw rootdisk /proc/cmdline; then
+    dirs=/
+    if $bb grep -qw seed /proc/cmdline; then
+        $bb dd if=/dev/urandom of=/proof bs=1M count=4
+    else
+        # The original image was 32 MiB. Check ext4, not just vda capacity.
+        set -- $($bb stat -f -c '%b %S' /)
+        [ "$(( $1 * $2 ))" -gt 50331648 ]
+    fi
+    # ext4 superblock (1024) + s_uuid (0x68).
+    uuid=$($bb hexdump -s 1128 -n 16 -e '16/1 "%02x"' /dev/vda)
+    echo "root-proof $nonce $uuid $($bb sha256sum /proof)"
+elif $bb grep -qw mixed /proc/cmdline; then
     $bb mount -t sysfs sysfs /sys
     $bb mount -t xfs /dev/vdb /db
     $bb mount -t ext4 /dev/vdd /raw
@@ -31,7 +43,7 @@ if $bb grep -qw mixed /proc/cmdline; then
 else
     $bb mount /dev/vdb /db
 fi
-$bb mount /dev/vdc /log
+if ! $bb grep -qw rootdisk /proc/cmdline; then $bb mount /dev/vdc /log; fi
 for dir in $dirs; do
     case " $($bb cat /proc/cmdline) " in
         *' seed '*) echo "$dir-before" >"$dir/value"; echo stale >"$dir/deleted" ;;

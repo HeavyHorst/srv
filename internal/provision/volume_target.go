@@ -177,12 +177,22 @@ func (op *blockOperation) targetAllocation(f io.ReaderAt) (vmrunner.BlockRequest
 	return alloc, nil
 }
 
-func (p *Provisioner) writeTarget(ctx context.Context, root string, op *blockOperation, f *os.File) error {
+func (p *Provisioner) imageWriter(ctx context.Context, f *os.File) (func(vmrunner.BlockRequest) error, error) {
 	runner, ok := p.vmRunner.(interface {
 		WriteVolumeTarget(context.Context, vmrunner.BlockRequest, io.Reader) error
 	})
 	if !ok {
-		return errors.New("runner does not support volume targets")
+		return nil, errors.New("runner does not support volume targets")
+	}
+	return func(q vmrunner.BlockRequest) error {
+		return runner.WriteVolumeTarget(ctx, q, transfer.Reader(ctx, f, transfer.Read, ""))
+	}, nil
+}
+
+func (p *Provisioner) writeTarget(ctx context.Context, root string, op *blockOperation, f *os.File) error {
+	write, err := p.imageWriter(ctx, f)
+	if err != nil {
+		return err
 	}
 	q := &op.Request
 	if q.Block.Token == "" {
@@ -209,7 +219,7 @@ func (p *Provisioner) writeTarget(ctx context.Context, root string, op *blockOpe
 			return err
 		}
 	}
-	if err := runner.WriteVolumeTarget(ctx, *q, transfer.Reader(ctx, f, transfer.Read, "")); err != nil {
+	if err := write(*q); err != nil {
 		return err
 	}
 	return op.transition(root, "target-verified")

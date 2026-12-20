@@ -186,7 +186,7 @@ def initramfs(args, base, mode):
         prepare(args, base, root)
         binaries.update({name: tool(name) for name in ('ip', 'btrfs', 'cp', 'mkfs.ext4', 'debugfs', 'losetup', 'e2fsck')})
         if args.mode == 'lifecycle':
-            binaries.update({name: tool(name) for name in ('lvm', 'thin_check', 'mkfs.xfs')})
+            binaries.update({name: tool(name) for name in ('lvm', 'thin_check', 'mkfs.xfs', 'resize2fs')})
             for name in ('vgcreate', 'lvs', 'lvcreate', 'lvextend', 'lvremove'):
                 (root / 'sbin' / name).symlink_to('lvm')
         if args.mode == 'orb-cold':

@@ -48,6 +48,8 @@ def run(base, guest, args, archive):
         a.until('--- PASS: TestRestoreCrashRecovery (')
         for cut in ('root-only', 'cloning', 'prepared', 'partial', 'root', 'exchange', 'committed'):
             a.until(f'--- PASS: TestRestoreCrashRecovery/{cut} (')
+        for pool in ('thin', 'fast'):
+            a.until(f'--- PASS: TestQEMULifecycle/rootfs-{pool} (')
         a.until('SRV-PASS volumes')
     with guest(args, archive, base / 'import.log', 'life-import', disk=data) as b:
         b.until('SRV-PASS import')

@@ -1,10 +1,13 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const VolumeIDPattern = `[a-z][a-z0-9-]{0,30}`
@@ -68,6 +71,25 @@ func NormalizeMemoryMode(mode string) string {
 	return MemoryModeFixed
 }
 
+// RootFSBinding is local to a host. The zero value selects the image at
+// RootFSPath. A portable instance must never carry a runner claim.
+type RootFSBinding struct {
+	Pool, Token string
+}
+
+func (b RootFSBinding) Managed() bool   { return b.Token != "" }
+func (b RootFSBinding) Storage() string { return cmp.Or(b.Pool, "btrfs") }
+
+var poolAlias = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func (b RootFSBinding) Valid() bool {
+	if b == (RootFSBinding{}) {
+		return true
+	}
+	id, err := uuid.Parse(b.Token)
+	return err == nil && id != uuid.Nil && id.String() == b.Token && b.Pool != "btrfs" && poolAlias.MatchString(b.Pool)
+}
+
 type Instance struct {
 	ID              string
 	Name            string
@@ -83,6 +105,8 @@ type Instance struct {
 	MemoryPoolID    string
 	RootFSSizeBytes int64
 	RootFSPath      string
+	RootFSBinding   RootFSBinding `json:"-"`
+	RootFSMove      string        `json:"-"`
 	KernelPath      string
 	InitrdPath      string
 	SocketPath      string

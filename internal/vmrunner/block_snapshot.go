@@ -51,7 +51,7 @@ func (claims blockClaims) createSnapshot(ctx context.Context, c blockClaim, regi
 	defer origin.Close()
 	// The live origin may already be open in Firecracker. Verify the same
 	// geometry and ownership without requiring the device to be idle.
-	if err := c.inspect(ctx, int(origin.Fd()), 0, false); err != nil {
+	if err := c.inspect(ctx, int(origin.Fd()), 0, false, false); err != nil {
 		return nil, err
 	}
 

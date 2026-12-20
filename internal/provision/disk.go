@@ -83,6 +83,9 @@ func cleanupDiskJournalTemps(dir string) error {
 // effect, under admission/lifecycle locks. No legacy data is removed until the
 // staged disk is durable, published, and the database points at it.
 func (p *Provisioner) ensureDiskLayout(ctx context.Context, inst *model.Instance) error {
+	if err := requireImageRoot(*inst); err != nil {
+		return err
+	}
 	if err := p.coldDiskFence(ctx, *inst, false); err != nil {
 		return err
 	}

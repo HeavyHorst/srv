@@ -76,13 +76,16 @@ func TestBackupRelease(t *testing.T) {
 }
 
 func TestBackupPendingGrace(t *testing.T) {
-	ref := backupRef{Token: uuid.NewString(), Generation: uuid.NewString()}
 	start := time.Now()
-	if ref.expired(start, time.Time{}) || ref.expired(start.Add(pendingBackupGrace-time.Second), start) || !ref.expired(start.Add(pendingBackupGrace), start) {
+	if backupPending.expired(start, time.Time{}) || backupPending.expired(start.Add(pendingBackupGrace-time.Second), start) || !backupPending.expired(start.Add(pendingBackupGrace), start) {
 		t.Fatal("pending reference grace not respected")
 	}
-	ref.Generation = ""
-	if !ref.expired(start, time.Time{}) {
+	if !backupRetired.expired(start, time.Time{}) {
 		t.Fatal("retired reference should be removed immediately")
+	}
+	for _, role := range []backupRole{backupConfirmed, backupEmpty, backupAmbiguous} {
+		if role.expired(start.Add(time.Hour), start) {
+			t.Fatal("expired protected slot", role)
+		}
 	}
 }

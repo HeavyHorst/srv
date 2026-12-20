@@ -56,6 +56,33 @@ const (
 	ExitCreateRejected = 3
 )
 
+// StopIntent is derived, never persisted. A cache stop may fall back to
+// shutdown; a strict save must produce a resumable image or fail.
+type StopIntent uint8
+
+const (
+	StopShutdown StopIntent = iota
+	StopCache
+	StopStrictSave
+)
+
+// RequestedStop decodes request flags, not the receipt's nested RAMCache bit.
+func RequestedStop(saveState, cacheState bool) StopIntent {
+	if saveState {
+		return StopStrictSave
+	}
+	if cacheState {
+		return StopCache
+	}
+	return StopShutdown
+}
+
+// StopRetryIntent applies to ordinary reconciliation, restart and migration.
+// Bound cache stops have their own lifecycle request, not an instance flag.
+func (i Instance) StopRetryIntent() StopIntent {
+	return RequestedStop(i.State == StateStopping && i.StopSaveState, false)
+}
+
 type Actor struct {
 	UserLogin   string
 	DisplayName string

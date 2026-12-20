@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -235,6 +236,25 @@ func TestBackupConfirm(t *testing.T) {
 		}
 	}
 	t.Setenv("USAGE", "1")
+	// A stale second disk must leave the entire group untouched.
+	other := c
+	other.ID, other.Block.Token, other.Identity = "logs", "other", "dm/uuid:LVM-ae"
+	other.ConfirmedBackup = backupRef{}
+	other.PendingBackup = backupRef{uuid.NewString(), uuid.NewString(), "dm/uuid:LVM-af", "LVM-ap", 4096, 3}
+	claims[other.Block.Token] = other
+	if err := atomicColdJSON(registry, claims, 0600); err != nil {
+		t.Fatal(err)
+	}
+	group := b
+	group.Requests = append(group.Requests, BlockRequest{Name: other.Name, ID: other.ID, Action: "snapshot", Block: other.Block})
+	if err := group.confirm(t.Context(), p, claims, registry); err == nil || !strings.Contains(err.Error(), "no matching pending backup") {
+		t.Fatal("expected rejection of second disk", err)
+	}
+	var persisted blockClaims
+	before, err := os.ReadFile(registry)
+	if err != nil || json.Unmarshal(before, &persisted) != nil || !maps.Equal(persisted, claims) || claims["source"] != c || claims["other"] != other {
+		t.Fatal("partial group promotion", err)
+	}
 	// Simulate failed retirement after durable publication of the new ref.
 	if err := b.confirm(t.Context(), p, claims, registry); err == nil {
 		t.Fatal("expected retirement error")

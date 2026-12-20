@@ -25,6 +25,26 @@ func freshConfirmation(at string, now time.Time) bool {
 	return err == nil && !confirmed.After(now) && now.Sub(confirmed) <= time.Minute
 }
 
+func preCopyAllowed(phase model.PreCopyPhase, action string) bool {
+	switch action {
+	case "pre-create":
+		return phase == model.PreCopyInitializing
+	case "pre-sync":
+		return phase.Active() && phase != model.PreCopyPruning
+	case "pre-confirm":
+		return phase == model.PreCopySyncing
+	case "pre-prune":
+		return phase == model.PreCopyPruning
+	case "pre-pause":
+		return phase.Active()
+	case "pre-abort":
+		return true // An admin can retire a malformed job without losing its tokens.
+	case "pre-remove":
+		return phase == model.PreCopyAborting || phase == model.PreCopyCompleted
+	}
+	return false
+}
+
 // AdvancePreCopy runs under the service instance lock. Every transition checks
 // the frontend's last observation so a delayed acknowledgement cannot promote
 // a superseded snapshot or dispose of another job's parent.
@@ -68,6 +88,10 @@ func (p *Provisioner) AdvancePreCopy(ctx context.Context, inst model.Instance, a
 	} else if j.ID == "" || j != seen {
 		return j, errors.New("pre-copy changed; check status")
 	}
+	phase := j.Phase()
+	if !preCopyAllowed(phase, action) {
+		return j, fmt.Errorf("cannot %s pre-copy in phase %s", action, phase)
+	}
 	switch action {
 	case "pre-pause":
 		j.Interval = 0
@@ -82,12 +106,9 @@ func (p *Provisioner) AdvancePreCopy(ctx context.Context, inst model.Instance, a
 		j.Aborting = true
 		j.Interval = 0
 	case "pre-remove":
-		if !j.Aborting {
-			return j, errors.New("pre-copy cleanup not started")
-		}
 		// A completed job can outlive the stopped source and its migration
 		// record. The runner checks the original token and snapshot receipt.
-		if j.Completed {
+		if phase == model.PreCopyCompleted {
 			q := vmrunner.MigrationDiskRequest{Action: "cleanup", Name: j.Name, InstanceID: j.InstanceID, Token: j.ID}
 			if _, err := p.migrationDiskRPC(ctx, q, nil, nil); err != nil {
 				return j, fmt.Errorf("final source snapshot cleanup pending: %w", err)
@@ -97,16 +118,13 @@ func (p *Provisioner) AdvancePreCopy(ctx context.Context, inst model.Instance, a
 	case "pre-prune":
 		j.Retired = ""
 	case "pre-create", "pre-sync", "pre-confirm":
-		if j.Aborting || j.Retired != "" || inst.StartRequestID != j.StartID || inst.State != model.StateReady {
-			return j, errors.New("pre-copy cleanup pending or VM start changed")
+		if inst.StartRequestID != j.StartID || inst.State != model.StateReady {
+			return j, errors.New("pre-copy VM start changed")
 		}
 		if err := p.liveMigrationFence(ctx, inst); err != nil {
 			return j, err
 		}
 		if action == "pre-confirm" {
-			if j.Pending == "" {
-				return j, errors.New("no pending generation")
-			}
 			j.Sample = model.PreCopySample{}
 			if sample != nil {
 				j.Sample = *sample
@@ -126,7 +144,7 @@ func (p *Provisioner) AdvancePreCopy(ctx context.Context, inst model.Instance, a
 				j.Estimate = estimateDowntime(j, now)
 			}
 			return j, p.store.ConfirmPreCopy(ctx, j)
-		} else if j.Pending == "" {
+		} else if phase != model.PreCopySyncing {
 			j.Pending = uuid.NewString()
 			// The previous snapshot existed by confirmation; the next cannot
 			// precede this request. Use that minimum gap, not request spacing.
@@ -143,8 +161,6 @@ func (p *Provisioner) AdvancePreCopy(ctx context.Context, inst model.Instance, a
 			// now. Neither its hash time nor its snapshot spacing is reliable.
 			j.RoundStarted = 0
 		}
-	default:
-		return j, errors.New("invalid pre-copy transition")
 	}
 	return j, p.store.SavePreCopy(ctx, j)
 }

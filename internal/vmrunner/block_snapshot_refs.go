@@ -19,6 +19,37 @@ type backupRef struct {
 	Size, ThinID                          int64
 }
 
+type backupRole uint8
+
+const (
+	backupEmpty backupRole = iota
+	backupPending
+	backupConfirmed
+	backupRetired
+	backupAmbiguous
+)
+
+// The second slot holds either a new candidate or the old parent awaiting
+// deletion after the atomic swap. Only the former can be confirmed.
+func (c *blockClaim) backupRole(ref backupRef) backupRole {
+	switch {
+	case ref == (backupRef{}):
+		return backupEmpty
+	case ref.Token == "" || ref.Identity == "" || ref.Token == c.SnapshotToken ||
+		c.PendingBackup.Token == c.ConfirmedBackup.Token ||
+		ref.Generation != "" && c.PendingBackup.Generation == c.ConfirmedBackup.Generation:
+		return backupAmbiguous
+	case ref == c.ConfirmedBackup && ref.Generation != "":
+		return backupConfirmed
+	case ref != c.PendingBackup:
+		return backupAmbiguous
+	case ref.Generation == "":
+		return backupRetired
+	default:
+		return backupPending
+	}
+}
+
 func (p blockPolicy) trackBackup(target string) bool {
 	for alias, pool := range p.Pools {
 		if opt := p.Options[alias].Incremental; pool == target && opt != nil && !*opt {
@@ -123,10 +154,10 @@ func (c blockClaim) setBackupActive(ctx context.Context, pool thinPool, ref back
 }
 
 func (claims blockClaims) dropRef(ctx context.Context, c *blockClaim, ref *backupRef, registry string) error {
-	if *ref == (backupRef{}) {
+	switch c.backupRole(*ref) {
+	case backupEmpty:
 		return nil
-	}
-	if ref.Identity == "" || ref.Token == c.SnapshotToken || c.PendingBackup.Token == c.ConfirmedBackup.Token {
+	case backupAmbiguous:
 		return errors.New("ambiguous backup ownership")
 	}
 	old := *c
@@ -146,6 +177,20 @@ func (claims blockClaims) dropBackups(ctx context.Context, c *blockClaim, regist
 	return claims.dropRef(ctx, c, &c.ConfirmedBackup, registry)
 }
 
+// Plan on a copy. Publish the whole group only after verifying every LV.
+func (c blockClaim) promoteBackup(generation string) (blockClaim, error) {
+	parent := c.backupRole(c.ConfirmedBackup)
+	if parent == backupConfirmed && c.ConfirmedBackup.Generation == generation {
+		return c, nil
+	}
+	if parent == backupAmbiguous || c.SnapshotToken != "" || c.PendingBackup.Generation != generation || c.backupRole(c.PendingBackup) != backupPending {
+		return c, errors.New("no matching pending backup")
+	}
+	c.ConfirmedBackup, c.PendingBackup = c.PendingBackup, c.ConfirmedBackup
+	c.PendingBackup.Generation = "" // A delayed confirmation cannot promote the retired parent.
+	return c, nil
+}
+
 func (b backupRequest) confirm(ctx context.Context, p blockPolicy, claims blockClaims, registry string) error {
 	var changed []blockClaim
 	for _, q := range b.Requests {
@@ -159,11 +204,12 @@ func (b backupRequest) confirm(ctx context.Context, p blockPolicy, claims blockC
 		if !strings.Contains(c.Target, "/") || !p.trackBackup(c.Target) {
 			continue
 		}
-		if c.ConfirmedBackup.Generation == b.Generation {
-			continue
+		next, err := c.promoteBackup(b.Generation)
+		if err != nil {
+			return err
 		}
-		if c.PendingBackup.Generation != b.Generation || c.SnapshotToken != "" {
-			return errors.New("no matching pending backup")
+		if next == c {
+			continue
 		}
 		pool, err := c.backupPool(ctx)
 		if err != nil {
@@ -178,15 +224,13 @@ func (b backupRequest) confirm(ctx context.Context, p blockPolicy, claims blockC
 		if pool.pressure || ref != c.PendingBackup {
 			return errors.New("unsafe backup reference")
 		}
-		// One durable group swap. A retired snapshot has no generation:
-		// even a delayed confirmation cannot promote it back.
-		c.ConfirmedBackup, c.PendingBackup = c.PendingBackup, c.ConfirmedBackup
-		c.PendingBackup.Generation = ""
-		claims[c.Block.Token] = c
-		changed = append(changed, c)
+		changed = append(changed, next)
 	}
 	if len(changed) == 0 {
 		return nil
+	}
+	for _, c := range changed {
+		claims[c.Block.Token] = c
 	}
 	if err := atomicColdJSON(registry, claims, 0600); err != nil {
 		return err
@@ -237,8 +281,8 @@ const pendingBackupGrace = 15 * time.Minute
 // Start the publication grace period only after acquiring the VM lock: an
 // earlier disk can already be pending while a later disk is still streaming.
 // Startup recovery handles pending slots across runner restarts.
-func (ref backupRef) expired(now, firstSeen time.Time) bool {
-	return ref.Token != "" && (ref.Generation == "" || !firstSeen.IsZero() && now.Sub(firstSeen) >= pendingBackupGrace)
+func (role backupRole) expired(now, firstSeen time.Time) bool {
+	return role == backupRetired || role == backupPending && !firstSeen.IsZero() && now.Sub(firstSeen) >= pendingBackupGrace
 }
 
 // A lost confirmation costs a full read, never a false parent.
@@ -300,7 +344,8 @@ func (s *Server) checkBackupPools(ctx context.Context, r blockRegistry, seen map
 		if !since.IsZero() {
 			next[pending.Token] = since
 		}
-		candidate := reap[old.Target] || pending.expired(time.Now(), since)
+		role := old.backupRole(pending)
+		candidate := reap[old.Target] || role.expired(time.Now(), since)
 		if !candidate && (pending.Token == "" || !since.IsZero()) {
 			continue
 		}
@@ -330,7 +375,7 @@ func (s *Server) checkBackupPools(ctx context.Context, r blockRegistry, seen map
 					if pool.pressure || !p.trackBackup(old.Target) {
 						return claims.dropBackups(ctx, &old, registry)
 					}
-					if pending.expired(time.Now(), since) {
+					if role.expired(time.Now(), since) {
 						return claims.dropRef(ctx, &old, &old.PendingBackup, registry)
 					}
 					return nil

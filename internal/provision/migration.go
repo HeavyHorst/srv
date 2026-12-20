@@ -59,11 +59,11 @@ func (p *Provisioner) TransferMigrationDisk(ctx context.Context, q vmrunner.Migr
 				return vmrunner.MigrationDiskResult{}, errors.New("pre-copy journal changed")
 			}
 			if q.Action == "cleanup" {
-				if j.Retired != q.Token {
+				if j.Phase() != model.PreCopyPruning || j.Retired != q.Token {
 					return vmrunner.MigrationDiskResult{}, errors.New("generation is not retired")
 				}
 			} else {
-				if inst.State != model.StateReady || j.Pending != q.Token || j.Confirmed != q.Previous || j.StartID != inst.StartRequestID {
+				if j.Phase() != model.PreCopySyncing || inst.State != model.StateReady || j.Pending != q.Token || j.Confirmed != q.Previous || j.StartID != inst.StartRequestID {
 					return vmrunner.MigrationDiskResult{}, errors.New("pre-copy round or VM start changed")
 				}
 				if err := p.liveMigrationFence(ctx, inst); err != nil {
@@ -264,7 +264,7 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 	}
 	// Before the runner accepts a strict save there is no RAM manifest yet.
 	// Neither a new migration nor a retry may replace it with a plain stop.
-	if inst.State == model.StateStopping && inst.StopSaveState {
+	if inst.StopRetryIntent() == model.StopStrictSave {
 		return m, errors.New("finish pending RAM save before migration")
 	}
 	if err := p.ramStateFence(name); err != nil {
@@ -273,7 +273,7 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 	if newAttempt {
 		if generation != "" {
 			j, err := p.store.PreCopy(ctx, inst.ID)
-			if err != nil || j.ID != token || j.Target != target || j.Confirmed != generation || j.Pending != "" || j.Aborting || j.StartID != inst.StartRequestID || inst.State != model.StateReady || j.Pool != opts.MemoryPoolName || j.Fixed != opts.FixedMemory {
+			if err != nil || j.ID != token || j.Target != target || j.Confirmed != generation || !j.Phase().CanCutover() || j.StartID != inst.StartRequestID || inst.State != model.StateReady || j.Pool != opts.MemoryPoolName || j.Fixed != opts.FixedMemory {
 				return m, errors.New("pre-copy changed before cutover")
 			}
 			if err := p.checkDowntime(inst, j); err != nil {

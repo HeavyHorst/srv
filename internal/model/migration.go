@@ -45,6 +45,47 @@ type PreCopy struct {
 	RemainingBytes   int64         `json:"remaining_bytes,omitempty"`
 }
 
+type PreCopyPhase string
+
+const (
+	PreCopyInitializing PreCopyPhase = "initializing"
+	PreCopySyncing      PreCopyPhase = "syncing"
+	PreCopyReady        PreCopyPhase = "ready"
+	PreCopyPruning      PreCopyPhase = "pruning"
+	PreCopyAborting     PreCopyPhase = "aborting"
+	PreCopyCompleted    PreCopyPhase = "completed-cleanup"
+	PreCopyInvalid      PreCopyPhase = "invalid"
+)
+
+// Phase is derived: SQLite retires a job in the same transaction as cutover.
+// Cleanup still owns every recorded token, even after a partial round.
+func (j PreCopy) Phase() PreCopyPhase {
+	switch {
+	case j.Aborting && j.Completed:
+		return PreCopyCompleted
+	case j.Aborting:
+		return PreCopyAborting
+	case j.Completed || j.Pending != "" && (j.Retired != "" || j.Pending == j.Confirmed) ||
+		j.Retired != "" && (j.Confirmed == "" || j.Retired == j.Confirmed):
+		return PreCopyInvalid
+	case j.Pending != "":
+		return PreCopySyncing
+	case j.Retired != "":
+		return PreCopyPruning
+	case j.Confirmed != "":
+		return PreCopyReady
+	default:
+		return PreCopyInitializing
+	}
+}
+
+// A retired parent blocks the next sync, not cutover from the confirmed child.
+func (p PreCopyPhase) CanCutover() bool { return p == PreCopyReady || p == PreCopyPruning }
+
+func (p PreCopyPhase) Active() bool {
+	return p == PreCopyInitializing || p == PreCopySyncing || p.CanCutover()
+}
+
 // Migration is host-local control-plane state, never part of a portable artifact.
 // Every phase except aborted permanently fences the source incarnation.
 type Migration struct {

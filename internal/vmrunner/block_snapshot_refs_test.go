@@ -20,6 +20,60 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestBackupRoleRejectsAliases(t *testing.T) {
+	parent := backupRef{Token: "old", Generation: "a", Identity: "parent"}
+	for _, bad := range []backupRef{
+		{Token: "old", Generation: "b", Identity: "other"},
+		{Token: "new", Generation: "a", Identity: "other"},
+		{Token: "active", Generation: "b", Identity: "other"},
+		{Token: "new", Generation: "b"},
+		{Generation: "b", Identity: "other"},
+	} {
+		c := blockClaim{ConfirmedBackup: parent, PendingBackup: bad, SnapshotToken: "active"}
+		if c.backupRole(bad) != backupAmbiguous {
+			t.Fatalf("unsafe candidate %+v", bad)
+		}
+		if next, err := c.promoteBackup(bad.Generation); err == nil || next != c {
+			t.Fatal("promoted ambiguous snapshot", bad)
+		}
+	}
+}
+
+func FuzzBackupPromotion(f *testing.F) {
+	f.Add([]byte{0, 1, 0, 3, 1, 3, 255, 0, 255})
+	f.Fuzz(func(t *testing.T, events []byte) {
+		var c blockClaim
+		var parent, pending string
+		for i, event := range events[:min(64, len(events))] {
+			switch event {
+			case 0: // New stream, abandoning any unconfirmed candidate.
+				pending = fmt.Sprint(i + 1)
+				c.PendingBackup = backupRef{Token: pending, Identity: pending, Generation: pending}
+			case 255: // Startup recovery drops the second slot only.
+				pending, c.PendingBackup = "", backupRef{}
+			default:
+				generation := fmt.Sprint(int(event))
+				next, err := c.promoteBackup(generation)
+				if (err == nil) != (generation == pending || generation == parent) {
+					t.Fatalf("ack %s: parent=%s pending=%s: %v", generation, parent, pending, err)
+				}
+				if generation == pending {
+					if parent != "" && next.backupRole(next.PendingBackup) != backupRetired {
+						t.Fatal("lost retirement")
+					}
+					parent, pending = pending, ""
+				} else if next != c {
+					t.Fatal("replayed or stale acknowledgement changed claim")
+				}
+				c = next
+			}
+			if c.ConfirmedBackup.Token != parent || c.PendingBackup.Generation != pending {
+				t.Fatal("wrong parent or pending generation")
+			}
+		}
+	})
+}
+
 func TestBackupPoolWatcher(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)

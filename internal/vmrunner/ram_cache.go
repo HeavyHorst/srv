@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"srv/internal/model"
 	"srv/internal/orbguest"
 )
 
@@ -212,6 +213,7 @@ func (s *Server) abandonRAMCache(r *startReceipt) error {
 	if err := os.RemoveAll(filepath.Join(jail.RootDir, "ram-save")); err != nil {
 		return err
 	}
-	r.SaveState, r.RAMCache, r.CacheStopPhase = false, false, cacheStopShutdown
+	r.setStopIntent(model.StopShutdown)
+	r.CacheStopPhase = cacheStopShutdown
 	return s.writeReceipt(*r)
 }

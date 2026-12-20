@@ -66,25 +66,20 @@ func (p *Provisioner) ApplyVolumeTargets(ctx context.Context, name string, targe
 		return err
 	} else if op != nil {
 		q := op.Request
+		kind, phase := op.state()
 		// Only a standalone move back to the retained image can abandon a
 		// pending write. The operation marker fences boot until commit.
-		if len(targets) == 1 && targets[q.ID] == "btrfs" && (q.Action == "target" || q.Action == "target-verified" || q.Action == "target-cancel") {
-			if q.Action == "target" {
-				if err := absentPath(filepath.Join(root, q.ID, "device.json")); err != nil {
-					return err
-				}
-			}
-			op.Request.Action = "target-cancel"
-			return p.finishVolumeTarget(ctx, root, *op)
+		if kind == blockTarget && len(targets) == 1 && targets[q.ID] == "btrfs" {
+			return p.finishVolumeTarget(ctx, root, *op, true)
 		}
-		if q.Action == "target-cancel" {
+		if kind == blockTarget && phase == blockCancelling {
 			return fmt.Errorf("pending target cancellation for %s; retry with btrfs", q.ID)
 		}
 		pool, device := splitVolumeTarget(targets[q.ID])
-		if (q.Action != "target" && q.Action != "target-verified") || pool == "" && device == "" || q.Storage != pool || q.Device != device {
+		if kind != blockTarget || pool == "" && device == "" || q.Storage != pool || q.Device != device {
 			return fmt.Errorf("pending block operation %s %s; retry it with the original destination", q.Action, q.ID)
 		}
-		if err := p.finishVolumeTarget(ctx, root, *op); err != nil {
+		if err := p.finishVolumeTarget(ctx, root, *op, false); err != nil {
 			return err
 		}
 	}
@@ -117,7 +112,7 @@ func (p *Provisioner) ApplyVolumeTargets(ctx context.Context, name string, targe
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := p.finishVolumeTarget(ctx, root, op); err != nil {
+		if err := p.finishVolumeTarget(ctx, root, op, false); err != nil {
 			return fmt.Errorf("target volume %s: %w", op.Request.ID, err)
 		}
 	}
@@ -222,10 +217,14 @@ func (p *Provisioner) writeTarget(ctx context.Context, root string, op *blockOpe
 	if err := write(*q); err != nil {
 		return err
 	}
-	return op.transition(root, "target-verified")
+	return op.transition(root, blockVerified)
 }
 
-func (p *Provisioner) finishVolumeTarget(ctx context.Context, root string, op blockOperation) error {
+func (p *Provisioner) finishVolumeTarget(ctx context.Context, root string, op blockOperation, cancel bool) error {
+	kind, phase := op.state()
+	if kind != blockTarget || phase == blockCancelling && !cancel {
+		return errors.New("expected a volume target operation")
+	}
 	q := &op.Request
 	dir := filepath.Join(root, q.ID)
 	path := filepath.Join(dir, "data.img")
@@ -234,7 +233,7 @@ func (p *Provisioner) finishVolumeTarget(ctx context.Context, root string, op bl
 	}
 	binding := filepath.Join(dir, "device.json")
 	if st, err := os.Lstat(binding); err == nil {
-		if q.Action == "target" || !st.Mode().IsRegular() || st.Size() > 4096 || q.Block.Token == "" {
+		if phase == blockPending || !st.Mode().IsRegular() || st.Size() > 4096 || q.Block.Token == "" {
 			return errors.New("unexpected volume target binding")
 		}
 		data, err := os.ReadFile(binding)
@@ -249,10 +248,10 @@ func (p *Provisioner) finishVolumeTarget(ctx context.Context, root string, op bl
 	f, err := storage.OpenNoSymlinks(path, unix.O_RDONLY|unix.O_NONBLOCK)
 	if err == nil {
 		defer f.Close()
-	} else if q.Action != "target-verified" || !errors.Is(err, os.ErrNotExist) {
+	} else if cancel || phase != blockVerified || !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if q.Action == "target" || q.Action == "target-cancel" {
+	if cancel || phase == blockPending {
 		st, err := f.Stat()
 		if err != nil {
 			return err
@@ -260,7 +259,7 @@ func (p *Provisioner) finishVolumeTarget(ctx context.Context, root string, op bl
 		if !st.Mode().IsRegular() || st.Sys().(*syscall.Stat_t).Nlink != 1 || st.Size() != q.SizeBytes || q.SizeBytes <= 0 || q.SizeBytes%512 != 0 {
 			return errors.New("invalid volume target source image")
 		}
-		if q.Action == "target-cancel" {
+		if cancel {
 			alloc, err := op.targetAllocation(f)
 			if err != nil {
 				return err
@@ -320,7 +319,7 @@ func removeTargetFile(path string) error {
 // Cancel by the original allocation UUID and parameters even when the reply
 // was lost. Unlike a new claim, this needs neither policy nor a live RAW device.
 func (p *Provisioner) cancelVolumeTarget(ctx context.Context, root string, op blockOperation, alloc vmrunner.BlockRequest) error {
-	if err := op.transition(root, "target-cancel"); err != nil {
+	if err := op.transition(root, blockCancelling); err != nil {
 		return err
 	}
 	// A crash during publication can leave both the image and its binding.

@@ -39,12 +39,86 @@ type ColdStatus struct {
 	Error          string `json:"error,omitempty"`
 }
 
+type coldPhase string
+
+const (
+	coldOffloading coldPhase = "offloading"
+	coldEvicting   coldPhase = "evicting"
+	coldStored     coldPhase = "cold"
+	coldRestoring  coldPhase = "restoring"
+	coldHot        coldPhase = "hot"
+	coldPurged     coldPhase = "purged"
+)
+
+func (p coldPhase) valid() bool {
+	switch p {
+	case coldOffloading, coldEvicting, coldStored, coldRestoring, coldHot, coldPurged:
+		return true
+	}
+	return false
+}
+
+// Events describe verified milestones, not RPC requests. In particular Remote
+// is set *before* Put, so only the acknowledgement permits eviction. The I/O
+// paths must still prove local identity or absence on every recovery attempt.
+type coldEvent string
+
+const (
+	coldBegin      coldEvent = "begin upload"
+	coldUploadAck  coldEvent = "upload acknowledged"
+	coldEvicted    coldEvent = "local absent"
+	coldRestore    coldEvent = "restore remote"
+	coldLocal      coldEvent = "local verified"
+	coldLocalPurge coldEvent = "local image verified for purge"
+	coldPurge      coldEvent = "purge"
+	coldDelete     coldEvent = "delete"
+)
+
+func (p coldPhase) next(event coldEvent, remote bool) (coldPhase, error) {
+	switch event {
+	case coldBegin:
+		if p == "" && !remote {
+			return coldOffloading, nil
+		}
+	case coldUploadAck:
+		if p == coldOffloading && remote {
+			return coldEvicting, nil
+		}
+	case coldEvicted:
+		if remote && (p == coldEvicting || p == coldStored) {
+			return coldStored, nil
+		}
+	case coldRestore:
+		if remote && (p == coldEvicting || p == coldStored || p == coldRestoring) {
+			return coldRestoring, nil
+		}
+		return p, errors.New("authoritative local disk is missing; refusing stale remote fallback")
+	case coldLocal, coldLocalPurge:
+		// An unexpected disk alongside a cold image cannot satisfy hydrate.
+		// Explicit purge may retain it only after exact subvolume verification.
+		if p == coldOffloading || p == coldEvicting || p == coldRestoring || p == coldHot ||
+			p == coldStored && event == coldLocalPurge {
+			return coldHot, nil
+		}
+	case coldPurge:
+		if p == coldHot {
+			return coldPurged, nil
+		}
+	case coldDelete:
+		// Only deletion has an incarnation tombstone and needs no local copy.
+		if p.valid() {
+			return coldPurged, nil
+		}
+	}
+	return p, fmt.Errorf("cannot %s in cold disk phase %q", event, p)
+}
+
 // The root-owned journal is authoritative. The instance marker is only a
 // conservative fence for unprivileged disk consumers, never deletion authority.
 type coldDiskRecord struct {
 	Version    int                       `json:"version"`
 	InstanceID string                    `json:"instance_id"`
-	Phase      string                    `json:"phase"`
+	Phase      coldPhase                 `json:"phase"`
 	Remote     bool                      `json:"remote"`
 	Host       string                    `json:"host"`
 	Root       *BlockVolume              `json:"root,omitempty"`
@@ -120,9 +194,7 @@ func (s *Server) readCold(q ColdRequest) (*coldDiskRecord, error) {
 	if r.InstanceID != q.InstanceID || !image && !managed {
 		return nil, errors.New("cold disk identity mismatch; operator inspection required")
 	}
-	switch r.Phase {
-	case "offloading", "evicting", "cold", "restoring", "hot", "purged":
-	default:
+	if !r.Phase.valid() {
 		return nil, errors.New("unknown cold disk phase")
 	}
 	return &r, nil
@@ -149,15 +221,31 @@ func atomicColdJSON(path string, value any, mode os.FileMode) error {
 	return storage.SyncPath(filepath.Dir(path))
 }
 
+func (s *Server) advanceCold(q ColdRequest, r *coldDiskRecord, event coldEvent) error {
+	next, err := r.Phase.next(event, r.Remote)
+	if err != nil {
+		return err
+	}
+	r.Phase = next
+	return s.writeCold(q, r)
+}
+
 func (s *Server) writeCold(q ColdRequest, r *coldDiskRecord) error {
 	if err := atomicColdJSON(filepath.Join(s.coldDir(q.Name), "state"), r, 0600); err != nil {
 		return err
 	}
 	return atomicColdJSON(s.coldMarker(q.Name), struct {
-		InstanceID string `json:"instance_id"`
-		Phase      string `json:"phase"`
-		Remote     bool   `json:"remote"`
+		InstanceID string    `json:"instance_id"`
+		Phase      coldPhase `json:"phase"`
+		Remote     bool      `json:"remote"`
 	}{r.InstanceID, r.Phase, r.Remote}, 0644)
+}
+
+func (r *coldDiskRecord) status() ColdStatus {
+	if r == nil {
+		return ColdStatus{Phase: "hot"}
+	}
+	return ColdStatus{Phase: string(r.Phase), Remote: r.Remote, JournalPresent: true}
 }
 
 func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
@@ -191,12 +279,8 @@ func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
 			respondError(w, http.StatusConflict, err)
 			return
 		}
-		result := ColdStatus{Phase: "hot"}
-		if r != nil {
-			result = ColdStatus{Phase: r.Phase, Remote: r.Remote, JournalPresent: true}
-		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(result)
+		_ = json.NewEncoder(w).Encode(r.status())
 		return
 	}
 	timeout := s.config.ColdStorage.Timeout
@@ -278,10 +362,7 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 		return result, err
 	}
 	if q.Action == "status" {
-		if r == nil {
-			return ColdStatus{Phase: "hot"}, nil
-		}
-		return ColdStatus{Phase: r.Phase, Remote: r.Remote, JournalPresent: true}, nil
+		return r.status(), nil
 	}
 	switch q.Action {
 	case "offload", "hydrate", "purge", "delete", "fence-delete":
@@ -376,7 +457,7 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 	}
 	// Bind first publication to the disk observed for this incarnation by the
 	// control plane, not whichever disk occupies a reused name when we run.
-	if q.Action == "offload" && (r == nil || r.Phase == "hot" || r.Phase == "purged") {
+	if q.Action == "offload" && (r == nil || r.Phase == coldHot || r.Phase == coldPurged) {
 		id, err := storage.ValidateDiskSubvolume(ctx, filepath.Join(dir, "disk"))
 		if err != nil || q.ExpectedDisk.UUID == "" || id.UUID != q.ExpectedDisk.UUID || id.ID != q.ExpectedDisk.ID {
 			return result, errors.New("offload disk no longer matches the requested incarnation")
@@ -384,7 +465,7 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 	}
 	var previousBase storage.SubvolumeIdentity
 	var previousBaseName string
-	if r != nil && q.Action == "offload" && r.Phase == "hot" {
+	if r != nil && q.Action == "offload" && r.Phase == coldHot {
 		if err := s.recoverLocalCold(ctx, q, r); err != nil {
 			return result, err
 		}
@@ -394,7 +475,7 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 		}
 		r = nil
 	}
-	if r != nil && r.Phase == "purged" {
+	if r != nil && r.Phase == coldPurged {
 		if q.Action != "delete" {
 			id, err := storage.ValidateDiskSubvolume(ctx, filepath.Join(dir, "disk"))
 			if err != nil || id != r.Disk {
@@ -434,17 +515,17 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 		if err := storage.SyncPath(s.receiptDir(q.Name)); err != nil {
 			return result, err
 		}
-		r = &coldDiskRecord{Version: 1, InstanceID: q.InstanceID, Phase: "offloading", Host: s.config.ColdStorage.Host, Disk: id, Object: coldstore.Object{ID: uuid.NewString()}, Base: previousBase, BaseName: previousBaseName}
-		if err := s.writeCold(q, r); err != nil {
+		r = &coldDiskRecord{Version: 1, InstanceID: q.InstanceID, Host: s.config.ColdStorage.Host, Disk: id, Object: coldstore.Object{ID: uuid.NewString()}, Base: previousBase, BaseName: previousBaseName}
+		if err := s.advanceCold(q, r, coldBegin); err != nil {
 			return result, err
 		}
 	}
 	switch q.Action {
 	case "offload":
-		if r.Phase == "cold" {
-			return ColdStatus{Phase: r.Phase, Remote: r.Remote, JournalPresent: true}, nil
+		if r.Phase == coldStored {
+			return r.status(), nil
 		}
-		if r.Phase != "offloading" {
+		if r.Phase != coldOffloading {
 			return result, errors.New("hydrate and purge previous cold generation before offloading again")
 		}
 		err = s.offloadCold(ctx, q, r)
@@ -468,7 +549,7 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 			return ColdStatus{Phase: "hot"}, nil
 		}
 	}
-	return ColdStatus{Phase: r.Phase, Remote: r.Remote, JournalPresent: true}, err
+	return r.status(), err
 }
 
 var coldPrivateDir = func(path string, private bool) error {
@@ -650,8 +731,7 @@ func (s *Server) offloadCold(ctx context.Context, q ColdRequest, r *coldDiskReco
 	if err := remote.Put(ctx, r.Object, send, parent); err != nil {
 		return err
 	}
-	r.Phase = "evicting"
-	if err := s.writeCold(q, r); err != nil {
+	if err := s.advanceCold(q, r, coldUploadAck); err != nil {
 		return err
 	}
 	if err := storage.DeleteSubvolume(ctx, disk, r.Disk); err != nil {
@@ -660,8 +740,7 @@ func (s *Server) offloadCold(ctx context.Context, q ColdRequest, r *coldDiskReco
 	if err := storage.RemoveTree(ctx, send); err != nil {
 		return err
 	}
-	r.Phase = "cold"
-	return s.writeCold(q, r)
+	return s.advanceCold(q, r, coldEvicted)
 }
 
 func (s *Server) cleanColdStages(ctx context.Context, q ColdRequest) error {
@@ -684,8 +763,12 @@ func (s *Server) recoverLocalCold(ctx context.Context, q ColdRequest, r *coldDis
 	}
 	// Publish local authority before cleaning any stage. A hot generation may
 	// never fall back to the remote copy after the guest has modified it.
-	r.Disk, r.Phase = id, "hot"
-	if err := s.writeCold(q, r); err != nil {
+	event := coldLocal
+	if q.Action == "purge" {
+		event = coldLocalPurge
+	}
+	r.Disk = id
+	if err := s.advanceCold(q, r, event); err != nil {
 		return err
 	}
 	return s.cleanColdStages(ctx, q)
@@ -698,28 +781,13 @@ func (s *Server) hydrateCold(ctx context.Context, q ColdRequest, r *coldDiskReco
 	if !local && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	switch r.Phase {
-	case "hot", "offloading":
-		// A retained or unacknowledged upload cannot replace the local disk.
-		if !local {
-			return errors.New("authoritative local disk is missing; refusing stale remote fallback")
-		}
-		return s.recoverLocalCold(ctx, q, r)
-	case "evicting", "restoring":
+	if local {
 		// Eviction may not have removed the disk yet; restore may already
 		// have published its candidate. Verify its identity before using it.
-		if local {
-			return s.recoverLocalCold(ctx, q, r)
-		}
-	case "cold":
-		if local {
-			return errors.New("unexpected disk alongside cold generation")
-		}
-	default:
-		return fmt.Errorf("cannot hydrate cold disk in phase %q", r.Phase)
+		return s.recoverLocalCold(ctx, q, r)
 	}
-	if !r.Remote {
-		return errors.New("authoritative local disk is missing; refusing stale remote fallback")
+	if _, err := r.Phase.next(coldRestore, r.Remote); err != nil {
+		return err
 	}
 	remote, err := s.coldRemote(r)
 	if err != nil {
@@ -740,8 +808,7 @@ func (s *Server) hydrateCold(ctx context.Context, q ColdRequest, r *coldDiskReco
 		if err := storage.CheckDiskSpace(s.coldStageDir(q.Name), r.Object.Size); err != nil {
 			return err
 		}
-		r.Phase = "restoring"
-		if err := s.writeCold(q, r); err != nil {
+		if err := s.advanceCold(q, r, coldRestore); err != nil {
 			return err
 		}
 		receive := filepath.Join(s.coldStageDir(q.Name), "receive")
@@ -783,6 +850,13 @@ func (s *Server) hydrateCold(ctx context.Context, q ColdRequest, r *coldDiskReco
 }
 
 func (s *Server) purgeCold(ctx context.Context, q ColdRequest, r *coldDiskRecord) error {
+	event := coldPurge
+	if q.Action == "delete" {
+		event = coldDelete
+	}
+	if _, err := r.Phase.next(event, r.Remote); err != nil {
+		return err
+	}
 	if r.Remote {
 		remote, err := s.coldRemote(r)
 		if err != nil {
@@ -799,8 +873,7 @@ func (s *Server) purgeCold(ctx context.Context, q ColdRequest, r *coldDiskRecord
 	if err := s.cleanColdStages(ctx, q); err != nil {
 		return err
 	}
-	r.Phase = "purged"
-	if err := s.writeCold(q, r); err != nil {
+	if err := s.advanceCold(q, r, event); err != nil {
 		return err
 	}
 	return s.finishColdPurge(q)
@@ -840,7 +913,7 @@ func (s *Server) coldStartFence(q ColdRequest) error {
 	if r == nil {
 		return nil
 	}
-	if r.Phase != "hot" && r.Phase != "purged" {
+	if r.Phase != coldHot && r.Phase != coldPurged {
 		return errors.New("disk requires hydration before start")
 	}
 	if err := r.matchRoot(q); err != nil || r.Root != nil {

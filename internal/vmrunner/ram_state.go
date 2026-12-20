@@ -21,6 +21,7 @@ import (
 
 	firecracker "github.com/firecracker-microvm/firecracker-go-sdk"
 	"golang.org/x/sys/unix"
+	"srv/internal/model"
 	"srv/internal/orbguest"
 	"srv/internal/storage"
 )
@@ -355,8 +356,9 @@ func (s *Server) retainRAMState(state *ramState) error {
 // complete image before killing the paused VM; retries never resume the source.
 func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopAction) error {
 	// Keep the lifecycle lock across HTTP disconnects while the VMM writes RAM.
+	cache := r.stopIntent() == model.StopCache
 	timeout := strictSaveTimeout
-	if r.RAMCache {
+	if cache {
 		timeout = cacheSaveTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
@@ -372,7 +374,7 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopA
 		if state.Attempt != r.StartResultRequest {
 			return errors.New("RAM state belongs to another attempt")
 		}
-		if state.Cache && !r.RAMCache {
+		if state.Cache && !cache {
 			if err := s.retainRAMState(state); err != nil {
 				return err
 			}
@@ -398,7 +400,7 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopA
 	need := memory * miBBytes
 	// Everything that can refuse a cache save runs before admission: admission
 	// deletes other VMs' images, and must not do so for a save that then fails.
-	if r.RAMCache && need > s.config.RAMCacheBytes {
+	if cache && need > s.config.RAMCacheBytes {
 		return fmt.Errorf("guest RAM of %d bytes exceeds the %d byte RAM cache", need, s.config.RAMCacheBytes)
 	}
 	group, pool, err := s.snapshotCgroup(r)
@@ -503,7 +505,7 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopA
 	}, http.StatusNoContent, nil); err != nil {
 		return fmt.Errorf("VM remains paused; retry stop to finish saving RAM: %w", err)
 	}
-	state = &ramState{Attempt: r.StartResultRequest, Config: r.ResumeConfig, Binary: binary, SnapshotVersion: version, Cache: r.RAMCache, SavedAt: time.Now().UTC()}
+	state = &ramState{Attempt: r.StartResultRequest, Config: r.ResumeConfig, Binary: binary, SnapshotVersion: version, Cache: cache, SavedAt: time.Now().UTC()}
 	// Full snapshot creation has drained the backends. The guest remains
 	// paused until exit (or until cache fallback abandons the image).
 	drives := make(ramDrives)

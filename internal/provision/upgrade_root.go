@@ -38,10 +38,9 @@ func (p *Provisioner) copyUpgradeRoot(ctx context.Context, inst model.Instance, 
 
 // The upgrade journal fences starts until both the root and boot pair are
 // committed. SQLite's binding is the decision point, including on a lost reply.
-func (p *Provisioner) switchUpgradeDisk(ctx context.Context, i *model.Instance, path string, j upgradeJournal, prepared string, rollback bool) error {
-	j.Pending = true
+func (p *Provisioner) switchUpgradeDisk(ctx context.Context, i *model.Instance, path string, j *upgradeJournal, prepared string, rollback bool) error {
 	if !i.RootFSBinding.Managed() {
-		if err := writeUpgrade(path, j); err != nil {
+		if err := j.transition(path, upgradeFilePending, nil); err != nil {
 			return err
 		}
 		return replaceUpgradeDisk(ctx, prepared, i.RootFSPath)
@@ -61,8 +60,11 @@ func (p *Provisioner) switchUpgradeDisk(ctx context.Context, i *model.Instance, 
 		return err
 	}
 	m := &rootMove{Instance: i.ID, Operation: uuid.NewString(), Target: i.RootFSBinding.Pool, Size: i.RootFSSizeBytes, From: i.RootFSBinding}
-	j.Root, j.RollingBack = m, rollback
-	if err := writeUpgrade(path, j); err != nil {
+	phase := upgradeRootPending
+	if rollback {
+		phase = rollbackRootPending
+	}
+	if err := j.transition(path, phase, m); err != nil {
 		return err
 	}
 	alloc := m.allocation(*i, "create")
@@ -76,7 +78,7 @@ func (p *Provisioner) switchUpgradeDisk(ctx context.Context, i *model.Instance, 
 		return errors.New("invalid upgrade root allocation")
 	}
 	m.To = model.RootFSBinding{Pool: m.Target, Token: b.Token}
-	if err := writeUpgrade(path, j); err != nil {
+	if err := writeUpgrade(path, *j); err != nil {
 		return err
 	}
 	q := rootVolume(*i, m.To).blockRequest(i.Name, "target")
@@ -87,7 +89,7 @@ func (p *Provisioner) switchUpgradeDisk(ctx context.Context, i *model.Instance, 
 	if err := p.store.UpdateRootFS(ctx, i, m.To, "", m.Size); err != nil {
 		return err
 	}
-	_, err = p.recoverUpgradeRoot(ctx, *i, j)
+	_, err = p.recoverUpgradeRoot(ctx, *i, *j)
 	return err
 }
 
@@ -95,26 +97,29 @@ func (p *Provisioner) switchUpgradeDisk(ctx context.Context, i *model.Instance, 
 // the predecessor. Return whether the selected disk already has old modules,
 // so rollback can finish without another allocation or disk write.
 func (p *Provisioner) recoverUpgradeRoot(ctx context.Context, i model.Instance, j upgradeJournal) (bool, error) {
+	phase := j.phase()
+	if !phase.rootPending() {
+		return false, errors.New("invalid upgrade root phase")
+	}
 	m := j.Root
 	op, err := uuid.Parse(m.Operation)
-	if err != nil || op == uuid.Nil || op.String() != m.Operation || !j.Pending || m.Instance != i.ID || m.Size != i.RootFSSizeBytes ||
+	if err != nil || op == uuid.Nil || op.String() != m.Operation || m.Instance != i.ID || m.Size != i.RootFSSizeBytes ||
 		!i.RootFSBinding.Managed() || m.Target != i.RootFSBinding.Pool || !m.From.Valid() || m.From.Pool != m.Target ||
 		!m.To.Valid() || m.To == m.From || m.To.Managed() && m.To.Pool != m.Target {
 		return false, errors.New("invalid upgrade root journal")
 	}
-	switch i.RootFSBinding {
-	case m.From:
-		q := m.allocation(i, "cancel")
-		old := rootVolume(i, m.From).Block
-		q.Replaces = &old
-		_, err := p.blockRequest(ctx, q)
-		return !j.RollingBack, err
-	case m.To:
-		q := rootVolume(i, m.From).blockRequest(i.Name, "release")
-		q.OperationID = m.Operation
-		_, err := p.blockRequest(ctx, q)
-		return j.RollingBack, err
-	default:
+	switched := i.RootFSBinding == m.To
+	if !switched && i.RootFSBinding != m.From {
 		return false, errors.New("upgrade root binding changed")
 	}
+	q := rootVolume(i, m.From).blockRequest(i.Name, "release")
+	q.OperationID = m.Operation
+	if !switched {
+		q = m.allocation(i, "cancel")
+		old := rootVolume(i, m.From).Block
+		q.Replaces = &old
+	}
+	_, err = p.blockRequest(ctx, q)
+	// Old modules are on the source of an upgrade or the target of a rollback.
+	return switched == (phase == rollbackRootPending), err
 }

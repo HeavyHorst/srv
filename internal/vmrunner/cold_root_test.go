@@ -30,6 +30,9 @@ func (d *testColdLV) copyTo(_ context.Context, _ ColdRequest, f *os.File) error 
 }
 
 func (d *testColdLV) release(context.Context, ColdRequest) error {
+	if d.fail == "before-release" {
+		return io.ErrUnexpectedEOF
+	}
 	d.data = nil
 	if d.fail == "release" {
 		return io.ErrUnexpectedEOF
@@ -94,7 +97,11 @@ func TestColdRootRecovery(t *testing.T) {
 			if !bytes.Equal(d.data, data) || len(f.objects) != 1 {
 				t.Fatal("lost upload reply lost local authority or remote tracking")
 			}
-			f.failPut, d.fail = false, "release"
+			f.failPut, d.fail = false, "before-release"
+			call("offload", "evicting", true)
+			f.failGet = true
+			call("hydrate", "hot", false)
+			f.failGet, d.fail = false, "release"
 			call("offload", "evicting", true)
 			call("offload", "cold", false)
 			call("purge", "cold", true)
@@ -108,6 +115,7 @@ func TestColdRootRecovery(t *testing.T) {
 			}
 			f.failGet = true
 			call("hydrate", "restoring", true)
+			call("offload", "restoring", true)
 			f.failGet, d.fail = false, "write"
 			call("hydrate", "restoring", true)
 			call("purge", "restoring", true)

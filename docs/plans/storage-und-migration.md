@@ -164,6 +164,21 @@ Der Backup-Stand ist unabhängig von den Parents für Migration und Offsite. Ein
 
 **Abnahme der Optimierung:** Jede inkrementelle Generation byteweise mit einem unabhängigen Vollabzug desselben Snapshots vergleichen. Nullübergänge, Discard, letzte Teilblöcke, volle Pools, verlorene Basis und Absturz zwischen Veröffentlichung und Referenzwechsel testen. Vorgänger löschen und jeden verbliebenen Stand wiederherstellen. Bei geringer Änderung tatsächlich gelesene Nutzdaten messen. `fio` und `pgbench` mit und ohne gehaltenen Snapshot vergleichen, insbesondere p95/p99 der Schreib- und `fsync`-Latenzen.
 
+## 4.5. Nach einem Abbruch den nächsten sicheren Schritt bestimmen
+
+Die Phasen ergeben sich aus den vorhandenen Journalen. Ein Neustart braucht keine Umstellung der gespeicherten Daten. Für die Entscheidung zählt jeweils der Nachweis, den die Operation vor dem Abbruch hinterlassen hat:
+
+| Vorgang | Entscheidung bei Wiederholung |
+| --- | --- |
+| Stop | SQLite hält den Auftrag zur RAM-Sicherung fest. Der Runner prüft am Startbeleg, ob er den Gast schon eingefroren oder den Wechsel zum normalen Shutdown begonnen hat. Der LV-Schreibschutz bleibt ein eigener Ablauf. |
+| Upgrade und RootFS-Wechsel | Die aktive SQLite-Bindung entscheidet, ob srv die neue Reservierung noch abbrechen darf oder das alte LV freigeben muss. Nach dem Wechsel kopiert srv die Disk nicht erneut. |
+| Volume-Konvertierung | Das lokale Journal unterscheidet ausstehende, verifizierte und abzubrechende Kopien. Ein Neustart allein erlaubt keinen Schreibzugriff auf RAW. |
+| Pre-Copy | Der Provisioner kann eine bestätigte Generation übernehmen, während ihr Vorgänger noch auf die Löschung wartet. `migrate commit` verlangt vorher eine frische Kopierrunde und muss dafür den Vorgänger löschen. Eine ausstehende Kopie blockiert den Cutover. |
+| Thin-Backup | Nur der bestätigte Snapshot dient als Basis. Nach dem Wechsel kann eine verspätete Bestätigung den alten Snapshot nicht reaktivieren. |
+| Cold Storage | Erst die Upload-Bestätigung erlaubt die lokale Löschung. Sobald srv die lokale Disk wieder als maßgeblich markiert, darf eine ältere Remote-Kopie sie nicht ersetzen. |
+
+**Abnahme:** Übergangstabellen prüfen auch verbotene Aktionen. Die [Teststrategie](../reference/testing.md) kombiniert wiederholte Befehle und Neustarts in den Go-Modellen mit echten Gerätewechseln im Firecracker-Test.
+
 ## 5. Pre-Copy auf LVM und gemischte VMs erweitern
 
 Die Übergabe aus Phase 1 bleibt für die gesamte VM gemeinsam. Die Quelle wählt das Verfahren pro Disk. Für Thin eigene Runden-Snapshots mit `thin_delta` verwenden. Bei abgeschalteter dauerhafter Backup-Referenz nur während der Migration temporäre Parents halten. Für Thick zunächst Snapshots vollständig vergleichen. Auch lokale Lesezeit für den finalen Vergleich zählt zur Ausfallzeit. Ein späterer Wechsel zu `dm-era` darf die Semantik nicht ändern.

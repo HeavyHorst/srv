@@ -31,6 +31,58 @@ type upgradeJournal struct {
 	RollingBack bool      `json:",omitempty"`
 }
 
+// Derive the phase from the original wire format. File switches never
+// recorded a direction: rollback rebuilds the modules on either disk.
+type upgradePhase uint8
+
+const (
+	upgradeInvalid upgradePhase = iota
+	upgradeReady                // rollback available, including after a completed rollback
+	upgradeFilePending
+	upgradeRootPending
+	rollbackRootPending
+	upgradeFinalized
+)
+
+func (j upgradeJournal) phase() upgradePhase {
+	switch {
+	case j.Finalized && j.Pending, j.Root != nil && !j.Pending, j.RollingBack && j.Root == nil:
+		return upgradeInvalid
+	case j.Finalized:
+		return upgradeFinalized
+	case !j.Pending:
+		return upgradeReady
+	case j.Root == nil:
+		return upgradeFilePending
+	case j.RollingBack:
+		return rollbackRootPending
+	default:
+		return upgradeRootPending
+	}
+}
+
+func (s upgradePhase) pending() bool {
+	return s == upgradeFilePending || s.rootPending()
+}
+
+func (s upgradePhase) rootPending() bool {
+	return s == upgradeRootPending || s == rollbackRootPending
+}
+
+// Transitions apply to one generation. A fresh upgrade gets a new journal.
+func (j *upgradeJournal) transition(path string, next upgradePhase, root *rootMove) error {
+	from := j.phase()
+	allowed := from == upgradeReady && (next.pending() || next == upgradeFinalized) ||
+		from.pending() && (next == upgradeReady || next == rollbackRootPending) ||
+		from == upgradeFilePending && next == upgradeFilePending
+	if !allowed || (root != nil) != next.rootPending() {
+		return fmt.Errorf("invalid upgrade transition %d -> %d", from, next)
+	}
+	j.Pending, j.Finalized = next.pending(), next == upgradeFinalized
+	j.Root, j.RollingBack = root, next == rollbackRootPending
+	return writeUpgrade(path, *j)
+}
+
 func (p *Provisioner) readUpgrade(name string) (upgradeJournal, error) {
 	var j upgradeJournal
 	dir, err := p.instanceDir(name)
@@ -49,7 +101,7 @@ func (p *Provisioner) readUpgrade(name string) (upgradeJournal, error) {
 		return j, err
 	}
 	if j.InstanceID == "" || !strings.HasPrefix(j.Directory, "upgrade-") || filepath.Base(j.Directory) != j.Directory ||
-		j.Root != nil && (!j.Pending || j.Finalized) || j.RollingBack && j.Root == nil {
+		j.phase() == upgradeInvalid {
 		return j, errors.New("invalid upgrade journal")
 	}
 	return j, nil
@@ -63,7 +115,7 @@ func (p *Provisioner) upgradeFence(name string) error {
 	if err != nil {
 		return err
 	}
-	if j.Pending {
+	if j.phase().pending() {
 		return fmt.Errorf("incomplete kernel upgrade; run upgrade %s --rollback", name)
 	}
 	return nil
@@ -114,7 +166,7 @@ func (p *Provisioner) FinalizeKernelUpgrade(ctx context.Context, name string) (m
 	if j.InstanceID != inst.ID {
 		return inst, errors.New("upgrade belongs to a different instance")
 	}
-	if j.Pending {
+	if j.phase().pending() {
 		return inst, errors.New("cannot finalize an incomplete kernel upgrade; run --rollback first")
 	}
 	dir, err := p.instanceDir(name)
@@ -156,9 +208,8 @@ func (p *Provisioner) FinalizeKernelUpgrade(ctx context.Context, name string) (m
 	}
 	// Persist the tombstone before unlinking. A crash at either boundary leaves
 	// rollback unavailable and --finalize able to resume the cleanup.
-	if !j.Finalized {
-		j.Finalized = true
-		if err := writeUpgrade(filepath.Join(dir, "upgrade.json"), j); err != nil {
+	if j.phase() != upgradeFinalized {
+		if err := j.transition(filepath.Join(dir, "upgrade.json"), upgradeFinalized, nil); err != nil {
 			return inst, err
 		}
 		p.recordEvent(inst.ID, "upgrade", "kernel upgrade finalized; rollback discarded", nil)
@@ -199,7 +250,7 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 	var j upgradeJournal
 	if rollback {
 		j, err = p.readUpgrade(name)
-		if errors.Is(err, os.ErrNotExist) || (err == nil && j.Finalized) {
+		if errors.Is(err, os.ErrNotExist) || (err == nil && j.phase() == upgradeFinalized) {
 			return inst, errors.New("no kernel rollback available")
 		}
 		if err != nil {
@@ -263,7 +314,7 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 		return inst, err
 	}
 	journalPath := filepath.Join(dir, "upgrade.json")
-	if j.Root != nil {
+	if j.phase().rootPending() {
 		done, err := p.recoverUpgradeRoot(ctx, inst, j)
 		if err != nil {
 			return inst, err
@@ -304,7 +355,7 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 		if err != nil {
 			return inst, err
 		}
-		if err := p.switchUpgradeDisk(ctx, &inst, journalPath, j, prepared, true); err != nil {
+		if err := p.switchUpgradeDisk(ctx, &inst, journalPath, &j, prepared, true); err != nil {
 			return inst, err
 		}
 		return p.finishKernelRollback(ctx, inst, journalPath, j)
@@ -406,7 +457,7 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 		return inst, err
 	}
 	published = true
-	if err := p.switchUpgradeDisk(ctx, &inst, journalPath, j, prepared, false); err != nil {
+	if err := p.switchUpgradeDisk(ctx, &inst, journalPath, &j, prepared, false); err != nil {
 		return inst, err
 	}
 	inst.KernelPath, inst.InitrdPath = filepath.Join(stage, "vmlinux"), ""
@@ -414,7 +465,7 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 	if err := p.store.UpdateInstance(ctx, inst); err != nil {
 		return inst, err
 	}
-	if err := writeUpgrade(journalPath, j); err != nil {
+	if err := j.transition(journalPath, upgradeReady, nil); err != nil {
 		return inst, err
 	}
 	for _, path := range []string{"base.img", "prepared.img", "module"} {
@@ -431,8 +482,7 @@ func (p *Provisioner) finishKernelRollback(ctx context.Context, inst model.Insta
 		return inst, err
 	}
 	// Keep the rollback record repeatable, including after an ambiguous reply.
-	j.Pending, j.Root, j.RollingBack = false, nil, false
-	if err := writeUpgrade(path, j); err != nil {
+	if err := j.transition(path, upgradeReady, nil); err != nil {
 		return inst, err
 	}
 	p.recordEvent(inst.ID, "upgrade", "kernel upgrade rolled back", nil)

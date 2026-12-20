@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"srv/internal/model"
 	"srv/internal/storage"
 )
 
@@ -111,6 +112,39 @@ const (
 	cacheStopShutdown cacheStopPhase = "shutdown"
 )
 
+func (r startReceipt) stopIntent() model.StopIntent {
+	if !r.SaveState {
+		return model.StopShutdown
+	}
+	if r.RAMCache {
+		return model.StopCache
+	}
+	return model.StopStrictSave
+}
+
+func (r *startReceipt) setStopIntent(intent model.StopIntent) {
+	r.SaveState = intent != model.StopShutdown
+	r.RAMCache = intent == model.StopCache
+}
+
+// A retry (including drain) preserves an admitted save. Only an explicit
+// strict save can upgrade it, and never after fallback has started.
+func (r startReceipt) retryIntent(requested model.StopIntent) (model.StopIntent, error) {
+	current := r.stopIntent()
+	switch requested {
+	case model.StopStrictSave:
+		if r.CacheStopPhase == cacheStopThaw || r.CacheStopPhase == cacheStopShutdown {
+			return current, errors.New("RAM cache fallback is already in progress; retry the disk-only stop")
+		}
+		return requested, nil
+	case model.StopCache:
+		if current == model.StopShutdown && !r.CacheStopAccepted && r.CacheStopPhase == cacheStopIdle {
+			return requested, nil
+		}
+	}
+	return current, nil
+}
+
 type stopAction int
 
 const (
@@ -126,17 +160,18 @@ const (
 // Decide what to replay for a verified live VM. Neither the phase nor PID
 // absence is proof that a particular stop was accepted.
 func (r startReceipt) liveStopAction() stopAction {
+	intent := r.stopIntent()
 	switch {
-	case !r.SaveState:
+	case intent == model.StopShutdown:
 		// Reissue even an acknowledged guest shutdown if the VM survived it.
 		return stopShutdown
 	case r.CacheStopAccepted:
 		return stopWaitAcceptedExit
 	case r.CacheStopPhase == cacheStopThaw:
 		return stopThawFallback
-	case r.RAMCache && r.CacheStopPhase == cacheStopFreezing:
+	case intent == model.StopCache && r.CacheStopPhase == cacheStopFreezing:
 		return stopRecoverCapture
-	case r.RAMCache:
+	case intent == model.StopCache:
 		return stopFreezeAndCapture
 	default:
 		return stopStrictCapture
@@ -720,10 +755,6 @@ func (s *Server) receiptStop(ctx context.Context, req StopRequest) error {
 			}
 		}
 	}
-	// An explicit save also makes an interrupted cache stop strict.
-	if req.SaveState && (r.CacheStopPhase == cacheStopThaw || r.CacheStopPhase == cacheStopShutdown) {
-		return errors.New("RAM cache fallback is already in progress; retry the disk-only stop")
-	}
 	if err := s.stopReceiptLocked(ctx, *r, req); err != nil {
 		return err
 	}
@@ -750,6 +781,10 @@ func (s *Server) receiptStop(ctx context.Context, req StopRequest) error {
 }
 
 func (s *Server) stopReceiptLocked(ctx context.Context, r startReceipt, req StopRequest) error {
+	intent, err := r.retryIntent(model.RequestedStop(req.SaveState, req.CacheState))
+	if err != nil {
+		return err
+	}
 	boot, err := hostBootID()
 	if err != nil {
 		return err
@@ -792,23 +827,20 @@ func (s *Server) stopReceiptLocked(ctx context.Context, r startReceipt, req Stop
 	}
 	// Only probe machine-config and VMM descriptors after verifying the live
 	// owner. A refused strict save must not turn future stops into retries.
-	if req.SaveState && (!r.SaveState || r.RAMCache) {
+	if intent == model.StopCache && (r.ResumeConfig == "" || s.config.RAMCacheBytes <= 0) {
+		intent = r.stopIntent() // Skip a new cache save, never cancel an admitted one.
+	}
+	if intent != r.stopIntent() {
 		if r.ResumeConfig == "" {
 			return errors.New("saving RAM requires a running VM started with RAM-state support")
 		}
-		if err := s.checkRAMStateLayout(ctx, &r, false); err != nil {
-			return err
-		}
-		r.SaveState, r.RAMCache = true, false
-		if err := s.writeReceipt(r); err != nil {
-			return err
-		}
-	}
-	if req.CacheState && !r.CacheStopAccepted && !r.SaveState && r.CacheStopPhase == cacheStopIdle && r.ResumeConfig != "" && s.config.RAMCacheBytes > 0 {
-		if err := s.checkRAMStateLayout(ctx, &r, true); err != nil {
+		if err := s.checkRAMStateLayout(ctx, &r, intent == model.StopCache); err != nil {
+			if intent == model.StopStrictSave {
+				return err
+			}
 			s.log.Warn("not caching RAM; stopping from disk only", "name", r.Name, "err", err)
 		} else {
-			r.SaveState, r.RAMCache = true, true
+			r.setStopIntent(intent)
 			if err := s.writeReceipt(r); err != nil {
 				return err
 			}
@@ -830,7 +862,7 @@ func (s *Server) stopReceiptLocked(ctx context.Context, r startReceipt, req Stop
 		}
 	}
 	if action == stopThawFallback {
-		if !r.RAMCache {
+		if r.stopIntent() != model.StopCache {
 			return errors.New("retrying RAM cache fallback") // A strict save must never be discarded.
 		}
 		if err := s.abandonRAMCache(&r); err != nil {

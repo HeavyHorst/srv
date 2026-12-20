@@ -58,7 +58,7 @@ func TestManagedUpgradeRejectsOpaqueRootBeforeAllocation(t *testing.T) {
 	r := &upgradeRootRunner{}
 	p := &Provisioner{cfg: loadProvisionTestConfig(t, nil), vmRunner: r}
 	i := model.Instance{RootFSBinding: model.RootFSBinding{Pool: "thin", Token: uuid.NewString()}, RootFSSizeBytes: 4096}
-	if err := p.switchUpgradeDisk(t.Context(), &i, journal, upgradeJournal{}, prepared, false); err == nil || !strings.Contains(err.Error(), "ext4") {
+	if err := p.switchUpgradeDisk(t.Context(), &i, journal, &upgradeJournal{}, prepared, false); err == nil || !strings.Contains(err.Error(), "ext4") {
 		t.Fatalf("expected non-ext4 rejection, got %v", err)
 	}
 	if len(r.requests) != 0 || absentPath(journal) != nil {

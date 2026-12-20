@@ -23,6 +23,38 @@ import (
 	"srv/internal/storage"
 )
 
+func TestColdTransitions(t *testing.T) {
+	// Each row lists all allowed events. Empty cells must fail without moving.
+	events := []coldEvent{coldBegin, coldUploadAck, coldEvicted, coldRestore, coldLocal, coldLocalPurge, coldPurge, coldDelete, "unknown"}
+	matrix := map[coldPhase]map[coldEvent]coldPhase{
+		"":             {coldBegin: coldOffloading},
+		coldOffloading: {coldUploadAck: coldEvicting, coldLocal: coldHot, coldLocalPurge: coldHot, coldDelete: coldPurged},
+		coldEvicting:   {coldEvicted: coldStored, coldRestore: coldRestoring, coldLocal: coldHot, coldLocalPurge: coldHot, coldDelete: coldPurged},
+		coldStored:     {coldEvicted: coldStored, coldRestore: coldRestoring, coldLocalPurge: coldHot, coldDelete: coldPurged},
+		coldRestoring:  {coldRestore: coldRestoring, coldLocal: coldHot, coldLocalPurge: coldHot, coldDelete: coldPurged},
+		coldHot:        {coldLocal: coldHot, coldLocalPurge: coldHot, coldPurge: coldPurged, coldDelete: coldPurged},
+		coldPurged:     {coldDelete: coldPurged},
+		"unknown":      {},
+	}
+	for phase, row := range matrix {
+		for _, event := range events {
+			for _, remote := range []bool{false, true} {
+				want, allowed := row[event]
+				if remote && event == coldBegin || !remote && (event == coldUploadAck || event == coldEvicted || event == coldRestore) {
+					allowed = false
+				}
+				if !allowed {
+					want = phase
+				}
+				got, err := phase.next(event, remote)
+				if (err == nil) != allowed || got != want {
+					t.Errorf("%q + %q (remote=%t): got %q, %v; want %q, allowed=%t", phase, event, remote, got, err, want, allowed)
+				}
+			}
+		}
+	}
+}
+
 // Only the btrfs kernel boundary and remote transport are substituted. These
 // tests use the public Unix RPC, real journals, renames, contents and fsyncs.
 type coldFixture struct {
@@ -420,6 +452,74 @@ func TestColdDiskRoundtripAndNextGeneration(t *testing.T) {
 	if _, err := os.Stat(f.s.coldMarker(f.q.Name)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("purge left fence", err)
 	}
+}
+
+func FuzzColdDiskSequence(f *testing.F) {
+	f.Add([]byte{0, 6, 2})
+	f.Add([]byte{0, 1, 1, 2, 3, 4, 0, 3, 2, 5})
+	f.Add([]byte{4, 3, 0, 6, 6, 2, 0, 2})
+	f.Fuzz(func(t *testing.T, steps []byte) {
+		fixture := newColdFixture(t)
+		want := fixture.contents()
+		for i, b := range steps[:min(len(steps), 16)] {
+			r, err := fixture.s.readCold(fixture.q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, statErr := os.Stat(fixture.disk)
+			op := b % 7
+			action := [...]string{"offload", "hydrate", "hydrate", "purge", "offload", "unknown", "hydrate"}[op]
+			fixture.failGet, fixture.failPut = op == 1, op == 4
+			fail := false
+			inspect := storage.InspectSubvolume
+			switch op {
+			case 0, 4:
+				fail = r != nil && r.Phase == coldRestoring || fixture.failPut && statErr == nil
+			case 1, 3:
+				fail = statErr != nil
+			case 5:
+				fail = true
+			case 6:
+				// Stop after rename, before the hot journal. Repeating this
+				// also interrupts recovery of the already published candidate.
+				fail = r != nil
+				storage.InspectSubvolume = func(ctx context.Context, path string) (storage.SubvolumeIdentity, error) {
+					if path == fixture.disk {
+						return storage.SubvolumeIdentity{}, errors.New("interrupted publication")
+					}
+					return inspect(ctx, path)
+				}
+			}
+			_, err = fixture.call(action)
+			storage.InspectSubvolume = inspect
+			if (err != nil) != fail {
+				t.Fatalf("step %d (%d): %s: %v, want failure=%t", i, op, action, err, fail)
+			}
+			r, err = fixture.s.readCold(fixture.q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			startable := r == nil || r.Phase == coldHot || r.Phase == coldPurged
+			if err := fixture.s.coldStartFence(fixture.q); (err == nil) != startable {
+				t.Fatalf("step %d: want startable=%t, fence: %v", i, startable, err)
+			}
+			if startable {
+				if fixture.contents() != want {
+					t.Fatal("lost local changes")
+				}
+				want += "!"
+				if err := os.WriteFile(filepath.Join(fixture.disk, "rootfs.img"), []byte(want), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		fixture.failGet, fixture.failPut = false, false
+		fixture.must("hydrate", "hot")
+		fixture.must("purge", "hot")
+		if fixture.contents() != want || len(fixture.objects) != 0 {
+			t.Fatal("lost guest changes or leaked generation after recovery")
+		}
+	})
 }
 
 func TestColdDiskOffloadRestart(t *testing.T) {

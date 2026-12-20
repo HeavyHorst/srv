@@ -21,7 +21,7 @@ func (r *coldDiskRecord) matchRoot(q ColdRequest) error {
 	if r.Root != nil && q.Root != nil {
 		want := *r.Root
 		// A retained generation does not constrain later offline growth.
-		if (r.Phase == "hot" || r.Phase == "purged") && q.Root.SizeBytes > want.SizeBytes {
+		if (r.Phase == coldHot || r.Phase == coldPurged) && q.Root.SizeBytes > want.SizeBytes {
 			want.SizeBytes = q.Root.SizeBytes
 		}
 		if want == *q.Root {
@@ -52,7 +52,7 @@ func (s *Server) coldRootLocked(ctx context.Context, q ColdRequest, r *coldDiskR
 	}
 	if r != nil && q.Action == "delete" {
 		// An interrupted allocation is not yet a normal, releasable claim.
-		if r.Phase == "restoring" {
+		if r.Phase == coldRestoring {
 			if _, _, err := dev.local(ctx, q, r); err != nil {
 				return ColdStatus{}, err
 			}
@@ -64,20 +64,15 @@ func (s *Server) coldRootLocked(ctx context.Context, q ColdRequest, r *coldDiskR
 		return ColdStatus{}, err
 	}
 	if !local {
-		if r == nil || !r.Remote || r.Object.Size != q.Root.SizeBytes ||
-			(r.Phase != "cold" && r.Phase != "evicting" && r.Phase != "restoring") {
+		if r == nil || !r.Remote || r.Object.Size != q.Root.SizeBytes {
 			return ColdStatus{}, errors.New("authoritative root LV unavailable; refusing stale remote fallback")
 		}
 		switch q.Action {
 		case "offload":
-			if r.Phase == "restoring" {
-				return ColdStatus{}, errors.New("finish interrupted hydration first")
-			}
-			r.Phase = "cold"
-			if err := s.writeCold(q, r); err != nil {
+			if err := s.advanceCold(q, r, coldEvicted); err != nil {
 				return ColdStatus{}, err
 			}
-			return ColdStatus{Phase: "cold", Remote: true, JournalPresent: true}, s.cleanColdStages(ctx, q)
+			return r.status(), s.cleanColdStages(ctx, q)
 		case "hydrate":
 			if err := s.hydrateRoot(transfer.WithPriority(ctx, transfer.Restore), q, r, dev); err != nil {
 				return ColdStatus{}, err
@@ -89,17 +84,16 @@ func (s *Server) coldRootLocked(ctx context.Context, q ColdRequest, r *coldDiskR
 	if r != nil {
 		// The old claim survived eviction, or the verified replacement was
 		// committed before the runner could acknowledge hydration.
-		if r.Phase == "purged" {
+		if r.Phase == coldPurged {
 			if err := s.finishColdPurge(q); err != nil {
 				return ColdStatus{}, err
 			}
 		} else {
-			r.Phase = "hot"
-			if err := s.writeCold(q, r); err != nil {
+			if err := s.advanceCold(q, r, coldLocal); err != nil {
 				return ColdStatus{}, err
 			}
 			if q.Action == "hydrate" {
-				return ColdStatus{Phase: "hot", Remote: r.Remote, JournalPresent: true}, s.cleanColdStages(ctx, q)
+				return r.status(), s.cleanColdStages(ctx, q)
 			}
 			if err := s.purgeCold(ctx, q, r); err != nil {
 				return ColdStatus{}, err
@@ -121,30 +115,27 @@ func (s *Server) coldRootLocked(ctx context.Context, q ColdRequest, r *coldDiskR
 	if err := storage.SyncPath(s.receiptDir(q.Name)); err != nil {
 		return ColdStatus{}, err
 	}
-	r = &coldDiskRecord{Version: 2, InstanceID: q.InstanceID, Phase: "offloading", Host: s.config.ColdStorage.Host,
+	r = &coldDiskRecord{Version: 2, InstanceID: q.InstanceID, Host: s.config.ColdStorage.Host,
 		Root: q.Root, Target: target, Object: coldstore.Object{ID: uuid.NewString()}}
-	if err := s.writeCold(q, r); err != nil {
+	if err := s.advanceCold(q, r, coldBegin); err != nil {
 		return ColdStatus{}, err
 	}
 	if err := s.uploadRoot(ctx, q, r, dev); err != nil {
 		// No release has been attempted, even after a lost upload reply.
-		r.Phase = "hot"
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		return ColdStatus{}, errors.Join(err, s.writeCold(q, r), s.cleanColdStages(cleanup, q))
+		return ColdStatus{}, errors.Join(err, s.advanceCold(q, r, coldLocal), s.cleanColdStages(cleanup, q))
 	}
-	r.Phase = "evicting"
-	if err := s.writeCold(q, r); err != nil {
+	if err := s.advanceCold(q, r, coldUploadAck); err != nil {
 		return ColdStatus{}, err
 	}
 	if err := dev.release(ctx, q); err != nil {
 		return ColdStatus{}, err
 	}
-	r.Phase = "cold"
-	if err := s.writeCold(q, r); err != nil {
+	if err := s.advanceCold(q, r, coldEvicted); err != nil {
 		return ColdStatus{}, err
 	}
-	return ColdStatus{Phase: "cold", Remote: true, JournalPresent: true}, s.cleanColdStages(ctx, q)
+	return r.status(), s.cleanColdStages(ctx, q)
 }
 
 func (s *Server) uploadRoot(ctx context.Context, q ColdRequest, r *coldDiskRecord, dev coldRootDevice) error {
@@ -185,6 +176,9 @@ func (s *Server) uploadRoot(ctx context.Context, q ColdRequest, r *coldDiskRecor
 }
 
 func (s *Server) hydrateRoot(ctx context.Context, q ColdRequest, r *coldDiskRecord, dev coldRootDevice) error {
+	if _, err := r.Phase.next(coldRestore, r.Remote); err != nil {
+		return err
+	}
 	remote, err := s.coldRemote(r)
 	if err != nil {
 		return err
@@ -195,8 +189,7 @@ func (s *Server) hydrateRoot(ctx context.Context, q ColdRequest, r *coldDiskReco
 	if err := storage.CheckDiskSpace(s.coldStageDir(q.Name), r.Object.Size); err != nil {
 		return err
 	}
-	r.Phase = "restoring"
-	if err := s.writeCold(q, r); err != nil {
+	if err := s.advanceCold(q, r, coldRestore); err != nil {
 		return err
 	}
 	receive := filepath.Join(s.coldStageDir(q.Name), "receive")
@@ -247,11 +240,11 @@ func (d coldRootRegistry) local(ctx context.Context, q ColdRequest, r *coldDiskR
 			return nil
 		}
 		if c.Name != q.Name || c.ID != request.ID || c.Block != *q.Root || target != c.Target ||
-			r != nil && (r.Phase == "cold" || r.Phase == "restoring" && c.OperationID != r.Object.ID) {
+			r != nil && (r.Phase == coldStored || r.Phase == coldRestoring && c.OperationID != r.Object.ID) {
 			return errors.New("unexpected root claim alongside cold generation")
 		}
-		if r != nil && r.Remote && (r.Phase == "evicting" && c.State == "releasing" ||
-			r.Phase == "restoring" && (c.State == "creating" || c.State == "releasing")) {
+		if r != nil && r.Remote && (r.Phase == coldEvicting && c.State == "releasing" ||
+			r.Phase == coldRestoring && (c.State == "creating" || c.State == "releasing")) {
 			return claims.release(ctx, c, filepath.Join(d.dir, "claims.json"))
 		}
 		if _, err := claims.lookup(p, request); err != nil {

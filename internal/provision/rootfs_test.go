@@ -54,6 +54,26 @@ func rootFixture(t *testing.T) (*Provisioner, *rootRunner, model.RootFSBinding) 
 	return p, r, b
 }
 
+func TestRootMoveDecision(t *testing.T) {
+	from := model.RootFSBinding{Pool: "thin", Token: uuid.NewString()}
+	for _, to := range []model.RootFSBinding{{Pool: "fast", Token: uuid.NewString()}, {}} {
+		m := rootMove{From: from, To: to, Target: to.Pool}
+		for _, tc := range []struct {
+			active model.RootFSBinding
+			target string
+			want   rootMoveStep
+		}{
+			{from, to.Pool, rootCopy}, {from, from.Pool, rootCancel}, {from, "other", 0},
+			{to, to.Pool, rootCleanup}, {to, from.Pool, 0}, {to, "other", 0},
+			{model.RootFSBinding{Pool: from.Pool, Token: uuid.NewString()}, to.Pool, 0},
+		} {
+			if got, err := m.decide(tc.active, tc.target); got != tc.want || (err != nil) != (tc.want == 0) {
+				t.Fatalf("%+v: got %d, %v", tc, got, err)
+			}
+		}
+	}
+}
+
 func TestRootMoveLostReplies(t *testing.T) {
 	ctx := t.Context()
 	p, r, src := rootFixture(t)

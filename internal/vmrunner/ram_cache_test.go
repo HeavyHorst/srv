@@ -16,7 +16,93 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"srv/internal/model"
 )
+
+func TestLiveStopActionMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		save, cache, accepted bool
+		phase                 cacheStopPhase
+		want                  stopAction
+	}{
+		{false, false, false, cacheStopIdle, stopShutdown},
+		{false, true, false, cacheStopIdle, stopShutdown}, // RAMCache alone cannot authorize capture.
+		{false, false, true, cacheStopShutdown, stopShutdown},
+		{true, false, false, cacheStopIdle, stopStrictCapture},
+		{true, false, false, cacheStopFreezing, stopStrictCapture},
+		{true, true, false, cacheStopIdle, stopFreezeAndCapture},
+		{true, true, false, cacheStopFreezing, stopRecoverCapture},
+		{true, true, false, cacheStopThaw, stopThawFallback},
+		{true, true, true, cacheStopFreezing, stopWaitAcceptedExit},
+	} {
+		r := startReceipt{SaveState: tc.save, RAMCache: tc.cache, CacheStopAccepted: tc.accepted, CacheStopPhase: tc.phase}
+		if got := r.liveStopAction(); got != tc.want {
+			t.Errorf("%+v: got action %d", tc, got)
+		}
+	}
+}
+
+func FuzzStopRetries(f *testing.F) {
+	for _, seed := range []string{"cfpcspp", "cftspcdsc", "capc", "pac", "spcc"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, steps string) {
+		var r startReceipt
+		want := model.StopShutdown
+		for _, step := range steps[:min(len(steps), 64)] {
+			switch step {
+			case 'c', 's', 'p': // cache, strict or plain retry, assuming successful preflight
+				next, err := r.retryIntent(model.RequestedStop(step == 's', step == 'c'))
+				fallback := r.CacheStopPhase == cacheStopThaw || r.CacheStopPhase == cacheStopShutdown
+				if (err != nil) != (fallback && step == 's') {
+					t.Fatalf("%q: unexpected retry result %v for %+v", steps, err, r)
+				}
+				if step == 's' && !fallback {
+					want = model.StopStrictSave
+				} else if step == 'c' && want == model.StopShutdown && !r.CacheStopAccepted && r.CacheStopPhase == cacheStopIdle {
+					want = model.StopCache
+				}
+				if next != want {
+					t.Fatalf("%q: got intent %d, want %d", steps, next, want)
+				}
+				if err == nil {
+					r.setStopIntent(next)
+				}
+			case 'f':
+				if r.liveStopAction() == stopFreezeAndCapture {
+					r.CacheStopPhase = cacheStopFreezing
+				}
+			case 't':
+				if r.liveStopAction() == stopRecoverCapture {
+					r.CacheStopPhase = cacheStopThaw
+				}
+			case 'd':
+				if r.liveStopAction() == stopThawFallback {
+					want = model.StopShutdown
+					r.setStopIntent(model.StopShutdown)
+					r.CacheStopPhase = cacheStopShutdown
+				}
+			case 'a':
+				r.CacheStopAccepted = true
+			default:
+				continue
+			}
+			// Restart from the durable receipt after every step.
+			data, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var restored startReceipt
+			if err := json.Unmarshal(data, &restored); err != nil || restored.stopIntent() != want || restored.liveStopAction() != r.liveStopAction() {
+				t.Fatalf("%q: restart changed action: %s, %v", steps, data, err)
+			}
+			r = restored
+			if r.CacheStopPhase != cacheStopIdle && r.liveStopAction() == stopFreezeAndCapture {
+				t.Fatalf("%q: repeated freeze", steps)
+			}
+		}
+	})
+}
 
 // Real runner RPC, receipts, locks and process stop. The VMM is the subprocess
 // fixture and the guest agent is a socket speaking the Orb vsock protocol.

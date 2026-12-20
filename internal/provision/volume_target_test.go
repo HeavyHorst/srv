@@ -66,7 +66,22 @@ func TestVolumeTargetRetry(t *testing.T) {
 	if err := apply(); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatal(err)
 	}
-	r.claimErr, r.writeErr = nil, io.ErrShortWrite
+	// Losing the claim response must not authorize a fresh RAW claim on boot.
+	r.claimErr = nil
+	root := filepath.Join(dir, "volumes")
+	op, err := readBlockOperation(root, "demo")
+	if err != nil || op == nil || op.Request.Block.Token != "" || op.Request.Device != "disk" {
+		t.Fatalf("expected unresolved RAW claim: %+v, %v", op, err)
+	}
+	if done, err := p.recoverBlock(t.Context(), root, *op, vmrunner.BlockRequest{}); !done || err == nil {
+		t.Fatal("startup accepted unresolved RAW claim")
+	}
+	after, err := readBlockOperation(root, "demo")
+	if err != nil || after == nil || after.Request != op.Request || len(r.requests) != 1 || len(r.writes) != 0 {
+		t.Fatal("startup changed unresolved claim or contacted runner", err)
+	}
+	checkVolumeFixture(t, dir, "volumes/a/data.img", "A")
+	r.writeErr = io.ErrShortWrite
 	if err := apply(); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatal(err)
 	}

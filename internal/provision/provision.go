@@ -797,7 +797,7 @@ func (p *Provisioner) reconcileInstancePolicy(ctx context.Context, name string) 
 	case model.StateStopping:
 		// A failed RPC may mean either a rejected save or a lost response.
 		// Only an explicit stop may replace the strict save with a shutdown.
-		return p.StopWithOptions(ctx, name, StopOptions{SaveState: inst.StopSaveState, reconciling: true})
+		return p.StopWithOptions(ctx, name, StopOptions{SaveState: inst.StopRetryIntent() == model.StopStrictSave, reconciling: true})
 	case model.StateStopped:
 		if inst.KindName() != model.KindVM {
 			return inst, nil
@@ -955,11 +955,12 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 			return inst, errors.New("resume the original cache stop before issuing another stop")
 		}
 	}
-	if opts.SaveState && inst.State == model.StateStopped && inst.FirecrackerPID == 0 {
+	strict := model.RequestedStop(opts.SaveState, opts.CacheState) == model.StopStrictSave
+	if strict && inst.State == model.StateStopped && inst.FirecrackerPID == 0 {
 		return inst, fmt.Errorf("instance %q is already stopped", name)
 	}
 	// Reject unsupported strict saves before recording any stop intent.
-	if opts.SaveState && inst.KindName() == model.KindVM {
+	if strict && inst.KindName() == model.KindVM {
 		if inst.RootFSMove != "" {
 			return inst, rootPending(inst)
 		}
@@ -991,7 +992,7 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 		}
 		return inst, fmt.Errorf("instance %q is already stopped", name)
 	}
-	if opts.SaveState && inst.GuestNetwork != model.GuestNetworkTailnet {
+	if strict && inst.GuestNetwork != model.GuestNetworkTailnet {
 		// A RAM resume skips the guest bootstrap, so it can never report this
 		// start attempt's boot nonce.
 		return inst, fmt.Errorf("instance %q uses guest network %s; stop --save-state is not supported", name, inst.GuestNetwork)
@@ -1003,9 +1004,9 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	// Persist intent before calling the helper: a timed-out helper request may
 	// still be shutting the guest down. Readiness must not override that intent.
 	inst.State = model.StateStopping
-	inst.StopSaveState = opts.SaveState
+	inst.StopSaveState = strict
 	inst.LastError = "stop has not completed; retry stop if interrupted"
-	if opts.SaveState {
+	if strict {
 		inst.LastError = "stop --save-state has not completed; retry stop --save-state if interrupted"
 	}
 	inst.UpdatedAt = time.Now().UTC()
@@ -2565,9 +2566,10 @@ func (p *Provisioner) stopFirecrackerWithState(ctx context.Context, inst model.I
 	// The runner uses the deadline persisted at boot. Allow its full range
 	// even during recovery when the control plane has stale metadata.
 	timeout := 320 * time.Second
-	if opts.SaveState {
+	switch model.RequestedStop(opts.SaveState, opts.CacheState) {
+	case model.StopStrictSave:
 		timeout = 10 * time.Minute
-	} else if opts.CacheState {
+	case model.StopCache:
 		// The runner budgets three minutes for the snapshot. Leave room for
 		// fallback without using up the dispatcher's 270-second SSH deadline.
 		timeout = 4 * time.Minute

@@ -12,6 +12,40 @@ import (
 	"srv/internal/model"
 )
 
+func TestPreCopyTransitions(t *testing.T) {
+	for _, tc := range []struct {
+		job     model.PreCopy
+		phase   model.PreCopyPhase
+		allowed string
+	}{
+		{model.PreCopy{}, model.PreCopyInitializing, "create sync pause abort"},
+		{model.PreCopy{Pending: "a"}, model.PreCopySyncing, "sync confirm pause abort"},
+		{model.PreCopy{Confirmed: "a", Pending: "b"}, model.PreCopySyncing, "sync confirm pause abort"},
+		{model.PreCopy{Confirmed: "b", Retired: "a"}, model.PreCopyPruning, "prune pause abort cutover"},
+		{model.PreCopy{Confirmed: "b"}, model.PreCopyReady, "sync pause abort cutover"},
+		{model.PreCopy{Aborting: true, Pending: "b"}, model.PreCopyAborting, "abort remove"},
+		{model.PreCopy{Aborting: true, Completed: true, Confirmed: "a"}, model.PreCopyCompleted, "abort remove"},
+		{model.PreCopy{Completed: true}, model.PreCopyInvalid, "abort"},
+		{model.PreCopy{Pending: "a", Confirmed: "a"}, model.PreCopyInvalid, "abort"},
+		{model.PreCopy{Retired: "a", Confirmed: "a"}, model.PreCopyInvalid, "abort"},
+		{model.PreCopy{Retired: "a", Confirmed: "b", Pending: "c"}, model.PreCopyInvalid, "abort"},
+	} {
+		phase := tc.job.Phase()
+		if phase != tc.phase {
+			t.Fatalf("%+v: got %s, want %s", tc.job, phase, tc.phase)
+		}
+		for _, action := range strings.Fields("create sync confirm prune pause abort remove cutover unknown") {
+			allowed := preCopyAllowed(phase, "pre-"+action)
+			if action == "cutover" {
+				allowed = phase.CanCutover()
+			}
+			if allowed != strings.Contains(tc.allowed, action) {
+				t.Errorf("%s: %s allowed=%t", phase, action, allowed)
+			}
+		}
+	}
+}
+
 func TestDowntimeEstimate(t *testing.T) {
 	start := time.Unix(100, 0)
 	j := model.PreCopy{Generation: 2, RoundStarted: start.UnixNano(), LastStarted: start.Add(-30 * time.Second).UnixNano(), RemainingBytes: 300,

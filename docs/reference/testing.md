@@ -502,18 +502,18 @@ Targets:
 
 | Package | Targets |
 | --- | --- |
-| `internal/provision` | portable manifest validation, portable TAR parsing |
+| `internal/provision` | portable manifest validation, portable TAR parsing, block target retries, interrupted kernel upgrades and rollbacks |
 | `internal/nethelper` | setup HTTP handler |
 | `internal/storage` | mountinfo line parsing, mountinfo unescaping |
 | `internal/service` | command request, import options, size, integration gateway path |
 | `internal/config` | provider base URL, guest auth tags, machine shape |
-| `internal/vmrunner` | start-result validation, start-response validation |
+| `internal/vmrunner` | start-result validation, start-response validation, stop retries, cold disk recovery, thin backup promotion |
 
 A returned error is a normal result only when the target's contract expects one;
 a panic, hang, or violated contract fails. The committed seeds run in the normal
 `go test` tier.
 The nightly workflow discovers every fuzz target in the six packages above,
-checks that all 14 required targets are present, and runs each for two minutes.
+checks that all 19 required targets are present, and runs each for two minutes.
 On failure, download the package's `fuzz-*`
 artifact and restore its contents under that package's `testdata/fuzz/`.
 

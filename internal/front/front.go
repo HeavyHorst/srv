@@ -629,7 +629,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		if err := session.advance(ctx, "pre-status"); err != nil {
 			return err
 		}
-		if scheduled != nil && (session.job.ID != scheduled.ID || session.job.Interval == 0 || session.job.Aborting) {
+		if scheduled != nil && (session.job.ID != scheduled.ID || session.job.Interval == 0 || !session.job.Phase().Active()) {
 			return r.schedules.remove(scheduled.ID)
 		}
 		if operation != "abort" && session.job.Interval > 0 {
@@ -813,7 +813,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		}
 		// Commit takes one fresh live delta to check both parents and the
 		// direct path before entering the stopped migration protocol.
-		if operation == "commit" && (session.job.Pending != "" || session.job.Confirmed == "") {
+		if operation == "commit" && !session.job.Phase().CanCutover() {
 			return errors.New("finish pending pre-copy with migrate sync before commit")
 		}
 		if err := session.runRounds(ctx, operation, stderr); err != nil {

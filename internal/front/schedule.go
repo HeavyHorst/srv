@@ -171,7 +171,7 @@ func (r *Router) runScheduled(ctx context.Context, t syncTask) error {
 	if err != nil {
 		return s.backoff(ctx, t, err)
 	}
-	if job.ID == "" || job.Aborting || job.Interval == 0 {
+	if job.ID == "" || !job.Phase().Active() || job.Interval == 0 {
 		return s.remove(t.ID)
 	}
 	source, err := r.host(t.Source)

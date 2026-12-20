@@ -591,19 +591,25 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 		if sess.exitCode != 0 || !strings.Contains(sess.stdout.String(), "generation=1") {
 			t.Fatal(sess.exitCode, &sess.stderr, &sess.stdout)
 		}
+		// The journal becomes ready before the scheduler releases the round
+		// lock. Join the worker before aborting from a fresh coordinator.
+		func() {
+			_, stop := start()
+			defer stop()
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				job, err := apps[0].store.PreCopy(ctx, source.ID)
+				if err != nil || time.Now().After(deadline) || halted.Load() {
+					t.Fatal(job, err, "expected periodic sync without cutover")
+				}
+				if job.Generation >= 2 && job.Phase() == model.PreCopyReady {
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}()
 		r, stop := start()
 		defer stop()
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			job, err := apps[0].store.PreCopy(ctx, source.ID)
-			if err != nil || time.Now().After(deadline) || halted.Load() {
-				t.Fatal(job, err, "expected periodic sync without cutover")
-			}
-			if job.Generation >= 2 && job.Retired == "" {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
 		if err := r.Run(ctx, actor, []string{"migrate", "abort", "a/demo"}, nil, &out, &stderr); err != nil {
 			t.Fatal(err)
 		}

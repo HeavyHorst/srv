@@ -292,7 +292,7 @@ func (d *backupDisk) compare(ctx context.Context, p blockPolicy, claims blockCla
 	if err != nil {
 		return err
 	}
-	if d.parent != c.ConfirmedBackup.Generation {
+	if d.parent != c.ConfirmedBackup.Generation || c.backupRole(c.ConfirmedBackup) != backupConfirmed {
 		return nil
 	}
 	pool, err := c.backupPool(ctx)

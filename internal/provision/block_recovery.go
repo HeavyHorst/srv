@@ -20,6 +20,26 @@ import (
 const blockMarker = ".block-operation.json"
 const maxBlockMarker = 1 << 20
 
+type blockKind string
+type blockPhase uint8
+
+const (
+	blockCreate    blockKind = "create"
+	blockClaim     blockKind = "claim"
+	blockGrow      blockKind = "grow"
+	blockDelete    blockKind = "delete"
+	blockRestore   blockKind = "restore"
+	blockRestoreVM blockKind = "restore-vm"
+	blockTarget    blockKind = "target"
+)
+
+const (
+	blockPending blockPhase = iota
+	blockVerified
+	blockCancelling
+	blockInspecting // runner only; never persisted
+)
+
 type blockOperation struct {
 	Request      vmrunner.BlockRequest
 	Restore      *restoreJournal                 `json:",omitempty"`
@@ -28,8 +48,55 @@ type blockOperation struct {
 	ImageSizes   map[string]int64                `json:",omitempty"`
 }
 
+// Action is the only durable encoding. Legacy cancel markers retain the
+// allocation parameters, including the device alias for a claim.
+func (op blockOperation) state() (blockKind, blockPhase) {
+	switch k := blockKind(op.Request.Action); k {
+	case blockCreate, blockClaim, blockGrow, blockDelete, blockRestore, blockRestoreVM, blockTarget:
+		return k, blockPending
+	case "target-verified":
+		return blockTarget, blockVerified
+	case "target-cancel":
+		return blockTarget, blockCancelling
+	case "inspect-grow":
+		return blockGrow, blockInspecting
+	case "cancel":
+		if op.Request.Device != "" {
+			return blockClaim, blockCancelling
+		}
+		return blockCreate, blockCancelling
+	}
+	return "", blockPending
+}
+
+func (op blockOperation) markerKind() blockKind {
+	k, phase := op.state()
+	if phase == blockInspecting {
+		return ""
+	}
+	return k
+}
+
+// Derive the next marker or transient runner request without changing the intent.
+func (op blockOperation) next(to blockPhase) (blockOperation, error) {
+	k, from := op.state()
+	switch {
+	case k == blockTarget && from == blockPending && to == blockVerified:
+		op.Request.Action = "target-verified"
+	case k == blockTarget && to == blockCancelling:
+		op.Request.Action = "target-cancel"
+	case (k == blockCreate || k == blockClaim) && to == blockCancelling:
+		op.Request.Action = "cancel"
+	case k == blockGrow && from == blockPending && to == blockInspecting:
+		op.Request.Action = "inspect-grow"
+	default:
+		return blockOperation{}, fmt.Errorf("invalid block transition from %q to phase %d", op.Request.Action, to)
+	}
+	return op, nil
+}
+
 func (op blockOperation) stage(root string) string {
-	if op.Request.Action == "restore-vm" {
+	if op.markerKind() == blockRestoreVM {
 		return filepath.Join(filepath.Dir(root), ".srv-volumes-"+op.Request.OperationID)
 	}
 	return filepath.Join(root, ".pending-"+op.Request.OperationID)
@@ -60,13 +127,17 @@ func readBlockOperation(root, name string) (*blockOperation, error) {
 	}
 	q := op.Request
 	id, err := uuid.Parse(q.OperationID)
-	if err != nil || id == uuid.Nil || id.String() != q.OperationID || q.Name != name || q.Action != "restore-vm" && !volumeID.MatchString(q.ID) {
+	k := op.markerKind()
+	if err != nil || id == uuid.Nil || id.String() != q.OperationID || q.Name != name || k == "" || k != blockRestoreVM && !volumeID.MatchString(q.ID) {
 		return nil, errors.New("invalid pending block operation")
 	}
 	return &op, nil
 }
 
 func (op blockOperation) save(root string) error {
+	if op.markerKind() == "" {
+		return fmt.Errorf("invalid block marker action %q", op.Request.Action)
+	}
 	data, err := json.Marshal(op)
 	if err != nil {
 		return err
@@ -80,9 +151,12 @@ func (op blockOperation) save(root string) error {
 	})
 }
 
-func (op *blockOperation) transition(root, action string) error {
-	op.Request.Action = action
-	return op.save(root)
+func (op blockOperation) transition(root string, phase blockPhase) error {
+	next, err := op.next(phase)
+	if err != nil {
+		return err
+	}
+	return next.save(root)
 }
 
 func (op blockOperation) clear(root string) error {
@@ -91,7 +165,7 @@ func (op blockOperation) clear(root string) error {
 	}
 	// The exchanged VM tree is a sibling of volumes. Persist its removal
 	// before losing the only durable link to this restore's operation ID.
-	if op.Request.Action == "restore-vm" {
+	if op.markerKind() == blockRestoreVM {
 		if err := storage.SyncPath(filepath.Dir(root)); err != nil {
 			return err
 		}
@@ -129,8 +203,8 @@ func (p *Provisioner) finishCreate(ctx context.Context, root string, op blockOpe
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if cancel || q.Action == "cancel" {
-		if err := op.transition(root, "cancel"); err != nil {
+	if _, phase := op.state(); cancel || phase == blockCancelling {
+		if err := op.transition(root, blockCancelling); err != nil {
 			return err
 		}
 		return p.finishCancellation(ctx, root, op, q)
@@ -266,27 +340,31 @@ func (p *Provisioner) recoverBlock(ctx context.Context, root string, op blockOpe
 	startup := retry.Action == ""
 	retry.OperationID = q.OperationID
 	same := retry.Action == q.Action && retry.ID == q.ID
-	switch q.Action {
-	case "grow":
+	k, phase := op.state()
+	switch k {
+	case blockGrow:
 		if same && retry.SizeBytes == q.SizeBytes {
 			return true, p.finishGrow(ctx, root, op)
 		}
 		// Reconcile the actual size without retrying a failed allocation.
-		op.Request.Action = "inspect-grow"
-		return false, p.finishGrow(ctx, root, op)
-	case "create", "claim", "cancel":
-		if retry == q && q.Action != "cancel" {
+		inspect, err := op.next(blockInspecting)
+		if err != nil {
+			return true, err
+		}
+		return false, p.finishGrow(ctx, root, inspect)
+	case blockCreate, blockClaim:
+		if retry == q && phase == blockPending {
 			return true, p.finishCreate(ctx, root, op, false)
 		}
 		if startup || retry.Action == "delete" && retry.ID == q.ID {
 			_, err := os.Lstat(filepath.Join(root, q.ID))
 			return true, p.finishCreate(ctx, root, op, !startup || err != nil)
 		}
-	case "delete":
+	case blockDelete:
 		if startup || same {
 			return true, p.finishDelete(ctx, root, op)
 		}
-	case "restore":
+	case blockRestore:
 		if startup || same {
 			if _, err := os.Lstat(filepath.Join(root, q.ID, "device.json")); err == nil {
 				// The old tree is still live: publication never happened or rolled back.
@@ -296,7 +374,7 @@ func (p *Provisioner) recoverBlock(ctx context.Context, root string, op blockOpe
 			}
 			return true, p.finishRestore(ctx, root, op)
 		}
-	case "restore-vm":
+	case blockRestoreVM:
 		if !startup && !same {
 			break
 		}

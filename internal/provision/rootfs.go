@@ -121,6 +121,34 @@ type rootMove struct {
 	Digest                      []byte
 }
 
+type rootMoveStep uint8
+
+const (
+	rootCopy rootMoveStep = iota + 1
+	rootCancel
+	rootCleanup
+)
+
+// Only the active SQLite binding proves the switch, not a staged image or To.
+func (m rootMove) decide(active model.RootFSBinding, target string) (rootMoveStep, error) {
+	switch {
+	case active == m.From:
+		if target == m.From.Pool {
+			return rootCancel, nil
+		}
+		if target == m.Target {
+			return rootCopy, nil
+		}
+	case active == m.To && m.To.Pool == m.Target:
+		if target == m.Target {
+			return rootCleanup, nil
+		}
+	default:
+		return 0, errors.New("invalid rootfs move journal")
+	}
+	return 0, errRootMove
+}
+
 func (p *Provisioner) saveRootMove(ctx context.Context, i *model.Instance, m rootMove, binding model.RootFSBinding) error {
 	data, err := json.Marshal(m)
 	if err != nil {
@@ -192,13 +220,13 @@ func (p *Provisioner) MoveRootFS(ctx context.Context, name, target string) (mode
 			return i, err
 		}
 		op, e := uuid.Parse(m.Operation)
-		if e != nil || op == uuid.Nil || op.String() != m.Operation || m.Instance != i.ID || m.Size != i.RootFSSizeBytes || !m.From.Valid() || !m.To.Valid() || m.From.Pool == m.Target || m.Target == "btrfs" || m.Target != "" && !validName.MatchString(m.Target) ||
-			i.RootFSBinding != m.From && (i.RootFSBinding != m.To || m.To.Pool != m.Target) {
+		if e != nil || op == uuid.Nil || op.String() != m.Operation || m.Instance != i.ID || m.Size != i.RootFSSizeBytes || !m.From.Valid() || !m.To.Valid() || m.From.Pool == m.Target || m.Target == "btrfs" || m.Target != "" && !validName.MatchString(m.Target) {
 			return i, errors.New("invalid rootfs move journal")
 		}
-		if target != m.Target && !(target == m.From.Pool && i.RootFSBinding == m.From) {
-			return i, errRootMove
-		}
+	}
+	step, err := m.decide(i.RootFSBinding, target)
+	if err != nil {
+		return i, err
 	}
 	disk := filepath.Join(p.cfg.InstancesDir(), name, "disk")
 	if i.RootFSPath != filepath.Join(disk, "rootfs.img") {
@@ -222,11 +250,11 @@ func (p *Provisioner) MoveRootFS(ctx context.Context, name, target string) (mode
 			return i, err
 		}
 	}
-	if i.RootFSBinding == m.From {
-		if target == m.From.Pool {
-			err = p.cancelRootMove(ctx, &i, m, disk)
-			return i, err
-		}
+	switch step {
+	case rootCancel:
+		err = p.cancelRootMove(ctx, &i, m, disk)
+		return i, err
+	case rootCopy:
 		if target == "" {
 			err = p.moveToImage(ctx, &i, &m, disk)
 		} else {

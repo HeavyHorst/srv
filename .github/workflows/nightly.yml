@@ -85,13 +85,13 @@ jobs:
           - package: nethelper
             required: FuzzSetupHandler
           - package: provision
-            required: FuzzPortableManifestValidate FuzzReadPortableManifest
+            required: FuzzPortableManifestValidate FuzzReadPortableManifest FuzzBlockTargetSequence FuzzUpgradeJournalCrash
           - package: service
             required: FuzzIntegrationGatewayPath FuzzParseImportOptions FuzzParseCommandRequest FuzzParseSize
           - package: storage
             required: FuzzParseMountInfoLine FuzzUnescapeMountInfoValue
           - package: vmrunner
-            required: FuzzStartResultValidate FuzzValidateStartResponse
+            required: FuzzStartResultValidate FuzzValidateStartResponse FuzzStopRetries FuzzColdDiskSequence FuzzBackupPromotion
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

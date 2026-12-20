@@ -121,7 +121,7 @@ func (s *preCopySession) remove(ctx context.Context) error {
 }
 
 func (s *preCopySession) prune(ctx context.Context) error {
-	if s.job.Retired == "" {
+	if s.job.Phase() != model.PreCopyPruning {
 		return nil
 	}
 	if err := s.drop(ctx, s.job.Retired); err != nil {
@@ -185,7 +185,7 @@ func (s *preCopySession) sync(ctx context.Context, stderr io.Writer) error {
 			return err
 		}
 	}
-	if j.Pending == "" {
+	if j.Phase() != model.PreCopySyncing {
 		return errors.New("missing pending pre-copy generation")
 	}
 	fmt.Fprintf(stderr, "migration: pre-copy rootfs generation=%d token=%s\n", j.Generation+1, j.Pending)

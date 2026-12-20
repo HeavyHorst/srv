@@ -3651,7 +3651,7 @@ func (a *App) cmdRestart(ctx context.Context, actor model.Actor, args []string, 
 	if err != nil {
 		return missingInstanceResult("restart", args[1], err)
 	}
-	if current.State == model.StateStopping && current.StopSaveState {
+	if current.StopRetryIntent() == model.StopStrictSave {
 		err := errors.New("finish pending RAM save before restart")
 		return commandResult{stderr: err.Error() + "\n", exitCode: 1}, err
 	}

@@ -64,7 +64,7 @@ func checkBundleLayout(ctx context.Context, dir string, m Manifest) error {
 	data := filepath.Join(dir, "root")
 	disks := make(map[string]bool)
 	for _, c := range m.Components[1:] {
-		if _, err := storage.ValidateDiskSubvolume(ctx, filepath.Join(dir, c.Path)); err != nil {
+		if err := c.validateStorage(ctx, filepath.Join(dir, c.Path)); err != nil {
 			return fmt.Errorf("snapshot disk %s: %w", c.Source, err)
 		}
 		disks[filepath.Join(data, c.Source)] = true

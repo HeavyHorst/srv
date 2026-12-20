@@ -15,6 +15,14 @@ func parseImportOptions(args []string) (provision.ImportOptions, error) {
 	}
 	seen := false
 	for i := 1; i < len(args); i++ {
+		if args[i] == "--storage" {
+			i++
+			if i >= len(args) || opts.Storage != "" || args[i] == "" {
+				return opts, fmt.Errorf("specify --storage once with a pool alias or btrfs")
+			}
+			opts.Storage = args[i]
+			continue
+		}
 		if seen {
 			return opts, fmt.Errorf("memory policy may only be specified once")
 		}

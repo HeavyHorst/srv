@@ -96,8 +96,8 @@ func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
 			vcpu_count, memory_mib, memory_mode, memory_pool_id, rootfs_size_bytes,
 			rootfs_path, kernel_path, initrd_path, socket_path, log_path, serial_log_path,
 			tap_device, guest_mac, network_cidr, host_addr, guest_addr, gateway_addr,
-			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network, stop_save_state
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		inst.ID,
 		inst.Name,
@@ -128,7 +128,7 @@ func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
 		inst.TailscaleIP,
 		inst.LastError,
 		nullableTime(inst.DeletedAt),
-		inst.StartRequestID, inst.StartBootID, inst.TailnetNodeID, inst.Image, inst.KindName(), inst.GuestNetwork,
+		inst.StartRequestID, inst.StartBootID, inst.TailnetNodeID, inst.Image, inst.KindName(), inst.GuestNetwork, inst.StopSaveState,
 	)
 	if err != nil {
 		return fmt.Errorf("insert instance: %w", err)
@@ -178,13 +178,25 @@ func (s *Store) UpdateRootFS(ctx context.Context, prev *model.Instance, next mod
 }
 
 func (s *Store) UpdateInstance(ctx context.Context, inst model.Instance) error {
-	return s.updateInstance(ctx, inst, nil)
+	return s.updateInstance(ctx, inst, nil, inst)
 }
 
 // CommitRestore records the operation with the restored metadata in one SQLite
 // statement. Ordinary lifecycle updates must preserve this recovery evidence.
 func (s *Store) CommitRestore(ctx context.Context, inst model.Instance, operation string) error {
-	return s.updateInstance(ctx, inst, &operation)
+	return s.updateInstance(ctx, inst, &operation, inst)
+}
+
+// CommitRootRestore switches drive zero and the restore decision together.
+// Only this path may replace an existing binding during a metadata update.
+func (s *Store) CommitRootRestore(ctx context.Context, prev, inst model.Instance, operation string) error {
+	if operation == "" || prev.ID != inst.ID || prev.Name != inst.Name || prev.RootFSPath != inst.RootFSPath ||
+		inst.KindName() != model.KindVM || inst.RootFSMove != "" || !prev.RootFSBinding.Valid() ||
+		!inst.RootFSBinding.Valid() || inst.RootFSSizeBytes <= 0 || inst.RootFSSizeBytes%512 != 0 ||
+		prev.RootFSBinding.Token == inst.RootFSBinding.Token || inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
+		return errors.New("invalid restore rootfs switch")
+	}
+	return s.updateInstance(ctx, inst, &operation, prev)
 }
 
 func (s *Store) RestoreCommitted(ctx context.Context, name, operation string) (bool, error) {
@@ -193,7 +205,7 @@ func (s *Store) RestoreCommitted(ctx context.Context, name, operation string) (b
 	return committed, err
 }
 
-func (s *Store) updateInstance(ctx context.Context, inst model.Instance, restore *string) error {
+func (s *Store) updateInstance(ctx context.Context, inst model.Instance, restore *string, prev model.Instance) error {
 	normalizeInstanceMemory(&inst)
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE instances
@@ -202,9 +214,10 @@ func (s *Store) updateInstance(ctx context.Context, inst model.Instance, restore
 			serial_log_path = ?, tap_device = ?, guest_mac = ?, network_cidr = ?, host_addr = ?,
 			guest_addr = ?, gateway_addr = ?, firecracker_pid = ?, tailscale_name = ?,
 			tailscale_ip = ?, last_error = ?, deleted_at = ?, start_request_id = ?, start_boot_id = ?, tailnet_node_id = ?, image = ?, kind = ?,
-			restore_operation = COALESCE(?, restore_operation)
+			stop_save_state = ?, restore_operation = COALESCE(?, restore_operation), rootfs_pool = ?, rootfs_token = ?
 		WHERE name = ? AND (? IS NULL OR id = ?) AND rootfs_pool = ? AND rootfs_token = ? AND rootfs_move = ''
 		AND (rootfs_token = '' OR rootfs_size_bytes = ?)
+		AND (? OR (state='stopped' AND firecracker_pid=0 AND kind='vm' AND rootfs_size_bytes=? AND rootfs_path=? AND updated_at=?))
 	`,
 		inst.State,
 		timeString(inst.UpdatedAt),
@@ -230,8 +243,9 @@ func (s *Store) updateInstance(ctx context.Context, inst model.Instance, restore
 		inst.TailscaleIP,
 		inst.LastError,
 		nullableTime(inst.DeletedAt),
-		inst.StartRequestID, inst.StartBootID, inst.TailnetNodeID, inst.Image, inst.KindName(),
-		restore, inst.Name, restore, inst.ID, inst.RootFSBinding.Pool, inst.RootFSBinding.Token, inst.RootFSSizeBytes,
+		inst.StartRequestID, inst.StartBootID, inst.TailnetNodeID, inst.Image, inst.KindName(), inst.StopSaveState,
+		restore, inst.RootFSBinding.Pool, inst.RootFSBinding.Token, inst.Name, restore, inst.ID, prev.RootFSBinding.Pool, prev.RootFSBinding.Token, prev.RootFSSizeBytes,
+		prev.RootFSBinding == inst.RootFSBinding, prev.RootFSSizeBytes, prev.RootFSPath, timeString(prev.UpdatedAt),
 	)
 	if err != nil {
 		return fmt.Errorf("update instance %s: %w", inst.Name, err)
@@ -273,7 +287,7 @@ const instanceColumns = `id, name, state, created_at, updated_at, created_by_use
 			vcpu_count, memory_mib, memory_mode, memory_pool_id, rootfs_size_bytes, rootfs_pool, rootfs_token, rootfs_move,
 			rootfs_path, kernel_path, initrd_path, socket_path, log_path, serial_log_path,
 			tap_device, guest_mac, network_cidr, host_addr, guest_addr, gateway_addr,
-			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network`
+			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network, stop_save_state`
 
 const selectInstances = `SELECT ` + instanceColumns + ` FROM instances`
 
@@ -899,6 +913,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{name: "rootfs_move", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "start_request_id", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "start_boot_id", decl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "stop_save_state", decl: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "restore_operation", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "tailnet_node_id", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "image", decl: "TEXT NOT NULL DEFAULT ''"},
@@ -1045,7 +1060,7 @@ func scanInstance(scan func(dest ...any) error) (model.Instance, error) {
 		&inst.TailscaleIP,
 		&inst.LastError,
 		&deletedAt,
-		&inst.StartRequestID, &inst.StartBootID, &inst.TailnetNodeID, &inst.Image, &inst.Kind, &inst.GuestNetwork,
+		&inst.StartRequestID, &inst.StartBootID, &inst.TailnetNodeID, &inst.Image, &inst.Kind, &inst.GuestNetwork, &inst.StopSaveState,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.Instance{}, err

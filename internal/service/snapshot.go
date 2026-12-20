@@ -20,6 +20,7 @@ import (
 
 	"srv/internal/hostbackup"
 	"srv/internal/model"
+	"srv/internal/provision"
 	"srv/internal/storage"
 	"srv/internal/transfer"
 	"srv/internal/vmrunner"
@@ -183,7 +184,7 @@ func (a *App) cmdSnapshot(ctx context.Context, args []string, lease *commandGate
 
 func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) {
 	// External backups also enter here via snapshot create. Check after the
-	// command drain so no rootfs move can race the image-only capture.
+	// command drain so no rootfs move can race the capture.
 	instances, err := a.provisioner.SnapshotInstances(ctx)
 	if err != nil {
 		return dataSnapshotInfo{}, err
@@ -204,27 +205,28 @@ func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) 
 	if err := ensureBtrfsSubvolume(archive); err != nil {
 		return dataSnapshotInfo{}, fmt.Errorf("snapshot archive must be a dedicated subvolume (migrate any legacy archive first): %w", err)
 	}
-	paths, err := inventorySnapshotDisks(dataDir, snapshotSubvolume)
+	if err := a.provisioner.ReapSnapshotBackupStages(ctx, instances); err != nil {
+		return dataSnapshotInfo{}, fmt.Errorf("reap interrupted backups: %w", err)
+	}
+	paths, err := inventorySnapshotDisks(dataDir, snapshotSubvolume, instances...)
 	if err != nil {
 		return dataSnapshotInfo{}, err
 	}
-	inventory := make(map[string]bool, len(paths))
-	for _, path := range paths {
-		inventory[filepath.Join(dataDir, path, "rootfs.img")] = true
-	}
-	var blocks []string
+	var blocks, roots []model.Instance
 	var capture bool
 	for _, inst := range instances {
-		dir := filepath.Join(dataDir, "instances", inst.Name)
-		expected, err := snapshotDiskImage(dir, true, snapshotSubvolume)
-		if err != nil || inst.RootFSPath != expected || (expected == filepath.Join(dir, "disk", "rootfs.img") && !inventory[expected]) {
-			return dataSnapshotInfo{}, fmt.Errorf("snapshot inventory: instance %q disk is missing or noncanonical", inst.Name)
+		if inst.RootFSBinding.Managed() {
+			roots = append(roots, inst)
+		}
+		if inst.State == model.StateDeleted {
+			continue
 		}
 		volumes, err := a.provisioner.ListVolumes(inst.Name)
 		if err != nil {
 			return dataSnapshotInfo{}, err
 		}
-		prepare := false
+		prepare := inst.RootFSBinding.Managed()
+		capture = capture || prepare
 		for _, v := range volumes {
 			if v.NeedsOfflineBackup() && (inst.State != model.StateStopped || inst.FirecrackerPID != 0) {
 				return dataSnapshotInfo{}, fmt.Errorf("stop VM %q before snapshotting offline volume %q", inst.Name, v.ID)
@@ -233,7 +235,7 @@ func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) 
 			prepare = prepare || v.Block.Token != "" || v.BackupPolicy != ""
 		}
 		if prepare {
-			blocks = append(blocks, inst.Name)
+			blocks = append(blocks, inst)
 		}
 	}
 	if capture {
@@ -245,9 +247,18 @@ func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) 
 		defer release()
 	}
 	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
+	materialize := len(blocks) != 0 || len(roots) != 0
 	snapshot := func(ctx context.Context, source, target string) error {
+		// Local LV backups seal their volume tree as a separate, service-owned
+		// subvolume. As with its original seal, no privileged runner is needed.
+		if source != dataDir && filepath.Base(source) == "volumes" {
+			if err := storage.SnapshotSubvolume(ctx, source, target, true); err != nil {
+				return err
+			}
+			return storage.RequireReadonly(ctx, target)
+		}
 		// Root-only offline snapshots need no runner when there are no devices.
-		if os.Geteuid() == 0 && len(blocks) == 0 {
+		if os.Geteuid() == 0 && !materialize {
 			return createReadonlyBtrfsSnapshot(ctx, source, target)
 		}
 		rel, err := filepath.Rel(dataDir, source)
@@ -255,7 +266,7 @@ func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) 
 			return err
 		}
 		stage := filepath.Base(filepath.Dir(target))
-		writable := source == dataDir && len(blocks) > 0
+		writable := source == dataDir && materialize
 		if err := runner.CreateSnapshot(ctx, stage, rel, filepath.Base(target), writable); err != nil {
 			return fmt.Errorf("create snapshot of %s: %w", rel, err)
 		}
@@ -264,10 +275,13 @@ func (a *App) createDataSnapshot(ctx context.Context) (dataSnapshotInfo, error) 
 			if err != nil {
 				return err
 			}
-			for _, name := range blocks {
-				if err := a.provisioner.MaterializeSnapshotVolumes(ctx, target, name); err != nil {
+			for _, inst := range blocks {
+				if err := a.provisioner.MaterializeSnapshotInstance(ctx, target, inst); err != nil {
 					return err
 				}
+			}
+			if err := hostbackup.BindSnapshotImages(ctx, target, roots); err != nil {
+				return err
 			}
 			// Seal the original root in place: a second snapshot would have
 			// the staging UUID as its parent, breaking host backup lineage.
@@ -308,6 +322,10 @@ func snapshotSubvolume(path string) (bool, error) {
 // Legacy rootfs files remain in the root component until lazy migration. Never
 // choose between two layouts or capture an unresolved migration as complete.
 func snapshotDiskImage(dir string, allowLegacy bool, isSubvolume func(string) (bool, error)) (string, error) {
+	return snapshotDiskLayout(dir, allowLegacy, false, isSubvolume)
+}
+
+func snapshotDiskLayout(dir string, allowLegacy, managedRoot bool, isSubvolume func(string) (bool, error)) (string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return "", err
@@ -332,6 +350,11 @@ func snapshotDiskImage(dir string, allowLegacy bool, isSubvolume func(string) (b
 	}
 	var image string
 	switch {
+	case managedRoot:
+		if diskErr == nil || legacyErr == nil {
+			return "", fmt.Errorf("snapshot inventory: unexpected image alongside managed root at %s", dir)
+		}
+		return filepath.Join(disk, "rootfs.img"), nil
 	case diskErr == nil && legacyErr == nil:
 		return "", fmt.Errorf("snapshot inventory: ambiguous dual disk layout at %s", dir)
 	case diskErr == nil:
@@ -412,7 +435,13 @@ func checkSnapshotRootRefs(root string, disks []string) error {
 // Inventory the live tree, never the archive. Unknown subvolumes, mounts,
 // symlinked managed paths and missing disks fail closed rather than silently
 // producing an incomplete disaster-recovery bundle.
-func inventorySnapshotDisks(root string, isSubvolume func(string) (bool, error)) ([]string, error) {
+func inventorySnapshotDisks(root string, isSubvolume func(string) (bool, error), instances ...model.Instance) ([]string, error) {
+	pending := make(map[string]model.Instance)
+	for _, inst := range instances {
+		if inst.State != model.StateDeleted {
+			pending[filepath.Join(root, "instances", inst.Name)] = inst
+		}
+	}
 	var paths []string
 	jailer := snapshotJailer(root)
 	var skippedRuntime bool
@@ -425,6 +454,9 @@ func inventorySnapshotDisks(root string, isSubvolume func(string) (bool, error))
 			return err
 		}
 		parts := strings.Split(rel, string(filepath.Separator))
+		if len(parts) == 3 && parts[0] == "backups" && parts[2] == ".pending" {
+			return fmt.Errorf("snapshot inventory: unresolved backup stage at %s", rel)
+		}
 		if len(parts) == 3 && parts[0] == "instances" {
 			for _, prefix := range []string{".srv-volumes-", ".copy-", ".binding-", ".block-intent-", ".policy-", ".offsite-"} {
 				if strings.HasPrefix(parts[2], prefix) {
@@ -474,12 +506,22 @@ func inventorySnapshotDisks(root string, isSubvolume func(string) (bool, error))
 					return fmt.Errorf("snapshot inventory: unsupported image base %s", rel)
 				}
 			}
-			if _, err := snapshotDiskImage(path, parts[0] != "image-bases", isSubvolume); err != nil {
+			inst, known := pending[path]
+			expected, err := snapshotDiskLayout(path, parts[0] != "image-bases", inst.RootFSBinding.Managed(), isSubvolume)
+			if err != nil {
 				return err
 			}
+			if known && inst.RootFSPath != expected {
+				return fmt.Errorf("snapshot inventory: instance %q disk is noncanonical", inst.Name)
+			}
+			delete(pending, path)
 		}
 		if subvol {
-			if !managed || len(parts) != depth+1 || parts[depth] != "disk" {
+			if managed && len(parts) == depth+1 && parts[0] == "backups" && parts[depth] == "volumes" {
+				if volumes, err := provision.ReadVolumes(path); err != nil || len(volumes) == 0 {
+					return fmt.Errorf("snapshot inventory: invalid backup volumes at %s: %v", rel, err)
+				}
+			} else if !managed || len(parts) != depth+1 || parts[depth] != "disk" {
 				return fmt.Errorf("snapshot inventory: unsupported nested subvolume %s", rel)
 			}
 			paths = append(paths, rel)
@@ -492,6 +534,9 @@ func inventorySnapshotDisks(root string, isSubvolume func(string) (bool, error))
 		}
 		return nil // also inspect disk interiors for unsupported nested subvolumes
 	})
+	if err == nil && len(pending) != 0 {
+		return nil, errors.New("snapshot inventory: missing instance directory")
+	}
 	if err == nil && skippedRuntime {
 		if err := checkSnapshotRootRefs(root, paths); err != nil {
 			return nil, fmt.Errorf("snapshot inventory: check nested subvolumes under %s: %w", jailer, err)

@@ -231,7 +231,7 @@ func TestRootLVBackupScope(t *testing.T) {
 	if _, err := p.ListBackups(ctx, "demo"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.CreateBackup(ctx, "demo"); err == nil || !strings.Contains(err.Error(), "disk move demo") {
+	if _, err := p.CreateBackup(ctx, "demo"); err == nil || !strings.Contains(err.Error(), "grouped LV backup") {
 		t.Fatal(err)
 	}
 	writeVolumeFixture(t, dir, "volumes/data/data.img", "X")

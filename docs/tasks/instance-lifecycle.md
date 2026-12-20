@@ -103,6 +103,16 @@ history. The disk stays in place and must not change while RAM is saved. Resize,
 fsck, kernel upgrades, restore, migration, and cold-disk offload are blocked until
 the state is resumed or discarded. Deleting the instance removes its saved RAM.
 
+Only srv may manage or write the VM's disks. After Firecracker exits, srv sets
+each managed LV read-only in LVM. Before resume it checks every disk's identity,
+size and attachment, and verifies write protection in both LVM and the kernel.
+This avoids reading entire disks. It cannot detect an administrator temporarily
+removing protection, writing to a disk and restoring protection.
+
+If a disk lost write protection or the runner stopped while unlocking disks,
+use `start <name> --discard-state` to restore write access and boot from disk.
+With attached RAW devices, use a normal shutdown instead of saving RAM.
+
 Allow disk space for the guest's configured RAM plus at least 256 MiB. An error
 after pausing can leave the guest paused; retry `stop <name> --save-state` after
 fixing the error. Never interpret a failed save as permission to reboot the host.
@@ -159,7 +169,8 @@ inferred from Firecracker release numbers or semver ranges. Old binaries are not
 retained.
 
 A different snapshot format causes start to delete the saved RAM and cold boot
-with the existing disk. Older manifests without a format version receive the same
+with the existing disk, unless an interrupted LV unlock requires explicit
+`--discard-state`. Older manifests without a format version receive the same
 treatment, even if the recorded binary digest still matches. The runner logs a
 warning with the reason (and both versions for a format mismatch). Configuration,
 source-receipt and disk checks run first; their failures preserve the saved state.

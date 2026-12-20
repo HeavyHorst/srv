@@ -279,10 +279,11 @@ If ext4 repair fails during growth, leave the VM stopped. Have the host admin
 repair the verified LV offline, then retry the same resize. Never shrink the LV
 or clear the pending operation by hand.
 
-Move back to `btrfs` before backups, migration, cold offload, templates or
-kernel upgrades. A managed root LV or a pending move blocks **host-wide**
-snapshots, including scheduled external backups. Use a test host until your
-backup workflow supports these disks.
+Finish pending moves and kernel upgrades before a host snapshot. Local VM
+restore keeps the current root pool. For managed roots, specify `--storage`
+on import, offsite restore and cold migration. Choose a destination alias or
+`btrfs`. Pre-copy still requires an image root. Cold hydration needs the
+original pool mapping. See [backup space and restore targets](../tasks/volumes.md#restore-to-a-specific-disk).
 
 ## VM data volumes
 
@@ -310,14 +311,14 @@ image files. Only admins can change block volumes, including detached ones.
 | `backup list <name>` | List backups for a VM |
 | `backup create NAME --store STORE [--freeze] [--wait]` | Admin: [back up one VM over SSH, to S3 or to a directory](../tasks/offsite-backups.md). |
 | `backup list NAME --store STORE` | Admin: list generations, logical sizes, uploaded bytes and instance UUIDs. |
-| `backup restore ID NEWNAME --store STORE [--volume-storage ID=POOL]... [--confirm-raw-overwrite] [--wait]` | Admin: restore to a new stopped VM. |
+| `backup restore ID NEWNAME --store STORE [--storage POOL] [--volume-storage ID=POOL]... [--confirm-raw-overwrite] [--wait]` | Admin: restore to a new stopped VM. |
 | `backup verify ID --store STORE [--wait]` | Admin: check each disk and dump against the manifest. |
 | `backup restore-test ID --store STORE [--wait]` | Admin: reconstruct and reread each disk and dump in temporary storage. |
 | `backup vacuum --store STORE --keep-days N [--dry-run] [--wait]` | Admin: expire old backups and prune unreferenced objects. Minimum 7 days, always keep the newest per VM UUID. |
 | `backup purge --store STORE --instance-id UUID (--dry-run \| --confirm) [--wait]` | Admin: [preview or delete all offsite generations](../tasks/offsite-backups.md#delete-all-offsite-backups-for-one-vm) for one instance UUID, including the last. Leaves local backups untouched. Requires `--host HOST` through the frontend. |
 | `backup status JOB`, `backup watch JOB` | Admin: inspect or wait for a recent job on this host. |
 | `backup delete <name> <backup-id>` | Permanently delete a backup |
-| `restore <name> <backup-id> [--volume-storage ID=POOL]... [--confirm-raw-overwrite]` | Restore a stopped VM. Block volumes and storage selection require admin access. |
+| `restore <name> <backup-id> [--storage POOL] [--volume-storage ID=POOL]... [--confirm-raw-overwrite]` | Restore a stopped VM. Block volumes and storage selection require admin access. |
 
 Backup and restore commands support normal VMs only. Orbs reject these
 commands, including for admins. Old Orb backups remain untouched even when the Orb
@@ -340,7 +341,7 @@ session and do not support `--json`.
 | `external-backup verify ID RECEIPT` | Check the chain including all file hashes |
 | `external-backup restore-test ID RECEIPT` | Reconstruct and check a disposable host tree |
 | `external-backup export-vm ID RECEIPT NAME` | Stream one portable VM to stdout |
-| `external-backup restore-vm ID RECEIPT NAME [--pool POOL\|--fixed-memory] [--volume-storage ID=POOL]... [--confirm-raw-overwrite]` | Import one stopped VM without replacing an existing instance. See [restore targets](../tasks/volumes.md#restore-to-a-specific-disk). |
+| `external-backup restore-vm ID RECEIPT NAME [--storage POOL] [--pool POOL\|--fixed-memory] [--volume-storage ID=POOL]... [--confirm-raw-overwrite]` | Import one stopped VM without replacing an existing instance. See [restore targets](../tasks/volumes.md#restore-to-a-specific-disk). |
 | `external-backup maintain [--apply]` | Preview expiry, or test the latest restore and prune |
 
 ## Project templates
@@ -362,6 +363,7 @@ for storage, security and retention requirements.
 |---------|-------------|
 | `export <name>` | Stream a stopped VM as a tar artifact to stdout |
 | `import` | Read a tar artifact from stdin and recreate the VM |
+| `import --storage <pool>` | Admin: choose a root LV pool or `btrfs`. Required for a managed-root export. |
 | `import --pool <name>` | Import into an existing destination memory pool |
 | `import --fixed-memory` | Explicitly import with fixed memory, including pooled exports |
 

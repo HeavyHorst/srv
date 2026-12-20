@@ -108,14 +108,13 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 		return nil, err
 	}
 	m := portableManifestFromInstance(time.Now().UTC(), inst)
-	var requests []vmrunner.BlockRequest
+	// Retention groups generations by VM incarnation, even after name reuse.
+	m.Instance.ID = inst.ID
+	requests := snapshotRequests(inst, volumes)
 	for _, v := range volumes {
 		// Rollback slots, policy and device claims are local to this host.
-		m.Version = 6
+		m.Version = max(m.Version, 6)
 		m.Volumes = append(m.Volumes, VolumeInfo{ID: v.ID, Attached: v.Attached, SizeBytes: v.SizeBytes})
-		if len(freeze) > 0 && v.Block.Token != "" {
-			requests = append(requests, v.blockRequest(name, "snapshot"))
-		}
 	}
 	if err := m.validate(); err != nil {
 		return nil, err
@@ -158,8 +157,10 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 			}
 		}()
 	}
-	if err := clone("rootfs", inst.RootFSPath, inst.RootFSSizeBytes); err != nil {
-		return nil, err
+	if !m.ManagedRoot {
+		if err := clone("rootfs", inst.RootFSPath, inst.RootFSSizeBytes); err != nil {
+			return nil, err
+		}
 	}
 	for _, v := range volumes {
 		if v.Block.Token == "" {
@@ -168,10 +169,13 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 			}
 		}
 	}
-	if thaw != nil {
+	if thaw != nil || len(requests) > 0 {
 		if len(requests) == 0 {
 			err = thaw()
 		} else {
+			if thaw == nil {
+				thaw = func() error { return nil }
+			}
 			runner, ok := p.vmRunner.(interface {
 				SnapshotBlocks(context.Context, string, []vmrunner.BlockRequest, func() error, func(string, int64, io.Reader) error) error
 			})
@@ -181,7 +185,11 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 			group, cancel := context.WithCancel(ctx)
 			defer cancel()
 			err = runner.SnapshotBlocks(group, name, requests, thaw, func(id string, size int64, r io.Reader) error {
-				return save("volume-"+id, size, true, func(work context.Context, w io.Writer) error {
+				key := "volume-" + id
+				if id == vmrunner.RootClaimID(inst.ID) {
+					key = "rootfs"
+				}
+				return save(key, size, true, func(work context.Context, w io.Writer) error {
 					stop := context.AfterFunc(work, cancel)
 					defer stop()
 					_, err := io.CopyN(w, r, size)
@@ -204,8 +212,10 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 			return err
 		})
 	}
-	if err := saveImage("rootfs", inst.RootFSSizeBytes); err != nil {
-		return nil, err
+	if !m.ManagedRoot {
+		if err := saveImage("rootfs", inst.RootFSSizeBytes); err != nil {
+			return nil, err
+		}
 	}
 	for _, v := range volumes {
 		if err := ctx.Err(); err != nil {
@@ -214,7 +224,7 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 		id := "volume-" + v.ID
 		if v.Block.Token == "" {
 			err = saveImage(id, v.SizeBytes)
-		} else if thaw == nil {
+		} else if !snapshotLV(v) {
 			err = save(id, v.SizeBytes, true, func(ctx context.Context, w io.Writer) error {
 				return p.captureBlock(ctx, name, v, w)
 			})
@@ -257,7 +267,7 @@ func parseOffsiteManifest(metadata json.RawMessage) (portableManifest, error) {
 
 // RestoreOffsite reuses the portable importer's admission, reservation and
 // rollback. The caller holds the destination instance lock throughout.
-func (p *Provisioner) RestoreOffsite(ctx context.Context, actor model.Actor, name string, metadata json.RawMessage, load func(id string, size int64, w io.Writer) error) (model.Instance, error) {
+func (p *Provisioner) RestoreOffsite(ctx context.Context, actor model.Actor, name, pool string, metadata json.RawMessage, load func(id string, size int64, w io.Writer) error) (model.Instance, error) {
 	if !validName.MatchString(name) {
 		return model.Instance{}, errors.New("invalid offsite destination name")
 	}
@@ -275,7 +285,7 @@ func (p *Provisioner) RestoreOffsite(ctx context.Context, actor model.Actor, nam
 			m.Version = max(m.Version, 5)
 		}
 	}
-	opts := ImportOptions{RestoreVM: name, FixedMemory: true}
+	opts := ImportOptions{RestoreVM: name, FixedMemory: true, Storage: pool}
 	inst, _, err := p.importManifest(ctx, actor, m, opts, func(ctx context.Context, stage stageImportFile) error {
 		for hdr, v := range m.diskHeaders {
 			if err := ctx.Err(); err != nil {

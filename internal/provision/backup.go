@@ -31,9 +31,11 @@ const (
 	volumeBackupVersion     = 2
 	portableManifestVersion = 2
 	nativeBlockVersion      = 7
+	managedRootVersion      = 8
 	portableManifestMaxSize = 1 << 20
 	portableLogMaxSize      = 256 << 20
 	backupManifestName      = "manifest.json"
+	backupStageName         = ".pending"
 	backupRootFSName        = "rootfs.img"
 	backupSerialLogName     = "serial.log"
 	backupFirecrackerName   = "firecracker.log"
@@ -53,6 +55,7 @@ type BackupInfo struct {
 }
 
 type PortableArtifactInfo struct {
+	ManagedRoot       bool
 	CreatedByUser     string
 	MemoryMode        string
 	Name              string
@@ -72,12 +75,15 @@ type ImportProgress struct {
 }
 
 type backupManifest struct {
-	Version   int            `json:"version"`
-	ID        string         `json:"id"`
-	CreatedAt time.Time      `json:"created_at"`
-	Instance  model.Instance `json:"instance"`
-	Files     backupFiles    `json:"files"`
-	Volumes   []VolumeInfo   `json:"volumes,omitempty"`
+	ManagedVolumes []string          `json:"managed_volumes,omitempty"`
+	Generation     string            `json:"generation,omitempty"`
+	Trees          map[string]string `json:"trees,omitempty"`
+	Version        int               `json:"version"`
+	ID             string            `json:"id"`
+	CreatedAt      time.Time         `json:"created_at"`
+	Instance       model.Instance    `json:"instance"`
+	Files          backupFiles       `json:"files"`
+	Volumes        []VolumeInfo      `json:"volumes,omitempty"`
 }
 
 type backupFiles struct {
@@ -87,6 +93,7 @@ type backupFiles struct {
 }
 
 type portableManifest struct {
+	ManagedRoot    bool                    `json:"managed_root,omitempty"`
 	Volumes        []VolumeInfo            `json:"volumes,omitempty"`
 	Version        int                     `json:"version"`
 	MigrationToken string                  `json:"migration_token,omitempty"`
@@ -134,6 +141,9 @@ type replacedRestoreFile struct {
 }
 
 func (p *Provisioner) backupLayout(ctx context.Context, inst *model.Instance) (bool, error) {
+	if inst.RootFSBinding.Managed() {
+		return false, nil
+	}
 	if inst.RootFSPath == filepath.Join(p.cfg.InstancesDir(), inst.Name, backupRootFSName) {
 		return true, storage.ValidatePath(inst.RootFSPath)
 	}
@@ -142,9 +152,6 @@ func (p *Provisioner) backupLayout(ctx context.Context, inst *model.Instance) (b
 
 func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo, error) {
 	if _, err := p.requireBackupVM(ctx, name); err != nil {
-		return BackupInfo{}, err
-	}
-	if err := p.checkDiskBudget(0); err != nil {
 		return BackupInfo{}, err
 	}
 	inst, err := p.requireExistingInstance(ctx, name)
@@ -161,11 +168,19 @@ func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo
 
 	createdAt := time.Now().UTC()
 	backupID := createdAt.Format("20060102T150405.000000000Z")
-	backupDir, err := p.backupDir(name, backupID)
+	final, err := p.backupDir(name, backupID)
 	if err != nil {
 		return BackupInfo{}, err
 	}
+	// The instance lock makes any previous unpublished generation abandoned.
+	backupDir := filepath.Join(filepath.Dir(final), backupStageName)
 	if err := storage.ValidatePath(backupDir); err != nil {
+		return BackupInfo{}, err
+	}
+	if err := removePathAll(backupDir); err != nil {
+		return BackupInfo{}, err
+	}
+	if err := p.checkDiskBudget(0); err != nil {
 		return BackupInfo{}, err
 	}
 	if err := os.MkdirAll(filepath.Dir(backupDir), 0o770); err != nil {
@@ -208,15 +223,29 @@ func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo
 			return BackupInfo{}, err
 		}
 	}
-	if err := storage.SnapshotSubvolume(ctx, sourceDisk, filepath.Join(backupDir, "disk"), true); err != nil {
-		return BackupInfo{}, fmt.Errorf("backup rootfs for %q: %w", name, err)
+	if !inst.RootFSBinding.Managed() {
+		if err := storage.SnapshotSubvolume(ctx, sourceDisk, filepath.Join(backupDir, "disk"), true); err != nil {
+			return BackupInfo{}, fmt.Errorf("backup rootfs for %q: %w", name, err)
+		}
 	}
 	if legacy {
 		if err := removePathAll(sourceDisk); err != nil {
 			return BackupInfo{}, err
 		}
 	}
-	manifest.Volumes, err = p.backupVolumes(ctx, name, backupDir)
+	// Generation is assigned before streaming. Even on a lost confirmation
+	// reply, abandoning pending slots cannot remove a confirmed parent.
+	confirmed := false
+	defer func() {
+		if !confirmed && manifest.Generation != "" {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if err := p.releaseLocalLVs(cleanupCtx, manifest, false); err != nil && p.log != nil {
+				p.log.Warn("abandon incremental backup", "name", name, "err", err)
+			}
+		}
+	}()
+	confirm, err := p.backupVolumes(ctx, &manifest, backupDir)
 	if err != nil {
 		return BackupInfo{}, fmt.Errorf("backup volumes for %q: %w", name, err)
 	}
@@ -243,11 +272,38 @@ func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo
 	if err != nil {
 		return BackupInfo{}, fmt.Errorf("marshal backup manifest: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(backupDir, backupManifestName), payload, 0o640); err != nil {
+	for _, file := range []string{manifest.Files.SerialLog, manifest.Files.FirecrackerLog} {
+		if file != "" {
+			if err := storage.SyncPath(filepath.Join(backupDir, file)); err != nil {
+				return BackupInfo{}, err
+			}
+		}
+	}
+	// The entire directory is still private until the rename below.
+	f, err := os.OpenFile(filepath.Join(backupDir, backupManifestName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0640)
+	if err != nil {
+		return BackupInfo{}, err
+	}
+	_, err = f.Write(payload)
+	if err := errors.Join(err, f.Chmod(0640), f.Sync(), f.Close(), storage.SyncPath(backupDir)); err != nil {
 		return BackupInfo{}, fmt.Errorf("write backup manifest: %w", err)
 	}
 
+	if err := os.Rename(backupDir, final); err != nil {
+		return BackupInfo{}, err
+	}
+	backupDir = final
 	cleanup = false
+	if err := storage.SyncPath(filepath.Dir(backupDir)); err != nil {
+		return BackupInfo{}, err
+	}
+	if confirm != nil {
+		if err := confirm(); err == nil {
+			confirmed = true
+		} else if p.log != nil {
+			p.log.Warn("backup published; incremental reference not confirmed", "name", name, "err", err)
+		}
+	}
 	info := backupInfoFromManifest(backupDir, manifest)
 	p.recordEvent(inst.ID, "backup", "instance backup created", map[string]any{"backup_id": info.ID, "path": info.Path})
 	return info, nil
@@ -271,7 +327,7 @@ func (p *Provisioner) ListBackups(ctx context.Context, name string) ([]BackupInf
 
 	backups := make([]BackupInfo, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || entry.Name() == backupStageName {
 			continue
 		}
 		manifest, backupDir, err := p.readBackupManifest(name, entry.Name())
@@ -322,6 +378,11 @@ func (p *Provisioner) DeleteBackup(ctx context.Context, name, backupID string) (
 	} else if op != nil && op.Request.Action == "restore-vm" && op.Request.ID == backupID {
 		return BackupInfo{}, errors.New("backup is needed by a pending VM restore")
 	}
+	// Retire before unlinking so a failed or lost reply leaves the manifest
+	// available for a retry. If unlink fails, the next capture just reads more.
+	if err := p.releaseLocalLVs(ctx, manifest, true); err != nil {
+		return BackupInfo{}, fmt.Errorf("retire backup %q for %q: %w", backupID, name, err)
+	}
 	info := backupInfoFromManifest(backupDir, manifest)
 	if err := removePathAll(backupDir); err != nil {
 		return BackupInfo{}, fmt.Errorf("delete backup %q for %q: %w", backupID, name, err)
@@ -336,9 +397,27 @@ func (p *Provisioner) RestoreBackup(ctx context.Context, name, backupID string) 
 
 func (p *Provisioner) RestoreBackupWithTargets(ctx context.Context, name, backupID string, targets map[string]string) (model.Instance, BackupInfo, error) {
 	ctx = transfer.WithPriority(ctx, transfer.Restore)
+	data := make(map[string]string)
+	for id, target := range targets {
+		if id != "@rootfs" {
+			data[id] = target
+		} else if !validName.MatchString(target) {
+			return model.Instance{}, BackupInfo{}, errors.New("expected a root storage pool or btrfs")
+		}
+	}
+	if _, err := ValidateVolumeTargets(data); err != nil {
+		return model.Instance{}, BackupInfo{}, err
+	}
 	inst, info, err := p.restoreImages(ctx, name, backupID, targets)
-	if err == nil && len(targets) > 0 {
-		if e := p.ApplyVolumeTargets(ctx, name, targets); e != nil {
+	// Only an explicitly confirmed RAW target is written in place, after
+	// committing the recoverable image. Never replay RAW writes at startup.
+	for id, target := range data {
+		if _, device := splitVolumeTarget(target); device == "" {
+			delete(data, id)
+		}
+	}
+	if err == nil && len(data) > 0 {
+		if e := p.ApplyVolumeTargets(ctx, name, data); e != nil {
 			err = fmt.Errorf("VM restored and stopped; finish storage placement with volume move: %w", e)
 		}
 	}
@@ -376,7 +455,7 @@ func (p *Provisioner) restoreImages(ctx context.Context, name, backupID string, 
 		return model.Instance{}, BackupInfo{}, err
 	}
 	for id := range targets {
-		if !slices.ContainsFunc(manifest.Volumes, func(v VolumeInfo) bool { return v.ID == id }) {
+		if id != "@rootfs" && !slices.ContainsFunc(manifest.Volumes, func(v VolumeInfo) bool { return v.ID == id }) {
 			return model.Instance{}, BackupInfo{}, fmt.Errorf("volume %q is not in backup %q", id, backupID)
 		}
 	}
@@ -391,21 +470,41 @@ func (p *Provisioner) restoreImages(ctx context.Context, name, backupID string, 
 			return model.Instance{}, BackupInfo{}, err
 		}
 		if done, err := p.recoverBlock(ctx, root, *op, vmrunner.BlockRequest{Action: "restore-vm", ID: backupID}); done || err != nil {
+			if err == nil {
+				// This retry only completed cleanup. Never report success for
+				// a different placement or silently replay the backup.
+				for id, target := range targets {
+					pool, _ := splitVolumeTarget(target)
+					var actual string
+					if id == "@rootfs" {
+						actual = inst.RootFSBinding.Pool
+					} else if op.Restore != nil {
+						actual = op.Restore.Allocations[id].Storage
+					}
+					if pool != actual {
+						err = fmt.Errorf("previous restore already committed with different storage for %s", id)
+						break
+					}
+				}
+			}
 			return inst, backupInfoFromManifest(backupDir, manifest), err
 		}
 	}
-	if err := p.ensureDiskLayout(ctx, &inst); err != nil {
+	op := blockOperation{Request: vmrunner.BlockRequest{Action: "restore-vm", Name: name, ID: backupID, OperationID: uuid.NewString()}}
+	if err := p.planRestoreRoot(ctx, &inst, &op, manifest.Instance.RootFSSizeBytes, targets["@rootfs"]); err != nil {
 		return model.Instance{}, BackupInfo{}, err
 	}
-	op := blockOperation{Request: vmrunner.BlockRequest{Action: "restore-vm", Name: name, ID: backupID, OperationID: uuid.NewString()}}
-	files := []struct {
+	type restoreFile struct {
 		backupPath string
 		dest       string
 		label      string
-	}{
+	}
+	files := []restoreFile{
 		{backupPath: manifest.Files.SerialLog, dest: inst.SerialLogPath, label: "serial log"},
 		{backupPath: manifest.Files.FirecrackerLog, dest: inst.LogPath, label: "firecracker log"},
-		{backupPath: manifest.Files.RootFS, dest: inst.RootFSPath, label: "rootfs"},
+	}
+	if op.Restore.Root == nil {
+		files = append(files, restoreFile{backupPath: manifest.Files.RootFS, dest: inst.RootFSPath, label: "rootfs"})
 	}
 	var destinations []string
 	for _, target := range files {
@@ -423,7 +522,7 @@ func (p *Provisioner) restoreImages(ctx context.Context, name, backupID string, 
 		}
 		return model.Instance{}, BackupInfo{}, errors.Join(cause, err)
 	}
-	volumes, err := p.stageVolumeRestore(ctx, name, backupDir, manifest.Volumes, op)
+	volumes, err := p.stageVolumeRestore(ctx, name, backupDir, manifest, targets, op)
 	if err != nil {
 		return abort(fmt.Errorf("stage volumes for %q: %w", name, err))
 	}
@@ -472,6 +571,9 @@ func (p *Provisioner) restoreImages(ctx context.Context, name, backupID string, 
 			}
 		}
 	}
+	if err := p.stageRestoreTargets(ctx, root, &restored, op, filepath.Join(backupDir, manifest.Files.RootFS), manifest.Volumes, targets); err != nil {
+		return abort(err)
+	}
 	if err := ctx.Err(); err != nil {
 		return abort(err)
 	}
@@ -479,7 +581,7 @@ func (p *Provisioner) restoreImages(ctx context.Context, name, backupID string, 
 		return abort(err)
 	}
 	info := backupInfoFromManifest(backupDir, manifest)
-	if err := p.commitVMRestore(ctx, root, restored, op); err != nil {
+	if err := p.commitVMRestore(ctx, root, inst, restored, op); err != nil {
 		return restored, info, err
 	}
 	p.recordEvent(restored.ID, "backup", "instance restored from backup", map[string]any{"backup_id": info.ID, "path": info.Path})
@@ -537,8 +639,8 @@ func (p *Provisioner) requireExistingInstance(ctx context.Context, name string) 
 	if inst.State == model.StateStopping || inst.State == model.StateDeleting {
 		return model.Instance{}, fmt.Errorf("instance %q has unfinished lifecycle cleanup (%s)", name, inst.State)
 	}
-	if err := requireImageRoot(inst); err != nil {
-		return model.Instance{}, err
+	if inst.RootFSMove != "" {
+		return model.Instance{}, rootPending(inst)
 	}
 	// Callers hold the lifecycle lock through hydration and disk consumption.
 	// Running backups may use a hot disk, but must never restore over a runtime.
@@ -549,6 +651,9 @@ func (p *Provisioner) requireExistingInstance(ctx context.Context, name string) 
 	}
 	if err != nil {
 		return model.Instance{}, err
+	}
+	if inst.RootFSBinding.Managed() {
+		return inst, nil
 	}
 	if inst.RootFSPath == "" {
 		return model.Instance{}, fmt.Errorf("instance %q is missing a rootfs path", name)
@@ -568,6 +673,9 @@ func (p *Provisioner) instanceBackupsDir(name string) (string, error) {
 }
 
 func (p *Provisioner) backupDir(name, backupID string) (string, error) {
+	if backupID == backupStageName {
+		return "", errors.New("unpublished backup")
+	}
 	instanceBackupsDir, err := p.instanceBackupsDir(name)
 	if err != nil {
 		return "", err
@@ -643,6 +751,9 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 
 	exportedAt := time.Now().UTC()
 	manifest := portableManifestFromInstance(exportedAt, inst)
+	if native != nil && manifest.ManagedRoot {
+		return PortableArtifactInfo{}, errors.New("managed roots require portable cold migration")
+	}
 	volumeRoot, err := p.volumesDir(name)
 	if err != nil {
 		return PortableArtifactInfo{}, err
@@ -655,7 +766,7 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 		manifest.Volumes[i].BackupPolicy = ""
 	}
 	if len(manifest.Volumes) > 0 {
-		manifest.Version = 6 // Older readers must reject rather than silently omit disks.
+		manifest.Version = max(manifest.Version, 6) // Older readers must reject rather than silently omit disks.
 		if err := manifest.validate(); err != nil {
 			return PortableArtifactInfo{}, err
 		}
@@ -669,6 +780,7 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 			return PortableArtifactInfo{}, fmt.Errorf("export requires a prepared migration, not %s", migration.Phase)
 		}
 		manifest.MigrationToken = migration.Token
+		manifest.Instance.ID = inst.ID // Required for the destination receipt.
 	}
 	if native != nil {
 		if manifest.MigrationToken == "" || native.Disk.ID != manifest.MigrationToken || native.Disk.Size != inst.RootFSSizeBytes {
@@ -716,7 +828,7 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 
 // ExportRecoveredVM reads only the isolated restore tree. In particular, the
 // absolute disk and log paths in the saved database belong to another host.
-func ExportRecoveredVM(ctx context.Context, w io.Writer, inst model.Instance, dir string, at time.Time) error {
+func ExportRecoveredVM(ctx context.Context, w io.Writer, inst model.Instance, dir string, at time.Time, managedRoot bool) error {
 	if !validName.MatchString(inst.Name) || inst.KindName() != model.KindVM || inst.State == model.StateDeleted || inst.DeletedAt != nil {
 		return errors.New("backup does not contain an active VM with this name")
 	}
@@ -735,13 +847,18 @@ func ExportRecoveredVM(ctx context.Context, w io.Writer, inst model.Instance, di
 		return errors.New("restored root disk does not match VM metadata")
 	}
 	manifest := portableManifestFromInstance(at, inst)
+	if managedRoot {
+		manifest.ManagedRoot = true
+		manifest.Version = managedRootVersion
+		manifest.Instance.ID = ""
+	}
 	volumeRoot := filepath.Join(dir, "volumes")
 	manifest.Volumes, err = ReadVolumes(volumeRoot)
 	if err != nil {
 		return err
 	}
 	if len(manifest.Volumes) > 0 {
-		manifest.Version = 6
+		manifest.Version = max(manifest.Version, 6)
 	}
 	if err := manifest.validate(); err != nil {
 		return err
@@ -791,6 +908,12 @@ func (logs *exportLogs) write(ctx context.Context, w io.Writer, manifest portabl
 	for hdr, v := range manifest.diskHeaders {
 		file := filepath.Base(hdr.Name)
 		switch {
+		case v.ID == "" && manifest.ManagedRoot && copyBlock != nil:
+			// Recovered trees already contain an image; live exports must
+			// read only the claim belonging to this incarnation.
+			if err = tw.WriteHeader(hdr); err == nil {
+				err = copyBlock(rootVolume(inst, inst.RootFSBinding), tw)
+			}
 		case v.ID == "":
 			err = writeTarFile(ctx, tw, hdr.Name, inst.RootFSPath, 0660)
 		case file == "data.img" && v.Block.Token != "":
@@ -857,6 +980,7 @@ func (p *Provisioner) ImportInstance(ctx context.Context, actor model.Actor, r i
 }
 
 type ImportOptions struct {
+	Storage         string
 	MemoryPoolName  string
 	FixedMemory     bool
 	RestoreVM       string
@@ -872,6 +996,9 @@ func (p *Provisioner) ImportNativeMetadata(ctx context.Context, actor model.Acto
 }
 
 func (opts ImportOptions) Validate(pooledSource bool) error {
+	if opts.Storage != "" && !validName.MatchString(opts.Storage) {
+		return errors.New("--storage requires a pool alias or btrfs")
+	}
 	if opts.MemoryPoolName != "" && opts.FixedMemory {
 		return errors.New("--pool and --fixed-memory are mutually exclusive")
 	}
@@ -885,7 +1012,7 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 	if opts.RestoreVM != "" {
 		ctx = transfer.WithPriority(ctx, transfer.Restore)
 	}
-	verifyStream := opts.RestoreVM != "" || opts.nativeMigration
+	verifyStream := opts.RestoreVM != "" || opts.nativeMigration || opts.Storage != ""
 	var decoderOpts []zstd.DOption
 	if verifyStream {
 		// Do not wait on a background reader when rejecting a live SSH stream.
@@ -902,6 +1029,9 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 	}
 	if opts.nativeMigration != (manifest.NativeDisk != nil) {
 		return model.Instance{}, PortableArtifactInfo{}, errors.New("native migration metadata requires the internal trusted-frontend path")
+	}
+	if opts.MigrationPeer != "" && (manifest.MigrationToken == "" || manifest.Instance.ID == "" || !opts.nativeMigration && opts.Storage == "") {
+		return model.Instance{}, PortableArtifactInfo{}, errors.New("missing cold migration identity or destination storage")
 	}
 	if manifest.NativeDisk != nil && (manifest.MigrationToken == "" || manifest.NativeDisk.Disk.ID != manifest.MigrationToken || manifest.NativeDisk.Disk.Size != manifest.Instance.RootFSSizeBytes) {
 		return model.Instance{}, PortableArtifactInfo{}, errors.New("native disk does not match the migration manifest")
@@ -1002,6 +1132,12 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 	if err := opts.Validate(manifest.Instance.MemoryMode == "pool"); err != nil {
 		return model.Instance{}, info, err
 	}
+	if manifest.ManagedRoot && opts.Storage == "" {
+		return model.Instance{}, info, errors.New("managed root requires explicit --storage POOL or --storage btrfs")
+	}
+	if opts.Storage != "" && (manifest.Instance.Kind == model.KindOrb || manifest.NativeDisk != nil) {
+		return model.Instance{}, info, errors.New("--storage requires a portable VM image")
+	}
 
 	targetName := manifest.Instance.Name
 	if opts.RestoreVM != "" {
@@ -1033,10 +1169,13 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 	if _, _, err := p.checkInstanceDirReusable(ctx, targetName); err != nil {
 		return model.Instance{}, PortableArtifactInfo{}, err
 	}
+	if err := p.checkRootPool(ctx, targetName, opts.Storage, manifest.Instance.RootFSSizeBytes); err != nil {
+		return model.Instance{}, info, err
+	}
 	// This host admits one bulk writer at a time. Wait without admissionMu:
 	// ordinary lifecycle work must remain available during long imports.
 	var native *storage.Cutover
-	if opts.nativeMigration && manifest.NativeDisk != nil {
+	if opts.MigrationPeer != "" || opts.nativeMigration && manifest.NativeDisk != nil {
 		native = &storage.Cutover{Name: targetName, SourceID: manifest.Instance.ID, Token: manifest.MigrationToken, Peer: opts.MigrationPeer}
 	}
 	ctx, releasePayload, err := p.acquirePayload(ctx, native)
@@ -1232,6 +1371,13 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 			return model.Instance{}, PortableArtifactInfo{}, err
 		}
 	}
+	if opts.Storage != "" && opts.Storage != "btrfs" {
+		// Keep the importing receipt fenced through allocation and verified
+		// readback. Never erase the only allocation journal on a lost reply.
+		if err := p.importRootLV(ctx, &imported, opts.Storage, &cleanupReservation); err != nil {
+			return model.Instance{}, info, err
+		}
+	}
 	imported.State = model.StateStopped
 	imported.FirecrackerPID = 0
 	imported.LastError = ""
@@ -1274,9 +1420,16 @@ func portableManifestFromInstance(exportedAt time.Time, inst model.Instance) por
 	if inst.GuestNetwork != model.GuestNetworkTailnet {
 		version = 5 // Nor a guest without Tailscale.
 	}
+	if inst.RootFSBinding.Managed() {
+		version = managedRootVersion
+		// Do not export the local root claim's incarnation key in ordinary
+		// archives. A prepared migration adds its source ID separately.
+		inst.ID = ""
+	}
 	return portableManifest{
-		Version:    version,
-		ExportedAt: exportedAt,
+		ManagedRoot: inst.RootFSBinding.Managed(),
+		Version:     version,
+		ExportedAt:  exportedAt,
 		Instance: portableInstance{
 			Kind:            inst.Kind,
 			GuestNetwork:    inst.GuestNetwork,
@@ -1299,6 +1452,7 @@ func portableManifestFromInstance(exportedAt time.Time, inst model.Instance) por
 
 func portableArtifactInfoFromManifest(manifest portableManifest) PortableArtifactInfo {
 	return PortableArtifactInfo{
+		ManagedRoot:       manifest.ManagedRoot,
 		CreatedByUser:     manifest.Instance.CreatedByUser,
 		MemoryMode:        manifest.Instance.MemoryMode,
 		Name:              manifest.Instance.Name,
@@ -1347,8 +1501,11 @@ func readPortableManifest(tr *tar.Reader) (portableManifest, error) {
 }
 
 func (m portableManifest) validate() error {
-	if m.Version < 1 || m.Version > nativeBlockVersion {
+	if m.Version < 1 || m.Version > managedRootVersion {
 		return fmt.Errorf("portable artifact uses unsupported manifest version %d", m.Version)
+	}
+	if (m.Version == managedRootVersion) != m.ManagedRoot || m.ManagedRoot && (m.NativeDisk != nil || m.Instance.Kind == model.KindOrb) {
+		return errors.New("managed root requires portable VM manifest version 8")
 	}
 	if (m.Version == nativeBlockVersion) != (len(m.NativeBlocks) > 0) || len(m.NativeBlocks) > 0 && m.NativeDisk == nil {
 		return errors.New("chunked volumes require native migration version 7")

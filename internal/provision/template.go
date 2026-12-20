@@ -108,8 +108,22 @@ func (p *Provisioner) createTemplate(ctx context.Context, name, templateID strin
 	if err := p.hydrateColdDisk(ctx, inst); err != nil {
 		return err
 	}
-	// Keep the lifecycle lock, but acquire global admission only after the
-	// runner releases payload. Template publication is serialized below.
+	// Payload precedes admission, as for import/delete. Never wait on a
+	// payload transfer while holding the global admission lock.
+	if inst.RootFSBinding.Managed() && !mustExist {
+		if err := p.offlineStorageFence(ctx, inst, false); err != nil {
+			return err
+		}
+		if err := p.checkManagedRootOperation(inst); err != nil {
+			return err
+		}
+		var release func()
+		ctx, release, err = p.acquirePayload(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	p.admissionMu.Lock()
 	defer p.admissionMu.Unlock()
 	if _, old, err := p.readTemplate(templateID, actor); err == nil {
@@ -144,9 +158,6 @@ func (p *Provisioner) createTemplate(ctx context.Context, name, templateID strin
 	if err := p.checkDiskBudget(0); err != nil {
 		return err
 	}
-	if err := p.ensureDiskLayout(ctx, &inst); err != nil {
-		return err
-	}
 	parent := filepath.Dir(dest)
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return err
@@ -157,10 +168,48 @@ func (p *Provisioner) createTemplate(ctx context.Context, name, templateID strin
 	}
 	defer removePathAll(stage)
 	writable := filepath.Join(stage, "writable")
-	if err := storage.SnapshotSubvolume(ctx, filepath.Dir(inst.RootFSPath), writable, false); err != nil {
-		return err
-	}
 	disk := filepath.Join(writable, "rootfs.img")
+	if inst.RootFSBinding.Managed() {
+		if err := storage.CreateSubvolume(ctx, writable); err != nil {
+			return err
+		}
+		// Only the private stage is written during transfer. Keep the caller's
+		// lifecycle lock and payload slot, but let unrelated admissions proceed.
+		err := func() error {
+			p.admissionMu.Unlock()
+			defer p.admissionMu.Lock()
+			return p.materializeRoot(ctx, inst, disk)
+		}()
+		if err != nil {
+			return err
+		}
+		current, err := p.store.GetInstance(ctx, name)
+		if err != nil {
+			return err
+		}
+		if current != inst {
+			return errors.New("template source changed during rootfs copy")
+		}
+		if err := p.offlineStorageFence(ctx, current, false); err != nil {
+			return err
+		}
+		if err := p.checkManagedRootOperation(current); err != nil {
+			return err
+		}
+		if err := absentPath(dest); err != nil {
+			return fmt.Errorf("template destination changed during rootfs copy: %w", err)
+		}
+		if err := p.checkDiskBudget(0); err != nil {
+			return err
+		}
+	} else {
+		if err := p.ensureDiskLayout(ctx, &inst); err != nil {
+			return err
+		}
+		if err := storage.SnapshotSubvolume(ctx, filepath.Dir(inst.RootFSPath), writable, false); err != nil {
+			return err
+		}
+	}
 	if err := sanitizeTemplateDisk(ctx, disk, inst.GuestNetwork != model.GuestNetworkTailnet); err != nil {
 		return fmt.Errorf("sanitize template: %w", err)
 	}

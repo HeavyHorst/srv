@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -117,6 +118,20 @@ func (a *App) sendMigration(ctx context.Context, in io.Reader, produce func(io.W
 func (a *App) handleMigrationDisk(sess gssh.Session, actor model.Actor, args []string, via string) (int, error) {
 	if err := rejectPTY(sess, "migration-disk"); err != nil {
 		return 1, err
+	}
+	if len(args) == 5 && args[1] == "check-storage" {
+		if !a.isAdmin(actor) {
+			return 1, errBlockAdmin
+		}
+		size, err := strconv.ParseInt(args[4], 10, 64)
+		if err != nil {
+			return 2, err
+		}
+		if err := a.provisioner.CheckMigrationStorage(sess.Context(), args[2], args[3], size); err != nil {
+			return 1, err
+		}
+		_, err = io.WriteString(sess, "{\"portable_root\":true}\n")
+		return 0, err
 	}
 	if len(args) >= 2 && args[1] == "import" {
 		policy := args[2:]
@@ -374,10 +389,13 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 		return 0, nil
 	}
 	var startRequestID string
-	if q.Action == "prepare" || q.Action == "send-probe" || q.Action == "send-base" || q.Action == "send-disk" || q.Action == "metadata" || q.Action == "cleanup" {
+	if q.Action == "prepare" || q.Action == "send-probe" || q.Action == "send-base" || q.Action == "send-disk" || q.Action == "metadata" || q.Action == "portable" || q.Action == "cleanup" {
 		inst, err := lookupSource()
 		if err != nil {
 			return 1, err
+		}
+		if q.Action == "portable" && (!a.isAdmin(actor) || q.PreCopy) {
+			return 1, errBlockAdmin
 		}
 		if q.PreCopy && inst.ID != q.InstanceID {
 			return 1, errors.New("pre-copy source changed")
@@ -426,7 +444,7 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 		}
 		return 0, nil
 	}
-	if q.Action == "metadata" {
+	if q.Action == "metadata" || q.Action == "portable" {
 		m, err := a.provisioner.MigrationStatus(ctx, q.Name)
 		if err != nil {
 			return 1, err
@@ -435,6 +453,10 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 			return 1, fmt.Errorf("migration token mismatch")
 		}
 		return a.sendMigration(ctx, in, func(out io.Writer) error {
+			if q.Action == "portable" {
+				_, err := a.provisioner.ExportInstance(ctx, q.Name, out)
+				return err
+			}
 			_, err := a.provisioner.ExportNativeMetadata(ctx, q.Name, out, q.Transfer)
 			return err
 		})
@@ -537,6 +559,9 @@ func (a *App) cmdMigration(ctx context.Context, actor model.Actor, args []string
 		opts, parseErr := parseImportOptions(append([]string{"import"}, policy...))
 		if parseErr != nil {
 			return fail(parseErr)
+		}
+		if (opts.Storage != "" || inst.RootFSBinding.Managed()) && !a.isAdmin(actor) {
+			return fail(errBlockAdmin)
 		}
 		if generation != "" {
 			job, lookupErr := a.store.PreCopy(ctx, inst.ID)

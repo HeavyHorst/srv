@@ -8,9 +8,14 @@ read-only, flushes the complete bundle, atomically publishes it, then flushes th
 archive before reporting success. Sending just the root snapshot is **not a
 complete backup**: btrfs snapshots are not recursive.
 
+Before taking a host snapshot, resume and stop any suspended VM with an LV
+root or attached LV. Otherwise srv rejects the snapshot: the recovered images
+cannot resume RAM tied to the original host's device claims.
+
 Stop VMs with any included RAW or `offline` volume, even if detached. LVM
-uses temporary snapshots by default. srv copies each included block device into
-the private root snapshot as `instances/NAME/volumes/ID/data.img`, then seals
+uses temporary snapshots by default. srv pins a VM's root and online data LVs
+before copying them into the private root snapshot as `instances/NAME/rootfs.img`
+and `instances/NAME/volumes/ID/data.img`. It updates the snapshot's database, then seals
 the snapshot read-only. Recovery gives you images, not host device bindings.
 The bundle omits `exclude` volumes and their local backup slots. Check guest
 mount dependencies and reapply volume policies before resuming normal service.

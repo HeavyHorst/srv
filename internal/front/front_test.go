@@ -37,7 +37,7 @@ func (b *migrationBackend) router() *front.Router {
 }
 
 func (c *checkedTransport) Run(ctx context.Context, h front.Host, a model.Actor, args []string, in io.Reader, out, stderr io.Writer) error {
-	if args[0] == "migration-disk" && args[1] != "import" {
+	if args[0] == "migration-disk" && args[1] != "import" && args[1] != "check-storage" {
 		data, _ := base64.RawURLEncoding.DecodeString(args[1])
 		var q vmrunner.MigrationDiskRequest
 		if err := json.Unmarshal(data, &q); err != nil {
@@ -246,6 +246,36 @@ func TestPlacementEligibilityAndNoRetry(t *testing.T) {
 		t.Fatalf("placement refusal exit = %d, err=%v", front.ExitStatus(err), err)
 	}
 }
+func TestMigrationPortableRoot(t *testing.T) {
+	for _, failure := range []string{"success", "old-target", "missing-storage", "pre-copy", "wrong-token"} {
+		t.Run(failure, func(t *testing.T) {
+			policy := []string{"--fixed-memory", "--storage", "thick"}
+			if failure == "missing-storage" {
+				policy = policy[:1]
+			}
+			b := newMigrationBackend(t, policy, failure)
+			b.rootStorage = "thin"
+			r := b.router()
+			r.LocalHost = "a"
+			args := append([]string{"migrate", "vm", "--to", "b"}, policy...)
+			if failure == "pre-copy" {
+				args = append(args, "--pre-copy")
+			}
+			_, _, err := run(r, args...)
+			if (err == nil) != (failure == "success") || b.count("a/disk-prepare") != 0 || b.count("a/cleanup") != 0 {
+				t.Fatal(b.events, err)
+			}
+			if failure == "success" {
+				if b.count("a/portable") != 1 || b.count("b/start") != 1 || b.count("b/check-storage") != 2 {
+					t.Fatal(b.events)
+				}
+			} else if b.count("a/complete") != 0 || b.count("b/start") != 0 || (b.count("a/prepare") > 0) != (failure == "wrong-token") {
+				t.Fatal(b.events, err)
+			}
+		})
+	}
+}
+
 func TestMigrationCompletionOrdering(t *testing.T) {
 	for _, policy := range [][]string{nil, {"--fixed-memory"}, {"--pool", "destination"}} {
 		for _, failure := range []string{"base-present", "send-base", "receive-base", "send-disk", "receive-disk", "metadata", "import", "complete", "wrong-token", "success"} {
@@ -330,6 +360,7 @@ func TestMigrationLostCommitReplies(t *testing.T) {
 // concurrently, so only the event log is shared between their goroutines.
 type migrationBackend struct {
 	t           *testing.T
+	rootStorage string
 	policy      []string
 	failure     string
 	preCopy     string
@@ -370,8 +401,8 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 		if len(args) < 2 {
 			return errors.New("missing native migration request")
 		}
-		if args[1] == "import" {
-			action = "import"
+		if args[1] == "import" || args[1] == "check-storage" {
+			action = args[1]
 		} else {
 			if len(args) != 2 {
 				return fmt.Errorf("unexpected native migration args: %v", args)
@@ -456,7 +487,7 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 		if len(b.policy) > 0 {
 			mode = "pool"
 		}
-		_, err := fmt.Fprintf(out, `{"instance":{"id":"source-id","created_by_user":"owner","state":"ready","kind":"vm","memory_mode":%q,"image":"arch","vcpu_count":1,"memory_mib":512,"rootfs_size_bytes":1000}}`, mode)
+		_, err := fmt.Fprintf(out, `{"instance":{"id":"source-id","created_by_user":"owner","state":"ready","kind":"vm","memory_mode":%q,"image":"arch","vcpu_count":1,"memory_mib":512,"rootfs_size_bytes":1000,"rootfs_storage":%q}}`, mode, b.rootStorage)
 		return err
 	case "import-placement":
 		want := []string{"--json", "import-placement", args[2], "--image", "arch", "--cpus", "1", "--ram", "512MiB", "--rootfs-size", "1000B"}
@@ -518,13 +549,24 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 		}
 	case "migration-disk":
 		wantHost := "a"
-		if action == "base-present" || action == "receive-probe" || action == "receive-base" || action == "receive-disk" || action == "import" || action == "drop-precopy" {
+		if action == "base-present" || action == "receive-probe" || action == "receive-base" || action == "receive-disk" || action == "import" || action == "check-storage" || action == "drop-precopy" {
 			wantHost = "b"
 		}
 		if action != "check" && h.Name != wantHost {
 			return fmt.Errorf("%s on %s, want %s", action, h.Name, wantHost)
 		}
 		switch action {
+		case "check-storage":
+			if !reflect.DeepEqual(args[2:], []string{"vm", "thick", "1000"}) {
+				return errors.New("wrong storage preflight")
+			}
+			return json.NewEncoder(out).Encode(map[string]bool{"portable_root": b.failure != "old-target"})
+		case "portable":
+			data, err := io.ReadAll(in)
+			if err != nil || !bytes.HasSuffix(data, []byte("\nmetadata-ticket")) || q.Transfer.Disk.ID != "" {
+				return errors.New("invalid portable transfer")
+			}
+			return nil
 		case "cutover-report":
 			if !b.completed[q.Name] || b.count("b/start") != 1 || q.InstanceID != "source-id" || q.Sample == nil || q.Sample.Elapsed <= 0 {
 				return errors.New("invalid cutover report")
@@ -591,6 +633,10 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 			}
 			if _, err := io.WriteString(out, "metadata-ticket"); err != nil {
 				return err
+			}
+			if b.rootStorage != "" {
+				b.imported[b.tokens["vm"]] = true
+				return nil
 			}
 			var token string
 			for id := range b.disks {

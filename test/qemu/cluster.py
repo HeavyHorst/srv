@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
+from itertools import product
 import json
 from pathlib import Path
 import re
@@ -67,7 +68,18 @@ def run(base, guest, args, archive):
                 subprocess.run(['mkfs.btrfs', '-q', disk], check=True, stdout=subprocess.DEVNULL)
             boots[host] = boots.get(host, 0) + 1
             log = base / f'{host}-{boots[host]}.log'
-            node = stack.enter_context(guest(args, archive, log, 'cluster-' + host, disk=disk, link=base))
+            # The matrix finishes and removes its LVs before the crash tests.
+            extra = ()
+            if host in ('a', 'b') and boots[host] == 1:
+                pv = base / f'pv-{host}'
+                with pv.open('xb') as f:
+                    f.truncate(1 << 30)
+                # Use explicit virtio devices for both disks. QEMU adds an
+                # implicit if=virtio drive after explicit devices.
+                extra = (disk, pv)
+                disk = None
+            node = stack.enter_context(guest(args, archive, log, 'cluster-' + host, disk=disk, link=base,
+                                             extra_disks=extra))
             nodes[host] = node
             return node
 
@@ -144,6 +156,10 @@ def run(base, guest, args, archive):
                 value = node.until('PROBE').split()[1:]
             if command == 'journal-clean':
                 node.until('--- PASS: TestClusterClean (')
+            if command == 'lv-proof':
+                _, lv, uuid, digest = node.until('LV-PROOF ').split()
+                require(lv.startswith('srv-') and re.fullmatch('[0-9a-f]{64}', digest), (lv, uuid, digest))
+                value = lv, uuid, digest
             if command.startswith(('root-hash ', 'volume-hash ')):
                 value = node.until(command.split()[0].upper() + ' ').split()[1]
                 require(re.fullmatch('[0-9a-f]{64}', value), value)
@@ -168,12 +184,14 @@ def run(base, guest, args, archive):
             require(vm['state'] == expected, vm)
             return vm
 
-        def proof(name, previous=None, volume=False, host='front'):
+        def proof(name, previous=None, volume=False, host='front', root_bytes=None):
             logs = ssh(f'logs {name} serial', host)
             matches = re.findall(r'proof-(root|db) ([0-9a-f]{64}) ([0-9a-f-]{36})', logs)
             require(matches, logs)
             boot_id = matches[-1][2]
             require(f'bulk {bulk_hash} {boot_id}' in logs, logs)
+            if root_bytes is not None:
+                require(f'root-sectors {root_bytes // 512} {boot_id}' in logs, logs)
             data = {disk: digest for disk, digest, boot in matches if boot == boot_id}
             require('root' in data and ('db' in data) == volume, data)
             if previous:
@@ -190,10 +208,10 @@ def run(base, guest, args, archive):
             require(len(streams) == 1 and int(streams[0]) > 0, result)
             return int(streams[0])
 
-        def check_load(name, expected, marker):
+        def check_load(name, expected, marker, host='node-b'):
             # Read the independent source serial marker, not its imported copy.
             require(len(marker) == 2 and marker[0] == expected[1] and re.fullmatch('[0-9a-f]{64}', marker[1]), marker)
-            logs = ssh(f'logs {name} serial', 'node-b')
+            logs = ssh(f'logs {name} serial', host)
             require(f'last-shutdown {marker[0]}' in logs and f'boot-load {marker[0]} {marker[1]}' in logs, logs)
             print('LOAD-MATCH', name, *marker, flush=True)
 
@@ -225,7 +243,12 @@ def run(base, guest, args, archive):
                 clean_generations(tokens)
             sent = action(src, 'bytes') - before
             relayed = action('front', 'bytes') - front_before
-            require('directly with Btrfs' in result and relayed < 1 << 20, (result, sent, relayed))
+            require(relayed < 1 << 20, (result, sent, relayed))
+            if policy.startswith('--cold --storage '):
+                # Portable copies stream directly too, but don't send a Btrfs snapshot.
+                require(sent >= bulk_size // 2 and not generations(result), (result, sent))
+            else:
+                require('directly with Btrfs' in result, result)
             if policy == '--prepare':
                 require(result.index('pre-copy rootfs') < result.index(': prepare') < result.index('final delta'), result)
                 require('pre-copy cleanup host=' not in result, result)
@@ -319,6 +342,71 @@ def run(base, guest, args, archive):
         proof('b/delegated', expected)
         ssh('delete a/delegated')
         ssh('delete b/delegated')
+
+        # Each pair has a distinct extent-aligned capacity. Verify what the
+        # running guest sees as well as the binding recorded on each backend.
+        for index, (src, dst) in enumerate(product(('btrfs', 'thin', 'thick'), repeat=2)):
+            name = f'root-{src}-{dst}'
+            mib = 80 + index * 8
+            size = mib << 20
+            ssh(f'new {name} {shape} --host a --storage {src} --rootfs-size {mib}M')
+            source = inspect('a/' + name)
+            require(source['rootfs_storage'] == src and source['rootfs_size_bytes'] == size, source)
+            expected = proof('a/' + name, root_bytes=size)
+            sent, _ = migrate('a', 'b', name, f'--cold --storage {dst}')
+            target = inspect('b/' + name)
+            require(target['rootfs_storage'] == dst and target['rootfs_size_bytes'] == size, target)
+            proof('b/' + name, expected, root_bytes=size)
+            check_load(name, expected, action('a', 'shutdown-load ' + name))
+            for host in ('a', 'b'):
+                ssh(f'delete {host}/{name}')
+                action(host, 'lv-clean')
+            print(f'COLD-ROOT {src}->{dst} size={size} source-tx={sent}', flush=True)
+
+        # The PV and root-owned registry survive a runner kill, not a node
+        # reboot. Keep both failed allocations for the real retry to reclaim.
+        for pool in ('thin', 'thick'):
+            name = 'offload-' + pool
+            size = 128 << 20
+            ssh(f'new {name} {shape} --host a --storage {pool} --rootfs-size 128M')
+            expected = proof('a/' + name, root_bytes=size)
+            ssh(f'stop a/{name}')
+            marker = action('a', 'shutdown-load ' + name)
+            lv, original, digest = action('a', 'lv-proof')
+            ssh(f'disk offload a/{name}')
+            status = json.loads(ssh(f'--json disk status a/{name}'))
+            require(status['phase'] == 'cold' and status['remote'], status)
+            action('a', 'lv-clean')
+            print('LV-OFFLOAD', pool, original, digest, flush=True)
+
+            seen = {original}
+            for fault, message in [('cut-hydrate', 'call vm runner'),
+                                   ('corrupt-hydrate', 'volume target verification failed')]:
+                client.advance(f'node-a disk hydrate {name}')
+                action('a', fault)
+                error = response(fault, True)
+                require(message in error, error)
+                status = json.loads(ssh(f'--json disk status a/{name}'))
+                require(status['phase'] == 'restoring' and status['remote'], status)
+                path, uuid, damaged = action('a', 'lv-proof')
+                require(path == lv and uuid not in seen and damaged != digest, (path, uuid, damaged))
+                seen.add(uuid)
+                print('LV-HYDRATE-FAILED', pool, fault, uuid, message, flush=True)
+
+            ssh(f'disk hydrate a/{name}')
+            status = json.loads(ssh(f'--json disk status a/{name}'))
+            require(status['phase'] == 'hot' and status['remote'], status)
+            vm = inspect('a/' + name, 'stopped')
+            require(vm['rootfs_storage'] == pool and vm['rootfs_size_bytes'] == size, vm)
+            path, uuid, restored = action('a', 'lv-proof')
+            require(path == lv and uuid not in seen and restored == digest, (path, uuid, restored))
+            ssh(f'disk purge a/{name}')
+            ssh(f'start a/{name}')
+            _, boot_id = proof('a/' + name, expected, root_bytes=size)
+            check_load(name, expected, marker, 'node-a')
+            ssh(f'delete a/{name}')
+            action('a', 'lv-clean')
+            print('LV-HYDRATE-BOOT', pool, uuid, restored, boot_id, flush=True)
 
         # No frontend (including for inspect, recovery and guest verification).
         crash('front')

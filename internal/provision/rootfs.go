@@ -32,13 +32,20 @@ func requireImageRoot(i model.Instance) error {
 }
 
 func (p *Provisioner) SnapshotInstances(ctx context.Context) ([]model.Instance, error) {
-	instances, err := p.store.ListInstances(ctx, false)
+	// Deleted VMs have no payload, but their old claims must also be
+	// removed from the snapshot's copy of SQLite.
+	instances, err := p.store.ListInstances(ctx, true)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot instance inventory: %w", err)
 	}
 	for _, i := range instances {
-		if err := requireImageRoot(i); err != nil {
-			return nil, err
+		if i.RootFSMove != "" {
+			return nil, rootPending(i)
+		}
+		if i.State != model.StateDeleted {
+			if err := p.upgradeFence(i.Name); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return instances, nil
@@ -286,6 +293,34 @@ func (p *Provisioner) cancelRootMove(ctx context.Context, i *model.Instance, m r
 	return p.store.UpdateRootFS(ctx, i, m.From, "", m.Size)
 }
 
+// Validate the same descriptor that imageWriter will stream. Data disks may
+// contain an opaque image; drive zero must be an ext4 filesystem.
+func openLVImage(path string, size int64, driveZero bool) (*os.File, string, error) {
+	f, err := storage.OpenNoSymlinks(path, unix.O_RDONLY|unix.O_NONBLOCK)
+	if err != nil {
+		return nil, "", err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() != size {
+		f.Close()
+		return nil, "", errors.Join(err, errors.New("expected an exact-size regular disk image"))
+	}
+	fs, err := imageFilesystem(f, size)
+	if err != nil || driveZero && fs != "ext4" {
+		f.Close()
+		return nil, "", errors.Join(err, errors.New("invalid image filesystem; rootfs requires ext4"))
+	}
+	return f, fs, nil
+}
+
+func matchesFreshLV(q vmrunner.BlockRequest, b vmrunner.BlockVolume, oldToken string, driveZero bool) bool {
+	want := vmrunner.BlockVolume{Storage: q.Storage, Token: b.Token, FS: q.FS, SizeBytes: q.SizeBytes}
+	if b != want || b.Token == "" || b.Token == oldToken {
+		return false
+	}
+	return !driveZero || (model.RootFSBinding{Pool: b.Storage, Token: b.Token}).Valid()
+}
+
 func (p *Provisioner) moveToLV(ctx context.Context, i model.Instance, m rootMove) (model.RootFSBinding, error) {
 	var to model.RootFSBinding
 	var write func(vmrunner.BlockRequest) error
@@ -294,33 +329,26 @@ func (p *Provisioner) moveToLV(ctx context.Context, i model.Instance, m rootMove
 		if err != nil || id != m.Image {
 			return to, errors.New("rootfs image identity changed")
 		}
-		f, err := storage.OpenNoSymlinks(i.RootFSPath, unix.O_RDONLY)
+		f, _, err := openLVImage(i.RootFSPath, m.Size, true)
 		if err != nil {
 			return to, err
 		}
 		defer f.Close()
-		st, err := f.Stat()
-		if err != nil {
-			return to, err
-		}
-		fs, err := imageFilesystem(f, st.Size())
-		if err != nil || fs != "ext4" || st.Size() != m.Size {
-			return to, errors.New("expected an exact-size ext4 rootfs image")
-		}
 		write, err = p.imageWriter(ctx, f)
 		if err != nil {
 			return to, err
 		}
 	}
-	b, err := p.blockRequest(ctx, m.allocation(i, "create"))
+	alloc := m.allocation(i, "create")
+	b, err := p.blockRequest(ctx, alloc)
 	if err != nil {
 		return to, err
 	}
-	to = model.RootFSBinding{Pool: m.Target, Token: b.Token}
-	q := rootVolume(i, to).blockRequest(i.Name, "target")
-	if !to.Valid() || b != q.Block || b.Token == m.From.Token {
+	if !matchesFreshLV(alloc, b, m.From.Token, true) {
 		return to, fmt.Errorf("%w: rootfs allocation mismatch", vmrunner.ErrBlockRejected)
 	}
+	to = model.RootFSBinding{Pool: m.Target, Token: b.Token}
+	q := rootVolume(i, to).blockRequest(i.Name, "target")
 	q.OperationID, q.Storage, q.SizeBytes = m.Operation, m.Target, m.Size
 	if write != nil {
 		return to, write(q)
@@ -412,27 +440,38 @@ func (p *Provisioner) stageRootImage(ctx context.Context, i *model.Instance, m *
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := storage.CheckDiskSpace(stage, m.Size); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0660)
+	digest, err := p.copyRootImage(ctx, *i, m.From, path)
 	if err != nil {
 		return err
 	}
+	m.Digest = digest
+	return p.saveRootMove(ctx, i, *m, m.From)
+}
+
+func (p *Provisioner) materializeRoot(ctx context.Context, i model.Instance, dest string) error {
+	_, err := p.copyRootImage(ctx, i, i.RootFSBinding, dest)
+	return err
+}
+
+func (p *Provisioner) copyRootImage(ctx context.Context, i model.Instance, from model.RootFSBinding, path string) ([]byte, error) {
+	if err := storage.CheckDiskSpace(filepath.Dir(path), i.RootFSSizeBytes); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0660)
+	if err != nil {
+		return nil, err
+	}
 	defer f.Close()
-	src := rootVolume(*i, m.From)
+	src := rootVolume(i, from)
 	want := sha256.New()
-	if err := writeBlockImage(ctx, f, src.ID, m.Size, func(w io.Writer) error {
+	if err := writeBlockImage(ctx, f, src.ID, src.SizeBytes, func(w io.Writer) error {
 		return p.streamBlock(ctx, i.Name, src, io.MultiWriter(w, want))
 	}); err != nil {
-		return err
+		return nil, err
 	}
-	if err := errors.Join(f.Chmod(0660), f.Sync(), storage.SyncPath(stage)); err != nil {
-		return err
+	if err := errors.Join(f.Chmod(0660), f.Sync(), storage.SyncPath(filepath.Dir(path))); err != nil {
+		return nil, err
 	}
-	m.Digest = want.Sum(nil)
-	if err := m.verifyImage(ctx, f); err != nil {
-		return err
-	}
-	return p.saveRootMove(ctx, i, *m, m.From)
+	m := rootMove{Size: src.SizeBytes, Digest: want.Sum(nil)}
+	return m.Digest, m.verifyImage(ctx, f)
 }

@@ -2,6 +2,7 @@ package provision
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,52 @@ import (
 
 	"srv/internal/vmrunner"
 )
+
+func TestLVBackupRangeEquivalence(t *testing.T) {
+	const chunk = 128 << 10
+	before := bytes.Repeat([]byte{0x5a}, 3*chunk+512)
+	want := bytes.Clone(before)
+	clear(want[chunk : 2*chunk])
+	want[len(want)-1] = 0xfe
+	for _, mode := range []string{"new", "compare", "delta"} {
+		t.Run(mode, func(t *testing.T) {
+			f, err := os.CreateTemp(t.TempDir(), "backup")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if mode == "new" {
+				err = f.Truncate(int64(len(want)))
+			} else {
+				_, err = f.Write(before)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			apply := func(offset, n int64, data io.Reader) error {
+				return applyLVRange(t.Context(), f, mode != "new", offset, n, data, make([]byte, chunk), make([]byte, chunk))
+			}
+			if mode == "delta" {
+				if err := apply(chunk, chunk, nil); err != nil {
+					t.Fatal(err)
+				}
+				err = apply(3*chunk, 512, bytes.NewReader(want[3*chunk:]))
+			} else {
+				err = apply(0, int64(len(want)), bytes.NewReader(want))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(f.Name())
+			if err != nil || !bytes.Equal(want, got) {
+				t.Fatal("backup differs from full image", err)
+			}
+			if err := apply(0, 512, bytes.NewReader(want[:511])); err != io.ErrUnexpectedEOF {
+				t.Fatal("accepted truncated range", err)
+			}
+		})
+	}
+}
 
 func TestBlockCaptureRetryAndZeroReplacement(t *testing.T) {
 	p, dir := volumeBackupFixture(t)

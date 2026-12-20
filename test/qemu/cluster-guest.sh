@@ -50,6 +50,8 @@ echo "bulk $($bb sha256sum /bulk | $bb cut -d' ' -f1) $($bb cat /proc/sys/kernel
 # A bounded dirty working set. Serve the boot ID and completed write count
 # from the guest, so availability probes don't rely on the host's VM state.
 boot=$($bb cat /proc/sys/kernel/random/boot_id)
+$bb mount -t sysfs sysfs /sys
+echo "root-sectors $($bb cat /sys/block/vda/size) $boot"
 write_load() {
     n=0
     while [ ! -f /stop-writer ]; do

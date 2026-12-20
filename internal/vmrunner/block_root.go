@@ -39,7 +39,8 @@ func (q BlockRequest) validBlockRequest() bool {
 		return q.ID == "" && q.Source == nil && q.Device == "" && q.Block == (BlockVolume{}) && validName.MatchString(q.Storage) && q.Storage != "btrfs" && q.SizeBytes > 0
 	}
 	if dataVolumeID.MatchString(q.ID) {
-		return q.Source == nil && q.Action != "check" && q.Action != "copy-root" && q.Action != "verify-root"
+		return q.Source == nil && q.Action != "check" && q.Action != "copy-root" &&
+			(q.Action != "verify-root" || q.Block.Device == "" && q.Block.Storage != "")
 	}
 	if !rootID(q.ID) || q.Device != "" || q.FS != "" && q.FS != "ext4" || (q.Source != nil) != (q.Action == "copy-root") {
 		return false
@@ -55,7 +56,7 @@ func (q BlockRequest) validBlockRequest() bool {
 	case "target", "copy-root":
 		return q.Storage == q.Block.Storage && q.SizeBytes == q.Block.SizeBytes && canonicalColdUUID(q.OperationID) &&
 			(q.Source == nil || q.Source.validRoot() && q.Source.SizeBytes == q.SizeBytes && q.Source.Token != q.Block.Token)
-	case "check", "release", "copy", "grow", "verify-root":
+	case "check", "release", "copy", "grow", "verify-root", "snapshot":
 		return q.Storage == "" || q.Storage == q.Block.Storage
 	}
 	return false

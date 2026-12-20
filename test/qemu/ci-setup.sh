@@ -19,8 +19,11 @@ case "$1" in
             echo '15b44981a0e50e3c96eaa44c416b396a12122fe3f625e71f2db1c26cf36d508e  /tmp/versitygw.tgz' | sha256sum -c -
             tar -xzf /tmp/versitygw.tgz -C /usr/local/bin --strip-components=1 versitygw_v1.12.0_Linux_x86_64/versitygw
         fi
+        if [[ $1 == lifecycle || $1 == cluster ]]; then
+            apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools
+        fi
         if [[ $1 == lifecycle ]]; then
-            apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools xfsprogs
+            apt-get install -y --no-install-recommends xfsprogs
         fi
         ;;
     drbd|drbd-vm)

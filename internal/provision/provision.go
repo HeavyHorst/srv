@@ -795,7 +795,9 @@ func (p *Provisioner) reconcileInstancePolicy(ctx context.Context, name string) 
 	}
 	switch inst.State {
 	case model.StateStopping:
-		return p.StopWithOptions(ctx, name, StopOptions{reconciling: true})
+		// A failed RPC may mean either a rejected save or a lost response.
+		// Only an explicit stop may replace the strict save with a shutdown.
+		return p.StopWithOptions(ctx, name, StopOptions{SaveState: inst.StopSaveState, reconciling: true})
 	case model.StateStopped:
 		if inst.KindName() != model.KindVM {
 			return inst, nil
@@ -956,18 +958,17 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	if opts.SaveState && inst.State == model.StateStopped && inst.FirecrackerPID == 0 {
 		return inst, fmt.Errorf("instance %q is already stopped", name)
 	}
-	// A persisted stop is retried as a plain shutdown by reconciliation.
 	// Reject unsupported strict saves before recording any stop intent.
 	if opts.SaveState && inst.KindName() == model.KindVM {
-		if err := requireImageRoot(inst); err != nil {
-			return inst, err
+		if inst.RootFSMove != "" {
+			return inst, rootPending(inst)
 		}
 		volumes, err := p.ListVolumes(name)
 		if err != nil {
 			return inst, err
 		}
 		for _, v := range volumes {
-			if v.Attached && v.Block.Token != "" {
+			if v.Attached && v.Block.Device != "" {
 				return inst, fmt.Errorf("stop --save-state is not supported with attached block volume %q", v.ID)
 			}
 		}
@@ -995,14 +996,18 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 		// start attempt's boot nonce.
 		return inst, fmt.Errorf("instance %q uses guest network %s; stop --save-state is not supported", name, inst.GuestNetwork)
 	}
-	if inst.GuestNetwork != model.GuestNetworkTailnet || inst.RootFSBinding.Managed() {
+	if inst.GuestNetwork != model.GuestNetworkTailnet || inst.RootFSMove != "" {
 		opts.CacheState = false
 	}
 
 	// Persist intent before calling the helper: a timed-out helper request may
 	// still be shutting the guest down. Readiness must not override that intent.
 	inst.State = model.StateStopping
+	inst.StopSaveState = opts.SaveState
 	inst.LastError = "stop has not completed; retry stop if interrupted"
+	if opts.SaveState {
+		inst.LastError = "stop --save-state has not completed; retry stop --save-state if interrupted"
+	}
 	inst.UpdatedAt = time.Now().UTC()
 	if err := p.store.UpdateInstance(ctx, inst); err != nil {
 		return inst, err
@@ -1023,6 +1028,7 @@ func (p *Provisioner) finishStoppedInstance(ctx context.Context, inst model.Inst
 	}
 
 	inst.State = model.StateStopped
+	inst.StopSaveState = false
 	inst.FirecrackerPID = 0
 	inst.LastError = ""
 	inst.UpdatedAt = time.Now().UTC()
@@ -2555,7 +2561,7 @@ func (p *Provisioner) stopFirecracker(ctx context.Context, inst model.Instance) 
 	return p.stopFirecrackerWithState(ctx, inst, StopOptions{})
 }
 
-func (p *Provisioner) stopFirecrackerWithState(_ context.Context, inst model.Instance, opts StopOptions) error {
+func (p *Provisioner) stopFirecrackerWithState(ctx context.Context, inst model.Instance, opts StopOptions) error {
 	// The runner uses the deadline persisted at boot. Allow its full range
 	// even during recovery when the control plane has stale metadata.
 	timeout := 320 * time.Second
@@ -2569,7 +2575,7 @@ func (p *Provisioner) stopFirecrackerWithState(_ context.Context, inst model.Ins
 			timeout += 5 * time.Minute
 		}
 	}
-	stopCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	return p.sendStop(stopCtx, inst, opts)
 }

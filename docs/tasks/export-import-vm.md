@@ -28,6 +28,8 @@ ssh srv-a export demo | ssh srv-b import
 
 Import creates the VM under the same name on the destination host, allocates new runtime paths and network state, and leaves the VM stopped.
 
+An LVM root requires a version 8 reader and an explicit destination. Use `ssh srv-a export demo | ssh srv-b import --storage fast` for a pool on the destination, or `--storage btrfs` for an image. You can also import a Btrfs root into a pool. The archive carries disk contents without the source host's device bindings.
+
 ## Start after import
 
 ```bash

@@ -39,18 +39,40 @@ def prepare(args, base, root):
 def run(base, guest, args, archive):
     # Only this disposable host sees the RAW disk and LVM physical volume.
     data, raw, pv = base / 'data', base / 'raw', base / 'pv'
-    for disk, mib in ((data, 4096), (raw, 32), (pv, 1024)):
+    # Restore keeps both 384 MiB XFS LVs until the journal commits.
+    for disk, mib in ((data, 4096), (raw, 32), (pv, 1536)):
         with disk.open('xb') as f:
             f.truncate(mib << 20)
     subprocess.run(['mkfs.btrfs', '-q', data], check=True)
     with guest(args, archive, base / 'volumes.log', 'life-volumes', extra_disks=(data, raw, pv)) as a:
         a.until('--- PASS: TestBlockJailIntegration (')
+        a.until('--- PASS: TestBackupPoolPressureIntegration (')
         a.until('--- PASS: TestRestoreCrashRecovery (')
         for cut in ('root-only', 'cloning', 'prepared', 'partial', 'root', 'exchange', 'committed'):
             a.until(f'--- PASS: TestRestoreCrashRecovery/{cut} (')
         for pool in ('thin', 'fast'):
             a.until(f'--- PASS: TestQEMULifecycle/rootfs-{pool} (')
+        for stage in ('live-1', 'live-2', 'offline', 'restore'):
+            for disk in ('db', 'thin', 'raw') if stage == 'offline' else ('db', 'thin'):
+                a.until(f'LV-MIXED stage={stage} disk={disk} ')
+        a.until('=== RUN   TestQEMULifecycle/managed-thin')
+        for pool in ('thin', 'fast'):
+            for state in ('stopped', 'live'):
+                a.until(f'--- PASS: TestQEMULifecycle/managed-{pool}/{state} (')
+        a.until('--- PASS: TestStopLiveSources (')
         a.until('SRV-PASS volumes')
+    # Use data only as backup media; start with a new data root and empty VG.
+    fresh, newpv = base / 'fresh', base / 'newpv'
+    for disk, mib in ((fresh, 4096), (newpv, 1024)):
+        with disk.open('xb') as f:
+            f.truncate(mib << 20)
+    subprocess.run(['mkfs.btrfs', '-q', fresh], check=True)
+    with guest(args, archive, base / 'recovery.log', 'life-recovery', extra_disks=(fresh, data, newpv)) as b:
+        b.until('--- PASS: TestExternalLifecycleExport (')
+        for pool in ('thin', 'fast'):
+            for state in ('stopped', 'live'):
+                b.until(f'--- PASS: TestQEMULifecycle/recovery-{pool}/{state} (')
+        b.until('SRV-PASS recovery')
     with guest(args, archive, base / 'import.log', 'life-import', disk=data) as b:
         b.until('SRV-PASS import')
     source, target = base / 'source', base / 'target'

@@ -119,6 +119,7 @@ type Metadata struct {
 }
 
 type StartRequest struct {
+	resume              *ramState    // Checked under the lifecycle lock, never accepted over RPC.
 	RootFS              *BlockVolume `json:"rootfs,omitempty"`
 	Volumes             []string     `json:"volumes,omitempty"`
 	DiscardState        bool         `json:"discard_state,omitempty"`
@@ -456,6 +457,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/storage-idle-v1", s.handleStorageIdle)
 	mux.HandleFunc(blockEndpoint, s.handleBlockVolume)
 	mux.HandleFunc(snapshotBlocksEndpoint, s.handleSnapshotBlocks)
+	mux.HandleFunc(backupBlocksEndpoint, s.handleBackupBlocks)
+	mux.HandleFunc(confirmBackupEndpoint, s.handleBackupBlocks)
+	mux.HandleFunc(releaseBackupEndpoint, s.handleReleaseBackup)
 	mux.HandleFunc(volumeTargetEndpoint, s.handleVolumeTarget)
 	mux.HandleFunc(createSnapshotEndpoint, s.handleCreateSnapshot)
 	mux.HandleFunc(sealSnapshotEndpoint, s.handleSealSnapshot)
@@ -982,24 +986,28 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 	if err := validateStartRuntimeFiles(bootConfig, paths, req.RootFS == nil); err != nil {
 		return StartResponse{}, err
 	}
-	resume, err := s.checkRAMState(ctx, req)
-	if err != nil {
-		return StartResponse{}, err
+	resume := req.resume
+	if req.RequestID == "" {
+		resume, err = s.checkRAMState(ctx, req)
+		if err != nil {
+			return StartResponse{}, err
+		}
+		if resume != nil {
+			defer resume.pins.close()
+		}
 	}
 	blocks, err := s.blockDrives(req)
 	if err != nil {
 		return StartResponse{}, err
 	}
-	if resume != nil && len(blocks) > 0 {
-		return StartResponse{}, errors.New("cannot resume RAM with block drives")
-	}
-	defer func() {
-		for _, drive := range blocks {
-			if drive.pin != nil {
-				drive.pin.Close()
-			}
+	if resume != nil {
+		if !resume.matchesBlocks(req.Volumes, blocks) || !resume.matchesBlocks(req.Volumes, resume.pins) {
+			return StartResponse{}, errors.New("block drives changed during RAM resume")
 		}
-	}()
+		blocks = resume.pins
+	} else {
+		defer ramDrives(blocks).close()
+	}
 	if err := os.MkdirAll(s.config.JailerBaseDir, 0o755); err != nil {
 		return StartResponse{}, fmt.Errorf("create jailer base dir: %w", err)
 	}
@@ -1095,6 +1103,13 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 	machine.Handlers.FcInit = machine.Handlers.FcInit.Remove(firecracker.CreateLogFilesHandlerName).
 		Prepend(prepareJailedRuntimeHandler(paths, jailerPaths, s.config.JailerGID))
 	machine.Handlers.FcInit = machine.Handlers.FcInit.Swap(s.attachDrivesHandler(paths.SocketPath, blocks))
+	// snapshot/load opens the drives and leaves the guest paused. Verify
+	// those actual descriptors before the Resumed patch, not before load.
+	if resume != nil {
+		if err := s.configureRAMRestore(machine, req, jailerPaths); err != nil {
+			return StartResponse{}, err
+		}
+	}
 	if len(blocks) != 0 {
 		machine.Handlers.FcInit = machine.Handlers.FcInit.Append(firecracker.Handler{
 			Name: "srv.VerifyBlockDrives",
@@ -1107,15 +1122,15 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 					if err := drive.verifyAttached(ctx, pid); err != nil {
 						return fmt.Errorf("verify attached volume %s: %w", drive.ID, err)
 					}
+					if resume != nil {
+						if err := checkBlockOpeners(map[uint64]bool{drive.Rdev: true}, int(drive.pin.Fd()), pid); err != nil {
+							return fmt.Errorf("check resumed volume %s: %w", drive.ID, err)
+						}
+					}
 				}
 				return nil
 			},
 		})
-	}
-	if resume != nil {
-		if err := s.configureRAMRestore(machine, req, jailerPaths); err != nil {
-			return StartResponse{}, err
-		}
 	}
 	if req.Kind != "orb" {
 		machine.Handlers.FcInit = machine.Handlers.FcInit.Append(firecracker.NewSetMetadataHandler(Metadata{SRV: req.Bootstrap}))
@@ -1418,7 +1433,7 @@ func (s *Server) shutdownRunningVM(ctx context.Context, vm runningVM) error {
 		if active.CacheStopID != "" {
 			return errors.New("managed cache stop already owns this runtime")
 		}
-		return s.stopReceiptLocked(ctx, *active)
+		return s.stopReceiptLocked(ctx, *active, StopRequest{})
 	}
 	// Enumeration predates the lock: never use its PIDs or cgroup path.
 	return s.stopLegacyLocked(ctx, vm.Name, 0)

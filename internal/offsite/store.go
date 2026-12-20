@@ -328,7 +328,7 @@ func (s *Store) Create(ctx context.Context, name string, capture func(SaveDisk) 
 	err := s.locked(ctx, true, func() error {
 		remaining := vmDiskBudget
 		save := func(id string, size int64, native bool, stream Stream) error {
-			if _, ok := m.Disks[id]; ok || !diskID.MatchString(id) || native && !strings.HasPrefix(id, "volume-") {
+			if _, ok := m.Disks[id]; ok || !diskID.MatchString(id) || native && id == "dump" {
 				return errors.New("invalid or repeated disk")
 			}
 			if remaining < diskEntryBytes {

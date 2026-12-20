@@ -210,6 +210,10 @@ func (p *Provisioner) finishRestore(ctx context.Context, root string, op blockOp
 		if !volumeID.MatchString(id) || b.Token == "" {
 			return errors.New("invalid pending block release")
 		}
+		if op.Restore != nil && op.Restore.Allocations[id].Block.Token != "" {
+			// reconcileRestoreTargets already matched the live descriptor.
+			continue
+		}
 		if err := absentPath(filepath.Join(root, id, "device.json")); err != nil {
 			return err
 		}
@@ -225,9 +229,30 @@ func (p *Provisioner) finishRestore(ctx context.Context, root string, op blockOp
 			return fmt.Errorf("invalid restored image for %q; retaining block claims", id)
 		}
 	}
+	release := func(id string, b vmrunner.BlockVolume) error {
+		q := vmrunner.BlockRequest{Name: op.Request.Name, ID: id, Action: "release", Block: b}
+		if op.Restore != nil {
+			q.OperationID = op.Restore.Allocations[id].OperationID
+		}
+		if _, err := p.blockRequest(ctx, q); err != nil {
+			return fmt.Errorf("restore committed; block cleanup pending for %s: %w", id, err)
+		}
+		return nil
+	}
+	if op.Restore != nil && op.Restore.Root != nil {
+		r := op.Restore.Root
+		if r.From.Managed() {
+			old := vmrunner.BlockVolume{Storage: r.From.Pool, Token: r.From.Token, SizeBytes: r.OldSize, FS: "ext4"}
+			if err := release(vmrunner.RootClaimID(op.Restore.InstanceID), old); err != nil {
+				return err
+			}
+		} else if err := removeRootImage(ctx, filepath.Join(filepath.Dir(root), "disk"), r.Image); err != nil {
+			return err
+		}
+	}
 	for id, b := range op.Releases {
-		if err := p.releaseBlock(ctx, op.Request.Name, VolumeInfo{ID: id, Block: b}); err != nil {
-			return fmt.Errorf("restore committed as images; block cleanup pending: %w", err)
+		if err := release(id, b); err != nil {
+			return err
 		}
 	}
 	return op.clear(root)

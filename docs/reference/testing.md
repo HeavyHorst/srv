@@ -290,9 +290,21 @@ python3 test/qemu/run.py lifecycle --kernel "$QEMU_KERNEL" --modules "$MODULE_DI
 ```
 
 The mixed-volume host uses two disposable virtual disks for RAW and LVM.
-It first boots VMs from thin and thick root LVs. Each guest checks ext4 growth,
-its filesystem UUID and a random payload after moves through Btrfs and the other
-pool. A full VG must leave the original bootable. Deletion must leave only the
+It fills a separate thin pool past 90%, runs the pool watcher and checks that
+the reference LV disappears while the published backup stays readable. It also
+interrupts a real metadata reservation and checks recovery twice.
+
+Each guest checks ext4 growth, its filesystem UUID and a random payload after
+moves through Btrfs and the other pool. The lifecycle runner independently hashes
+each pinned snapshot before release. The test compares every published image
+with that digest, including live, zero-write, discard and rewrite generations.
+`LV-BACKUP` reports payload bytes read before the independent check, time in
+`thin_delta` and time inside the comparison callback under the registry lock.
+The latter excludes lock acquisition and registry loading. The test deletes
+both parents, restores an older generation onto a fresh LV and boots it.
+For each of the nine Btrfs, thin and thick export/import pairs, it deletes the
+source before importing and checks the filesystem UUID and payload in the guest.
+A full VG must leave the original bootable. Deletion must leave only the
 thin pool. The provision tests inject lost replies during allocation, copy,
 release and growth. The `orb-cold` suite boots twelve Orbs from one shared base
 and reports filesystem usage and mean time to readiness as `ORB-SHARED`.
@@ -301,11 +313,27 @@ Its Firecracker guest mounts an XFS LV, an ext4 thin LV, a raw device and a
 Btrfs-backed image. It checks persistence and growth, then boots after volume
 and VM restores. The test releases a RAW claim with the alias configuration
 offline, then restores the VM over a managed LV and a new RAW claim. It checks
-that the LV is gone and the RAW disk can be claimed again without changing its
+that the LV stays in its pool and the RAW disk can be claimed again without changing its
 bytes. It takes live thick and thin snapshots, checks exclusions, boots a VM
 restored onto new LVs and an explicitly selected RAW disk, and compares both
 snapshots after changing one 4 KiB block without a mirror. It also boots the
 exported VM on a host without the block devices.
+
+For both thick and thin roots, the runner suspends a Firecracker guest with
+one thin and one thick data LV. The test checks all three LVM permissions,
+removes protection from one disk and expects resume to fail. It checks the
+resumed VMM's memory mapping, then simulates an interrupted unlock and boots
+with `--discard-state`. A clone boots after the template source has been deleted.
+The test checks both data LVs across kernel upgrade and rollback. A fresh host
+restores live and stopped guests from offsite and external backups. It checks
+the stopped disks byte for byte and reads a generation marker on each live disk.
+
+To measure the cost of keeping a thin snapshot, run `test/qemu/thin_bench.sh`
+with an unpacked kernel tree, a directory of Debian packages (see the script)
+and `64K` or `256K`. Each guest runs with a snapshot, twice without one, then
+with one again. Compare the individual runs: 4,096 random 4 KiB writes with
+`fio`, then 8,192 PostgreSQL transactions across four clients. Host contention
+affects both throughput and tail latency. These numbers are not CI thresholds.
 
 The next guest checks files on the root disk and two data volumes before reporting
 ready. The test switches kernels, fails guest bootstrap and rolls back. It kills
@@ -329,6 +357,11 @@ hub. The storage host runs the SSH cold store, test tailnet and SSH client.
 The frontend routes commands to two independent `srv` hosts, each with its own
 network helper, runner and jailed Firecracker guests. No external tailnet or
 host network bridge is involved.
+
+`COLD-ROOT` covers all nine Btrfs, thin and thick source/destination pairs.
+For both LV types the test interrupts a hydration, then corrupts a second
+unpublished replacement to exercise readback. `LV-HYDRATE-BOOT` requires a
+fresh LV UUID, the original disk digest and a successful guest boot.
 
 The two backends use asymmetric transfer limits. The `TRANSFER capped` line reports the first payload size and elapsed time for a delegated migration capped at 4 MiB/s. The test checks the cap again in the persisted job. On kernels with the I/O controller, `IO-PROBE` checks the configured write limit and the bytes charged to a disposable helper cgroup. The probe never moves a guest or the runner.
 

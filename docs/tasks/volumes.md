@@ -16,7 +16,7 @@ Add these optional fields to the root-owned `/etc/srv/volumes.json` on a VM host
   },
   "pool_options": {
     "fast": {"io_group": "production"},
-    "thin": {"io_group": "production"}
+    "thin": {"io_group": "production", "incremental_backup": true}
   }
 }
 ```
@@ -103,7 +103,13 @@ Exclusion does not erase older backups or prevent an explicit `volume backup`, e
 
 LVM snapshots require `dm_snapshot` for thick LVs and `dm_thin_pool` for thin LVs. Leave free VG space for a thick snapshot (25% of the origin, rounded by LVM). Monitor thin pool capacity and metadata. A failed snapshot aborts the backup. Each disk has its own capture time. Stop the guest for consistency across disks, or use a database-aware backup.
 
-For [offsite VM backups](offsite-backups.md), srv reads the device or its snapshot directly and uploads missing chunks. It keeps no persistent Btrfs mirror. Local backup slots and host snapshot bundles each contain their own sparse image of every included block device. Budget for the nonzero data in **each** retained copy and for staging a replacement. The host snapshot barrier stays active during the copy; running guests continue writing.
+Local VM backups keep one read-only reference snapshot per tracked thin LV. Install `thin_delta` from `thin-provisioning-tools` and `dmsetup` on the runner host. srv clones the previous immutable image and reads changed ranges. If the base is unavailable or comparison fails, expect a full read. Each backup remains readable after you delete older generations.
+
+Set `incremental_backup` to `false` for a pool to avoid holding references between runs. This also disables tracking for aliases of that pool. Thick and untracked LVs use a full comparison.
+
+At 90% data or metadata usage the runner refuses new thin captures on the local VM backup path and tries to release idle references. This provisional threshold does not guarantee enough headroom. Monitor the pool independently: guest writes can exhaust it between the runner's one-minute checks.
+
+[Offsite backups](offsite-backups.md) read the device or its snapshot directly and upload missing chunks. Independent volume backup slots and host snapshot bundles contain their own sparse images. Allow space for each copy and for staging replacements. The host snapshot barrier stays active during the copy; running guests continue writing.
 
 ## Back up and restore
 
@@ -117,13 +123,13 @@ ssh srv volume restore demo projects
 
 Each volume has **one local backup**. Another `backup` replaces that copy. An admin can also run `volume backup` on a running VM's LV unless its policy is `offline`. `restore` replaces the current disk contents and keeps the backup. Neither command changes the attachment state.
 
-Restoring a block volume replaces the binding with an ordinary image. The runner removes the managed LV or releases the raw device without writing to it. This also applies to disks replaced by a VM restore. Restoring a VM with any block volumes, even detached ones, requires an admin.
+`volume restore` replaces a block binding with an ordinary image. The runner removes the managed LV or releases the raw device without writing to it. Restoring a whole VM with any block volumes, even detached ones, requires an admin.
 
 A [VM backup](backup-and-restore.md) saves the system disk and all included attached and detached volumes. Restoring replaces the contents and attachment state of each saved ID, even if you deleted and reused that ID. It recreates missing volumes and keeps volumes added under new IDs. It leaves each independent `volume backup` copy alone. A kernel rollback does not rewind the data volumes.
 
 ## Restore to a specific disk
 
-By default, restore produces Btrfs images. An admin can select destinations for individual saved IDs. Repeat `--volume-storage ID=POOL` for each disk. `btrfs` leaves an image in place. The host must have space for the restored images before conversion.
+Local VM restore keeps the current pool of each managed disk. Reserve space for both the old and replacement LVs until srv verifies the new disks and commits the switch. Use `--storage POOL` for the system disk and repeat `--volume-storage ID=POOL` for data disks. `btrfs` selects an image. RAW bindings default to images.
 
 ```bash
 ssh srv restore demo "$BACKUP" --volume-storage data=fast --volume-storage logs=thin
@@ -131,7 +137,7 @@ ssh srv external-backup restore-vm "$ID" "$RECEIPT" demo --volume-storage data=f
 ssh srv volume move demo data --storage fast
 ```
 
-The last command moves an existing image, for example after `volume restore` or a failed conversion. It does not copy from an existing block binding. The target must match the image size exactly, including any LV extent rounding. srv verifies each write by reading it back before removing the image. Placements commit separately. If one fails, keep the VM stopped and retry that ID with `volume move` and the original target.
+The last command moves an existing image, for example after `volume restore`. It does not copy from an existing block binding. The target must match the image size exactly, including any LV extent rounding. Local VM restore commits image and LV changes together. External and offsite restores place data volumes separately after import. If a placement fails, keep the VM stopped and retry that ID with `volume move` and the original target.
 
 **`--volume-storage data=raw:db --confirm-raw-overwrite` destroys the old contents of the configured device.** The same confirmation is required for `volume move demo data --storage raw:db`. Verify the host alias first. An interrupted write may leave partial data on RAW. srv keeps the source image and never resumes an overwrite on startup.
 
@@ -141,7 +147,7 @@ To cancel an interrupted conversion while srv still has the original image, run 
 
 [Export and import](export-import-vm.md) and [offline migration](../getting-started/multi-host.md) carry all volumes, including detached disks and their local backup copies. Block volumes arrive as images, not host device bindings. Upgrade the destination first. Older readers reject the new archive version. Historical VM backups stay on the source host.
 
-Saving RAM requires image-backed disks. With an LV or raw device attached, use a normal shutdown. For images, resume requires the same attached disks in the same order. If a disk changed while the VM was suspended, srv refuses to load the saved RAM.
+With a RAW device attached, use a normal shutdown. Resume requires the same disks in the same order. srv keeps managed LVs read-only while [RAM is saved](instance-lifecycle.md#save-ram-before-stopping). Do not change permissions or write to these disks outside srv.
 
 ## Detach or delete
 
@@ -160,3 +166,11 @@ Detaching leaves the disk with its VM. `volume delete` removes the image or mana
 You can detach and delete a raw binding even if the device is offline or its alias has been removed from the host configuration.
 
 If the runner stops responding during a block operation, keep the VM stopped and repeat the same command with the same arguments. On startup, srv cancels unpublished allocations and retries pending releases. It blocks boot and snapshots while cleanup is pending. If srv cannot confirm a VM restore or reports an unexpected staging entry, preserve the operation marker and both disk copies for offline inspection. Do not remove the LV by hand.
+
+### Recover an uncertain thin metadata reservation
+
+If srv reports an ambiguous metadata reservation or cannot confirm a release, keep `/var/lib/srv-block/metadata-<pool-uuid>.json` intact on the runner. `Root: "-"` means srv cannot prove ownership. A held root number can be reused and does not identify its owner.
+
+1. Pause backups and other metadata tools for this pool. Wait for outstanding comparisons to finish. Verify the pool and metadata mapper UUIDs against the marker with `dmsetup info -c -o name,uuid`.
+2. Check `dmsetup status --noflush <mapper>-tpool`, using the marker's `Mapper`. The field after data usage is the held root. If it is `-`, retry the backup. srv clears the marker after verifying that no root is held.
+3. If a root is held, have its owner release it. Only if you independently confirm an abandoned srv reservation and exclude other users should a storage admin run `dmsetup message <mapper>-tpool 0 release_metadata_snap`. Verify the root is now `-` before retrying. If ownership or identity is unclear, leave the hold and marker alone and escalate to the storage admin.

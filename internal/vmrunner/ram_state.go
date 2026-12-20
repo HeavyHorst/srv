@@ -28,6 +28,8 @@ import (
 // A suspend image belongs to one incarnation and one stopped attempt. It is
 // never a template or a backup: the disk must remain exactly as it was paused.
 type ramState struct {
+	LVPhase         string    `json:",omitempty"`
+	pins            ramDrives // Resume only; owned by the caller through launch.
 	Attempt         StartResultRequest
 	Config          string
 	Disk            fileStamp
@@ -41,9 +43,11 @@ type ramState struct {
 }
 
 type fileStamp struct {
-	Inode uint64
-	Size  int64
-	Mtime unix.Timespec
+	Inode      uint64
+	Size       int64
+	Mtime      unix.Timespec
+	LVIdentity string `json:",omitempty"`
+	Binding    string `json:",omitempty"`
 }
 
 func stampFile(path string) (fileStamp, error) {
@@ -72,41 +76,61 @@ func stampDrive(path, mounted string) (fileStamp, error) {
 			return fileStamp{}, fmt.Errorf("%s no longer matches jailed drive %s", path, mounted)
 		}
 	}
-	return fileStamp{st.Ino, st.Size, st.Mtim}, nil
+	return fileStamp{Inode: st.Ino, Size: st.Size, Mtime: st.Mtim}, nil
 }
 
 // A running VMM uses pinned bind mounts, not necessarily the current files at
 // the instance paths. Check the mapping before pause and again at capture.
-func (s *Server) stampVolumes(name string, ids []string, jailRoot string) (map[string]fileStamp, error) {
+func (s *Server) stampDisks(ctx context.Context, r *startReceipt, jailRoot string, preflight bool, drives ramDrives) (fileStamp, map[string]fileStamp, error) {
+	name, ids := r.Name, r.Volumes
+	if r.RootLV != (r.RootFS != nil) {
+		return fileStamp{}, nil, errors.New("missing LV root binding; cold-start before suspending")
+	}
+	bind := bindBlockDrives(name, drives)
+	stamp := func(index int, id, path string, b *BlockVolume) (fileStamp, error) {
+		var mounted string
+		if jailRoot != "" {
+			mounted = filepath.Join(jailRoot, fmt.Sprintf("drive-%d", index))
+		}
+		if b == nil {
+			return stampDrive(path, mounted)
+		}
+		if b.Device != "" || b.Storage == "" {
+			return fileStamp{}, errors.New("RAM snapshots are unsupported for RAW devices")
+		}
+		if err := bind(index, id, *b); err != nil {
+			return fileStamp{}, err
+		}
+		return drives[index].stampRAMLV(ctx, mounted, r.PID, preflight)
+	}
+	disk, err := stamp(0, RootClaimID(r.InstanceID), filepath.Join(s.config.InstancesDir, name, "disk", "rootfs.img"), r.RootFS)
+	if err != nil {
+		return fileStamp{}, nil, fmt.Errorf("stamp rootfs: %w", err)
+	}
 	stamps := make(map[string]fileStamp, len(ids))
 	for i, id := range ids {
 		if !dataVolumeID.MatchString(id) || (i > 0 && id <= ids[i-1]) {
-			return nil, errors.New("invalid or unordered data volume IDs")
+			return fileStamp{}, nil, errors.New("invalid or unordered data volume IDs")
 		}
 		path := filepath.Join(s.config.InstancesDir, name, "volumes", id, "data.img")
-		if block, err := readBlockBinding(filepath.Dir(path)); err != nil {
-			return nil, err
-		} else if block != nil {
-			return nil, fmt.Errorf("RAM snapshots are unsupported for block volume %q", id)
-		}
-		var mounted string
-		if jailRoot != "" {
-			mounted = filepath.Join(jailRoot, fmt.Sprintf("drive-%d", i+1))
-		}
-		stamp, err := stampDrive(path, mounted)
+		block, err := readBlockBinding(filepath.Dir(path))
 		if err != nil {
-			return nil, fmt.Errorf("stamp volume %q: %w", id, err)
+			return fileStamp{}, nil, err
 		}
-		stamps[id] = stamp
+		volume, err := stamp(i+1, id, path, block)
+		if err != nil {
+			return fileStamp{}, nil, fmt.Errorf("stamp volume %q: %w", id, err)
+		}
+		stamps[id] = volume
 	}
 	if jailRoot != "" {
 		// Old receipts did not record attachments. Never infer them from
 		// today's attachment markers or save a root-only image by mistake.
 		if _, err := os.Lstat(filepath.Join(jailRoot, fmt.Sprintf("drive-%d", len(ids)+1))); !errors.Is(err, os.ErrNotExist) {
-			return nil, errors.New("cannot verify jailed drives against start receipt; cold-start before suspending")
+			return fileStamp{}, nil, errors.New("cannot verify jailed drives against start receipt; cold-start before suspending")
 		}
 	}
-	return stamps, nil
+	return disk, stamps, nil
 }
 
 func resumeConfig(req StartRequest) string {
@@ -146,9 +170,18 @@ func (s *Server) readRAMState(name string) (*ramState, error) {
 	return &state, nil
 }
 
+func (state *ramState) evictable() bool {
+	return state != nil && state.Cache && state.LVPhase != ramOpening
+}
+
 // Rename first: a crash must never leave ram-state without its manifest.
 // Every discard and every start also removes what such a crash left behind.
-func (s *Server) discardRAMState(name string) error {
+func (s *Server) removeRAMState(name string, state *ramState) error {
+	if state != nil && state.LVPhase != "" {
+		if err := s.discardRAMProtection(state); err != nil {
+			return err
+		}
+	}
 	dir := s.ramStateDir(name)
 	doomed := filepath.Join(filepath.Dir(dir), ".ram-state-discarded")
 	if err := storage.ValidatePath(dir); err != nil {
@@ -156,6 +189,9 @@ func (s *Server) discardRAMState(name string) error {
 	}
 	if err := os.RemoveAll(doomed); err != nil {
 		return err
+	}
+	if state == nil {
+		return nil
 	}
 	if err := os.Rename(dir, doomed); errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -168,18 +204,32 @@ func (s *Server) discardRAMState(name string) error {
 	return syncDirectory(filepath.Dir(dir))
 }
 
+const (
+	strictSaveTimeout = 9 * time.Minute // Baseline for file-only snapshots.
+	cacheSaveTimeout  = 3 * time.Minute // Leave time to resume, thaw and shut down.
+)
+
+func (s *Server) snapshotMemoryMiB(ctx context.Context, socket string) (int64, error) {
+	var cfg struct {
+		MemoryMiB int64 `json:"mem_size_mib"`
+	}
+	if err := s.doFirecrackerAPIRequest(ctx, socket, http.MethodGet, "/machine-config", nil, http.StatusOK, &cfg); err != nil {
+		return 0, err
+	}
+	if cfg.MemoryMiB <= 0 || cfg.MemoryMiB > (math.MaxInt64-ramStateHeadroom)/miBBytes {
+		return 0, errors.New("VMM reports invalid guest memory to save")
+	}
+	return cfg.MemoryMiB, nil
+}
+
 // Probe the actual rename boundary, including distinct mounts of one device
 // and Btrfs subvolumes. Reject unsupported layouts before recording save intent.
-func (s *Server) checkRAMStateLayout(r *startReceipt) error {
-	if r.RootLV {
-		return errors.New("cannot verify RAM snapshot against an LV rootfs")
-	}
+func (s *Server) checkRAMStateLayout(ctx context.Context, r *startReceipt, cache bool) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	name := r.Name
 	jail, err := resolveJailerRuntimePaths(s.config.JailerBaseDir, s.config.FirecrackerBinary, name)
 	if err != nil {
-		return err
-	}
-	if _, err := s.stampVolumes(name, r.Volumes, jail.RootDir); err != nil {
 		return err
 	}
 	source, err := os.CreateTemp(jail.RootDir, ".ram-layout-")
@@ -201,7 +251,23 @@ func (s *Server) checkRAMStateLayout(r *startReceipt) error {
 	if err := os.Rename(source.Name(), target.Name()); err != nil {
 		return fmt.Errorf("RAM state requires jailer and instance directories on the same rename-compatible filesystem/subvolume: %w", err)
 	}
-	return nil
+	drives := make(ramDrives)
+	defer drives.close()
+	if _, _, err = s.stampDisks(ctx, r, jail.RootDir, true, drives); err != nil {
+		return err
+	}
+	memory, err := s.snapshotMemoryMiB(ctx, filepath.Join(s.config.InstancesDir, name, "firecracker.sock"))
+	if err != nil {
+		return err
+	}
+	limit := strictSaveTimeout
+	if cache {
+		limit = cacheSaveTimeout
+	}
+	if memory > int64((limit-30*time.Second)/time.Second)*128 {
+		return errors.New("RAM snapshot exceeds save time budget")
+	}
+	return ctx.Err()
 }
 
 // Takes ownership of an already opened file. /proc/PID/exe deliberately follows
@@ -272,14 +338,26 @@ func (s *Server) snapshotCgroup(r *startReceipt) (string, string, error) {
 	return group, pool, nil
 }
 
+// A strict retry can arrive before or after the cache stop closed its receipt.
+func (s *Server) retainRAMState(state *ramState) error {
+	if state.LVPhase == ramOpening {
+		return errors.New("cannot retain RAM after disk unlock began")
+	}
+	dir := s.ramStateDir(state.Attempt.Name)
+	if !state.Cache {
+		return syncDirectory(dir) // Retry a failed sync after manifest rename.
+	}
+	state.Cache = false
+	return atomicColdJSON(filepath.Join(dir, "state.json"), state, 0600)
+}
+
 // Called while holding the lifecycle lock and a verified pidfd. Persist the
 // complete image before killing the paused VM; retries never resume the source.
 func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopAction) error {
 	// Keep the lifecycle lock across HTTP disconnects while the VMM writes RAM.
-	timeout := 10 * time.Minute
+	timeout := strictSaveTimeout
 	if r.RAMCache {
-		// Leave time to resume, thaw and shut down before the caller times out.
-		timeout = 3 * time.Minute
+		timeout = cacheSaveTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
@@ -294,11 +372,8 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopA
 		if state.Attempt != r.StartResultRequest {
 			return errors.New("RAM state belongs to another attempt")
 		}
-		// A cache stop that crashed after publishing left an evictable image.
-		// A strict retry must not acknowledge it as one.
 		if state.Cache && !r.RAMCache {
-			state.Cache = false
-			if err := atomicColdJSON(filepath.Join(s.ramStateDir(r.Name), "state.json"), state, 0600); err != nil {
+			if err := s.retainRAMState(state); err != nil {
 				return err
 			}
 		}
@@ -314,18 +389,13 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopA
 	}
 	stage := filepath.Join(jail.RootDir, "ram-save")
 	socket := filepath.Join(s.config.InstancesDir, r.Name, "firecracker.sock")
-	var cfg struct {
-		MemoryMiB int64 `json:"mem_size_mib"`
-	}
 	// Firecracker's API is synchronous. Wait for a timed-out snapshot/create
 	// to finish before reclaiming its unpublished output files on retry.
-	if err := s.doFirecrackerAPIRequest(ctx, socket, http.MethodGet, "/machine-config", nil, http.StatusOK, &cfg); err != nil {
+	memory, err := s.snapshotMemoryMiB(ctx, socket)
+	if err != nil {
 		return err
 	}
-	need := cfg.MemoryMiB * miBBytes
-	if need <= 0 {
-		return errors.New("VMM reports no guest memory to save")
-	}
+	need := memory * miBBytes
 	// Everything that can refuse a cache save runs before admission: admission
 	// deletes other VMs' images, and must not do so for a save that then fails.
 	if r.RAMCache && need > s.config.RAMCacheBytes {
@@ -434,13 +504,16 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopA
 		return fmt.Errorf("VM remains paused; retry stop to finish saving RAM: %w", err)
 	}
 	state = &ramState{Attempt: r.StartResultRequest, Config: r.ResumeConfig, Binary: binary, SnapshotVersion: version, Cache: r.RAMCache, SavedAt: time.Now().UTC()}
-	state.Disk, err = stampFile(filepath.Join(s.config.InstancesDir, r.Name, "disk", "rootfs.img"))
+	// Full snapshot creation has drained the backends. The guest remains
+	// paused until exit (or until cache fallback abandons the image).
+	drives := make(ramDrives)
+	defer drives.close()
+	state.Disk, state.Volumes, err = s.stampDisks(ctx, r, jail.RootDir, false, drives)
 	if err != nil {
 		return err
 	}
-	state.Volumes, err = s.stampVolumes(r.Name, r.Volumes, jail.RootDir)
-	if err != nil {
-		return err
+	if len(drives) != 0 {
+		state.LVPhase = ramSealing
 	}
 	for _, name := range []string{"vmstate", "memory"} {
 		path := filepath.Join(stage, name)
@@ -463,18 +536,29 @@ func (s *Server) saveRAMState(ctx context.Context, r *startReceipt, action stopA
 }
 
 func (s *Server) checkRAMState(ctx context.Context, req StartRequest) (*ramState, error) {
-	if req.DiscardState {
-		return nil, s.discardRAMState(req.Name)
-	}
 	state, err := s.readRAMState(req.Name)
-	if err == nil && state == nil {
-		err = s.discardRAMState(req.Name)
+	if err != nil {
+		return nil, err
 	}
-	if err != nil || state == nil {
-		return state, err
+	if req.DiscardState || state == nil {
+		return nil, s.removeRAMState(req.Name, state)
+	}
+	// Even a format change or a cache fallback must not decide for the
+	// operator after we may have restored write access to a disk.
+	if state.LVPhase == ramOpening {
+		return nil, errors.New("incomplete RAM protection; use start --discard-state")
 	}
 	discard, err := s.ramStateUnusable(ctx, req, state)
-	if err != nil && state.Cache {
+	// A disconnected caller is not evidence that the cache is stale. Do not
+	// accept a cold launch after canceled verification.
+	if ctx.Err() != nil {
+		state.pins.close()
+		return nil, ctx.Err()
+	}
+	if discard != "" || err != nil {
+		state.pins.close()
+	}
+	if err != nil && state.evictable() {
 		discard, err = err.Error(), nil
 	}
 	if err != nil {
@@ -482,7 +566,8 @@ func (s *Server) checkRAMState(ctx context.Context, req StartRequest) (*ramState
 	}
 	if discard != "" {
 		s.log.Warn("discarding RAM snapshot; cold boot with existing disk", "name", req.Name, "reason", discard)
-		return nil, s.discardRAMState(req.Name)
+		state.pins = nil
+		return nil, s.removeRAMState(req.Name, state)
 	}
 	return state, nil
 }
@@ -500,19 +585,19 @@ func (s *Server) ramStateUnusable(ctx context.Context, req StartRequest, state *
 	if r == nil || r.State != "closed" || !r.SaveState {
 		return "", errors.New("RAM state source has not finished stopping")
 	}
-	disk, err := stampFile(filepath.Join(s.config.InstancesDir, req.Name, "disk", "rootfs.img"))
-	if err != nil {
-		return "", err
-	}
-	if disk != state.Disk {
-		return "", errors.New("disk changed since suspend; use start --discard-state")
+	if r.RootLV != (req.RootFS != nil) || req.RootFS != nil && (r.RootFS == nil || *r.RootFS != *req.RootFS) {
+		return "", errors.New("RAM state does not match rootfs binding; use start --discard-state")
 	}
 	if !slices.Equal(r.Volumes, req.Volumes) || len(state.Volumes) != len(req.Volumes) {
 		return "", errors.New("RAM state does not match attached volumes; use start --discard-state")
 	}
-	volumes, err := s.stampVolumes(req.Name, req.Volumes, "")
+	state.pins = make(ramDrives)
+	disk, volumes, err := s.stampDisks(ctx, r, "", false, state.pins)
 	if err != nil {
 		return "", fmt.Errorf("verify suspended volumes: %w; use start --discard-state", err)
+	}
+	if disk != state.Disk {
+		return "", errors.New("disk changed since suspend; use start --discard-state")
 	}
 	if !maps.Equal(volumes, state.Volumes) {
 		return "", errors.New("volume changed since suspend; use start --discard-state")
@@ -532,7 +617,7 @@ func (s *Server) ramStateUnusable(ctx context.Context, req StartRequest, state *
 	if version != state.SnapshotVersion {
 		return fmt.Sprintf("Firecracker snapshot format mismatch: saved %s, installed %s", state.SnapshotVersion, version), nil
 	}
-	return "", nil
+	return "", s.unlockRAMDrives(ctx, state)
 }
 
 // Consume before any guest instruction can run. The accepted start receipt

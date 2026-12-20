@@ -240,7 +240,7 @@ func TestSnapshotJailerOutsideData(t *testing.T) {
 }
 
 func TestSnapshotInventory(t *testing.T) {
-	for _, scenario := range []string{"complete", "missing-disk", "plain-disk", "missing-image", "unknown", "nested", "symlink", "volume-link", "volume-stage", ".copy-", ".binding-", ".block-intent-", ".policy-", "archive-plain", "base-stage", "base-legacy"} {
+	for _, scenario := range []string{"complete", "missing-disk", "plain-disk", "missing-image", "unknown", "nested", "symlink", "volume-link", "volume-stage", "backup-stage", ".copy-", ".binding-", ".block-intent-", ".policy-", "archive-plain", "base-stage", "base-legacy"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			disks := []string{"backups/vm/backup/disk", "image-bases/" + strings.Repeat("a", 64) + "/disk", "instances/orb/disk", "instances/vm/disk", "templates/owner/template/disk"}
@@ -276,6 +276,12 @@ func TestSnapshotInventory(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+			case "backup-stage":
+				// Even a fully sealed but unpublished disk must not be inventoried.
+				if err := os.Rename(filepath.Join(root, "backups/vm/backup"), filepath.Join(root, "backups/vm/.pending")); err != nil {
+					t.Fatal(err)
+				}
+				subvols["backups/vm/.pending/disk"] = true
 			case "volume-link":
 				if err := os.Symlink("/outside", filepath.Join(volume, "data.img")); err != nil {
 					t.Fatal(err)

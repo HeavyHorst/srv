@@ -269,6 +269,27 @@ func TestStalledChunkProducerReleasesLock(t *testing.T) {
 	})
 }
 
+func TestManagedRootIndex(t *testing.T) {
+	s, err := Open(Config{Directory: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	info, err := s.Create(ctx, "vm", func(save SaveDisk) (json.RawMessage, error) {
+		return json.RawMessage(`{"instance":{"name":"vm","id":"01d5dbaf-90a3-43c5-a3c3-431590e772fd","rootfs_size_bytes":4},"managed_root":true}`), save("rootfs", 4, true, func(_ context.Context, w io.Writer) error { _, err := io.WriteString(w, "root"); return err })
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	err = s.Restore(ctx, info.ID, func(_ json.RawMessage, load func(string, int64, io.Writer) error) error {
+		return load("rootfs", 4, &got)
+	})
+	if err != nil || got.String() != "root" {
+		t.Fatal(got.String(), err)
+	}
+}
+
 func TestImmediatePutErrorCancelsProducerAndFencesReusedChunk(t *testing.T) {
 	s, err := Open(Config{Directory: t.TempDir()})
 	if err != nil {

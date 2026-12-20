@@ -507,8 +507,15 @@ func TestBlockRAMAndBinding(t *testing.T) {
 	if got, err := readBlockBinding(dir); err != nil || got == nil || *got != b {
 		t.Fatal(got, err)
 	}
+	if err := os.Mkdir(filepath.Join(root, "vm", "disk"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "vm", "disk", "rootfs.img"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	s := NewServer(nil, ServerConfig{InstancesDir: root})
-	if _, err := s.stampVolumes("vm", []string{"db"}, ""); err == nil || !strings.Contains(err.Error(), "unsupported") {
+	r := &startReceipt{StartResultRequest: StartResultRequest{Name: "vm"}, Volumes: []string{"db"}}
+	if _, _, err := s.stampDisks(t.Context(), r, "", false, make(ramDrives)); err == nil || !strings.Contains(err.Error(), "unsupported") {
 		t.Fatalf("RAM stamp: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "data.img"), nil, 0600); err != nil {

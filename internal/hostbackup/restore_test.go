@@ -1,6 +1,7 @@
 package hostbackup
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -8,7 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"golang.org/x/sys/unix"
+
+	"srv/internal/model"
+	"srv/internal/provision"
 	"srv/internal/storage"
 )
 
@@ -118,6 +124,54 @@ func TestCheckLocalStorageLayout(t *testing.T) {
 		if err := os.Remove(filepath.Join(dir, path)); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestSnapshotBackupVolumeComponent(t *testing.T) {
+	m := fixture(t).Manifest
+	c := &m.Components[1]
+	c.Source = "instances/db/volumes"
+	if err := m.validate(); err == nil {
+		t.Fatal("live volumes must remain in the root component")
+	}
+	c.Source = "backups/db/first/volumes"
+	if err := m.validate(); err != nil {
+		t.Fatal(err)
+	}
+	path := t.TempDir()
+	if err := c.validateStorage(t.Context(), path); err == nil {
+		t.Fatal("accepted empty backup volume tree")
+	}
+	if err := os.Mkdir(filepath.Join(path, "data"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "data/data.img"), make([]byte, 512), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.validateStorage(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnapshotLegacyRootProvenance(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rootfs.img")
+	if err := os.WriteFile(path, make([]byte, 512), 0600); err != nil {
+		t.Fatal(err)
+	}
+	vm := model.Instance{Name: "vm", CreatedAt: time.Now(), RootFSSizeBytes: 512}
+	var archive bytes.Buffer
+	if err := ExportSnapshotVM(t.Context(), &archive, vm, dir, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if info, _, err := provision.PeekPortableArtifactInfo(&archive); err != nil || info.ManagedRoot {
+		t.Fatalf("unmarked legacy root: %+v, %v", info, err)
+	}
+	if err := unix.Lsetxattr(path, managedRootAttribute, []byte("0"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ExportSnapshotVM(t.Context(), &archive, vm, dir, time.Now()); err == nil {
+		t.Fatal("accepted malformed root marker")
 	}
 }
 

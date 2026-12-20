@@ -2667,12 +2667,15 @@ func (a *App) handleExportSession(sess gssh.Session, actor model.Actor, args []s
 	unlock := a.lockInstance(name)
 	defer unlock()
 
-	if _, err := a.lookupVisibleInstance(sess.Context(), actor, name); err != nil {
+	if inst, err := a.lookupVisibleInstance(sess.Context(), actor, name); err != nil {
 		result, err := missingInstanceResult("export", name, err)
 		if result.stderr != "" {
 			_, _ = io.WriteString(sess.Stderr(), result.stderr)
 		}
 		return result.exitCode, err
+	} else if inst.RootFSBinding.Managed() && !a.isAdmin(actor) {
+		fmt.Fprintln(sess.Stderr(), errBlockAdmin)
+		return 1, errBlockAdmin
 	}
 
 	ctx := a.transferContext(sess.Context())
@@ -2694,6 +2697,10 @@ func (a *App) handleImportSessionMode(ctx context.Context, sess gssh.Session, ac
 	if err != nil {
 		_, _ = io.WriteString(sess.Stderr(), err.Error()+"\n")
 		return 2, err
+	}
+	if opts.Storage != "" && !a.isAdmin(actor) {
+		fmt.Fprintln(sess.Stderr(), errBlockAdmin)
+		return 1, errBlockAdmin
 	}
 	if err := rejectPTY(sess, "import"); err != nil {
 		_, _ = io.WriteString(sess.Stderr(), err.Error()+"\n")
@@ -2723,7 +2730,11 @@ func (a *App) handleImportSessionMode(ctx context.Context, sess gssh.Session, ac
 	var info provision.PortableArtifactInfo
 	if peer != "" {
 		opts.MigrationPeer = peer
-		inst, info, err = a.provisioner.ImportNativeMetadata(ctx, actor, stream, opts)
+		if opts.Storage != "" {
+			inst, info, err = a.provisioner.ImportInstanceWithOptions(ctx, actor, stream, opts)
+		} else {
+			inst, info, err = a.provisioner.ImportNativeMetadata(ctx, actor, stream, opts)
+		}
 		if err == nil && grantStart {
 			err = a.store.GrantMigrationStart(sess.Context(), inst, info.MigrationToken, peer, actor.UserLogin)
 		}
@@ -2953,15 +2964,15 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"backup create <name>", "Back up a normal VM, not an Orb (stop the VM first for safety)."},
 				{"backup list <name>", "List backups for a normal VM, not an Orb."},
 				{"backup delete <name> <backup-id>", "Delete a backup of a normal VM, not an Orb."},
-				{"restore <name> <backup-id>" + volumeTargetUsage, "Restore a normal VM, not an Orb. Block volumes and --volume-storage require admin access. POOL is a pool alias, btrfs or raw:ALIAS (requires --confirm-raw-overwrite)."},
-				{"export <name>", "Export instance as a portable archive to stdout."},
-				{"import [--pool POOL | --fixed-memory]", "Import a portable archive from stdin as a stopped instance."},
-				{"migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE]", "Migrate from this host to a pinned destination."},
+				{"restore <name> <backup-id> [--storage POOL|btrfs]" + volumeTargetUsage, "Restore a normal VM, preserving its root storage by default. Block volumes and storage targets require admin access. Raw data targets require --confirm-raw-overwrite."},
+				{"export <name>", "Export instance as a portable archive to stdout. Managed roots require admin access."},
+				{"import [--storage POOL|btrfs] [--pool POOL | --fixed-memory]", "Import a stopped instance. Managed roots require explicit storage (admin)."},
+				{"migrate NAME --to HOST [--cold [--storage POOL|btrfs] | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE]", "Migrate to a pinned destination. Managed roots require cold migration and explicit storage (admin)."},
 				{"migrate status|sync|commit|abort NAME", "Manage pre-copy on this host."},
 				{"migrate abort NAME --job-id ID", "Retry a pending cleanup from migrate status."},
 				{"migration status NAME", "Inspect source migration state."},
 				{"migration receipt NAME", "Read the destination import receipt."},
-				{"migration prepare NAME TARGET TOKEN [--pool POOL | --fixed-memory]", "Fence the stopped source for migration."},
+				{"migration prepare NAME TARGET TOKEN [--storage POOL|btrfs] [--pool POOL | --fixed-memory]", "Fence the stopped source for migration."},
 				{"migration complete NAME TOKEN", "Complete the migration after verifying the destination."},
 				{"migration cancel-precopy NAME JOB_ID", "Direct source only: retire a pre-copy after coordinator or login loss. Remote stages remain for cleanup."},
 				{"migration abort NAME TOKEN --confirm-destination-destroyed", "Release the source only after destroying every destination copy."},
@@ -2996,10 +3007,10 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"pool inspect <name>", "Show memory pool details and member VMs."},
 				{"pool delete <name>", "Delete an empty memory pool."},
 				{"status", "Show host capacity and allocation summary."},
-				{"snapshot create [--automatic]", "Create a read-only btrfs data snapshot. Requires image system disks and no pending disk moves. --automatic uses scheduled backup priority. Stop VMs with offline volumes or non-excluded raw disks first."},
+				{"snapshot create [--automatic]", "Create a read-only Btrfs snapshot including portable LV images. Finish pending disk moves first. --automatic uses scheduled backup priority. Stop VMs with offline volumes or non-excluded raw disks first."},
 				{"backup create NAME --store STORE [--freeze] [--wait]", "Start an offsite backup job. Use --wait to return the result instead of a job ID. --freeze fails without guaranteed guest thaw."},
 				{"backup list NAME --store STORE", "List offsite backups and instance UUIDs even if the VM no longer exists."},
-				{"backup restore ID NEWNAME --store STORE" + volumeTargetUsage + " [--wait]", "Restore a new stopped VM. A raw:ALIAS target requires --confirm-raw-overwrite."},
+				{"backup restore ID NEWNAME --store STORE [--storage POOL|btrfs]" + volumeTargetUsage + " [--wait]", "Restore a new stopped VM. Managed roots require explicit storage. A raw:ALIAS target requires --confirm-raw-overwrite."},
 				{"backup verify ID --store STORE [--wait]", "Verify an offsite backup."},
 				{"backup restore-test ID --store STORE [--wait]", "Test recovery without creating a VM."},
 				{"backup vacuum --store STORE --keep-days N [--dry-run] [--wait]", "Reclaim expired backups. Keep 7 to 365000 days; --dry-run previews changes."},
@@ -3012,7 +3023,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"external-backup verify ID RECEIPT", "Verify all file hashes in the selected generation."},
 				{"external-backup restore-test ID RECEIPT", "Reconstruct and check a disposable copy."},
 				{"external-backup export-vm ID RECEIPT NAME", "Write a portable VM archive to stdout."},
-				{"external-backup restore-vm ID RECEIPT NAME [--pool POOL | --fixed-memory]" + volumeTargetUsage, "Recover a VM stopped. Refuses an existing VM. Volume targets accept a pool alias, btrfs or raw:ALIAS (requires --confirm-raw-overwrite)."},
+				{"external-backup restore-vm ID RECEIPT NAME [--storage POOL|btrfs] [--pool POOL | --fixed-memory]" + volumeTargetUsage, "Recover a VM stopped. Refuses an existing VM. Volume targets accept a pool alias, btrfs or raw:ALIAS (requires --confirm-raw-overwrite)."},
 				{"external-backup maintain [--apply]", "Preview expiration. --apply tests recovery and prunes expired backups."},
 				{"wazuh enable <name>", "Opt a VM in to Wazuh enrollment; VMs are opted out by default."},
 				{"wazuh disable <name>", "Opt a VM out of Wazuh enrollment again."},
@@ -3404,7 +3415,7 @@ func (a *App) cmdRestore(ctx context.Context, actor model.Actor, args []string, 
 		return commandFailure(2, err)
 	}
 	if len(targets) > 0 && !a.isAdmin(actor) {
-		return commandFailure(1, errors.New("restore with --volume-storage requires admin access"))
+		return commandFailure(1, errors.New("restore with --storage or --volume-storage requires admin access"))
 	}
 
 	unlock := a.lockInstance(name)
@@ -3521,9 +3532,6 @@ func (a *App) cmdStop(ctx context.Context, actor model.Actor, args []string, out
 	if err != nil {
 		return missingInstanceResult("stop", args[1], err)
 	}
-	if current.RootFSBinding.Managed() {
-		offload = false
-	}
 	var stopID string
 	if resume {
 		if err := a.checkCacheStopResume(ctx, actor, current, args[2:]); err != nil {
@@ -3608,6 +3616,9 @@ func (a *App) cmdDisk(ctx context.Context, actor model.Actor, args []string, out
 		}
 		return commandResult{stdout: fmt.Sprintf("disk: %s\nrootfs-storage: %s\n", moved.Name, storage)}, nil
 	}
+	if inst.RootFSBinding.Managed() && args[1] != "status" && !a.isAdmin(actor) {
+		return commandFailure(1, errBlockAdmin)
+	}
 	// Native Orb mutations normally require expectations. Only an admin may
 	// use this explicit recovery path outside the operation protocol.
 	if inst.KindName() == model.KindOrb && args[1] != "status" && !a.isAdmin(actor) {
@@ -3639,6 +3650,10 @@ func (a *App) cmdRestart(ctx context.Context, actor model.Actor, args []string, 
 	current, err := a.lookupVisibleInstance(ctx, actor, args[1])
 	if err != nil {
 		return missingInstanceResult("restart", args[1], err)
+	}
+	if current.State == model.StateStopping && current.StopSaveState {
+		err := errors.New("finish pending RAM save before restart")
+		return commandResult{stderr: err.Error() + "\n", exitCode: 1}, err
 	}
 	if err := a.store.CheckPreCopyFence(ctx, current.ID); err != nil {
 		return commandResult{stderr: err.Error() + "\n", exitCode: 1}, err
@@ -3831,7 +3846,12 @@ func parseRestoreArgs(args []string) (string, string, map[string]string, error) 
 	if err != nil {
 		return "", "", nil, err
 	}
-	if len(rest) != 0 {
+	if len(rest) == 2 && rest[0] == "--storage" && validIntegrationName.MatchString(rest[1]) {
+		if targets == nil {
+			targets = make(map[string]string)
+		}
+		targets["@rootfs"] = rest[1]
+	} else if len(rest) != 0 {
 		return "", "", nil, errors.New(restoreUsage())
 	}
 	return args[1], args[2], targets, nil
@@ -3948,7 +3968,7 @@ func exportUsage() string {
 }
 
 func importUsage() string {
-	return "usage: import [--pool TARGET_POOL | --fixed-memory]"
+	return "usage: import [--storage POOL|btrfs] [--pool TARGET_POOL | --fixed-memory]"
 }
 
 const newOptions = "<name> [--image NAME] [--template ID] [--cpus N] [--ram SIZE] [--pool NAME] [--rootfs-size SIZE] [--integration NAME] [--guest-network tailnet|host|external-only] [--storage POOL|btrfs]"
@@ -3966,7 +3986,7 @@ func backupUsage() string {
 }
 
 func restoreUsage() string {
-	return "usage: restore <name> <backup-id>" + volumeTargetUsage
+	return "usage: restore <name> <backup-id> [--storage POOL|btrfs]" + volumeTargetUsage
 }
 
 var parseSize = format.ParseSize

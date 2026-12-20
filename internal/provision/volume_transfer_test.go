@@ -95,7 +95,16 @@ func TestRecoveredVMImport(t *testing.T) {
 	writeVolumeFixture(t, dir, "volumes/db/data.img", "d")
 	writeVolumeFixture(t, dir, "volumes/db/backup.img", "b")
 	var data bytes.Buffer
-	if err := ExportRecoveredVM(t.Context(), &data, vm, dir, time.Now()); err != nil {
+	if err := ExportRecoveredVM(ctx, &data, vm, dir, time.Now(), true); err != nil {
+		t.Fatal(err)
+	}
+	opts := ImportOptions{RestoreVM: vm.Name, Storage: "btrfs"}
+	restored, info, err := volumeDestination(t).ImportInstanceWithOptions(ctx, model.Actor{}, &data, opts)
+	if err != nil || !info.ManagedRoot || restored.State != model.StateStopped || restored.RootFSBinding.Managed() {
+		t.Fatalf("restore with explicit btrfs: %+v, %v", restored, err)
+	}
+	data.Reset()
+	if err := ExportRecoveredVM(t.Context(), &data, vm, dir, time.Now(), false); err != nil {
 		t.Fatal(err)
 	}
 	dst := volumeDestination(t)

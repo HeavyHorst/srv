@@ -4,8 +4,8 @@ Use `ssh srv backup create NAME --store STORE` as an admin. Without `--store`, `
 
 One generation covers the root disk, included data volumes and any database dump. Recovery needs its manifest and every object it references, but no earlier generation. A directory on the same host does not protect against host loss.
 
-- srv captures Btrfs images by reflink. The manifest lists the root disk, image volumes and dumps as ordered sequences of parts, each up to 16 MiB before zstd compression. srv reuses parts with the same SHA-256 and checks each part and the complete payload during recovery.
-- Only native RAW and LVM volumes use desync. srv reads each device or snapshot in full, writes a `volume-ID.caibx` index per volume and uploads missing 1 MiB chunks. Multiple generations and VMs can share those chunks.
+- srv captures Btrfs images by reflink. The manifest lists images and dumps as ordered sequences of parts, each up to 16 MiB before zstd compression. srv reuses parts with the same SHA-256 and checks each part and the complete payload during recovery.
+- For LVM and RAW disks, srv reads each device or snapshot in full and uses desync to upload missing 1 MiB chunks. The index is `rootfs.caibx` for an LVM root and `volume-ID.caibx` for a data disk. Multiple generations and VMs can share those chunks.
 
 ## Configure the store on the srv host
 
@@ -106,7 +106,7 @@ Configure the same store and key on the recovery host. Choose an unused name:
 ssh srv backup restore ID mysql-recovery --store remote --wait
 ```
 
-srv imports a stopped VM with image volumes by default. To move a restored disk to a pool, add `--volume-storage db=fast`. Allow space for the staged images. [RAW targets](volumes.md#restore-to-a-specific-disk) require `--confirm-raw-overwrite` and destroy existing target contents. If placement fails after import, inspect the stopped VM and finish with `volume move`.
+For an LVM root, specify a destination pool (`--storage fast`) or choose an image (`--storage btrfs`). srv imports a stopped VM with image data volumes by default. To move a restored data disk to a pool, add `--volume-storage db=fast`. Allow space for the staged images. [RAW targets](volumes.md#restore-to-a-specific-disk) require `--confirm-raw-overwrite` and destroy existing target contents. If placement fails after import, inspect the stopped VM and finish with `volume move`.
 
 A renamed Tailnet VM uses host networking. Guest disks still contain the original credentials and application identities. Isolate the clone before booting it and check the recovered service before directing traffic to it.
 

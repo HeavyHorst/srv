@@ -93,13 +93,19 @@ func (p *Provisioner) runColdDisk(ctx context.Context, inst model.Instance, acti
 		if err != nil {
 			return vmrunner.ColdStatus{}, err
 		}
-		if action != "offload" && marker == nil && p.cfg.ColdStorageHost == "" && coldDiskRootFSPresent(inst) == nil {
+		if !inst.RootFSBinding.Managed() && action != "offload" && marker == nil && p.cfg.ColdStorageHost == "" && coldDiskRootFSPresent(inst) == nil {
 			return vmrunner.ColdStatus{Phase: "hot"}, nil
 		}
 		return vmrunner.ColdStatus{}, errors.New("cold disk runner unavailable")
 	}
 	q := vmrunner.ColdRequest{Name: inst.Name, InstanceID: inst.ID, Action: action}
-	if action == "offload" {
+	if inst.RootFSBinding.Managed() {
+		if inst.KindName() != model.KindVM || !inst.RootFSBinding.Valid() {
+			return vmrunner.ColdStatus{}, errors.New("invalid managed VM root binding")
+		}
+		root := rootVolume(inst, inst.RootFSBinding).Block
+		q.Root = &root
+	} else if action == "offload" {
 		// A missing (or stale hot) public marker must not hide a generation
 		// whose journal was committed before marker publication.
 		status, err := p.runColdDisk(ctx, inst, "status")
@@ -130,6 +136,10 @@ func (p *Provisioner) runColdDisk(ctx context.Context, inst model.Instance, acti
 // Runner status reports journal state, not the existence of a usable rootfs.
 // In particular, no journal is reported as hot even after local disk loss.
 func coldDiskRootFSPresent(inst model.Instance) error {
+	if inst.RootFSBinding.Managed() {
+		// The runner validates the claim; the service cannot open the LV.
+		return nil
+	}
 	if err := storage.ValidatePath(inst.RootFSPath); err != nil {
 		return err
 	}
@@ -146,9 +156,6 @@ func coldDiskRootFSPresent(inst model.Instance) error {
 func (p *Provisioner) hydrateColdDisk(ctx context.Context, inst model.Instance) error {
 	if inst.RootFSMove != "" {
 		return rootPending(inst)
-	}
-	if inst.RootFSBinding.Managed() {
-		return p.coldDiskFence(ctx, inst, true)
 	}
 	m, err := p.coldMarker(inst)
 	if err != nil {
@@ -207,8 +214,8 @@ func (p *Provisioner) ColdDisk(ctx context.Context, name, action string) (vmrunn
 	if err != nil {
 		return vmrunner.ColdStatus{}, err
 	}
-	if err := requireImageRoot(inst); err != nil {
-		return vmrunner.ColdStatus{}, err
+	if inst.RootFSMove != "" {
+		return vmrunner.ColdStatus{}, rootPending(inst)
 	}
 	if _, err := p.coldMarker(inst); err != nil {
 		return vmrunner.ColdStatus{}, err
@@ -239,11 +246,16 @@ func (p *Provisioner) ColdDisk(ctx context.Context, name, action string) (vmrunn
 		if p.cfg.ColdStorageHost == "" {
 			return vmrunner.ColdStatus{}, errors.New("cold storage is disabled")
 		}
+		if inst.RootFSBinding.Managed() {
+			if err := p.checkManagedRootOperation(inst); err != nil {
+				return vmrunner.ColdStatus{}, err
+			}
+		}
 		status, err := p.runColdDisk(ctx, inst, "status")
 		if err != nil {
 			return vmrunner.ColdStatus{}, err
 		}
-		if status.Phase == "hot" || status.Phase == "purged" {
+		if !inst.RootFSBinding.Managed() && (status.Phase == "hot" || status.Phase == "purged") {
 			p.admissionMu.Lock()
 			err = p.ensureDiskLayout(ctx, &inst)
 			p.admissionMu.Unlock()

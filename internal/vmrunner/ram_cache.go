@@ -84,7 +84,7 @@ func (s *Server) admitRAMCache(ctx context.Context, need int64, dir string) erro
 		used += entry.bytes
 		if _, held := saving[entry.name]; held {
 			delete(saving, entry.name)
-		} else {
+		} else if entry.state.evictable() {
 			evictable = append(evictable, entry)
 		}
 	}
@@ -136,7 +136,7 @@ func (s *Server) evictRAMCache(ctx context.Context, entry ramCacheEntry) (bool, 
 	if err != nil || state == nil || !reflect.DeepEqual(*state, entry.state) {
 		return false, nil
 	}
-	return true, s.discardRAMState(entry.name)
+	return true, s.removeRAMState(entry.name, state)
 }
 
 // Recover a possibly frozen guest before allowing a graceful disk-only stop.
@@ -157,7 +157,7 @@ func (s *Server) abandonRAMCache(r *startReceipt) error {
 		return err
 	}
 	if state != nil && state.Attempt == r.StartResultRequest {
-		if err := s.discardRAMState(r.Name); err != nil {
+		if err := s.removeRAMState(r.Name, state); err != nil {
 			return err
 		}
 	}

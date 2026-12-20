@@ -40,7 +40,9 @@ ssh srv restore demo <backup-id>
 
 Stop the VM first. Restore replaces the rootfs and every saved volume by ID, including its attachment state. Disks added under other IDs and independent volume backup copies survive. Older rootfs-only backups leave all volumes untouched.
 
-If the VM has any block volumes, even detached ones, an admin must run `restore`. Replacing a binding removes its managed LV or releases its raw device. Restored disks stay on Btrfs unless an admin [selects storage targets](volumes.md#restore-to-a-specific-disk).
+An admin must run `restore` if the VM has a managed root or any block volumes, even detached ones. srv restores managed disks to fresh LVs in their current pools. It releases RAW devices without writing to them unless an admin [selects and confirms a RAW target](volumes.md#restore-to-a-specific-disk).
+
+Use `--storage fast` to change the root pool and `--volume-storage db=fast` to place a data volume. If you deleted a backed-up LV, specify its destination explicitly. Use `--volume-storage db=btrfs` to restore it as an image. Keep enough free space for the old and new disks until the restore commits.
 
 ## Full workflow
 

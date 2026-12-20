@@ -229,8 +229,14 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 	if target == "" || token == "" || inst.State == model.StateDeleted || inst.State == model.StateDeleting {
 		return model.Migration{}, fmt.Errorf("invalid migration source, target or token")
 	}
-	if err := requireImageRoot(inst); err != nil {
-		return model.Migration{}, err
+	if inst.RootFSMove != "" {
+		return model.Migration{}, rootPending(inst)
+	}
+	if opts.Storage != "" && (generation != "" || inst.KindName() != model.KindVM) {
+		return model.Migration{}, errors.New("--storage requires cold VM migration")
+	}
+	if inst.RootFSBinding.Managed() && opts.Storage == "" {
+		return model.Migration{}, errors.New("managed root requires cold migration with --storage POOL or --storage btrfs")
 	}
 	if err := opts.Validate(inst.UsesMemoryPool()); err != nil {
 		return model.Migration{}, err
@@ -255,6 +261,14 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 		} else if next != "preparing" {
 			return m, nil
 		}
+	}
+	// Before the runner accepts a strict save there is no RAM manifest yet.
+	// Neither a new migration nor a retry may replace it with a plain stop.
+	if inst.State == model.StateStopping && inst.StopSaveState {
+		return m, errors.New("finish pending RAM save before migration")
+	}
+	if err := p.ramStateFence(name); err != nil {
+		return m, err
 	}
 	if newAttempt {
 		if generation != "" {
@@ -300,6 +314,9 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 		if err != nil {
 			return m, err
 		}
+	}
+	if err := p.ramStateFence(name); err != nil {
+		return m, err
 	}
 	// The lifecycle lock and durable migration fence span hydration and transfer
 	// preparation, so retention cannot evict the restored disk between commands.

@@ -49,7 +49,7 @@ type generation struct {
 	Hashes        []string `json:"sha256,omitempty"`
 }
 
-var diskSource = regexp.MustCompile(`^(instances/[^/]+|(templates|backups)/[^/]+/[^/]+|image-bases/[0-9a-f]{64})/disk$`)
+var diskSource = regexp.MustCompile(`^((instances/[^/]+|templates/[^/]+/[^/]+|image-bases/[0-9a-f]{64})/disk|backups/[^/]+/[^/]+/(disk|volumes))$`)
 var digest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func validID(id string) bool {

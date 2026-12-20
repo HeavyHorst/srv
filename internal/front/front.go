@@ -287,8 +287,8 @@ backup create NAME --store STORE     Offsite backup on the owning host
 backup list NAME --store STORE       Require --host or HOST/NAME
 backup %s  Require --host
 disk status|offload|hydrate|purge NAME Manage optional cold storage
-export NAME / import --host HOST      Stream portable VM artifacts
-migrate NAME --to HOST [--cold | --pre-copy | --max-downtime DURATION] [--bandwidth RATE]
+export NAME / import --host HOST [--storage POOL|btrfs]  Stream portable VM artifacts
+migrate NAME --to HOST [--cold [--storage POOL|btrfs] | --pre-copy | --max-downtime DURATION] [--bandwidth RATE]
 migrate NAME --to HOST --prepare [--sync-interval DURATION] [--max-downtime DURATION] [--bandwidth RATE]
 migrate status|sync|commit|abort HOST/NAME         Manage staged rootfs generations
 migrate abort HOST/NAME --job-id ID               Retry a pending cleanup from migrate status
@@ -340,7 +340,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 					requiresHost = append(requiresHost, "backup "+action)
 				}
 				response["frontend"] = map[string]any{
-					"commands":      []string{"node list [--host HOST]", "migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE] [--pool POOL | --fixed-memory] (no --json)", "migrate status|sync|commit|abort HOST/NAME", "migrate abort HOST/NAME --job-id ID"},
+					"commands":      []string{"node list [--host HOST]", "migrate NAME --to HOST [--cold [--storage POOL|btrfs] | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE] [--pool POOL | --fixed-memory] (no --json)", "migrate status|sync|commit|abort HOST/NAME", "migrate abort HOST/NAME --job-id ID"},
 					"requires_host": requiresHost,
 					"direct_only":   []string{"top", "migration prepare", "migration complete", "migration abort", "placement", "import-placement"},
 				}
@@ -467,7 +467,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 }
 func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, override string, out, stderr io.Writer, scheduled *syncTask) (err error) {
 	var operation, reference, destination, cleanupID string
-	var expectedTarget string
+	var expectedTarget, storage string
 	var interval, budget time.Duration
 	var bandwidth int64
 	var cold bool
@@ -527,6 +527,12 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 					}
 					budget = value
 				}
+			case "--storage":
+				i++
+				if i == len(args) || storage != "" || args[i] == "" || strings.HasPrefix(args[i], "-") {
+					return errors.New("specify --storage once with a pool alias or btrfs")
+				}
+				storage = args[i]
 			case "--pool":
 				i++
 				if i == len(args) {
@@ -549,7 +555,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 			operation = "auto"
 		}
 	} else {
-		return fmt.Errorf("usage: migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE] [--pool TARGET_POOL | --fixed-memory] or migrate status|sync|commit|abort HOST/NAME")
+		return fmt.Errorf("usage: migrate NAME --to HOST [--cold [--storage POOL|btrfs] | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE] [--pool TARGET_POOL | --fixed-memory] or migrate status|sync|commit|abort HOST/NAME")
 	}
 	pool := ""
 	fixed := false
@@ -559,6 +565,12 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		pool = policy[1]
 	} else if len(policy) != 0 {
 		return fmt.Errorf("specify either --pool TARGET_POOL or --fixed-memory")
+	}
+	if storage != "" {
+		if operation != "" {
+			return errors.New("--storage requires cold migration, not pre-copy")
+		}
+		policy = append(policy, "--storage", storage)
 	}
 	if r.LocalHost != "" {
 		if override != "" && override != r.LocalHost {
@@ -674,16 +686,17 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	}
 	var inspect struct {
 		Instance struct {
-			ID    string `json:"id"`
-			Owner string `json:"created_by_user"`
-			State string `json:"state"`
-			Kind  string `json:"kind"`
-			Image string `json:"image"`
-			CPUs  int64  `json:"vcpu_count"`
-			RAM   int64  `json:"memory_mib"`
-			Disk  int64  `json:"rootfs_size_bytes"`
-			Pool  string `json:"memory_pool"`
-			Mode  string `json:"memory_mode"`
+			ID      string `json:"id"`
+			Owner   string `json:"created_by_user"`
+			State   string `json:"state"`
+			Kind    string `json:"kind"`
+			Image   string `json:"image"`
+			CPUs    int64  `json:"vcpu_count"`
+			RAM     int64  `json:"memory_mib"`
+			Disk    int64  `json:"rootfs_size_bytes"`
+			Storage string `json:"rootfs_storage"`
+			Pool    string `json:"memory_pool"`
+			Mode    string `json:"memory_mode"`
 		}
 		Integrations []json.RawMessage `json:"integrations"`
 	}
@@ -691,6 +704,12 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		return err
 	}
 	v := inspect.Instance
+	if v.Storage != "" && v.Storage != "btrfs" && storage == "" {
+		return errors.New("managed root requires cold migration with --storage POOL or --storage btrfs")
+	}
+	if storage != "" && v.Kind == model.KindOrb {
+		return errors.New("--storage requires a VM")
+	}
 	if operation != "" && (v.State != model.StateReady || v.Kind != model.KindVM) {
 		return errors.New("pre-copy requires a ready VM")
 	}
@@ -737,6 +756,19 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		}
 		if !p.Eligible {
 			return fmt.Errorf("target ineligible: %s", p.Reason)
+		}
+		if storage != "" {
+			// A legacy receiver must fail here, before source shutdown.
+			data, err := r.commandJSON(ctx, target, a, []string{"migration-disk", "check-storage", name, storage, fmt.Sprint(v.Disk)})
+			if err != nil {
+				return err
+			}
+			var support struct {
+				PortableRoot bool `json:"portable_root"`
+			}
+			if json.Unmarshal(data, &support) != nil || !support.PortableRoot {
+				return errors.New("target lacks portable root support")
+			}
 		}
 		return nil
 	}
@@ -862,14 +894,18 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		return fmt.Errorf("prepare response mismatch")
 	}
 	fmt.Fprintf(stderr, "migration: source preparation %s\n", time.Since(cutover))
-	final, err := r.copyMigrationDisk(ctx, a, source, target, q, stderr)
-	if err != nil {
-		return err
+	if storage != "" {
+		q.Action = "portable"
+	} else {
+		final, err := r.copyMigrationDisk(ctx, a, source, target, q, stderr)
+		if err != nil {
+			return err
+		}
+		q.Transfer = final.Transfer
+		q.Previous = ""
+		q.Action = "metadata"
 	}
-	q.Transfer = final.Transfer
-	q.Previous = ""
 	importStart := time.Now()
-	q.Action = "metadata"
 	importArgs := []string{"migration-disk", "import"}
 	if prepared.WasRunning {
 		importArgs = append(importArgs, "--grant-start")
@@ -912,6 +948,9 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	// migrations pre-remove cleans the final snapshot before retiring the job.
 	defer func() {
 		release()
+		if storage != "" {
+			return // Portable transfers create no native source snapshot.
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
 		if operation == "commit" {

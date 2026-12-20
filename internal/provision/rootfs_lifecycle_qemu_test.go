@@ -3,14 +3,45 @@
 package provision
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"unsafe"
 
+	"golang.org/x/sys/unix"
 	"srv/internal/model"
+	"srv/internal/vmrunner"
 )
+
+func checkLVSnapshot(t *testing.T, generation, id, image string, size int64) vmrunner.QEMUBackupSample {
+	t.Helper()
+	path := vmrunner.QEMUBackupSamplePath(generation, id)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(id, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	var sample vmrunner.QEMUBackupSample
+	if err := json.Unmarshal(data, &sample); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkImageSize(image, size); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := diskDigest(t.Context(), image); err != nil || got != fmt.Sprintf("%x", sample.SHA256) {
+		t.Fatalf("%s/%s: published digest %s, snapshot %x: %v", generation, id, got, sample.SHA256, err)
+	}
+	return sample
+}
 
 func testRootFSLifecycle(t *testing.T, p *Provisioner, pool string) {
 	ctx := t.Context()
@@ -76,6 +107,150 @@ func testRootFSLifecycle(t *testing.T, p *Provisioner, pool string) {
 	must(err)
 	checkBoot(vm, pool, grown)
 	p.cfg.ExtraKernelArgs = "quiet rootdisk verify"
+	if pool == "thin" {
+		out, err := exec.CommandContext(ctx, "/vmrunner.test", "-test.v", "-test.run=^TestQEMUReservationCrash$").CombinedOutput()
+		if err != nil || !bytes.Contains(out, []byte("LV-RESERVATION recovered")) {
+			t.Fatalf("reservation crash test: %v %s", err, out)
+		}
+		fmt.Print(string(out))
+	}
+	type generation struct {
+		BackupInfo
+		stage  string
+		digest [sha256.Size]byte
+	}
+	var backups []generation
+	capture := func(stage string) vmrunner.QEMUBackupSample {
+		t.Helper()
+		b, err := p.CreateBackup(ctx, name)
+		must(err)
+		m, _, err := p.readBackupManifest(name, b.ID)
+		must(err)
+		if (m.Instance.FirecrackerPID > 0) != (stage == "live") {
+			t.Fatalf("%s: wrong capture state", stage)
+		}
+		sample := checkLVSnapshot(t, m.Generation, vmrunner.RootClaimID(vm.ID), filepath.Join(b.Path, "disk", backupRootFSName), grown)
+		backups = append(backups, generation{b, stage, sample.SHA256})
+		fmt.Printf("LV-BACKUP pool=%s stage=%s read=%d discard=%d size=%d thin_delta_us=%d registry_locked_us=%d\n", pool, stage, sample.Read, sample.Discard, grown, sample.Delta.Microseconds(), sample.Registry.Microseconds())
+		if pool == "thin" && stage != "first" && stage != "base-deleted" {
+			if sample.Read >= grown || sample.Delta <= 0 || sample.Registry < sample.Delta {
+				t.Fatalf("%s: expected incremental read and locked comparison", stage)
+			}
+		} else if sample.Read != grown || sample.Delta != 0 {
+			t.Fatalf("%s: expected full read without thin_delta", stage)
+		}
+		return sample
+	}
+	capture("first")
+	vm, err = p.Start(ctx, name)
+	must(err)
+	capture("live")
+	checkBoot(vm, pool, grown)
+	want := capture("stopped")
+	checkOrigin := func(b generation) {
+		t.Helper()
+		got := sha256.New()
+		must(p.streamBlock(ctx, name, rootVolume(vm, vm.RootFSBinding), got))
+		if !bytes.Equal(b.digest[:], got.Sum(nil)) {
+			t.Fatalf("origin LV differs from %s snapshot", b.stage)
+		}
+	}
+	older := backups[len(backups)-1]
+	checkOrigin(older)
+	if pool == "thin" {
+		// Locate aligned random guest data, not filesystem metadata. Work only
+		// on the stopped disposable LV and close it before every snapshot.
+		payload, err := exec.Command("debugfs", "-R", "cat /proof", filepath.Join(older.Path, "disk", backupRootFSName)).Output()
+		must(err)
+		if len(payload) != 4<<20 || !strings.HasSuffix(proof, fmt.Sprintf("%x", sha256.Sum256(payload))) {
+			t.Fatal("wrong guest proof file")
+		}
+		const span = 256 << 10
+		device := "/dev/vg/srv-" + vm.RootFSBinding.Token
+		f, err := os.OpenFile(device, os.O_RDWR|unix.O_EXCL, 0)
+		must(err)
+		buf := make([]byte, 2*span)
+		var off int64
+		for ; ; off += span {
+			_, err = f.ReadAt(buf, off)
+			must(err)
+			if bytes.Contains(payload, buf) {
+				break
+			}
+		}
+		zero := make([]byte, span)
+		if bytes.Equal(buf[:span], zero) || bytes.Equal(buf[span:], zero) {
+			t.Fatal("expected two nonzero extents")
+		}
+		_, err = f.WriteAt(zero, off)
+		must(err)
+		must(f.Sync())
+		discard := [2]uint64{uint64(off + span), span}
+		if _, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), unix.BLKDISCARD, uintptr(unsafe.Pointer(&discard))); errno != 0 {
+			t.Fatal(errno)
+		}
+		_, err = f.ReadAt(buf, off)
+		must(err)
+		must(f.Close())
+		if !bytes.Equal(buf[:span], zero) || !bytes.Equal(buf[span:], zero) {
+			t.Fatal("zero write or discard did not clear guest bytes")
+		}
+		if s := capture("zero-discard"); s.Read != span || s.Discard != span {
+			t.Fatal("expected one changed and one unmapped extent")
+		}
+		writePattern := func(value byte, size int) {
+			t.Helper()
+			f, err := os.OpenFile(device, os.O_RDWR|unix.O_EXCL, 0)
+			must(err)
+			_, err = f.WriteAt(bytes.Repeat([]byte{value}, size), off)
+			must(err)
+			must(f.Sync())
+			must(f.Close())
+		}
+		writePattern(0xa5, 2*span)
+		rewrite := capture("rewrite")
+		if rewrite.Read != 2*span || rewrite.Discard != 0 || rewrite.SHA256 == want.SHA256 {
+			t.Fatal("expected both extents rewritten")
+		}
+		if s := capture("unchanged"); s.Read != 0 || s.Discard != 0 || s.SHA256 != rewrite.SHA256 {
+			t.Fatal("unchanged snapshot required payload or changed digest")
+		}
+		// Give the newest base distinct bytes so a stale reflink cannot pass
+		// as a full read. Retire it before any restore changes LV identity.
+		writePattern(0x5a, span)
+		base := capture("retire")
+		if base.Read != span || base.SHA256 == rewrite.SHA256 {
+			t.Fatal("missing final change before base deletion")
+		}
+		last := len(backups) - 1
+		_, err = p.DeleteBackup(ctx, name, backups[last].ID)
+		must(err)
+		backups = backups[:last]
+		if s := capture("base-deleted"); s.SHA256 != base.SHA256 {
+			t.Fatal("full read after deleting the base changed the digest")
+		}
+	}
+	for _, b := range backups[:2] {
+		_, err = p.DeleteBackup(ctx, name, b.ID)
+		must(err)
+	}
+	// End on the original /proof contents for the subsequent guest boots.
+	for i := len(backups) - 1; i >= 2; i-- {
+		b := backups[i]
+		previous := vm.RootFSBinding
+		vm, _, err = p.RestoreBackup(ctx, name, b.ID)
+		must(err)
+		if vm.RootFSBinding == previous || vm.RootFSBinding.Pool != pool {
+			t.Fatal("restore did not replace LV in original pool")
+		}
+		checkOrigin(b)
+		fmt.Printf("LV-RESTORE pool=%s stage=%s digest=%x\n", pool, b.stage, b.digest)
+		_, err = p.DeleteBackup(ctx, name, b.ID)
+		must(err)
+	}
+	vm, err = p.Start(ctx, name)
+	must(err)
+	checkBoot(vm, pool, grown)
 	other := "thin"
 	if pool == "thin" {
 		other = "fast"
@@ -95,12 +270,37 @@ func testRootFSLifecycle(t *testing.T, p *Provisioner, pool string) {
 		}
 		checkBoot(vm, pool, grown)
 	}
-	for _, target := range []string{"btrfs", pool, other} {
+	targets := []string{"btrfs", pool, other}
+	for i, target := range targets {
+		size := int64(grown)
+		if pool == "thin" && i > 0 {
+			size += int64(i) * (12 << 20)
+			_, err = p.Resize(ctx, name, CreateOptions{RootFSSizeBytes: size})
+			must(err)
+		}
 		_, err = p.MoveRootFS(ctx, name, target)
 		must(err)
 		vm, err = p.Start(ctx, name)
 		must(err)
-		checkBoot(vm, target, grown)
+		checkBoot(vm, target, size)
+		if pool == "thin" {
+			// Reuse each portable archive after deleting its source. End in
+			// the original pool so the next offline move still changes type.
+			var archive bytes.Buffer
+			_, err = p.ExportInstance(ctx, name, &archive)
+			must(err)
+			for j := 1; j <= len(targets); j++ {
+				dest := targets[(i+j)%len(targets)]
+				_, err = p.Delete(ctx, name)
+				must(err)
+				_, _, err = p.ImportInstanceWithOptions(ctx, model.Actor{UserLogin: "admin"}, bytes.NewReader(archive.Bytes()), ImportOptions{Storage: dest})
+				must(err)
+				vm, err = p.Start(ctx, name)
+				must(err)
+				checkBoot(vm, dest, size)
+				t.Logf("portable boot %s -> %s bytes=%d", target, dest, size)
+			}
+		}
 	}
 	deleted, err := p.Delete(ctx, name)
 	must(err)

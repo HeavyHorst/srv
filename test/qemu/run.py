@@ -186,8 +186,10 @@ def initramfs(args, base, mode):
         prepare(args, base, root)
         binaries.update({name: tool(name) for name in ('ip', 'btrfs', 'cp', 'mkfs.ext4', 'debugfs', 'losetup', 'e2fsck')})
         if args.mode == 'lifecycle':
-            binaries.update({name: tool(name) for name in ('lvm', 'thin_check', 'mkfs.xfs', 'resize2fs')})
-            for name in ('vgcreate', 'lvs', 'lvcreate', 'lvextend', 'lvremove'):
+            binaries.update({name: tool(name) for name in ('thin_delta', 'dmsetup', 'mkfs.xfs')})
+        if args.mode in ('lifecycle', 'cluster'):
+            binaries.update({name: tool(name) for name in ('lvm', 'thin_check', 'resize2fs')})
+            for name in ('vgcreate', 'lvs', 'lvcreate', 'lvextend', 'lvremove', 'lvchange'):
                 (root / 'sbin' / name).symlink_to('lvm')
         if args.mode == 'orb-cold':
             from orb_cold import prepare_orb
@@ -196,7 +198,7 @@ def initramfs(args, base, mode):
             from cluster import prepare_cluster
             prepare_cluster(base, root)
             (root / 'drivers').write_text(' '.join(NET_MODULES))
-            binaries.update({name: tool(name) for name in ('setpriv', 'resize2fs', 'fallocate')})
+            binaries.update({name: tool(name) for name in ('setpriv', 'fallocate')})
     if mode_btrfs or args.mode in ('orb-cold', 'cluster'):
         from orb_cold import prepare_vault
         prepare_vault(root)
@@ -249,7 +251,7 @@ def initramfs(args, base, mode):
         drivers += ('virtio_net', args.kvm_module)
     if mode == 'lifecycle':
         drivers += ('tun', 'loop')
-    if args.mode == 'lifecycle':
+    if args.mode in ('lifecycle', 'cluster'):
         drivers += ('dm_thin_pool', 'dm_snapshot')
     if mode == 'drbd':
         drivers += ('virtio_net', 'drbd_transport_tcp', 'crc32c_generic')
@@ -272,7 +274,8 @@ def initramfs(args, base, mode):
     if mode in ('backup', 'lifecycle'):
         if args.mode == 'cluster':
             command('go', 'build', '-o', str(root) + '/', './cmd/srv-front', './cmd/srv-net-helper', cwd=REPO, env=env)
-        command('go', 'build', '-o', root / 'runner', './cmd/srv-vm-runner', cwd=REPO, env=env)
+        tags = ['-tags', 'srv_qemu_lifecycle'] if args.mode == 'lifecycle' else []
+        command('go', 'build', *tags, '-o', root / 'runner', './cmd/srv-vm-runner', cwd=REPO, env=env)
     if mode == 'lifecycle' and args.mode != 'cluster':
         if args.mode == 'lifecycle':
             command('go', 'test', '-c', '-o', root / 'vmrunner.test', './internal/vmrunner', cwd=REPO, env=env)

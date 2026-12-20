@@ -29,6 +29,7 @@ func isOffsiteBackup(args []string) bool {
 }
 
 type offsiteRequest struct {
+	storage                 string
 	action, store, name, id string
 	instanceID              string
 	freeze, wait, dryRun    bool
@@ -90,6 +91,10 @@ func parseOffsite(args []string) (offsiteRequest, error) {
 		flag := args[0]
 		args = args[1:]
 		switch {
+		case flag == "--storage" && r.action == "restore" && r.storage == "":
+			if r.storage = value(); !validIntegrationName.MatchString(r.storage) {
+				return r, offsiteUsage
+			}
 		case flag == "--store" && r.store == "":
 			if r.store = value(); r.store == "" {
 				return r, offsiteUsage
@@ -447,7 +452,7 @@ func (a *App) runOffsite(ctx context.Context, actor model.Actor, s *offsite.Stor
 		var inst model.Instance
 		err = s.Restore(ctx, r.id, func(metadata json.RawMessage, load func(string, int64, io.Writer) error) error {
 			var e error
-			inst, e = a.provisioner.RestoreOffsite(ctx, actor, r.name, metadata, load)
+			inst, e = a.provisioner.RestoreOffsite(ctx, actor, r.name, r.storage, metadata, load)
 			imported = e == nil
 			return e
 		})

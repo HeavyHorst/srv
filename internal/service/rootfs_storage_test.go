@@ -85,10 +85,16 @@ func TestRootFSStorageInspectAndSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.provisioner = p
+	if instances, err := p.SnapshotInstances(ctx); err != nil || len(instances) != 1 || instances[0].RootFSBinding != binding {
+		t.Fatalf("managed snapshot inventory: %+v, %v", instances, err)
+	}
+	if err := a.store.UpdateRootFS(ctx, &inst, binding, "grow:8589934592", inst.RootFSSizeBytes); err != nil {
+		t.Fatal(err)
+	}
 	for _, command := range []string{"snapshot create", "snapshot create --automatic"} {
 		_, want := p.SnapshotInstances(ctx)
 		if want == nil {
-			t.Fatalf("%s passed the image-only check", command)
+			t.Fatalf("%s passed the pending journal check", command)
 		}
 		lease, err := a.beginCommand()
 		if err != nil {

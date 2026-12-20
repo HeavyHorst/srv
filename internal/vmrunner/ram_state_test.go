@@ -242,6 +242,11 @@ func TestRAMStateLifecycle(t *testing.T) {
 				if err := os.MkdirAll(jail.RootDir, 0700); err != nil {
 					return StartResponse{}, err
 				}
+				if mode != "cross-filesystem" {
+					if err := os.Link(disk, filepath.Join(jail.RootDir, "drive-0")); err != nil {
+						return StartResponse{}, err
+					}
+				}
 				pid, done := startReceiptSocketProcess(t, s.config, q.Name,
 					"SRV_RECEIPT_RAM_STAGE="+filepath.Join(jail.RootDir, "ram-save"),
 					"SRV_RECEIPT_PAUSE_MARKER="+filepath.Join(root, "paused"))

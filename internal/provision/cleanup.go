@@ -89,9 +89,6 @@ func (p *Provisioner) Delete(ctx context.Context, name string) (model.Instance, 
 // Shared snapshots and project templates are outside this deletion's scope.
 func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, requestID, actor, backendID string, closeGateways func(context.Context, model.Instance) error) (model.CleanupReceipt, error) {
 	var r model.CleanupReceipt
-	if inst.RootFSMove != "" {
-		return r, rootPending(inst)
-	}
 	if err := p.store.CheckPreCopyFence(ctx, inst.ID); err != nil {
 		return r, err
 	}
@@ -108,6 +105,16 @@ func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, 
 		return r, err
 	}
 	partialImport := err == nil && importReceipt.Phase == "importing"
+	if inst.RootFSMove != "" && (!partialImport || moved) {
+		return r, rootPending(inst)
+	}
+	// An interrupted upgrade can own two root claims on either side of
+	// the SQLite switch. Keep rollback available until it settles both.
+	if inst.RootFSBinding.Managed() {
+		if err := p.upgradeFence(inst.Name); err != nil {
+			return r, err
+		}
+	}
 	if !moved && !partialImport {
 		if err := p.CheckNoVolumes(inst.Name); err != nil {
 			return r, err
@@ -158,6 +165,11 @@ func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, 
 		}
 		if result.Outcome != vmrunner.StartAbsent {
 			return r, errors.New("resume the original cache stop before deleting this runtime")
+		}
+	}
+	if inst.RootFSMove != "" {
+		if err := p.reconcileImportRoot(ctx, &inst, dir, requestID, actor); err != nil {
+			return r, err
 		}
 	}
 	if err := p.store.BeginCleanup(ctx, requestID, actor, inst); err != nil {

@@ -148,6 +148,7 @@ func finishSnapshot(ctx context.Context, q BlockRequest) error {
 // for discovery: don't create a registry on non-block hosts, require current
 // pool configuration, or hold the registry lock while waiting for a VM.
 func (s *Server) recoverBlockSnapshots(ctx context.Context) {
+	defer func() { go s.watchBackupPools(ctx) }()
 	_, pending, err := loadBlockState(false)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -156,7 +157,7 @@ func (s *Server) recoverBlockSnapshots(ctx context.Context) {
 		return
 	}
 	for token, old := range pending {
-		if old.SnapshotToken == "" {
+		if old.SnapshotToken == "" && old.PendingBackup.Token == "" {
 			continue
 		}
 		locked, unlock, err := s.lockNameInherited(ctx, old.Name)
@@ -180,10 +181,31 @@ func (claims blockClaims) recoverSnapshot(ctx context.Context, token string, old
 	if token == "" || token != old.Block.Token || old.State != "" || old.Identity == "" {
 		return errors.New("invalid snapshot origin claim")
 	}
-	return claims.removeSnapshot(ctx, &old, registry, false)
+	if old.SnapshotToken != "" {
+		if err := claims.removeSnapshot(ctx, &old, registry, false); err != nil {
+			return err
+		}
+	}
+	return claims.dropRef(ctx, &old, &old.PendingBackup, registry)
 }
 
 func (claims blockClaims) removeSnapshot(ctx context.Context, c *blockClaim, registry string, checkHealth bool) error {
+	var health error
+	if c.SnapshotToken != "" && (c.SnapshotToken == c.PendingBackup.Token || c.SnapshotToken == c.ConfirmedBackup.Token) {
+		return errors.New("snapshot intent aliases a backup reference")
+	}
+	if err := claims.deleteSnapshotLV(ctx, *c, "", &health); err != nil {
+		return errors.Join(health, err)
+	}
+	if !checkHealth {
+		health = nil
+	}
+	c.SnapshotToken = ""
+	claims[c.Block.Token] = *c
+	return errors.Join(health, atomicColdJSON(registry, claims, 0600))
+}
+
+func (claims blockClaims) deleteSnapshotLV(ctx context.Context, c blockClaim, identity string, health *error) error {
 	id, err := uuid.Parse(c.SnapshotToken)
 	if err != nil || id == uuid.Nil || id.String() != c.SnapshotToken || c.Block.Device != "" || c.Block.Storage == "" || !poolNameRE.MatchString(c.Target) {
 		return errors.New("invalid LV snapshot intent")
@@ -196,22 +218,21 @@ func (claims blockClaims) removeSnapshot(ctx context.Context, c *blockClaim, reg
 	if err != nil {
 		return err
 	}
-	var health error
 	if present {
 		status, err := c.snapshotStatus(ctx)
 		if err != nil {
 			return err
 		}
-		if checkHealth {
-			health = status.healthy()
+		if identity != "" && status.identity != identity {
+			return errors.New("backup snapshot identity changed")
 		}
-		if err := snap.removeLV(ctx); err != nil {
-			return errors.Join(health, err)
+		if health != nil {
+			*health = status.healthy()
 		}
-	} else if checkHealth {
-		health = errors.New("snapshot disappeared during backup")
+		return snap.removeLV(ctx)
 	}
-	c.SnapshotToken = ""
-	claims[c.Block.Token] = *c
-	return errors.Join(health, atomicColdJSON(registry, claims, 0600))
+	if health != nil {
+		*health = errors.New("snapshot disappeared during backup")
+	}
+	return nil
 }

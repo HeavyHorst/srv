@@ -97,7 +97,7 @@ func incomingMigration(args []string) bool {
 	case "start":
 		return len(args) == 4 && args[2] == "--migration-token" && args[3] != ""
 	case "migration-disk":
-		if args[1] == "import" {
+		if args[1] == "import" || len(args) == 5 && args[1] == "check-storage" {
 			return true
 		}
 		q, err := decodeMigrationDisk(args)

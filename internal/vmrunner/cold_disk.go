@@ -28,6 +28,7 @@ type ColdRequest struct {
 	Name         string                    `json:"name"`
 	InstanceID   string                    `json:"instance_id"`
 	Action       string                    `json:"action"`
+	Root         *BlockVolume              `json:"root,omitempty"`
 	ExpectedDisk storage.SubvolumeIdentity `json:"expected_disk"`
 }
 
@@ -46,6 +47,8 @@ type coldDiskRecord struct {
 	Phase      string                    `json:"phase"`
 	Remote     bool                      `json:"remote"`
 	Host       string                    `json:"host"`
+	Root       *BlockVolume              `json:"root,omitempty"`
+	Target     string                    `json:"target,omitempty"`
 	Disk       storage.SubvolumeIdentity `json:"disk"`
 	Candidate  storage.SubvolumeIdentity `json:"candidate"`
 	Object     coldstore.Object          `json:"object"`
@@ -62,6 +65,11 @@ type coldRemote interface {
 var newColdRemote = func(cfg coldstore.Config) coldRemote { return &coldstore.Client{Config: cfg} }
 
 func (c *Client) ColdDisk(ctx context.Context, q ColdRequest) (ColdStatus, error) {
+	// Older runners ignore unknown fields. Use a distinct action so they
+	// cannot interpret a managed operation as an image request.
+	if q.Root != nil {
+		q.Action = "root-" + q.Action
+	}
 	var wire json.RawMessage
 	if err := c.post(ctx, "/vm/cold-disk-v1", q, &wire); err != nil {
 		return ColdStatus{}, err
@@ -107,7 +115,9 @@ func (s *Server) readCold(q ColdRequest) (*coldDiskRecord, error) {
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, err
 	}
-	if r.Version != 1 || r.InstanceID != q.InstanceID || r.Disk.UUID == "" {
+	image := r.Version == 1 && r.Root == nil && r.Disk.UUID != ""
+	managed := r.Version == 2 && r.Root != nil && r.Root.validRoot() && r.Target != "" && canonicalColdUUID(r.Object.ID)
+	if r.InstanceID != q.InstanceID || !image && !managed {
 		return nil, errors.New("cold disk identity mismatch; operator inspection required")
 	}
 	switch r.Phase {
@@ -164,10 +174,19 @@ func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
 		respondError(w, http.StatusBadRequest, errors.New("valid instance name and UUID required"))
 		return
 	}
+	action, managed := strings.CutPrefix(q.Action, "root-")
+	if managed != (q.Root != nil) || managed && !q.Root.validRoot() {
+		respondError(w, http.StatusBadRequest, errors.New("invalid cold root descriptor"))
+		return
+	}
+	q.Action = action
 	if q.Action == "status" {
 		// Journals are atomically replaced. Status is an advisory snapshot, not
 		// lifecycle admission, and must remain available during long transfers.
 		r, err := s.readCold(q)
+		if err == nil {
+			err = r.matchRoot(q)
+		}
 		if err != nil {
 			respondError(w, http.StatusConflict, err)
 			return
@@ -186,7 +205,8 @@ func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(request.Context(), timeout)
 	defer cancel()
-	if q.Action == "hydrate" {
+	needPayload := q.Action == "hydrate" || managed && q.Action == "offload"
+	if needPayload {
 		leave, err := s.receives.Enter(nil)
 		if err != nil {
 			respondError(w, http.StatusConflict, err)
@@ -194,7 +214,7 @@ func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
 		}
 		defer leave()
 	}
-	s.withDiskAdmission(ctx, w, q.Name, q.Action == "hydrate", func(ctx context.Context, _ func() context.Context) {
+	s.withDiskAdmission(ctx, w, q.Name, needPayload, func(ctx context.Context, _ func() context.Context) {
 		result, err := s.coldDiskLocked(ctx, q)
 		if err != nil {
 			respondError(w, http.StatusConflict, err)
@@ -254,6 +274,9 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 	if err != nil {
 		return result, err
 	}
+	if err := r.matchRoot(q); err != nil {
+		return result, err
+	}
 	if q.Action == "status" {
 		if r == nil {
 			return ColdStatus{Phase: "hot"}, nil
@@ -284,10 +307,10 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 		if _, err := os.Lstat(s.ramStateDir(q.Name)); err == nil {
 			// Cold storage outranks the RAM cache: its disk boots alone.
 			state, _ := s.readRAMState(q.Name)
-			if state == nil || !state.Cache {
+			if !state.evictable() {
 				return result, errors.New("cold disk operation would invalidate saved RAM; resume or discard it first")
 			}
-			if err := s.discardRAMState(q.Name); err != nil {
+			if err := s.removeRAMState(q.Name, state); err != nil {
 				return result, err
 			}
 			s.log.Info("discarded cached RAM for cold disk operation", "name", q.Name, "action", q.Action)
@@ -311,7 +334,7 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 		if err := atomicColdJSON(s.coldDeletedPath(q), q.InstanceID, 0600); err != nil {
 			return result, err
 		}
-		if err := s.discardRAMState(q.Name); err != nil {
+		if err := s.removeRAMState(q.Name, state); err != nil {
 			return result, err
 		}
 	}
@@ -347,6 +370,9 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 	}
 	if stageFS != dataFS {
 		return result, errors.New("cold transfer staging and instances must share one btrfs filesystem")
+	}
+	if q.Root != nil {
+		return s.coldRootLocked(ctx, q, r, coldRootRegistry{blockRegistry{blockDir, loadBlockState}})
 	}
 	// Bind first publication to the disk observed for this incarnation by the
 	// control plane, not whichever disk occupies a reused name when we run.
@@ -816,6 +842,10 @@ func (s *Server) coldStartFence(q ColdRequest) error {
 	}
 	if r.Phase != "hot" && r.Phase != "purged" {
 		return errors.New("disk requires hydration before start")
+	}
+	if err := r.matchRoot(q); err != nil || r.Root != nil {
+		// The jail path independently checks the active claim and device.
+		return err
 	}
 	id, err := storage.ValidateDiskSubvolume(context.Background(), filepath.Join(s.config.InstancesDir, q.Name, "disk"))
 	if err != nil || id != r.Disk {

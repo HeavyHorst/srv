@@ -110,11 +110,11 @@ type blockDrive struct {
 	seq uint64
 }
 
-func (s *Server) blockDrives(req StartRequest) (map[int]*blockDrive, error) {
-	blocks := make(map[int]*blockDrive)
+// Resolve all drives against one registry read, and skip it for file-only VMs.
+func bindBlockDrives(name string, blocks map[int]*blockDrive) func(int, string, BlockVolume) error {
 	var p blockPolicy
 	var claims blockClaims
-	bind := func(index int, id string, b BlockVolume) error {
+	return func(index int, id string, b BlockVolume) error {
 		if claims == nil {
 			var err error
 			p, claims, err = readBlockState()
@@ -122,13 +122,18 @@ func (s *Server) blockDrives(req StartRequest) (map[int]*blockDrive, error) {
 				return err
 			}
 		}
-		c, err := claims.lookup(p, BlockRequest{Name: req.Name, ID: id, Block: b})
+		c, err := claims.lookup(p, BlockRequest{Name: name, ID: id, Block: b})
 		if err != nil {
 			return err
 		}
 		blocks[index] = &blockDrive{blockClaim: c}
 		return nil
 	}
+}
+
+func (s *Server) blockDrives(req StartRequest) (map[int]*blockDrive, error) {
+	blocks := make(map[int]*blockDrive)
+	bind := bindBlockDrives(req.Name, blocks)
 	if req.RootFS != nil {
 		if err := bind(0, RootClaimID(req.InstanceID), *req.RootFS); err != nil {
 			return nil, err
@@ -148,17 +153,23 @@ func (s *Server) blockDrives(req StartRequest) (map[int]*blockDrive, error) {
 	return blocks, nil
 }
 
-func (c *blockDrive) jail(ctx context.Context, root, name string, uid, gid int) error {
-	// A block-device O_EXCL holder excludes mounts, not Firecracker's
-	// ordinary read/write opens. startVM releases all pins on every exit.
+func (c *blockDrive) pinIdle(ctx context.Context) error {
 	f, err := c.open(ctx, true)
 	if err != nil {
 		return err
 	}
 	c.pin = f
 	c.seq, err = unix.IoctlGetUint64(int(f.Fd()), unix.BLKGETDISKSEQ)
-	if err != nil {
-		return err
+	return err
+}
+
+func (c *blockDrive) jail(ctx context.Context, root, name string, uid, gid int) error {
+	// A resume already owns the exclusive open after lifting write protection.
+	// Never drop it to reopen by path. Firecracker opens without O_EXCL.
+	if c.pin == nil {
+		if err := c.pinIdle(ctx); err != nil {
+			return err
+		}
 	}
 	dir, err := storage.OpenNoSymlinks(root, unix.O_PATH|unix.O_DIRECTORY)
 	if err != nil {

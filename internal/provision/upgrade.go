@@ -20,13 +20,15 @@ import (
 // boundary. Both sides of the disk switch preserve guest data, so recovery can
 // reinstall the old modules on either side. Callers hold the lifecycle lock.
 type upgradeJournal struct {
-	InstanceID string
-	Directory  string
-	Kernel     string
-	Initrd     string
-	RootFSSize int64
-	Pending    bool
-	Finalized  bool `json:",omitempty"`
+	InstanceID  string
+	Directory   string
+	Kernel      string
+	Initrd      string
+	RootFSSize  int64
+	Pending     bool
+	Finalized   bool      `json:",omitempty"`
+	Root        *rootMove `json:",omitempty"`
+	RollingBack bool      `json:",omitempty"`
 }
 
 func (p *Provisioner) readUpgrade(name string) (upgradeJournal, error) {
@@ -46,7 +48,8 @@ func (p *Provisioner) readUpgrade(name string) (upgradeJournal, error) {
 	if err := json.Unmarshal(b, &j); err != nil {
 		return j, err
 	}
-	if j.InstanceID == "" || !strings.HasPrefix(j.Directory, "upgrade-") || filepath.Base(j.Directory) != j.Directory {
+	if j.InstanceID == "" || !strings.HasPrefix(j.Directory, "upgrade-") || filepath.Base(j.Directory) != j.Directory ||
+		j.Root != nil && (!j.Pending || j.Finalized) || j.RollingBack && j.Root == nil {
 		return j, errors.New("invalid upgrade journal")
 	}
 	return j, nil
@@ -187,14 +190,15 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 	if err != nil {
 		return inst, err
 	}
-	if err := requireImageRoot(inst); err != nil {
-		return inst, err
+	if inst.RootFSMove != "" {
+		return inst, rootPending(inst)
 	}
 	if err := p.migrationOnlyFence(ctx, name); err != nil {
 		return inst, err
 	}
+	var j upgradeJournal
 	if rollback {
-		j, err := p.readUpgrade(name)
+		j, err = p.readUpgrade(name)
 		if errors.Is(err, os.ErrNotExist) || (err == nil && j.Finalized) {
 			return inst, errors.New("no kernel rollback available")
 		}
@@ -204,6 +208,8 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 		if j.InstanceID != inst.ID {
 			return inst, errors.New("upgrade belongs to a different instance")
 		}
+	} else if err := p.upgradeFence(name); err != nil {
+		return inst, err
 	}
 	// Do not reconcile an interrupted upgrade into a startable state.
 	if inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
@@ -224,14 +230,12 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 	if err := p.coldDiskFence(ctx, inst, true); err != nil {
 		return inst, err
 	}
-	if rollback {
-		j, err := p.readUpgrade(name)
-		if err != nil {
+	if inst.RootFSBinding.Managed() {
+		if err := p.checkManagedRootOperation(inst); err != nil {
 			return inst, err
 		}
-		if j.InstanceID != inst.ID {
-			return inst, errors.New("upgrade belongs to a different instance")
-		}
+	}
+	if rollback && !inst.RootFSBinding.Managed() {
 		// A crash can leave an unpublished replacement alongside rootfs.img.
 		// Reclaim only regular files in our reserved namespace.
 		diskDir := filepath.Dir(inst.RootFSPath)
@@ -254,59 +258,56 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 			}
 		}
 	}
-	if err := p.ensureDiskLayout(ctx, &inst); err != nil {
-		return inst, err
-	}
-	if loops, err := loopDevicesForPath(inst.RootFSPath); err != nil || loops != "" {
-		return inst, fmt.Errorf("kernel upgrade requires an unattached disk (loops=%q): %v", loops, err)
-	}
-	if err := p.checkDiskBudget(0); err != nil {
-		return inst, err
-	}
 	dir, err := p.instanceDir(name)
 	if err != nil {
 		return inst, err
 	}
 	journalPath := filepath.Join(dir, "upgrade.json")
-	if rollback {
-		j, err := p.readUpgrade(name)
+	if j.Root != nil {
+		done, err := p.recoverUpgradeRoot(ctx, inst, j)
 		if err != nil {
 			return inst, err
 		}
-		if j.InstanceID != inst.ID {
-			return inst, errors.New("upgrade belongs to a different instance")
+		if done {
+			return p.finishKernelRollback(ctx, inst, journalPath, j)
 		}
+	}
+	if inst.RootFSBinding.Managed() {
+		if err := p.checkRootPool(ctx, name, inst.RootFSBinding.Pool, inst.RootFSSizeBytes); err != nil {
+			return inst, err
+		}
+	} else {
+		if err := p.ensureDiskLayout(ctx, &inst); err != nil {
+			return inst, err
+		}
+		if loops, err := loopDevicesForPath(inst.RootFSPath); err != nil || loops != "" {
+			return inst, fmt.Errorf("kernel upgrade requires an unattached disk (loops=%q): %v", loops, err)
+		}
+	}
+	if err := p.checkDiskBudget(0); err != nil {
+		return inst, err
+	}
+	if rollback {
 		stage, err := os.MkdirTemp(dir, ".rollback-")
 		if err != nil {
 			return inst, err
 		}
 		defer os.RemoveAll(stage)
-		prepared, err := prepareRollbackDisk(ctx, inst.RootFSPath, filepath.Join(dir, j.Directory), stage)
+		current := inst.RootFSPath
+		if inst.RootFSBinding.Managed() {
+			current = filepath.Join(stage, "current.img")
+			if err := p.copyUpgradeRoot(ctx, inst, current); err != nil {
+				return inst, err
+			}
+		}
+		prepared, err := prepareRollbackDisk(ctx, current, filepath.Join(dir, j.Directory), stage)
 		if err != nil {
 			return inst, err
 		}
-		j.Pending = true
-		if err := writeUpgrade(journalPath, j); err != nil {
+		if err := p.switchUpgradeDisk(ctx, &inst, journalPath, j, prepared, true); err != nil {
 			return inst, err
 		}
-		if err := replaceUpgradeDisk(ctx, prepared, inst.RootFSPath); err != nil {
-			return inst, err
-		}
-		inst.KernelPath, inst.InitrdPath = j.Kernel, j.Initrd
-		inst.UpdatedAt = time.Now().UTC()
-		if err := p.store.UpdateInstance(ctx, inst); err != nil {
-			return inst, err
-		}
-		// Keep the rollback record repeatable, including after an ambiguous reply.
-		j.Pending = false
-		if err := writeUpgrade(journalPath, j); err != nil {
-			return inst, err
-		}
-		p.recordEvent(inst.ID, "upgrade", "kernel upgrade rolled back", nil)
-		return inst, nil
-	}
-	if err := p.upgradeFence(name); err != nil {
-		return inst, err
+		return p.finishKernelRollback(ctx, inst, journalPath, j)
 	}
 	image, err := p.cfg.ResolveImage(inst.ImageName())
 	if err != nil {
@@ -346,7 +347,11 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 			_ = os.RemoveAll(stage)
 		}
 	}()
-	for _, pair := range [][2]string{{image.RootFS, "base.img"}, {boots[0].KernelPath, "vmlinux"}, {inst.RootFSPath, "rootfs.img"}, {boots[1].KernelPath, "old-vmlinux"}} {
+	saved := filepath.Join(stage, "rootfs.img")
+	if err := p.copyUpgradeRoot(ctx, inst, saved); err != nil {
+		return inst, err
+	}
+	for _, pair := range [][2]string{{image.RootFS, "base.img"}, {boots[0].KernelPath, "vmlinux"}, {boots[1].KernelPath, "old-vmlinux"}} {
 		if err := cloneUpgradeFile(ctx, pair[0], filepath.Join(stage, pair[1]), strings.HasSuffix(pair[1], ".img")); err != nil {
 			return inst, err
 		}
@@ -364,7 +369,7 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 			return inst, fmt.Errorf("build manifest does not bind %s; rebuild the base image", pair[1])
 		}
 	}
-	j := upgradeJournal{InstanceID: inst.ID, Directory: filepath.Base(stage), Kernel: filepath.Join(stage, "old-vmlinux"), RootFSSize: inst.RootFSSizeBytes, Pending: true}
+	j = upgradeJournal{InstanceID: inst.ID, Directory: filepath.Base(stage), Kernel: filepath.Join(stage, "old-vmlinux"), RootFSSize: inst.RootFSSizeBytes}
 	if inst.InitrdPath != "" {
 		j.Initrd = filepath.Join(stage, "old-initrd")
 		if err := cloneUpgradeFile(ctx, boots[1].InitrdPath, j.Initrd, false); err != nil {
@@ -381,7 +386,7 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 			return inst, fmt.Errorf("authorize private boot pair: %w", err)
 		}
 	}
-	prepared, err := prepareUpgradeDisk(ctx, inst.RootFSPath, stage)
+	prepared, err := prepareUpgradeDisk(ctx, saved, stage)
 	if err != nil {
 		return inst, err
 	}
@@ -401,10 +406,7 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 		return inst, err
 	}
 	published = true
-	if err := writeUpgrade(journalPath, j); err != nil {
-		return inst, err
-	}
-	if err := replaceUpgradeDisk(ctx, prepared, inst.RootFSPath); err != nil {
+	if err := p.switchUpgradeDisk(ctx, &inst, journalPath, j, prepared, false); err != nil {
 		return inst, err
 	}
 	inst.KernelPath, inst.InitrdPath = filepath.Join(stage, "vmlinux"), ""
@@ -412,7 +414,6 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 	if err := p.store.UpdateInstance(ctx, inst); err != nil {
 		return inst, err
 	}
-	j.Pending = false
 	if err := writeUpgrade(journalPath, j); err != nil {
 		return inst, err
 	}
@@ -420,6 +421,21 @@ func (p *Provisioner) UpgradeKernel(ctx context.Context, name string, rollback b
 		_ = os.RemoveAll(filepath.Join(stage, path))
 	}
 	p.recordEvent(inst.ID, "upgrade", "kernel and modules upgraded; pre-upgrade disk retained", nil)
+	return inst, nil
+}
+
+func (p *Provisioner) finishKernelRollback(ctx context.Context, inst model.Instance, path string, j upgradeJournal) (model.Instance, error) {
+	inst.KernelPath, inst.InitrdPath = j.Kernel, j.Initrd
+	inst.UpdatedAt = time.Now().UTC()
+	if err := p.store.UpdateInstance(ctx, inst); err != nil {
+		return inst, err
+	}
+	// Keep the rollback record repeatable, including after an ambiguous reply.
+	j.Pending, j.Root, j.RollingBack = false, nil, false
+	if err := writeUpgrade(path, j); err != nil {
+		return inst, err
+	}
+	p.recordEvent(inst.ID, "upgrade", "kernel upgrade rolled back", nil)
 	return inst, nil
 }
 

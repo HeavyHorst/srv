@@ -164,6 +164,11 @@ func writeBlockImage(ctx context.Context, f *os.File, id string, size int64, str
 // invalidate the previous copy.
 func (p *Provisioner) copyBlockImage(ctx context.Context, name string, v VolumeInfo, dest string) error {
 	root := filepath.Dir(filepath.Dir(dest))
+	// The unpublished backup tree can itself be a subvolume. Keep the
+	// temporary file inside it so rename cannot cross a Btrfs boundary.
+	if filepath.Base(root) == "volumes.work" {
+		root = filepath.Dir(dest)
+	}
 	return publishVolumeFile(root, dest, ".copy-", func(f *os.File) error {
 		if err := writeBlockImage(ctx, f, v.ID, v.SizeBytes, func(w io.Writer) error {
 			return p.captureBlock(ctx, name, v, w)

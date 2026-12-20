@@ -18,6 +18,20 @@ import (
 	"srv/internal/store"
 )
 
+func TestMigrationStorageOptions(t *testing.T) {
+	for _, args := range []string{"import --storage thin --pool memory", "import --pool memory --storage thin"} {
+		opts, err := parseImportOptions(strings.Fields(args))
+		if err != nil || opts.Storage != "thin" || opts.MemoryPoolName != "memory" {
+			t.Fatal(opts, err)
+		}
+	}
+	for _, args := range []string{"import --storage", "import --storage raw:disk", "import --storage thin --storage thick", "import --pool --storage thin memory"} {
+		if err := parseImportArgs(strings.Fields(args)); err == nil {
+			t.Fatalf("accepted %s", args)
+		}
+	}
+}
+
 func TestMigrationFenceSurvivesReopenAndRejectsRestart(t *testing.T) {
 	ctx := context.Background()
 	cfg := loadServiceTestConfig(t, nil)
@@ -59,6 +73,9 @@ func TestMigrationFenceSurvivesReopenAndRejectsRestart(t *testing.T) {
 	}
 	if _, err := a.cmdIntegration(ctx, actor, []string{"integration", "disable", inst.Name, "api"}, outputFormatJSON); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := a.cmdMigration(ctx, actor, []string{"migration", "prepare", inst.Name, "destination", "token", "--storage", "thin"}, ""); !errors.Is(err, errBlockAdmin) {
+		t.Fatalf("non-admin migration with storage: %v", err)
 	}
 	for _, expectation := range [][]string{{"--expect"}, {"--expect", ""}, {"--expect", "previous-instance"}} {
 		args := append([]string{"migration", "prepare", inst.Name, "destination", "token"}, expectation...)

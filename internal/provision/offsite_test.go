@@ -13,18 +13,110 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"srv/internal/model"
 	"srv/internal/vmrunner"
 )
 
 type offsiteRunner struct{ *volumeTestRunner }
 
-func (r offsiteRunner) SnapshotBlock(_ context.Context, q vmrunner.BlockRequest, w io.Writer) error {
+func (r offsiteRunner) SnapshotBlocks(_ context.Context, _ string, qs []vmrunner.BlockRequest, ready func() error, consume func(string, int64, io.Reader) error) error {
+	if len(qs) != 1 {
+		return errors.New("wrong snapshot group")
+	}
+	q := qs[0]
 	if q.Name != "demo" || q.ID != "live" || q.Block.Token != "claim-live" {
 		return errors.New("wrong snapshot claim")
 	}
-	_, err := io.WriteString(w, strings.Repeat("L", 512))
-	return err
+	if err := ready(); err != nil {
+		return err
+	}
+	return consume(q.ID, 512, strings.NewReader(strings.Repeat("L", 512)))
+}
+
+func (r offsiteRunner) BackupBlocks(ctx context.Context, name, generation string, qs []vmrunner.BlockRequest, parents map[string]string, consume func(string, int64, int64, io.Reader) error) error {
+	return r.SnapshotBlocks(ctx, name, qs, func() error { return nil }, func(id string, size int64, data io.Reader) error { return consume(id, 0, size, data) })
+}
+
+func (r offsiteRunner) ConfirmBackup(context.Context, string, string, []vmrunner.BlockRequest) error {
+	return nil
+}
+
+func (r offsiteRunner) ReleaseBackup(context.Context, string, string, bool) error {
+	return nil
+}
+
+type rootSnapshotRunner struct{ *rootRunner }
+
+func (r rootSnapshotRunner) SnapshotBlocks(_ context.Context, _ string, qs []vmrunner.BlockRequest, ready func() error, consume func(string, int64, io.Reader) error) error {
+	if len(qs) != 2 || !strings.HasPrefix(qs[0].ID, "@rootfs:") || qs[1].ID != "rootfs" {
+		return errors.New("missing root or data LV")
+	}
+	if err := ready(); err != nil {
+		return err
+	}
+	for n, q := range qs {
+		if err := consume(q.ID, q.Block.SizeBytes, strings.NewReader(strings.Repeat([]string{"R", "D"}[n], 512))); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestOffsiteManagedRoot(t *testing.T) {
+	ctx := t.Context()
+	p, _ := volumeFixture(t)
+	p.vmRunner = rootSnapshotRunner{&rootRunner{cleanupRunner: p.vmRunner.(cleanupRunner)}}
+	vm, err := p.store.GetInstance(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.RootFSSizeBytes = 512
+	if err := p.store.UpdateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	binding := model.RootFSBinding{Pool: "thin", Token: uuid.NewString()}
+	if err := p.store.UpdateRootFS(ctx, &vm, binding, "", 512); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(p.cfg.InstancesDir(), vm.Name, "volumes", "rootfs")
+	if err := os.MkdirAll(dir, 0770); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBinding(dir, vmrunner.BlockVolume{Storage: "fast", Token: "data-claim", SizeBytes: 512}); err != nil {
+		t.Fatal(err)
+	}
+	disks := map[string][]byte{}
+	metadata, err := p.CaptureOffsite(ctx, vm.Name, nil, func(id string, size int64, native bool, stream func(context.Context, io.Writer) error) error {
+		if !native || size != 512 {
+			t.Fatal("wrong source", id)
+		}
+		var out bytes.Buffer
+		if err := stream(ctx, &out); err != nil {
+			return err
+		}
+		disks[id] = out.Bytes()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := parseOffsiteManifest(metadata)
+	if err != nil || !m.ManagedRoot || m.Instance.ID != vm.ID || bytes.Contains(metadata, []byte(binding.Token)) || bytes.Contains(metadata, []byte("data-claim")) {
+		t.Fatal("lost incarnation or exposed claims", err)
+	}
+	dst := volumeDestination(t)
+	load := func(id string, _ int64, w io.Writer) error { _, err := w.Write(disks[id]); return err }
+	if _, err := dst.RestoreOffsite(ctx, model.Actor{}, "copy", "", metadata, load); err == nil {
+		t.Fatal("implicit downgrade")
+	}
+	copyVM, err := dst.RestoreOffsite(ctx, model.Actor{}, "copy", "btrfs", metadata, load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dst.cfg.InstancesDir(), copyVM.Name)
+	checkVolumeFixture(t, root, "disk/rootfs.img", "R")
+	checkVolumeFixture(t, root, "volumes/rootfs/data.img", "D")
 }
 
 func TestOffsiteRoundTrip(t *testing.T) {
@@ -60,12 +152,13 @@ func TestOffsiteRoundTrip(t *testing.T) {
 	writeVolumeFixture(t, dir, "volumes/db/attached", "")
 	// Local and offsite backups must both copy offline LVM disks without a snapshot.
 	local := t.TempDir()
-	volumes, err := p.backupVolumes(ctx, vm.Name, local)
+	manifest := backupManifest{Instance: vm}
+	_, err = p.backupVolumes(ctx, &manifest, local)
 	if err != nil {
 		t.Fatal(err)
 	}
 	checkVolumeFixture(t, local, "volumes/offline/data.img", "C")
-	for _, v := range volumes {
+	for _, v := range manifest.Volumes {
 		if v.BackupPolicy != "" || v.Block.Token != "" || v.Backup || v.ID == "excluded" {
 			t.Fatalf("host-local state in backup: %+v", v)
 		}
@@ -99,7 +192,7 @@ func TestOffsiteRoundTrip(t *testing.T) {
 		}
 	}
 	dst := volumeDestination(t)
-	got, err := dst.RestoreOffsite(ctx, model.Actor{}, "copy", metadata, func(id string, size int64, w io.Writer) error {
+	got, err := dst.RestoreOffsite(ctx, model.Actor{}, "copy", "", metadata, func(id string, size int64, w io.Writer) error {
 		if size != int64(len(disks[id])) {
 			return errors.New("wrong disk size")
 		}
@@ -133,7 +226,7 @@ func TestOffsiteRestoreRefusesOverwriteAndRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"demo", "", "../other"} {
-		if _, err := p.RestoreOffsite(ctx, model.Actor{}, name, metadata, func(string, int64, io.Writer) error {
+		if _, err := p.RestoreOffsite(ctx, model.Actor{}, name, "", metadata, func(string, int64, io.Writer) error {
 			t.Fatal("loaded before admission")
 			return nil
 		}); err == nil {
@@ -141,7 +234,7 @@ func TestOffsiteRestoreRefusesOverwriteAndRollsBack(t *testing.T) {
 		}
 	}
 	for _, n := range []int{511, 512, 513} {
-		_, err := p.RestoreOffsite(ctx, model.Actor{}, "copy", metadata, func(_ string, _ int64, w io.Writer) error {
+		_, err := p.RestoreOffsite(ctx, model.Actor{}, "copy", "", metadata, func(_ string, _ int64, w io.Writer) error {
 			_, err := w.Write(make([]byte, n))
 			if n == 512 {
 				return io.EOF // Verification failed after delivering the entire payload.

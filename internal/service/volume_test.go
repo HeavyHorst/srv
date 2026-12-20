@@ -57,9 +57,9 @@ func TestVolumeArgs(t *testing.T) {
 }
 
 func TestRestoreVolumeTargets(t *testing.T) {
-	args := strings.Fields("restore vm backup --volume-storage data=fast --confirm-raw-overwrite --volume-storage db=raw:ssd --volume-storage logs=btrfs")
+	args := strings.Fields("restore vm backup --storage thin --volume-storage data=fast --confirm-raw-overwrite --volume-storage db=raw:ssd --volume-storage logs=btrfs")
 	_, _, targets, err := parseRestoreArgs(args)
-	if err != nil || len(targets) != 3 || targets["db"] != "raw:ssd" || targets["data"] != "fast" || targets["logs"] != "btrfs" {
+	if err != nil || len(targets) != 4 || targets["@rootfs"] != "thin" || targets["db"] != "raw:ssd" || targets["data"] != "fast" || targets["logs"] != "btrfs" {
 		t.Fatalf("targets: %v, %v", targets, err)
 	}
 	for _, flags := range []string{
@@ -68,7 +68,7 @@ func TestRestoreVolumeTargets(t *testing.T) {
 		"--volume-storage data=fast --volume-storage data=slow", "--volume-storage data=raw:db",
 		"--volume-storage data=raw: --confirm-raw-overwrite", "--confirm-raw-overwrite",
 		"--volume-storage data=raw:db --volume-storage other=raw:db --confirm-raw-overwrite",
-		"--volume-storage data=raw:db --confirm-raw-overwrite --confirm-raw-overwrite", "--storage fast", "--pool memory",
+		"--volume-storage data=raw:db --confirm-raw-overwrite --confirm-raw-overwrite", "--storage raw:db", "--storage fast --storage thin", "--pool memory",
 	} {
 		if _, _, _, err := parseRestoreArgs(strings.Fields("restore vm backup " + flags)); err == nil {
 			t.Errorf("accepted %s", flags)

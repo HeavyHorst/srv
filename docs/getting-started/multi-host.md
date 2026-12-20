@@ -200,7 +200,9 @@ both runners and the direct SSH route from source to destination. The source
 uses the destination address and host key pinned by the coordinator.
 If the route check fails, correct DNS, tailnet access or the host key and retry.
 
-After preparation, the source runner takes a readonly disk snapshot. The source
+For an LVM root, use `ssh srv migrate a/demo --to b --cold --storage fast` with a destination pool alias, or `--storage btrfs` for an image. An explicit storage target selects a full portable transfer after shutdown, including when moving a Btrfs root to LVM. Pre-copy requires a Btrfs root on both hosts.
+
+For Btrfs migration without `--storage`, the source runner takes a readonly disk snapshot after preparation. The source
 sends the Btrfs streams and VM metadata directly to the destination. The coordinator
 passes a one-use ticket for each connection, not the disk contents. No additional
 host-to-host SSH key is needed.

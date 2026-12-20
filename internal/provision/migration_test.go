@@ -513,6 +513,35 @@ func (r migrationStopFailureRunner) StopInstanceVM(context.Context, vmrunner.Sto
 	return r.stopErr
 }
 
+func TestMigrationCannotDowngradePendingSave(t *testing.T) {
+	ctx := t.Context()
+	p, _ := volumeFixture(t)
+	inst, err := p.store.GetInstance(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst.State, inst.StopSaveState = model.StateStopping, true
+	if err := p.store.UpdateInstance(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	for _, retry := range []bool{false, true} {
+		if retry {
+			if err := p.store.PutMigration(ctx, model.Migration{InstanceID: inst.ID, Target: "dest", Token: "token", Phase: "preparing"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := p.PrepareMigration(ctx, inst.Name, "dest", "token"); err == nil || !strings.Contains(err.Error(), "pending RAM save") {
+			t.Fatal("expected strict save fence", err)
+		}
+		if _, err := p.store.GetMigration(ctx, inst.ID); !retry && !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal("rejected migration left an intent", err)
+		}
+		if current, err := p.store.GetInstance(ctx, inst.Name); err != nil || current.State != model.StateStopping || !current.StopSaveState {
+			t.Fatal("migration lost strict save intent", err)
+		}
+	}
+}
+
 func TestFailedMigrationStopRetainsFence(t *testing.T) {
 	ctx := context.Background()
 	cfg := loadProvisionTestConfig(t, nil)

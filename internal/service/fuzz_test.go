@@ -48,27 +48,38 @@ func FuzzParseImportOptions(f *testing.F) {
 	f.Add("--pool pool-1")
 	f.Add("--pool")
 	f.Add("--fixed-memory --pool pool-1")
+	f.Add("--pool pool-1 --storage thin")
+	f.Add("--storage fast --fixed-memory")
+	f.Add("--storage thin --storage btrfs")
 	f.Fuzz(func(t *testing.T, raw string) {
 		args := append([]string{"import"}, strings.Fields(raw)...)
 		opts, err := parseImportOptions(args)
-		wantFixed, wantPool, wantErr := expectedImportOptions(args)
+		wantFixed, wantPool, wantStorage, wantErr := expectedImportOptions(args)
 		if (err != nil) != wantErr {
 			t.Fatalf("parseImportOptions(%#v) error = %v, want error %v", args, err, wantErr)
 		}
 		if err != nil {
 			return
 		}
-		if opts.FixedMemory != wantFixed || opts.MemoryPoolName != wantPool {
+		if opts.FixedMemory != wantFixed || opts.MemoryPoolName != wantPool || opts.Storage != wantStorage {
 			t.Fatalf("parseImportOptions(%#v) = %+v, want fixed=%v pool=%q", args, opts, wantFixed, wantPool)
 		}
 	})
 }
 
-func expectedImportOptions(args []string) (fixed bool, pool string, wantErr bool) {
+func expectedImportOptions(args []string) (fixed bool, pool, storage string, wantErr bool) {
 	seen := false
 	for i := 1; i < len(args); i++ {
+		if args[i] == "--storage" {
+			if storage != "" || i+1 >= len(args) || !validIntegrationName.MatchString(args[i+1]) {
+				return false, "", "", true
+			}
+			i++
+			storage = args[i]
+			continue
+		}
 		if seen {
-			return false, "", true
+			return false, "", "", true
 		}
 		seen = true
 		switch args[i] {
@@ -76,15 +87,15 @@ func expectedImportOptions(args []string) (fixed bool, pool string, wantErr bool
 			fixed = true
 		case "--pool":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" || strings.HasPrefix(args[i+1], "--") {
-				return false, "", true
+				return false, "", "", true
 			}
 			i++
 			pool = args[i]
 		default:
-			return false, "", true
+			return false, "", "", true
 		}
 	}
-	return fixed, pool, false
+	return fixed, pool, storage, false
 }
 
 func FuzzParseSize(f *testing.F) {

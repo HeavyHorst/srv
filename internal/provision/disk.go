@@ -325,15 +325,11 @@ func (p *Provisioner) ensureDiskLayout(ctx context.Context, inst *model.Instance
 // Offline mutations must not change the authoritative legacy file while a
 // durable staged copy is awaiting publication/recovery.
 func (p *Provisioner) diskMutationFence(ctx context.Context, inst model.Instance) error {
-	dir, err := p.instanceDir(inst.Name)
-	if err != nil {
-		return err
-	}
 	if err := p.ramStateFence(inst.Name); err != nil {
 		return err
 	}
-	if err := absentPath(filepath.Join(dir, "disk-migration.json")); err != nil {
-		return fmt.Errorf("disk migration recovery required before mutation: %w", err)
+	if err := p.checkManagedRootOperation(inst); err != nil {
+		return err
 	}
 	if err := p.store.RevokeMigrationStart(ctx, inst.ID); err != nil {
 		return err

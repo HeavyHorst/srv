@@ -14,16 +14,23 @@ import (
 	"srv/internal/vmrunner"
 )
 
-func (p *Provisioner) backupVolumes(ctx context.Context, name, backupDir string) ([]VolumeInfo, error) {
+func (p *Provisioner) backupVolumes(ctx context.Context, m *backupManifest, backupDir string) (func() error, error) {
+	name := m.Instance.Name
 	root, err := p.volumesDir(name)
 	if err != nil {
 		return nil, err
 	}
 	volumes, err := p.backupSources(ctx, name, root)
-	if err != nil || len(volumes) == 0 {
+	if err != nil {
 		return nil, err
 	}
-	if slices.ContainsFunc(volumes, func(v VolumeInfo) bool { return v.Block.Token != "" }) {
+	requests := snapshotRequests(m.Instance, volumes)
+	for _, v := range volumes {
+		if v.Block.Storage != "" {
+			m.ManagedVolumes = append(m.ManagedVolumes, v.ID)
+		}
+	}
+	if len(requests) > 0 || slices.ContainsFunc(volumes, func(v VolumeInfo) bool { return v.Block.Token != "" }) {
 		var release func()
 		ctx, release, err = p.acquirePayload(ctx, nil)
 		if err != nil {
@@ -31,14 +38,32 @@ func (p *Provisioner) backupVolumes(ctx context.Context, name, backupDir string)
 		}
 		defer release()
 	}
-	dest := filepath.Join(backupDir, "volumes")
-	if err := os.Mkdir(dest, 0770); err != nil {
-		return nil, err
+	var confirm func() error
+	if len(requests) > 0 {
+		confirm, err = p.captureLocalLVs(ctx, m, backupDir, requests)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err := p.cloneVolumeTree(ctx, name, dest, root, volumes, "", nil); err != nil {
-		return nil, err
+	if len(volumes) > 0 {
+		dest := filepath.Join(backupDir, "volumes")
+		stage := dest
+		if slices.ContainsFunc(volumes, snapshotLV) {
+			stage += ".work"
+		} else if err := os.Mkdir(stage, 0770); err != nil {
+			return nil, err
+		}
+		if err := p.cloneVolumeTree(ctx, name, stage, root, volumes, "", nil); err != nil {
+			return nil, err
+		}
+		if stage != dest {
+			if err := m.sealTree(ctx, dest); err != nil {
+				return nil, err
+			}
+		}
+		m.Volumes, err = ReadVolumes(dest)
 	}
-	return ReadVolumes(dest)
+	return confirm, err
 }
 
 // All copies remain private until the containing volume tree is published.
@@ -115,6 +140,8 @@ func (p *Provisioner) cloneVolumeTree(ctx context.Context, name, dest, src strin
 		path := filepath.Join(dir, "data.img")
 		var err error
 		switch {
+		case snapshotLV(v.capture):
+			err = os.Rename(filepath.Join(dest, ".lv-"+id), path)
 		case v.capture.Block.Token != "":
 			err = p.copyBlockImage(ctx, name, v.capture, path)
 		case v.Block.Token != "":
@@ -156,7 +183,8 @@ type volumeRestore struct {
 	published   bool
 }
 
-func (p *Provisioner) stageVolumeRestore(ctx context.Context, name, backupDir string, volumes []VolumeInfo, op blockOperation) (*volumeRestore, error) {
+func (p *Provisioner) stageVolumeRestore(ctx context.Context, name, backupDir string, manifest backupManifest, targets map[string]string, op blockOperation) (*volumeRestore, error) {
+	volumes := manifest.Volumes
 	if len(volumes) == 0 {
 		return &volumeRestore{}, nil
 	}
@@ -182,6 +210,11 @@ func (p *Provisioner) stageVolumeRestore(ctx context.Context, name, backupDir st
 	current, err := readInventory(root, true, true)
 	if err != nil {
 		return nil, err
+	}
+	for _, id := range manifest.ManagedVolumes {
+		if targets[id] == "" && !slices.ContainsFunc(current, func(v VolumeInfo) bool { return v.ID == id && v.Block.Device == "" }) {
+			return nil, fmt.Errorf("volume %q has no storage mapping; specify --volume-storage %s=POOL or %s=btrfs", id, id, id)
+		}
 	}
 	r := &volumeRestore{root: root}
 	for _, v := range current {

@@ -7,14 +7,17 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"srv/internal/model"
 	"srv/internal/vmrunner"
 )
 
@@ -188,10 +191,77 @@ func testMixedVolumes(t *testing.T, p *Provisioner, name string, boot func(strin
 	}
 	must(p.ChangeVolume(ctx, name, "policy", "raw", 0, VolumeOptions{BackupPolicy: "exclude"}))
 	boot("update")
+	// The update boot already captured the first online group. Reuse the
+	// same LVs: each group needs only one temporary 96 MiB thick snapshot.
+	first, err := p.ListBackups(ctx, name)
+	must(err)
+	if len(first) != 1 {
+		t.Fatalf("expected one mixed live backup, got %d", len(first))
+	}
+	p.cfg.ExtraKernelArgs = "quiet mixed lvdelta"
+	vm, err := p.Start(ctx, name)
+	must(err)
+	text, err := serialTail(vm.SerialLogPath)
+	must(err)
+	if vm.State != model.StateReady || vm.FirecrackerPID <= 1 || !strings.Contains(text, "mixed-lv-delta "+vm.StartRequestID) {
+		t.Fatal("missing guest writes to both LVs", text)
+	}
+	second, err := p.CreateBackup(ctx, name)
+	must(err)
+	_, err = p.Stop(ctx, name)
+	must(err)
+	previous := make(map[string][sha256.Size]byte)
+	for i, b := range []BackupInfo{first[0], second} {
+		m, _, err := p.readBackupManifest(name, b.ID)
+		must(err)
+		if m.Instance.FirecrackerPID <= 1 || len(m.Volumes) != 3 || m.Volumes[0].ID != "db" || m.Volumes[1].ID != "log" || m.Volumes[2].ID != "thin" {
+			t.Fatalf("unexpected live capture %s: %+v", b.ID, m.Volumes)
+		}
+		for _, id := range []string{"db", "thin"} {
+			size := volume(id).SizeBytes
+			s := checkLVSnapshot(t, m.Generation, id, filepath.Join(b.Path, "volumes", id, "data.img"), size)
+			if i == 1 && s.SHA256 == previous[id] {
+				t.Fatal("guest changes missing from second generation", id)
+			}
+			previous[id] = s.SHA256
+			if i == 1 && id == "thin" {
+				if s.Read < 1<<20 || s.Read >= size || s.Delta <= 0 || s.Registry < s.Delta {
+					t.Fatalf("expected incremental thin data read: %+v", s)
+				}
+			} else if s.Read != size || s.Delta != 0 {
+				t.Fatalf("expected full read for %s: %+v", id, s)
+			}
+			fmt.Printf("LV-MIXED stage=live-%d disk=%s read=%d size=%d digest=%x\n", i+1, id, s.Read, size, s.SHA256)
+		}
+	}
 	must(p.ChangeVolume(ctx, name, "policy", "raw", 0, VolumeOptions{BackupPolicy: "default"}))
 	must(p.ChangeVolume(ctx, name, "policy", "db", 0, VolumeOptions{BackupPolicy: "offline"}))
 	backup, err := p.CreateBackup(ctx, name)
 	must(err)
+	m, _, err := p.readBackupManifest(name, backup.ID)
+	must(err)
+	if m.Instance.FirecrackerPID != 0 {
+		t.Fatal("expected offline capture")
+	}
+	// Only thin still uses a snapshot. Compare the offline XFS and RAW
+	// images against their idle devices before any later guest writes.
+	for _, id := range []string{"db", "thin", "raw"} {
+		v := volume(id)
+		path := filepath.Join(backup.Path, "volumes", id, "data.img")
+		if id == "thin" {
+			checkLVSnapshot(t, m.Generation, id, path, v.SizeBytes)
+		} else {
+			h := sha256.New()
+			must(p.streamBlock(ctx, name, v, h))
+			must(checkImageSize(path, v.SizeBytes))
+			got, err := diskDigest(ctx, path)
+			must(err)
+			if got != fmt.Sprintf("%x", h.Sum(nil)) {
+				t.Fatal("offline backup differs from origin", id)
+			}
+		}
+		fmt.Printf("LV-MIXED stage=offline disk=%s size=%d\n", id, v.SizeBytes)
+	}
 	must(p.ChangeVolume(ctx, name, "policy", "db", 0, VolumeOptions{BackupPolicy: "default"}))
 	archive, err := os.Create("/disk/mixed.zst")
 	must(err)
@@ -258,13 +328,28 @@ func testMixedVolumes(t *testing.T, p *Provisioner, name string, boot func(strin
 	_, _, err = p.RestoreBackup(ctx, name, backup.ID)
 	must(err)
 	must(absentPath(op.stage(root)))
-	checkPoolOnly()
-	for _, id := range []string{"db", "log", "raw", "thin"} {
+	if v := volume("db"); v.Block.Storage != "fast" || v.Block.FS != "xfs" || !v.Attached {
+		t.Fatal("default restore did not preserve live pool and backup filesystem", v)
+	}
+	for _, id := range []string{"log", "raw", "thin"} {
 		if v := volume(id); v.Block != (vmrunner.BlockVolume{}) || !v.Attached {
 			t.Fatal("VM restore did not materialize attached image", id)
 		}
 	}
 	boot("verify")
+	// No guest writes between restoring the live group and checking its LVs.
+	_, err = p.DeleteBackup(ctx, name, first[0].ID)
+	must(err)
+	_, _, err = p.RestoreBackupWithTargets(ctx, name, second.ID, map[string]string{"db": "fast", "thin": "thin"})
+	must(err)
+	for _, id := range []string{"db", "thin"} {
+		h := sha256.New()
+		must(p.streamBlock(ctx, name, volume(id), h))
+		if [sha256.Size]byte(h.Sum(nil)) != previous[id] {
+			t.Fatal("restored live LV differs after base deletion", id)
+		}
+		fmt.Printf("LV-MIXED stage=restore disk=%s digest=%x\n", id, previous[id])
+	}
 	// Explicit restore placement must preserve actual guest contents, including XFS.
 	_, _, err = p.RestoreBackupWithTargets(ctx, name, backup.ID, map[string]string{"db": "fast", "thin": "thin", "raw": "raw:db"})
 	must(err)

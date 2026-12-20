@@ -54,6 +54,9 @@ func newRAMCacheFixture(t *testing.T, budget int64) *ramCacheFixture {
 			return StartResponse{}, err
 		}
 		// Model the jail's pinned drive inodes without requiring mount privileges.
+		if err := os.Link(filepath.Join(f.dir(req.Name), "disk", "rootfs.img"), filepath.Join(jail.RootDir, "drive-0")); err != nil {
+			return StartResponse{}, err
+		}
 		for i, id := range req.Volumes {
 			path := filepath.Join(f.dir(req.Name), "volumes", id, "data.img")
 			if err := os.Link(path, filepath.Join(jail.RootDir, fmt.Sprintf("drive-%d", i+1))); err != nil {
@@ -835,6 +838,24 @@ func TestExplicitSaveMakesAnInterruptedCacheStopStrict(t *testing.T) {
 	}
 	if got := f.requests("demo"); len(got) != 0 {
 		t.Fatalf("explicit save used the cache path: %v", got)
+	}
+}
+
+func TestExplicitSaveAfterClosedCacheStop(t *testing.T) {
+	f := newRAMCacheFixture(t, 64*miBBytes)
+	q := f.boot("demo")
+	if err := f.stop(q, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !f.cached(q.Name).evictable() {
+		t.Fatal("expected evictable RAM before strict retry")
+	}
+	if err := f.stop(q, func(s *StopRequest) { s.SaveState, s.CacheState = true, false }); err != nil {
+		t.Fatal(err)
+	}
+	f.restartRunner()
+	if state := f.cached(q.Name); state == nil || state.Cache || state.Attempt != resultRequest(q) {
+		t.Fatalf("strict retry did not retain private RAM: %+v", state)
 	}
 }
 

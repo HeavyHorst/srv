@@ -26,7 +26,7 @@ func (g snapshotBlocksRequest) size() (int64, error) {
 	var total int64
 	seen := make(map[string]bool)
 	for _, q := range g.Requests {
-		if (q.Name != "" && q.Name != g.Name) || !dataVolumeID.MatchString(q.ID) || seen[q.ID] ||
+		if (q.Name != "" && q.Name != g.Name) || (!dataVolumeID.MatchString(q.ID) && !rootID(q.ID)) || seen[q.ID] ||
 			q.Block.SizeBytes <= 0 || q.Block.SizeBytes > math.MaxInt64-total {
 			return 0, fmt.Errorf("invalid or duplicate snapshot volume %q", q.ID)
 		}

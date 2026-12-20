@@ -16,7 +16,11 @@ func (a *App) cmdProjectTemplate(ctx context.Context, actor model.Actor, args []
 		defer a.mu.Unlock()
 		unlock := a.lockInstance(args[2])
 		defer unlock()
-		if _, err = a.lookupVisibleInstance(ctx, actor, args[2]); err == nil {
+		var inst model.Instance
+		if inst, err = a.lookupVisibleInstance(ctx, actor, args[2]); err == nil {
+			if inst.RootFSBinding.Managed() && !a.isAdmin(actor) {
+				return commandFailure(1, errBlockAdmin)
+			}
 			if args[1] == "verify" {
 				err = a.provisioner.VerifyTemplate(ctx, args[2], args[3], actor)
 			} else {

@@ -46,7 +46,7 @@ func TestPreCopyAllowsOffsiteCaptureNotRestore(t *testing.T) {
 	if err := p.store.UpdateInstance(ctx, vm); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.RestoreOffsite(ctx, model.Actor{}, vm.Name, metadata, func(string, int64, io.Writer) error {
+	if _, err := p.RestoreOffsite(ctx, model.Actor{}, vm.Name, "", metadata, func(string, int64, io.Writer) error {
 		t.Fatal("restore started during pre-copy")
 		return nil
 	}); err == nil || !strings.Contains(err.Error(), "restore refuses to replace existing instance") {

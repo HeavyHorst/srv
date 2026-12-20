@@ -16,8 +16,10 @@ func (a *App) cmdUpgrade(ctx context.Context, actor model.Actor, args []string, 
 	name := args[1]
 	unlock := a.lockInstance(name)
 	defer unlock()
-	if _, err := a.lookupVisibleInstance(ctx, actor, name); err != nil {
+	if current, err := a.lookupVisibleInstance(ctx, actor, name); err != nil {
 		return missingInstanceResult("upgrade", name, err)
+	} else if current.RootFSBinding.Managed() && !a.isAdmin(actor) {
+		return commandFailure(1, errBlockAdmin)
 	}
 	rollback := len(args) == 3 && args[2] == "--rollback"
 	finalize := len(args) == 3 && args[2] == "--finalize"

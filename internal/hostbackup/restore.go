@@ -136,7 +136,7 @@ func restore(ctx context.Context, archive string, chain []generation, dst restor
 		if err != nil {
 			return fmt.Errorf("VM %q in backup: %w", dst.vm, err)
 		}
-		return provision.ExportRecoveredVM(ctx, dst.out, inst, filepath.Join(root, "instances", dst.vm), last.CreatedAt)
+		return ExportSnapshotVM(ctx, dst.out, inst, filepath.Join(root, "instances", dst.vm), last.CreatedAt)
 	}
 	snapshots := filepath.Join(root, ".snapshots")
 	if err := clearStub(snapshots); err != nil {
@@ -228,8 +228,23 @@ func receiveComponent(ctx context.Context, stream, dir string, c Component) erro
 		return err
 	}
 	if c.Source != "." {
-		_, err = storage.ValidateDiskSubvolume(ctx, path)
+		return c.validateStorage(ctx, path)
 	}
+	return nil
+}
+
+func (c Component) validateStorage(ctx context.Context, path string) error {
+	if filepath.Base(c.Source) == "volumes" {
+		volumes, err := provision.ReadVolumes(path)
+		if err != nil {
+			return err
+		}
+		if len(volumes) == 0 {
+			return errors.New("empty backup volumes component")
+		}
+		return nil
+	}
+	_, err := storage.ValidateDiskSubvolume(ctx, path)
 	return err
 }
 

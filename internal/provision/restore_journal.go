@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 	"srv/internal/model"
 	"srv/internal/storage"
+	"srv/internal/vmrunner"
 )
 
 // Both volume trees carry the same intent. Their inode numbers distinguish
@@ -21,6 +22,8 @@ type restoreJournal struct {
 	OldTree, NewTree uint64
 	CreatedRoot      bool
 	Files            []restoreEntry
+	Root             *restoreRoot                     `json:",omitempty"`
+	Allocations      map[string]vmrunner.BlockRequest `json:",omitempty"`
 }
 
 type restoreEntry struct {
@@ -50,8 +53,11 @@ func restoreInode(path string, directory bool) (uint64, error) {
 }
 
 func (op *blockOperation) beginRestore(root string, inst model.Instance, destinations []string) error {
-	journal := &restoreJournal{InstanceID: inst.ID}
-	op.Restore = journal
+	if op.Restore == nil {
+		op.Restore = &restoreJournal{}
+	}
+	journal := op.Restore
+	journal.InstanceID = inst.ID
 	var err error
 	journal.OldTree, err = restoreInode(root, true)
 	if err != nil {
@@ -121,12 +127,16 @@ func (op blockOperation) prepareRestore(root, stage string) error {
 // Only the isolated crash-test subprocess replaces this observer.
 var restoreCheckpoint = func(string) {}
 
-func (p *Provisioner) commitVMRestore(ctx context.Context, root string, inst model.Instance, op blockOperation) error {
+func (p *Provisioner) commitVMRestore(ctx context.Context, root string, prev, inst model.Instance, op blockOperation) error {
 	restoreCheckpoint("prepared")
 	err := op.publishRestore(root)
 	if err == nil {
 		restoreCheckpoint("exchange")
-		err = p.store.CommitRestore(ctx, inst, op.Request.OperationID)
+		if op.Restore.Root != nil {
+			err = p.store.CommitRootRestore(ctx, prev, inst, op.Request.OperationID)
+		} else {
+			err = p.store.CommitRestore(ctx, inst, op.Request.OperationID)
+		}
 		if err == nil {
 			restoreCheckpoint("committed")
 		}
@@ -181,9 +191,13 @@ func (p *Provisioner) RestoreNeedsAdmin(name, backupID string) (bool, error) {
 		if op.Request.Action != "restore-vm" || op.Request.ID != backupID {
 			return false, errors.New("another volume operation is pending")
 		}
-		if len(op.Releases) != 0 {
+		if len(op.Releases) != 0 || op.Restore != nil && (op.Restore.Root != nil || len(op.Restore.Allocations) != 0) {
 			return true, nil
 		}
+	}
+	inst, err := p.store.GetInstance(context.Background(), name)
+	if err != nil || inst.RootFSBinding.Managed() {
+		return inst.RootFSBinding.Managed(), err
 	}
 	volumes, err := readInventory(root, true, op != nil)
 	for _, v := range volumes {
@@ -210,8 +224,11 @@ func (p *Provisioner) reconcileVMRestore(ctx context.Context, root string, op bl
 	if err != nil {
 		return committed, err
 	}
-	if inst.ID != j.InstanceID || j.OldTree == 0 || len(j.Files) == 0 {
+	if inst.ID != j.InstanceID || j.OldTree == 0 || len(j.Files) == 0 && j.Root == nil {
 		return committed, errors.New("invalid VM restore journal")
+	}
+	if err := j.checkRoot(inst, committed); err != nil {
+		return committed, err
 	}
 	live, err := restoreInode(root, true)
 	if err != nil {
@@ -232,18 +249,21 @@ func (p *Provisioner) reconcileVMRestore(ctx context.Context, root string, op bl
 				return false, err
 			}
 		}
-	} else if live != j.OldTree || other != 0 && other != j.NewTree && j.Files[0].New != 0 || committed && j.NewTree != 0 {
+	} else if live != j.OldTree || other != 0 && other != j.NewTree && (j.NewTree != 0 || len(j.Files) > 0 && j.Files[0].New != 0) || committed && j.NewTree != 0 {
 		return committed, errors.New("cannot confirm restored volume tree")
 	}
 	var fileErr error
 	for _, f := range j.Files {
-		if f.Dest != inst.RootFSPath && f.Dest != inst.LogPath && f.Dest != inst.SerialLogPath {
+		if (j.Root != nil || f.Dest != inst.RootFSPath) && f.Dest != inst.LogPath && f.Dest != inst.SerialLogPath {
 			return committed, errors.New("unexpected restore destination")
 		}
 		fileErr = errors.Join(fileErr, f.finish(q.OperationID, committed))
 	}
 	if fileErr != nil {
 		return committed, fileErr
+	}
+	if err := p.reconcileRestoreTargets(ctx, root, inst, op, committed); err != nil {
+		return committed, err
 	}
 	if committed {
 		return true, p.finishRestore(ctx, root, op)

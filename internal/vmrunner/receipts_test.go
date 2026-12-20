@@ -80,10 +80,7 @@ func TestDrainUsesShutdownTimeoutAfterRunnerRestart(t *testing.T) {
 	f.vmEnv = []string{"SRV_RECEIPT_ACK_WITHOUT_EXIT_FILE=" + marker}
 	q := f.request("demo")
 	q.ShutdownTimeoutSeconds = 1
-	resp, err := f.c.StartInstanceVM(context.Background(), q)
-	if err != nil || resp.Outcome != StartRunning {
-		t.Fatalf("start: %+v %v", resp, err)
-	}
+	f.bootRequest(q)
 	f.restartRunner()
 	start := time.Now()
 	if err := f.s.shutdownRunningVM(context.Background(), runningVM{Name: q.Name}); err != nil {
@@ -340,7 +337,11 @@ func TestReceiptRuntimeProcess(t *testing.T) {
 		if stage := os.Getenv("SRV_RECEIPT_RAM_STAGE"); stage != "" {
 			switch r.URL.Path {
 			case "/machine-config":
-				_ = json.NewEncoder(w).Encode(map[string]int{"mem_size_mib": 1})
+				memory := 1
+				if os.Getenv("SRV_RECEIPT_LARGE_RAM") != "" {
+					memory = 128 * 1024
+				}
+				_ = json.NewEncoder(w).Encode(map[string]int{"mem_size_mib": memory})
 				return
 			case "/vm":
 				if marker := os.Getenv("SRV_RECEIPT_PAUSE_MARKER"); marker != "" {

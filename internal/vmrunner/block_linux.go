@@ -347,7 +347,7 @@ func (c *blockClaim) inspect(ctx context.Context, fd int, expected uint64, idle,
 		return err
 	}
 	if idle {
-		if err := checkBlockOpeners(devices, fd); err != nil {
+		if err := checkBlockOpeners(devices, fd, 0); err != nil {
 			return err
 		}
 	}
@@ -362,7 +362,7 @@ func (c *blockClaim) inspect(ctx context.Context, fd int, expected uint64, idle,
 
 // O_EXCL detects kernel holders, not ordinary opens by e.g. another VMM.
 // Match rdev rather than pathnames so a second node or symlink cannot hide one.
-func checkBlockOpeners(devices map[uint64]bool, held int) error {
+func checkBlockOpeners(devices map[uint64]bool, held, verifiedVMM int) error {
 	procs, err := os.ReadDir("/proc")
 	if err != nil {
 		return err
@@ -370,7 +370,7 @@ func checkBlockOpeners(devices map[uint64]bool, held int) error {
 	self := strconv.Itoa(os.Getpid())
 	for _, proc := range procs {
 		pid := proc.Name()
-		if _, err := strconv.Atoi(pid); err != nil {
+		if n, err := strconv.Atoi(pid); err != nil || n == verifiedVMM {
 			continue
 		}
 		dir := filepath.Join("/proc", pid, "fd")

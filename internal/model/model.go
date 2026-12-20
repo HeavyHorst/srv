@@ -121,6 +121,7 @@ type Instance struct {
 	FirecrackerPID  int
 	StartRequestID  string
 	StartBootID     string
+	StopSaveState   bool `json:"-"` // Strict RAM save required while stopping.
 	TailnetNodeID   string
 	TailscaleName   string
 	TailscaleIP     string

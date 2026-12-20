@@ -174,6 +174,15 @@ func TestQEMULifecycle(t *testing.T) {
 		if delta >= count*(128<<20)/2 {
 			t.Fatal("unexpected physical usage", delta)
 		}
+	case "managed", "recovery":
+		if *phase == "managed" && !strings.Contains(string(cmdline), "srv.mode=life-volumes") ||
+			*phase == "recovery" && !strings.Contains(string(cmdline), "srv.mode=life-recovery") {
+			t.Fatal("requires disposable LVM host")
+		}
+		p.cfg.VMNetworkCIDR = "10.0.0.0/26"
+		for _, pool := range []string{"thin", "fast"} {
+			t.Run(*phase+"-"+pool, func(t *testing.T) { testManagedRecovery(t, p, pool) })
+		}
 	case "rootfs":
 		if !strings.Contains(string(cmdline), "srv.mode=life-volumes") {
 			t.Fatal("rootfs tests require the disposable volumes host")
@@ -287,7 +296,7 @@ func TestQEMULifecycle(t *testing.T) {
 		}
 		want := map[string]string{}
 		must(vault.Restore(ctx, backups[0].ID, func(meta json.RawMessage, load func(string, int64, io.Writer) error) error {
-			_, err := p.RestoreOffsite(ctx, model.Actor{}, "copy", meta, func(id string, size int64, dst io.Writer) error {
+			_, err := p.RestoreOffsite(ctx, model.Actor{}, "copy", "", meta, func(id string, size int64, dst io.Writer) error {
 				h := sha256.New()
 				err := load(id, size, io.MultiWriter(dst, h))
 				want[id] = fmt.Sprintf("%x", h.Sum(nil))

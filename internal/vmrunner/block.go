@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -39,6 +40,7 @@ type BlockRequest struct {
 	SizeBytes   int64        `json:"size_bytes"`
 	Block       BlockVolume  `json:"block"`
 	Source      *BlockVolume `json:"source,omitempty"`
+	Replaces    *BlockVolume `json:"replaces,omitempty"` // Offline image allocation alongside this exact claim.
 }
 
 const blockEndpoint = "/vm/block-volume-v1"
@@ -230,7 +232,9 @@ type blockClaim struct {
 	StartSector        uint64
 	BootID             string
 	Rdev               uint64
-	SnapshotToken      string `json:",omitempty"`
+	SnapshotToken      string    `json:",omitempty"`
+	ConfirmedBackup    backupRef `json:",omitzero"`
+	PendingBackup      backupRef `json:",omitzero"`
 }
 
 type blockClaims map[string]blockClaim
@@ -392,7 +396,7 @@ type blockRegistry struct {
 func (r blockRegistry) apply(ctx context.Context, q BlockRequest) (BlockVolume, io.ReadCloser, error) {
 	var b BlockVolume
 	var pin *os.File
-	policy := q.Action != "cancel" && !(q.Action == "release" && q.Block.Device != "")
+	policy := q.Action != "cancel" && !(q.Action == "release" && q.Block.Device != "" && q.OperationID == "")
 	err := r.withLock(ctx, unix.LOCK_EX, policy, func(locked context.Context, p blockPolicy, claims blockClaims) error {
 		var err error
 		b, pin, err = claims.apply(locked, p, q, filepath.Join(r.dir, "claims.json"))
@@ -469,6 +473,34 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 		b, err := claims.provision(ctx, p, q, registry)
 		return b, nil, err
 	case "grow", "inspect-grow", "release", "copy", "snapshot", "check", "verify-root":
+		if q.Action == "release" && q.OperationID != "" {
+			// Restore may leave another claim in the very same pool. Even
+			// on a lost reply, prove the successor is a different allocation.
+			found := false
+			for _, next := range claims {
+				if next.OperationID != q.OperationID || !next.Image || next.Block.Token == q.Block.Token {
+					continue
+				}
+				if _, err := claims.lookup(p, BlockRequest{Name: q.Name, ID: q.ID, Block: next.Block}); err != nil {
+					return empty, nil, err
+				}
+				if _, exists := claims[q.Block.Token]; exists {
+					pin, err := next.open(ctx, false)
+					if err != nil {
+						return empty, nil, fmt.Errorf("verify restore successor: %w", err)
+					}
+					defer pin.Close()
+				}
+				found = true
+				break
+			}
+			if !found {
+				return empty, nil, errors.New("cannot confirm restore successor")
+			}
+			if _, ok := claims[q.Block.Token]; !ok {
+				return q.Block, nil, nil
+			}
+		}
 		if _, ok := claims[q.Block.Token]; !ok && q.Action == "release" && q.Block.Token != "" {
 			// A lost release response must not strand migration cleanup.
 			if rootID(q.ID) {
@@ -484,6 +516,9 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 		c, err = claims.lookup(p, q)
 		if err != nil {
 			return empty, nil, err
+		}
+		if q.Action == "verify-root" && q.OperationID != "" && (!c.Image || c.OperationID != q.OperationID) {
+			return empty, nil, errors.New("cannot confirm restore successor")
 		}
 		if c.SnapshotToken != "" {
 			if err := claims.removeSnapshot(ctx, &c, registry, false); err != nil {
@@ -511,6 +546,9 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 			}
 			if q.Action == "inspect-grow" {
 				q.SizeBytes = c.Block.SizeBytes
+			}
+			if err := claims.dropBackups(ctx, &c, registry); err != nil {
+				return empty, nil, err
 			}
 			if err := c.growLV(ctx, q.SizeBytes); err != nil {
 				return empty, nil, err
@@ -564,7 +602,8 @@ func (claims blockClaims) provision(ctx context.Context, p blockPolicy, q BlockR
 		if old.OperationID != q.OperationID {
 			continue
 		}
-		if old.Name != q.Name || old.ID != q.ID || old.Block.Token != token || old.RequestedBytes != q.SizeBytes || old.Image != q.Image ||
+		if old.Name != q.Name || old.ID != q.ID || old.Block.Token != token || q.Replaces != nil && q.Replaces.Token == token ||
+			old.RequestedBytes != q.SizeBytes || old.Image != q.Image ||
 			old.Block.Device != b.Device || old.Block.Storage != b.Storage || old.Block.FS != b.FS {
 			return empty, errors.New("block operation does not match claim")
 		}
@@ -598,7 +637,14 @@ func (claims blockClaims) provision(ctx context.Context, p blockPolicy, q BlockR
 	}
 	b.Token = uuid.NewString()
 	c := blockClaim{Name: q.Name, ID: q.ID, OperationID: q.OperationID, RequestedBytes: q.SizeBytes, Image: q.Image, Target: target, Block: b}
-	if err := claims.available(c); err != nil {
+	checks := claims
+	if q.Replaces != nil {
+		checks, err = claims.restoreChecks(p, q)
+		if err != nil {
+			return empty, err
+		}
+	}
+	if err := checks.available(c); err != nil {
 		return empty, err
 	}
 	if lv {
@@ -619,7 +665,7 @@ func (claims blockClaims) provision(ctx context.Context, p blockPolicy, q BlockR
 		}
 		delete(claims, b.Token) // exclude our own intent from overlap checks
 		c.State = ""
-		if err := c.createLV(ctx, q.SizeBytes, claims); err != nil {
+		if err := c.createLV(ctx, q.SizeBytes, checks); err != nil {
 			return empty, err
 		}
 	} else {
@@ -637,6 +683,27 @@ func (claims blockClaims) provision(ctx context.Context, p blockPolicy, q BlockR
 		return empty, errors.Join(err, c.rollbackUnpublished(context.WithoutCancel(ctx), registry))
 	}
 	return c.Block, nil
+}
+
+// Exempt only the logical slot from duplicate checks, never the physical
+// identity. The durable registry retains both claims until SQLite decides.
+func (claims blockClaims) restoreChecks(p blockPolicy, q BlockRequest) (blockClaims, error) {
+	if !q.Image || q.Device != "" || q.Action != "create" {
+		return nil, errors.New("restore requires an image LV")
+	}
+	old, err := claims.lookup(p, BlockRequest{Name: q.Name, ID: q.ID, Block: *q.Replaces})
+	if err != nil {
+		return nil, err
+	}
+	for token, other := range claims {
+		if other.Name == q.Name && other.ID == q.ID && token != old.Block.Token {
+			return nil, errors.New("another replacement is pending")
+		}
+	}
+	checks := maps.Clone(claims)
+	old.ID = ""
+	checks[old.Block.Token] = old
+	return checks, nil
 }
 
 // atomicColdJSON can fail *after* rename. Only roll back if the locked
@@ -664,6 +731,9 @@ func (c blockClaim) rollbackUnpublished(ctx context.Context, registry string) er
 }
 
 func (claims blockClaims) release(ctx context.Context, c blockClaim, registry string) error {
+	if err := claims.dropBackups(ctx, &c, registry); err != nil {
+		return err
+	}
 	if c.Block.Device == "" {
 		present := true
 		var err error

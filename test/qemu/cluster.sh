@@ -50,7 +50,23 @@ mkdir /sys/fs/cgroup/runner
 mkdir -p /etc/srv
 echo '{"load":{"directory":"/disk/backup-load"}}' >/etc/srv/backup-stores.json
 chmod 600 /etc/srv/backup-stores.json
-echo '{"io_groups":{"default":{"read":"1200MiB/s","write":"600MiB/s"}}}' >/etc/srv/volumes.json
+pools='{}'
+if [ -b /dev/vdb ]; then
+    grep -qw "srv.mode=cluster-$1" /proc/cmdline
+    test "$(cat /sys/block/vdb/serial)" = "srv-test-pv-$1"
+    modprobe dm_thin_pool
+    modprobe dm_snapshot
+    mkdir -p /etc/lvm /run/lock/lvm /usr /var/lib
+    ln -s /sbin /usr/sbin
+    cat >/etc/lvm/lvm.conf <<'EOF'
+activation { udev_sync=0 udev_rules=0 monitoring=0 }
+backup { backup=0 archive=0 }
+EOF
+    vgcreate vg /dev/vdb
+    lvcreate --type thin-pool -L 384M -n pool vg
+    pools='{"thin":"vg/pool","thick":"vg"}'
+fi
+printf '{"pools":%s,"io_groups":{"default":{"read":"1200MiB/s","write":"600MiB/s"}}}\n' "$pools" >/etc/srv/volumes.json
 export SRV_DATA_DIR=/disk/data SRV_VM_RUNNER_SOCKET=/run/runner.sock SRV_NET_HELPER_SOCKET=/run/net.sock
 export SRV_COLD_STORAGE_HOST=192.0.2.2 SRV_COLD_STORAGE_KEY=/client SRV_COLD_STORAGE_KNOWN_HOSTS=/known_hosts
 export SRV_MIGRATION_STORE=/disk/transfer SRV_OUTBOUND_IFACE=eth0 SRV_EXTRA_KERNEL_ARGS=quiet
@@ -68,8 +84,12 @@ mkdir -p /var/lib/srv-net-helper /var/run
 /srv-net-helper -client-group root &
 chmod 755 /receive
 ln -s /receive /run/btrfs
-PATH=/run:$PATH /runner -client-group root -firecracker-bin /firecracker -jailer-bin /jailer -cgroup-root /runner &
-timeout 8 sh -c 'until [ -S /run/runner.sock ] && [ -S /run/net.sock ]; do sleep .1; done'
+start_runner() {
+    PATH=/run:$PATH /runner -client-group root -firecracker-bin /firecracker -jailer-bin /jailer -cgroup-root /runner &
+    runner=$!
+    timeout 8 sh -c 'until [ -S /run/runner.sock ] && [ -S /run/net.sock ]; do sleep .1; done'
+}
+start_runner
 start_srv() {
     /sbin/setpriv --regid 101 --clear-groups /srv -hostname "node-$1" -admin-users "$login" -allowed-users "$login" -trusted-frontends "$trusted" &
     daemon=$!
@@ -96,6 +116,42 @@ while read -r action; do
             fi ;;
         local-disk) test -f /disk/data/instances/cold/disk/rootfs.img ;;
         evicted) test ! -e /disk/data/instances/cold/disk/rootfs.img ;;
+        lv-clean) test "$(lvs --noheadings -o lv_name vg | xargs)" = pool ;;
+        lv-proof)
+            # Exactly one managed root in this otherwise idle VG.
+            lv=$(echo /dev/vg/srv-*)
+            test -b "$lv"
+            uuid=$(lvs --noheadings -o lv_uuid "vg/${lv##*/}")
+            digest=$(sha256sum "$lv")
+            echo LV-PROOF "${lv##*/}" $uuid "${digest%% *}" ;;
+        cut-hydrate|corrupt-hydrate)
+            # Wait for the runner's sequential image write, not lvcreate,
+            # zeroing, or the remote receive. The token (path) is reused.
+            timeout 45 sh -ec '
+                while :; do
+                    for fd in /proc/"$1"/fd/*; do
+                        test "$fd" -ef "$2" || continue
+                        read -r key pos <"/proc/$1/fdinfo/${fd##*/}" || continue
+                        test "$key" = pos: && test "$pos" -ge 1048576 || continue
+                        kill -STOP "$1"
+                        exit 0
+                    done
+                    sleep .01
+                done' sh "$runner" "$lv"
+            timeout 3 sh -c 'until grep -q "^State:.*T (stopped)" "/proc/$1/status"; do sleep .01; done' sh "$runner"
+            grep -q '"State":"creating"' /var/lib/srv-block/claims.json
+            if [ "$action" = cut-hydrate ]; then
+                kill -9 "$runner"
+                wait "$runner" || test "$?" = 137
+                rm /run/runner.sock
+                start_runner
+            else
+                # Damage the already copied ext4 superblock on the unpublished
+                # replacement only. The runner's readback must reject it.
+                test "$(cat /sys/block/vdb/serial)" = "srv-test-pv-$1"
+                dd if=/dev/zero of="$lv" bs=4096 count=1 conv=notrunc,fsync
+                kill -CONT "$runner"
+            fi ;;
         bytes) echo BYTES "$(cat /sys/class/net/eth0/statistics/tx_bytes)" ;;
         probe)
             # During the comparison each host has at most one VM. Don't

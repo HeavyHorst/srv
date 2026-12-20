@@ -16,8 +16,18 @@ $bb ip route add 169.254.169.254/32 dev eth0
 nonce=$($bb wget -qO- http://169.254.169.254/srv/boot_nonce)
 echo "$nonce" >/attempt
 dirs='/ /db /log'
-if $bb grep -qw rootdisk /proc/cmdline; then
+if $bb grep -qw templateclone /proc/cmdline; then
     dirs=/
+    [ -f /etc/machine-id ] && [ ! -s /etc/machine-id ] || exit 1
+    [ ! -e /etc/ssh/ssh_host_ed25519_key ]
+    echo "template-source $nonce $($bb cat /flush)"
+elif $bb grep -qw rootdisk /proc/cmdline; then
+    dirs=/
+    if $bb grep -qw templatesource /proc/cmdline; then
+        $bb mkdir -p /etc/ssh
+        echo "$nonce" >/etc/machine-id
+        echo fixture >/etc/ssh/ssh_host_ed25519_key
+    fi
     if $bb grep -qw seed /proc/cmdline; then
         $bb dd if=/dev/urandom of=/proof bs=1M count=4
     else
@@ -40,10 +50,17 @@ elif $bb grep -qw mixed /proc/cmdline; then
     else
         [ "$($bb cat /sys/block/vdb/size)" = 786432 ]
     fi
+    if $bb grep -qw lvdelta /proc/cmdline; then
+        $bb dd if=/dev/urandom of=/db/thick-change bs=1M count=2
+        $bb dd if=/dev/urandom of=/thin/thin-change bs=1M count=1
+        [ "$($bb stat -c %s /db/thick-change)" = 2097152 ]
+        [ "$($bb stat -c %s /thin/thin-change)" = 1048576 ]
+        echo "mixed-lv-delta $nonce"
+    fi
 else
     $bb mount /dev/vdb /db
 fi
-if ! $bb grep -qw rootdisk /proc/cmdline; then $bb mount /dev/vdc /log; fi
+if [ "$dirs" != / ]; then $bb mount /dev/vdc /log; fi
 for dir in $dirs; do
     case " $($bb cat /proc/cmdline) " in
         *' seed '*) echo "$dir-before" >"$dir/value"; echo stale >"$dir/deleted" ;;
@@ -58,6 +75,8 @@ for dir in $dirs; do
             [ "$($bb cat "$dir/added")" = created ]
             [ ! -e "$dir/deleted" ] ;;
     esac
+    if $bb grep -qw livecapture /proc/cmdline; then echo "$nonce" >"$dir/capture"; fi
+    if $bb grep -qw livecheck /proc/cmdline; then echo "capture $nonce $dir $($bb cat "$dir/capture")"; fi
 done
 $bb sync
 if $bb grep -qw mixed /proc/cmdline && $bb grep -qw update /proc/cmdline; then

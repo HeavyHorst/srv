@@ -17,7 +17,7 @@ import (
 )
 
 // OpenSSH can't dial the in-process tailnet. Forward the raw TCP connection
-// so the real srv daemon still authenticates and handles snapshot create.
+// so the real srv daemon still authenticates and handles VM backup commands.
 func TestBackupSource(t *testing.T) {
 	control, client, login := testTailnet(t, "backup-a")
 	ctx := t.Context()
@@ -78,53 +78,8 @@ func TestBackupSource(t *testing.T) {
 			}()
 		}
 	}()
-	// Cut the encrypted connection well after authentication, while the
-	// incremental stream is still in flight. All other uploads go direct.
-	cut, err := net.Listen("tcp", "127.0.0.1:2223")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cut.Close()
-	cutResult := make(chan error, 1)
-	go func() {
-		client, err := cut.Accept()
-		if err != nil {
-			cutResult <- err
-			return
-		}
-		defer client.Close()
-		vault, err := net.DialTimeout("tcp", "192.0.2.2:22", 5*time.Second)
-		if err != nil {
-			cutResult <- err
-			return
-		}
-		defer vault.Close()
-		go io.Copy(client, vault)
-		_, err = io.CopyN(vault, client, 1<<20)
-		cutResult <- err
-	}()
 	cmd := exec.CommandContext(ctx, "/bin/sh", "/backup.sh", "send")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-cutResult; err != nil {
-		t.Fatal(err)
-	}
-	// Simulate loss of the local VM without touching the remote archive.
-	if err := os.Rename("/disk/data/instances/demo", "/disk/data/lost"); err != nil {
-		t.Fatal(err)
-	}
-	db, err = store.Open("/disk/data/state/app.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.DeleteInstance(ctx, "demo"); err != nil {
-		t.Fatal(err)
-	}
-	cmd = exec.CommandContext(ctx, "/bin/sh", "/backup.sh", "recover")
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
 	}

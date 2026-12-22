@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"srv/internal/host"
 	"srv/internal/model"
 	"srv/internal/nethelper"
@@ -54,7 +55,7 @@ func (r cleanupRunner) ColdDisk(_ context.Context, req vmrunner.ColdRequest) (vm
 }
 
 func TestAuthoritativeOrbCleanup(t *testing.T) {
-	for _, scenario := range []string{"success", "template", "snapshot-template", "legacy-vm", "node", "key", "import", "backup", "runtime", "network", "disk"} {
+	for _, scenario := range []string{"success", "template", "legacy-vm", "node", "key", "import", "backup", "runtime", "network", "disk"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			cfg := loadProvisionTestConfig(t, nil)
@@ -107,11 +108,8 @@ func TestAuthoritativeOrbCleanup(t *testing.T) {
 				return nil
 			}}}
 			var template string
-			if scenario == "template" || scenario == "snapshot-template" {
+			if scenario == "template" {
 				template = filepath.Join(cfg.DataDirAbs(), "templates", "owner", "retained")
-				if scenario == "snapshot-template" {
-					template = filepath.Join(cfg.SnapshotsDir(), "snapshot", "templates", "owner", "retained")
-				}
 				if err := os.MkdirAll(template, 0700); err != nil {
 					t.Fatal(err)
 				}
@@ -129,7 +127,7 @@ func TestAuthoritativeOrbCleanup(t *testing.T) {
 				defer func() { removeTree = old }()
 			}
 			proof, err := p.DeleteWithProof(ctx, i, "request", "owner", "backend-one", func(context.Context, model.Instance) error { return nil })
-			if scenario == "success" || scenario == "template" || scenario == "snapshot-template" || scenario == "backup" || scenario == "legacy-vm" || scenario == "import" {
+			if scenario == "success" || scenario == "template" || scenario == "backup" || scenario == "legacy-vm" || scenario == "import" {
 				if err != nil || proof.Version != 5 || !proof.GatewaysAbsent || proof.Kind != i.Kind || !proof.StorageAbsent || proof.BackupsAbsent || proof.SnapshotsAbsent || proof.RetainedTemplates != nil {
 					t.Fatal(proof, err)
 				}
@@ -164,6 +162,107 @@ func TestAuthoritativeOrbCleanup(t *testing.T) {
 						}
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestDiscardMigrationTarget(t *testing.T) {
+	for _, scenario := range []string{"root", "volumes", "interrupted", "confirmed", "started", "ordinary"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			p := volumeDestination(t)
+			p.networkHelper = noopNetworkHelper{}
+			p.vmRunner = cleanupRunner{verify: func() error { return nil }}
+			interrupted := errors.New("gateway cleanup interrupted")
+			calls := 0
+			p.SetCleanup("backend", func(context.Context, model.Instance) error {
+				calls++
+				if scenario == "interrupted" && calls == 1 {
+					return interrupted
+				}
+				return nil
+			})
+			m := validPortableManifest()
+			m.Instance.ID, m.BackupSeriesID, m.MigrationToken = uuid.NewString(), uuid.NewString(), uuid.NewString()
+			m.Instance.RootFSSizeBytes = 512
+			files := map[string][]byte{"rootfs.img": make([]byte, 512)}
+			if scenario != "root" {
+				m.Version = 6
+				m.Volumes = []VolumeInfo{{ID: "db", SizeBytes: 512, Attached: true}}
+				files["volumes/db/data.img"] = make([]byte, 512)
+			}
+			opts := ImportOptions{MigrationPeer: "peer", Storage: "btrfs"}
+			if scenario == "ordinary" {
+				opts = ImportOptions{}
+			}
+			stream := portableArtifactTestStream(t, m, files)
+			i, _, err := p.ImportInstanceWithOptions(ctx, model.Actor{}, bytes.NewReader(stream), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			discard := func() (model.CleanupReceipt, error) {
+				return p.DiscardMigrationTarget(ctx, i.Name, m.MigrationToken, i.ID)
+			}
+			confirm := func() error {
+				return p.store.ConfirmBackupSeries(ctx, i.ID, m.Instance.ID, m.MigrationToken, "peer", "")
+			}
+			if scenario == "confirmed" {
+				if err := confirm(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "started" {
+				i.StartRequestID, i.StartBootID = uuid.NewString(), uuid.NewString()
+				if err := p.store.UpdateInstance(ctx, i); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "confirmed" || scenario == "started" || scenario == "ordinary" {
+				if _, err := discard(); err == nil || calls != 0 {
+					t.Fatalf("unsafe discard: %v", err)
+				}
+				return
+			}
+			if _, err := p.DiscardMigrationTarget(ctx, i.Name, "other", i.ID); err == nil {
+				t.Fatal("accepted stale token")
+			}
+			if _, err := p.Delete(ctx, i.Name); err == nil {
+				t.Fatal("ordinary deletion bypassed admin confirmation")
+			}
+			checkFences := func() {
+				t.Helper()
+				if _, err := p.Start(ctx, i.Name); err == nil || p.CheckOffsiteOwner(ctx, i) == nil {
+					t.Fatal("target can start or take backups")
+				}
+				if scenario != "root" && p.ChangeVolume(ctx, i.Name, "detach", "db", 0) == nil {
+					t.Fatal("target can detach imported volume")
+				}
+			}
+			checkFences()
+			if scenario == "interrupted" {
+				if _, err := discard(); !errors.Is(err, interrupted) || confirm() == nil {
+					t.Fatalf("unexpected interrupted discard: %v", err)
+				}
+				checkFences()
+			}
+			proof, err := discard()
+			if err != nil || proof.InstanceID != i.ID || !proof.StorageAbsent || !proof.RuntimeAbsent || absentPath(filepath.Join(p.cfg.InstancesDir(), i.Name)) != nil {
+				t.Fatal("missing authoritative cleanup", proof, err)
+			}
+			before := calls
+			if replay, err := discard(); err != nil || replay.RequestID != proof.RequestID || calls != before {
+				t.Fatal("discard replay", replay, err)
+			}
+			replacement, _, err := p.ImportInstanceWithOptions(ctx, model.Actor{}, bytes.NewReader(stream), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := discard(); err == nil || calls != before || replacement.ID == i.ID {
+				t.Fatalf("stale discard reached replacement: %v", err)
+			}
+			if _, err := os.Stat(replacement.RootFSPath); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -230,7 +329,6 @@ func TestOrbCleanupResumesPartialStorageRemoval(t *testing.T) {
 				filepath.Join(backup, "disk"),
 				filepath.Join(cfg.BackupsDir(), "neighbor", "keep"),
 				filepath.Join(cfg.InstancesDir(), "neighbor", "disk", "rootfs.img"),
-				filepath.Join(cfg.SnapshotsDir(), "shared", "instances", inst.Name, "copy"),
 				filepath.Join(cfg.DataDirAbs(), "templates", "owner", "broken-manifest"),
 			}
 			for _, path := range append(append([]string{}, preserved...), inst.RootFSPath) {

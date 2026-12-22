@@ -641,18 +641,6 @@ func checkRecoveryLocks(t *testing.T, a *App, i model.Instance, uploading <-chan
 	wait, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	actor := model.Actor{UserLogin: i.CreatedByUser}
-	// A snapshot must drain the transfer even before other commands queue.
-	lease, err := a.beginCommand()
-	if err != nil {
-		t.Fatal(err)
-	}
-	probe, abort := context.WithTimeout(wait, 100*time.Millisecond)
-	err = lease.PromoteToSnapshot(probe)
-	abort()
-	lease.Release()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal("snapshot passed an in-flight upload", err)
-	}
 	// Use a stale incarnation so neither waiter mutates the resumed guest.
 	stale := i
 	stale.ID = uuid.NewString()
@@ -686,15 +674,6 @@ func checkRecoveryLocks(t *testing.T, a *App, i model.Instance, uploading <-chan
 		}
 	}
 	a.recoveryTransfers.Wait()
-	lease, err = a.beginCommand()
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = lease.PromoteToSnapshot(wait)
-	lease.Release()
-	if err != nil {
-		t.Fatal("snapshot still blocked", err)
-	}
 }
 
 func TestOrbBootstrapTerminalReceiptRequiresGenerationAck(t *testing.T) {

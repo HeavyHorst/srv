@@ -554,8 +554,8 @@ func TestSendArguments(t *testing.T) {
 		parent string
 		want   []string
 	}{
-		{"", []string{"send", "/snap shot"}},
-		{"/base path", []string{"send", "-p", "/base path", "/snap shot"}},
+		{"", []string{"send", "--proto", "2", "--", "/snap shot"}},
+		{"/base path", []string{"send", "--proto", "2", "-p", "/base path", "--", "/snap shot"}},
 	} {
 		if got := sendArgs("/snap shot", tc.parent); !slices.Equal(got, tc.want) {
 			t.Fatalf("send args: %q, want %q", got, tc.want)

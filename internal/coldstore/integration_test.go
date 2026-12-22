@@ -108,11 +108,7 @@ func testBtrfsTwoFilesystems(t *testing.T, compression string) {
 			t.Fatal(err)
 		}
 		defer stream.Close()
-		args := []string{"send"}
-		if parent != "" {
-			args = append(args, "-p", parent)
-		}
-		args = append(args, p)
+		args := sendArgs(p, parent)
 		commands := [][]string{append([]string{"btrfs"}, args...)}
 		if compression == "zstd" {
 			commands = append(commands, []string{"zstd", "-q", "-c"})

@@ -121,8 +121,6 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// A standalone host backup may inherit the runner settings without loading
-// the daemon's environment. The service checks its own settings at startup.
 func (c *Client) TransferBudget(ctx context.Context, expected *transfer.Limits) (transfer.Budget, error) {
 	return transfer.RunnerBudget(ctx, c.httpClient, c.baseURL, expected)
 }

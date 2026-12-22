@@ -31,26 +31,6 @@ func requireImageRoot(i model.Instance) error {
 	return nil
 }
 
-func (p *Provisioner) SnapshotInstances(ctx context.Context) ([]model.Instance, error) {
-	// Deleted VMs have no payload, but their old claims must also be
-	// removed from the snapshot's copy of SQLite.
-	instances, err := p.store.ListInstances(ctx, true)
-	if err != nil {
-		return nil, fmt.Errorf("snapshot instance inventory: %w", err)
-	}
-	for _, i := range instances {
-		if i.RootFSMove != "" {
-			return nil, rootPending(i)
-		}
-		if i.State != model.StateDeleted {
-			if err := p.upgradeFence(i.Name); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return instances, nil
-}
-
 func rootVolume(i model.Instance, b model.RootFSBinding) VolumeInfo {
 	return VolumeInfo{ID: vmrunner.RootClaimID(i.ID), SizeBytes: i.RootFSSizeBytes, Block: vmrunner.BlockVolume{Storage: b.Pool, Token: b.Token, FS: "ext4", SizeBytes: i.RootFSSizeBytes}}
 }

@@ -51,7 +51,7 @@ func TestBackupRelease(t *testing.T) {
 	claims := blockClaims{"a": first, "b": later, "c": other}
 	release := func(generation string, invalidate bool) {
 		t.Helper()
-		if err := claims.releaseBackup(t.Context(), releaseBackupRequest{"vm", generation, invalidate}, registry); err != nil {
+		if err := claims.releaseBackup(t.Context(), releaseBackupRequest{"vm", generation, invalidate, ""}, registry); err != nil {
 			t.Fatal(err)
 		}
 		if claims["b"] != later || claims["c"] != other {
@@ -77,14 +77,14 @@ func TestBackupRelease(t *testing.T) {
 
 func TestBackupPendingGrace(t *testing.T) {
 	start := time.Now()
-	if backupPending.expired(start, time.Time{}) || backupPending.expired(start.Add(pendingBackupGrace-time.Second), start) || !backupPending.expired(start.Add(pendingBackupGrace), start) {
+	if backupPending.expired("", start, time.Time{}) || backupPending.expired("", start.Add(pendingBackupGrace-time.Second), start) || !backupPending.expired("", start.Add(pendingBackupGrace), start) {
 		t.Fatal("pending reference grace not respected")
 	}
-	if !backupRetired.expired(start, time.Time{}) {
+	if !backupRetired.expired("", start, time.Time{}) || !backupRetired.expired("offsite", start, time.Time{}) {
 		t.Fatal("retired reference should be removed immediately")
 	}
 	for _, role := range []backupRole{backupConfirmed, backupEmpty, backupAmbiguous} {
-		if role.expired(start.Add(time.Hour), start) {
+		if role.expired("", start.Add(time.Hour), start) {
 			t.Fatal("expired protected slot", role)
 		}
 	}

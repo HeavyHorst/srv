@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+	"srv/internal/storage"
 )
 
 // DiscardObjects is a LOCAL administrator-only, irreversible recovery operation,
@@ -54,16 +55,28 @@ func DiscardObjects(ctx context.Context, root string, ids []string) error {
 				continue
 			}
 			p := s.path(id)
-			if err := ordinaryDir(p); err != nil {
+			indexed, err := objectLayout(p)
+			if err != nil {
 				return err
 			}
 			st, err := os.Lstat(p)
 			if err != nil || st.Mode().Perm() != 0700 {
 				return errors.New("discard container must be private mode 0700")
 			}
-			children, err := os.ReadDir(p)
-			if err != nil || len(children) != 2 || children[0].Name() != "disk" || children[1].Name() != "manifest.json" {
-				return errors.New("invalid discard object layout")
+			if indexed {
+				// Send pins child before parent. With corrupt manifests we
+				// cannot infer that order, so never wait holding a partial set.
+				pin, err := storage.OpenNoSymlinks(p, unix.O_RDONLY|unix.O_DIRECTORY)
+				if err != nil {
+					return err
+				}
+				defer pin.Close()
+				if err := unix.Flock(int(pin.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+					return fmt.Errorf("pin discard generation %s: %w", id, err)
+				}
+				if _, err := indexArtifacts(filepath.Join(p, "index")); err != nil {
+					return err
+				}
 			}
 			st, err = os.Lstat(filepath.Join(p, "manifest.json"))
 			if err != nil {
@@ -83,6 +96,9 @@ func DiscardObjects(ctx context.Context, root string, ids []string) error {
 		}
 		// Validate the entire disposition before any irreversible action. Fence
 		// the entire set before renaming even its first member.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		for _, id := range ids {
 			if _, err := s.deletionRecord(id, true); err != nil {
 				return err

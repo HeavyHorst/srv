@@ -1,5 +1,13 @@
 #!/bin/sh
 set -eu
+# Count only local metadata comparisons. Wire sends must carry the data.
+if [ "$1" = send ]; then
+    test "$2" = --proto && test "$3" = 2 || exit 1
+    case " $* " in
+        *' --no-data -p '*)
+            if [ -f /run/local-deltas ]; then echo delta >>/run/local-deltas; fi ;;
+    esac
+fi
 # Only the test runners use this wrapper. Kill source srv at the first
 # attempt to delete the retired parent, after the journal has advanced.
 if [ "$1" = subvolume ] && [ "$2" = delete ] && [ -f /run/cut-prune ]; then
@@ -13,6 +21,13 @@ if [ "$1" = subvolume ] && [ "$2" = delete ] && [ -f /run/cut-prune ]; then
     esac
 fi
 # Hold a real Btrfs receive after the SSH stream has started.
+if [ "$1" = receive ] && [ -f /run/fail-next-receive ]; then
+    # Armed while the commit's live receive is held below. Fail only the
+    # subsequent (sealed) transfer, before an import can be authorized.
+    rm /run/fail-next-receive
+    echo 'injected final receive failure' >&2
+    exit 1
+fi
 if [ "$1" = receive ] && [ -f /run/yield-live ]; then
     rm /run/yield-live
     echo RECEIVING >/dev/ttyS0

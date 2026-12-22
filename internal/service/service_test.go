@@ -35,6 +35,7 @@ import (
 	"srv/internal/model"
 	"srv/internal/nethelper"
 	"srv/internal/provision"
+	"srv/internal/storage"
 	"srv/internal/store"
 	"srv/internal/vmrunner"
 )
@@ -131,7 +132,7 @@ func TestStopSaveStateCommand(t *testing.T) {
 func TestNewRejectsUnsupportedStorageBeforeWritingState(t *testing.T) {
 	cfg := loadServiceTestConfig(t, nil)
 	dir := cfg.DataDirAbs()
-	if err := ensureBtrfsSubvolume(dir); err == nil {
+	if _, err := storage.InspectSubvolume(t.Context(), dir); err == nil {
 		t.Skip("fixture already is a supported btrfs subvolume")
 	}
 	_, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -144,7 +145,7 @@ func TestNewRejectsUnsupportedStorageBeforeWritingState(t *testing.T) {
 	}
 }
 
-func TestBackgroundReconciliationHonorsSnapshotAndBusyInstance(t *testing.T) {
+func TestBackgroundReconciliationSkipsBusyInstance(t *testing.T) {
 	ctx := context.Background()
 	st := newServiceTestStore(t)
 	inst := serviceTestInstance("busy", model.StateAwaitingTailnet, time.Now().UTC())
@@ -154,15 +155,6 @@ func TestBackgroundReconciliationHonorsSnapshotAndBusyInstance(t *testing.T) {
 	// A nil provisioner deliberately makes any attempt to touch the protected
 	// instance fail. The sweep must skip it before invoking lifecycle code.
 	app := &App{store: st, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	lease, err := app.beginCommand()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := lease.PromoteToSnapshot(ctx); err != nil {
-		t.Fatal(err)
-	}
-	app.reconcileInstances(ctx)
-	lease.Release()
 	unlock := app.lockInstance(inst.Name)
 	done := make(chan struct{})
 	go func() { defer close(done); app.reconcileInstances(ctx) }()
@@ -174,9 +166,6 @@ func TestBackgroundReconciliationHonorsSnapshotAndBusyInstance(t *testing.T) {
 		t.Fatal("background sweep blocked behind interactive command")
 	}
 	unlock()
-	if app.inFlight != 0 {
-		t.Fatalf("background leaked snapshot lease: %d", app.inFlight)
-	}
 	got, err := st.GetInstance(ctx, inst.Name)
 	if err != nil || !reflect.DeepEqual(got, inst) {
 		t.Fatalf("protected instance changed: %#v %v", got, err)
@@ -335,7 +324,7 @@ func TestAuthorize(t *testing.T) {
 
 func TestAdminCommandRoles(t *testing.T) {
 	app := &App{cfg: config.Config{AllowedUsers: []string{"owner", "ops"}, AdminUsers: []string{"ops", "other-admin"}}}
-	for _, command := range []string{"pool", "integration", "wazuh", "external-backup"} {
+	for _, command := range []string{"pool", "integration", "wazuh"} {
 		for _, login := range []string{"outsider", "owner", "other-admin", "ops"} {
 			allowed, reason := app.authorize(model.Actor{UserLogin: login}, command)
 			if allowed != (login == "ops") {
@@ -1476,8 +1465,8 @@ func TestHelpResultIncludesLifecycleCommands(t *testing.T) {
 		"backup create <name>",
 		"backup list <name>",
 		"backup delete <name> <backup-id>",
-		"List generation IDs and receipts.",
-		"Verify all file hashes in the selected generation.",
+		"backup list NAME --store STORE",
+		"backup verify ID --store STORE",
 		"export <name>",
 		"import",
 		"logs <name> [serial|firecracker]",
@@ -1529,7 +1518,6 @@ func TestMaybeUnsupportedJSONCommand(t *testing.T) {
 		{name: "logs json rejected", command: "logs", format: outputFormatJSON, wantRejected: true, wantStderr: "logs does not support --json\n"},
 		{name: "export json rejected", command: "export", format: outputFormatJSON, wantRejected: true, wantStderr: "export does not support --json\n"},
 		{name: "import json rejected", command: "import", format: outputFormatJSON, wantRejected: true, wantStderr: "import does not support --json\n"},
-		{name: "snapshot json rejected", command: "snapshot", format: outputFormatJSON, wantRejected: true, wantStderr: "snapshot does not support --json\n"},
 		{name: "help json allowed", command: "help", format: outputFormatJSON},
 		{name: "top json rejected", command: "top", format: outputFormatJSON, wantRejected: true, wantStderr: "top does not support --json\n"},
 		{name: "list json allowed", command: "list", format: outputFormatJSON, wantRejected: false},
@@ -1570,7 +1558,7 @@ func TestDispatchHelpPermissions(t *testing.T) {
 		{"disk move", true, true}, {"create", false, true},
 		{"volume grow", true, true}, {"volume create", false, true}, {"volume attach", false, true},
 		{"volume policy", true, true}, {"volume move", true, true},
-		{"volume delete", false, true}, {"migration abort", true, true}, {"integration list", true, true}, {"orb bootstrap", false, false}, {"external-backup restore-vm", true, false}, {"help", false, true},
+		{"volume delete", false, true}, {"migration abort", true, true}, {"integration list", true, true}, {"orb bootstrap", false, false}, {"help", false, true},
 	} {
 		for _, login := range []string{"ops", "owner"} {
 			actor := model.Actor{UserLogin: login}
@@ -3604,10 +3592,8 @@ func TestExternalPolicyLossStopsOnlyThatGuest(t *testing.T) {
 	}
 }
 
-// The watchdog's persisting stop honours the snapshot barrier and is bound to
-// the checked incarnation; the helper's quarantine is independent of both.
-func TestExternalPolicyLossStopRespectsSnapshotAndIncarnation(t *testing.T) {
-	for _, tc := range []string{"snapshot", "recreated", "restarted"} {
+func TestExternalPolicyLossStopRespectsInstanceLockAndIncarnation(t *testing.T) {
+	for _, tc := range []string{"busy", "recreated", "restarted"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := context.Background()
 			st := newServiceTestStore(t)
@@ -3666,20 +3652,14 @@ func TestExternalPolicyLossStopRespectsSnapshotAndIncarnation(t *testing.T) {
 
 			var current model.Instance
 			switch tc {
-			case "snapshot":
-				lease, err := app.beginCommand()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := lease.PromoteToSnapshot(ctx); err != nil {
-					t.Fatal(err)
-				}
+			case "busy":
+				unlock := app.lockInstance(guest.Name)
 				app.checkExternalPolicies(ctx)
+				unlock()
 				got, err := st.GetInstance(ctx, guest.Name)
 				if verifies.Load() != 1 || stops.Load() != 0 || err != nil || !reflect.DeepEqual(got, guest) {
-					t.Fatalf("snapshot did not defer the stop: verifies=%d stops=%d %#v %v", verifies.Load(), stops.Load(), got, err)
+					t.Fatalf("instance lock did not defer the stop: verifies=%d stops=%d %#v %v", verifies.Load(), stops.Load(), got, err)
 				}
-				lease.Release()
 				// The quarantined TAP keeps failing; the next check stops it.
 				app.checkExternalPolicies(ctx)
 				got, err = st.GetInstance(ctx, guest.Name)

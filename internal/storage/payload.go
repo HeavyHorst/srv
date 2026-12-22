@@ -12,8 +12,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Cutover identifies the one migration allowed to publish during a reservation.
-type Cutover struct{ Name, SourceID, Token, Peer string }
+// Cutover identifies the one migration and side allowed to write during a reservation.
+type Cutover struct {
+	Name, SourceID, Token, Peer string
+	Source                      bool
+}
 
 // PayloadAdmission runs independently in the service and the runner. Count
 // non-yielding waiters before they queue on the inherited cross-process flock.

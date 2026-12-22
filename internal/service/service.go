@@ -39,6 +39,7 @@ import (
 	"srv/internal/front"
 	"srv/internal/host"
 	"srv/internal/model"
+	"srv/internal/offsite"
 	"srv/internal/provision"
 	"srv/internal/storage"
 	"srv/internal/store"
@@ -65,13 +66,10 @@ type App struct {
 	integrationGateway *integrationGatewayManager
 	ampConnectGateway  *ampConnectGatewayManager
 	gatewayMu          sync.Mutex // Covers inventory reads through reconciliation and cleanup.
-	commandMu          sync.Mutex
-	commandCond        *sync.Cond
-	snapshotOn         bool
-	cutoverOn          bool
-	inFlight           int
+	cutoverMu          sync.Mutex
 	recoveryTransfers  sync.WaitGroup
 	backupJobs         backupJobs
+	backupSchedule     scheduleState
 	mu                 sync.Mutex
 	lockMu             sync.Mutex
 	locks              map[string]*instanceLockEntry
@@ -351,7 +349,7 @@ func maybeUnsupportedJSONCommand(command string, format outputFormat) (commandRe
 		return commandResult{}, nil, false
 	}
 	switch command {
-	case "logs", "export", "import", "snapshot", "external-backup", "top", "migrate":
+	case "logs", "export", "import", "top", "migrate":
 		result, err := unsupportedJSONResult(command)
 		return result, err, true
 	default:
@@ -459,11 +457,8 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	if err := storage.ValidatePath(cfg.DataDirAbs()); err != nil {
 		return nil, err
 	}
-	if err := ensureBtrfsSubvolume(cfg.DataDirAbs()); err != nil {
-		return nil, fmt.Errorf("btrfs-only storage requires a prepared data subvolume; see the storage migration runbook: %w", err)
-	}
 	if _, err := storage.InspectSubvolume(context.Background(), cfg.DataDirAbs()); err != nil {
-		return nil, fmt.Errorf("inspect data subvolume identity: %w", err)
+		return nil, fmt.Errorf("btrfs-only storage requires a prepared data subvolume; see the storage migration runbook: %w", err)
 	}
 	for _, dir := range []string{cfg.DataDirAbs(), cfg.StateDir(), cfg.ImagesDir(), cfg.InstancesDir(), cfg.BackupsDir(), cfg.TSNetDir()} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -625,11 +620,6 @@ func (a *App) Run(ctx context.Context) error {
 		},
 	}
 
-	// Admit startup mutations before SSH can admit a snapshot command.
-	startupLease, err := a.beginCommand()
-	if err != nil {
-		return err
-	}
 	g, groupCtx := errgroup.WithContext(ctx)
 	if a.cfg.MetricsAddr != "" {
 		g.Go(func() error { return a.runMetrics(groupCtx) })
@@ -644,7 +634,6 @@ func (a *App) Run(ctx context.Context) error {
 	})
 	g.Go(func() error {
 		a.restoreInstances(groupCtx)
-		startupLease.Release()
 		if err := a.provisioner.ResumeMonitoring(groupCtx); err != nil {
 			a.log.Error("resume wazuh monitoring", "err", err)
 		}
@@ -660,6 +649,10 @@ func (a *App) Run(ctx context.Context) error {
 				return nil
 			})
 		}
+		g.Go(func() error {
+			a.runBackupSchedule(groupCtx, offsite.StoresPath)
+			return nil
+		})
 		a.runReconciliation(groupCtx)
 		return nil
 	})
@@ -779,16 +772,9 @@ func (a *App) checkExternalPolicies(ctx context.Context) {
 	}
 }
 
-// stopAfterPolicyLoss stops the checked incarnation only. Like reconciliation
-// it takes the snapshot barrier and never waits for a busy instance; a
-// deferred stop is retried on the next check while the TAP stays down.
+// stopAfterPolicyLoss stops the checked incarnation only. A busy instance
+// is retried on the next check while the TAP stays down.
 func (a *App) stopAfterPolicyLoss(ctx context.Context, checked model.Instance) {
-	lease, err := a.beginCommand()
-	if err != nil {
-		a.log.Warn("external-only guest quarantined; stop deferred", "name", checked.Name, "err", err)
-		return
-	}
-	defer lease.Release()
 	unlock := a.acquireInstance(checked.Name, false)
 	if unlock == nil {
 		a.log.Warn("external-only guest quarantined; stop deferred behind a running command", "name", checked.Name)
@@ -808,8 +794,8 @@ func (a *App) stopAfterPolicyLoss(ctx context.Context, checked model.Instance) {
 	}
 }
 
-// Background work participates in the snapshot barrier and never queues behind
-// a busy instance. Each guest gets a bounded attempt, then yields to commands.
+// Background work skips busy instances. Each guest gets a bounded attempt,
+// then yields to commands.
 func (a *App) runReconciliation(ctx context.Context) {
 	defer a.recoveryTransfers.Wait()
 	ticker := time.NewTicker(30 * time.Second)
@@ -833,29 +819,22 @@ func (a *App) reconcileInstances(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		lease, err := a.beginCommand()
-		if err != nil {
-			return
-		} // A snapshot owns the mutation barrier.
 		unlock := a.acquireInstance(candidate.Name, false)
 		if unlock == nil {
-			lease.Release()
 			continue
 		}
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
 		_, offload, err := a.provisioner.ReconcileInstanceForSweep(attempt, candidate.Name)
 		cancel()
 		if offload {
-			// Keep both locks through the transfer without delaying other guests.
+			// Keep the instance lock through the transfer without delaying other guests.
 			a.recoveryTransfers.Go(func() {
-				defer lease.Release()
 				defer unlock()
 				a.provisioner.OffloadAfterStop(ctx, candidate.Name)
 			})
 			continue
 		}
 		unlock()
-		lease.Release()
 		if err != nil && ctx.Err() == nil {
 			a.log.Warn("background instance reconciliation", "name", candidate.Name, "err", err)
 		}
@@ -870,19 +849,12 @@ func (a *App) handleSession(sess gssh.Session) {
 	if len(rawArgs) > 0 {
 		command = rawArgs[0]
 	}
-	// Data only: the already-authorized receiving command holds the lease,
-	// owns the operation and supplies all metadata, never this connection.
+	// Data only: the already-authorized receiving command owns the
+	// operation and supplies all metadata, never this connection.
 	if command == "migration-stream" && len(rawArgs) == 1 {
 		a.acceptMigrationStream(sess)
 		return
 	}
-	lease, err := a.beginCommand()
-	if err != nil {
-		_, _ = io.WriteString(sess.Stderr(), err.Error()+"\n")
-		_ = sess.Exit(1)
-		return
-	}
-	defer lease.Release()
 	argsJSON, _ := json.Marshal(rawArgs)
 	audit := model.CommandAudit{
 		CreatedAt:  started,
@@ -902,8 +874,6 @@ func (a *App) handleSession(sess gssh.Session) {
 		if err != nil {
 			audit.ErrorText = err.Error()
 		}
-		lease.Release()
-		defer a.beginAudit().Release()
 		if derr := a.store.RecordCommand(context.Background(), audit); derr != nil {
 			a.log.Error("record command audit", "err", derr)
 		}
@@ -1026,9 +996,6 @@ func (a *App) handleSession(sess gssh.Session) {
 			_ = sess.Exit(2)
 			return
 		}
-		if logsReq.follow {
-			lease.Release()
-		}
 		exitCode, err := a.handleLogsSession(sess, actor, logsReq)
 		finalize(actor, true, reason, err)
 		if exitCode == 0 && err != nil {
@@ -1038,7 +1005,6 @@ func (a *App) handleSession(sess gssh.Session) {
 		return
 	}
 	if req.args[0] == "top" {
-		lease.Release()
 		exitCode, err := a.handleTopSession(sess, actor, req.args)
 		finalize(actor, true, reason, err)
 		if exitCode == 0 && err != nil {
@@ -1065,32 +1031,6 @@ func (a *App) handleSession(sess gssh.Session) {
 		_ = sess.Exit(exitCode)
 		return
 	}
-	if command == "external-backup" {
-		err := a.externalBackup(sess, actor, req.args[1:], lease)
-		finalize(actor, true, reason, err)
-		if err != nil {
-			fmt.Fprintln(sess.Stderr(), err)
-			_ = sess.Exit(1)
-			return
-		}
-		_ = sess.Exit(0)
-		return
-	}
-	if req.args[0] == "snapshot" {
-		result, err := a.cmdSnapshot(sess.Context(), req.args, lease)
-		if result.stdout != "" {
-			_, _ = io.WriteString(sess, result.stdout)
-		}
-		if result.stderr != "" {
-			_, _ = io.WriteString(sess.Stderr(), result.stderr)
-		}
-		finalize(actor, true, reason, err)
-		if result.exitCode == 0 && err != nil {
-			result.exitCode = 1
-		}
-		_ = sess.Exit(result.exitCode)
-		return
-	}
 
 	result, err := a.dispatch(sess.Context(), actor, req)
 	if result.stdout != "" {
@@ -1113,7 +1053,7 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 		return func() {}
 	}
 	switch args[0] {
-	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "snapshot", "external-backup", "restore", "export", "migration", "migrate", "project-template":
+	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "migrate", "project-template":
 	case "orb":
 		if len(args) < 2 || args[1] != "bootstrap" {
 			return func() {}
@@ -1404,7 +1344,7 @@ func (a *App) cmdWazuh(ctx context.Context, actor model.Actor, args []string, ou
 
 func (a *App) cmdBackup(ctx context.Context, actor model.Actor, args []string, outFormat outputFormat) (commandResult, error) {
 	if isOffsiteBackup(args) {
-		return a.cmdOffsiteBackup(ctx, actor, args, outFormat, "/etc/srv/backup-stores.json")
+		return a.cmdOffsiteBackup(ctx, actor, args, outFormat, offsite.StoresPath)
 	}
 	action, name, backupID, err := parseBackupArgs(args)
 	if err != nil {
@@ -1415,6 +1355,19 @@ func (a *App) cmdBackup(ctx context.Context, actor model.Actor, args []string, o
 	}
 
 	switch action {
+	case "verify-local":
+		unlock := a.lockInstance(name)
+		defer unlock()
+		if _, err := a.lookupVisibleInstance(ctx, actor, name); err != nil {
+			return missingInstanceResult("backup", name, err)
+		}
+		if err := a.provisioner.VerifyBackup(ctx, name, backupID); err != nil {
+			return commandResult{stderr: err.Error() + "\n", exitCode: 1}, err
+		}
+		if outFormat == outputFormatJSON {
+			return jsonResult(backupDeleteResponseJSON{Action: "backup-verified", Instance: name, BackupID: backupID})
+		}
+		return commandResult{stdout: fmt.Sprintf("backup-verified: %s\nbackup-id: %s\n", name, backupID)}, nil
 	case "create":
 		unlock := a.lockInstance(name)
 		defer unlock()
@@ -2964,16 +2917,20 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"backup create <name>", "Back up a normal VM, not an Orb (stop the VM first for safety)."},
 				{"backup list <name>", "List backups for a normal VM, not an Orb."},
 				{"backup delete <name> <backup-id>", "Delete a backup of a normal VM, not an Orb."},
+				{"backup verify-local <name> <backup-id>", "Read and verify all indexed disks in a local backup."},
 				{"restore <name> <backup-id> [--storage POOL|btrfs]" + volumeTargetUsage, "Restore a normal VM, preserving its root storage by default. Block volumes and storage targets require admin access. Raw data targets require --confirm-raw-overwrite."},
 				{"export <name>", "Export instance as a portable archive to stdout. Managed roots require admin access."},
 				{"import [--storage POOL|btrfs] [--pool POOL | --fixed-memory]", "Import a stopped instance. Managed roots require explicit storage (admin)."},
-				{"migrate NAME --to HOST [--cold [--storage POOL|btrfs] | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE]", "Migrate to a pinned destination. Managed roots require cold migration and explicit storage (admin)."},
-				{"migrate status|sync|commit|abort NAME", "Manage pre-copy on this host."},
+				{"migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--storage POOL|btrfs] [--max-downtime DURATION] [--bandwidth RATE]", "Migrate to a pinned destination. Managed roots require explicit destination storage (admin)."},
+				{"migrate status|verify|sync|commit|abort NAME", "Manage pre-copy on this host."},
+				{"migrate commit NAME --sparse", "Use the live pack estimate and allow local reboot on failure before release."},
+				{"migration return NAME TOKEN [--repair]", "Resolve an unreleased sparse cutover. Direct admin --repair fences an absent return boot without restarting."},
 				{"migrate abort NAME --job-id ID", "Retry a pending cleanup from migrate status."},
 				{"migration status NAME", "Inspect source migration state."},
 				{"migration receipt NAME", "Read the destination import receipt."},
 				{"migration prepare NAME TARGET TOKEN [--storage POOL|btrfs] [--pool POOL | --fixed-memory]", "Fence the stopped source for migration."},
 				{"migration complete NAME TOKEN", "Complete the migration after verifying the destination."},
+				{"migration discard-target NAME TOKEN UUID --confirm-source-not-completed", "Direct destination admin only: destroy a never-started unconfirmed import and its volumes after stopping the coordinator and verifying the source has not completed."},
 				{"migration cancel-precopy NAME JOB_ID", "Direct source only: retire a pre-copy after coordinator or login loss. Remote stages remain for cleanup."},
 				{"migration abort NAME TOKEN --confirm-destination-destroyed", "Release the source only after destroying every destination copy."},
 			},
@@ -3007,7 +2964,8 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"pool inspect <name>", "Show memory pool details and member VMs."},
 				{"pool delete <name>", "Delete an empty memory pool."},
 				{"status", "Show host capacity and allocation summary."},
-				{"snapshot create [--automatic]", "Create a read-only Btrfs snapshot including portable LV images. Finish pending disk moves first. --automatic uses scheduled backup priority. Stop VMs with offline volumes or non-excluded raw disks first."},
+				{"backup init --store STORE", "Assign or read a persistent store UUID before enabling policies or incremental backups."},
+				{"backup schedule [--dry-run]", "Show this backend's backup schedule. --dry-run checks replacement data and previews policy retention."},
 				{"backup create NAME --store STORE [--freeze] [--wait]", "Start an offsite backup job. Use --wait to return the result instead of a job ID. --freeze fails without guaranteed guest thaw."},
 				{"backup list NAME --store STORE", "List offsite backups and instance UUIDs even if the VM no longer exists."},
 				{"backup restore ID NEWNAME --store STORE [--storage POOL|btrfs]" + volumeTargetUsage + " [--wait]", "Restore a new stopped VM. Managed roots require explicit storage. A raw:ALIAS target requires --confirm-raw-overwrite."},
@@ -3017,14 +2975,6 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"backup purge --store STORE --instance-id UUID (--dry-run | --confirm) [--wait]", "Preview or permanently delete all offsite generations for one instance UUID, including the last. Local backups are untouched."},
 				{"backup status JOB", "Show the current state or result of a recent offsite job on this server."},
 				{"backup watch JOB", "Wait for an offsite job and return its result or failure."},
-				{"external-backup run", "Back up the host and wait for the vault receipt. The same restrictions as snapshot create apply."},
-				{"external-backup status", "Show the last acknowledged checkpoint."},
-				{"external-backup list", "List generation IDs and receipts."},
-				{"external-backup verify ID RECEIPT", "Verify all file hashes in the selected generation."},
-				{"external-backup restore-test ID RECEIPT", "Reconstruct and check a disposable copy."},
-				{"external-backup export-vm ID RECEIPT NAME", "Write a portable VM archive to stdout."},
-				{"external-backup restore-vm ID RECEIPT NAME [--storage POOL|btrfs] [--pool POOL | --fixed-memory]" + volumeTargetUsage, "Recover a VM stopped. Refuses an existing VM. Volume targets accept a pool alias, btrfs or raw:ALIAS (requires --confirm-raw-overwrite)."},
-				{"external-backup maintain [--apply]", "Preview expiration. --apply tests recovery and prunes expired backups."},
 				{"wazuh enable <name>", "Opt a VM in to Wazuh enrollment; VMs are opted out by default."},
 				{"wazuh disable <name>", "Opt a VM out of Wazuh enrollment again."},
 			},
@@ -3042,6 +2992,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 			}
 			allowed, _ := a.authorize(actor, cmd)
 			admin := group.header == "ADMIN COMMANDS" || adminCommand(cmd) || strings.HasPrefix(e.synopsis, "migration abort ") ||
+				strings.HasPrefix(e.synopsis, "migration discard-target ") ||
 				strings.HasPrefix(e.synopsis, "migration cancel-precopy ") ||
 				strings.HasPrefix(e.synopsis, "disk move ") ||
 				strings.HasPrefix(e.synopsis, "volume grow ") || strings.HasPrefix(e.synopsis, "volume policy ") || strings.HasPrefix(e.synopsis, "volume move ")
@@ -3728,7 +3679,7 @@ func lifecycleReadyResult(action string, inst model.Instance) commandResult {
 }
 
 func adminCommand(command string) bool {
-	return command == "snapshot" || command == "external-backup" || command == "status" || command == "integration" || command == "pool" || command == "wazuh"
+	return command == "status" || command == "integration" || command == "pool" || command == "wazuh"
 }
 
 func (a *App) authorize(actor model.Actor, command string) (bool, string) {
@@ -3828,7 +3779,7 @@ func parseBackupArgs(args []string) (string, string, string, error) {
 			return "", "", "", errors.New(backupUsage())
 		}
 		return args[1], args[2], "", nil
-	case "delete":
+	case "delete", "verify-local":
 		if len(args) != 4 {
 			return "", "", "", errors.New(backupUsage())
 		}
@@ -3982,7 +3933,7 @@ func resizeUsage() string {
 }
 
 func backupUsage() string {
-	return "usage: backup <create|list> <name> | backup delete <name> <backup-id>"
+	return "usage: backup <create|list> <name> | backup <delete|verify-local> <name> <backup-id>"
 }
 
 func restoreUsage() string {

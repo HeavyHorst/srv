@@ -3,8 +3,11 @@ package vmrunner
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +22,61 @@ type backupRef struct {
 	Size, ThinID                          int64
 }
 
+// The empty scope is the existing local backup, stored in its original
+// registry fields. Each store/series gets an independent pair of slots.
+type backupSlots struct{ Confirmed, Pending backupRef }
+
+func (c *blockClaim) slots(scope string) backupSlots {
+	if scope == "" {
+		return backupSlots{c.ConfirmedBackup, c.PendingBackup}
+	}
+	if c.Offsite == nil {
+		return backupSlots{}
+	}
+	return (*c.Offsite)[scope]
+}
+
+func (c *blockClaim) setSlots(scope string, slots backupSlots) {
+	if scope == "" {
+		c.ConfirmedBackup, c.PendingBackup = slots.Confirmed, slots.Pending
+		return
+	}
+	// Promotion is planned on a copy before committing the entire group.
+	refs := make(map[string]backupSlots)
+	if c.Offsite != nil {
+		maps.Copy(refs, *c.Offsite)
+	}
+	if slots == (backupSlots{}) {
+		delete(refs, scope)
+	} else {
+		refs[scope] = slots
+	}
+	c.Offsite = nil
+	if len(refs) != 0 {
+		c.Offsite = &refs
+	}
+}
+
+func (c *blockClaim) backups(yield func(string, backupSlots) bool) {
+	if !yield("", c.slots("")) || c.Offsite == nil {
+		return
+	}
+	for scope, slots := range *c.Offsite {
+		if !yield(scope, slots) {
+			return
+		}
+	}
+}
+
+func (c *blockClaim) hasBackupToken(token string) bool {
+	for _, slots := range c.backups {
+		if token == slots.Confirmed.Token || token == slots.Pending.Token {
+			return true
+		}
+	}
+	return false
+}
+
 type backupRole uint8
 
 const (
@@ -31,17 +89,25 @@ const (
 
 // The second slot holds either a new candidate or the old parent awaiting
 // deletion after the atomic swap. Only the former can be confirmed.
-func (c *blockClaim) backupRole(ref backupRef) backupRole {
+func (c *blockClaim) backupRole(scope string, ref backupRef) backupRole {
+	slots := c.slots(scope)
+	if ref.Token != "" {
+		for other, pair := range c.backups {
+			if other != scope && (pair.Confirmed.Token == ref.Token || pair.Pending.Token == ref.Token) {
+				return backupAmbiguous
+			}
+		}
+	}
 	switch {
 	case ref == (backupRef{}):
 		return backupEmpty
-	case ref.Token == "" || ref.Identity == "" || ref.Token == c.SnapshotToken ||
-		c.PendingBackup.Token == c.ConfirmedBackup.Token ||
-		ref.Generation != "" && c.PendingBackup.Generation == c.ConfirmedBackup.Generation:
+	case ref.Token == "" || ref.Identity == "" || ref.Token == c.SnapshotToken || c.hasMigrationToken(ref.Token) ||
+		slots.Pending.Token == slots.Confirmed.Token ||
+		ref.Generation != "" && slots.Pending.Generation == slots.Confirmed.Generation:
 		return backupAmbiguous
-	case ref == c.ConfirmedBackup && ref.Generation != "":
+	case ref == slots.Confirmed && ref.Generation != "":
 		return backupConfirmed
-	case ref != c.PendingBackup:
+	case ref != slots.Pending:
 		return backupAmbiguous
 	case ref.Generation == "":
 		return backupRetired
@@ -116,15 +182,10 @@ func (c blockClaim) backupIdentity(ctx context.Context, pool thinPool, generatio
 	if len(s.attr) != 10 || s.attr[0:2] != "Vr" || s.attr[8] != '-' || active && s.healthy() != nil || !active && s.attr[4] != '-' {
 		return empty, errors.New("invalid thin backup state")
 	}
-	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "vg_uuid,lv_uuid,pool_lv_uuid,thin_id,lv_size", c.snapshotLV().lv())
-	if err != nil {
-		return empty, err
-	}
-	f := strings.Split(report, ":")
-	if len(f) != 5 || "dm/uuid:LVM-"+strings.ReplaceAll(f[0]+f[1], "-", "") != s.identity || "LVM-"+strings.ReplaceAll(f[0]+f[2], "-", "") != pool.uuid || f[4] != strconv.FormatInt(c.Block.SizeBytes, 10) {
+	if s.poolUUID != pool.uuid || s.size != strconv.FormatInt(c.Block.SizeBytes, 10) {
 		return empty, errors.New("backup identity mismatch")
 	}
-	id, err := strconv.ParseInt(f[3], 10, 25)
+	id, err := strconv.ParseInt(s.thinID, 10, 25)
 	if err != nil || id <= 0 {
 		return empty, errors.New("invalid thin id")
 	}
@@ -153,8 +214,9 @@ func (c blockClaim) setBackupActive(ctx context.Context, pool thinPool, ref back
 	return nil
 }
 
-func (claims blockClaims) dropRef(ctx context.Context, c *blockClaim, ref *backupRef, registry string) error {
-	switch c.backupRole(*ref) {
+func (claims blockClaims) dropRef(ctx context.Context, c *blockClaim, scope string, ref backupRef, registry string) error {
+	role := c.backupRole(scope, ref)
+	switch role {
 	case backupEmpty:
 		return nil
 	case backupAmbiguous:
@@ -165,29 +227,41 @@ func (claims blockClaims) dropRef(ctx context.Context, c *blockClaim, ref *backu
 	if err := claims.deleteSnapshotLV(ctx, old, ref.Identity, nil); err != nil {
 		return err
 	}
-	*ref = backupRef{}
+	slots := c.slots(scope)
+	if role == backupConfirmed {
+		slots.Confirmed = backupRef{}
+	} else {
+		slots.Pending = backupRef{}
+	}
+	c.setSlots(scope, slots)
 	claims[c.Block.Token] = *c
 	return atomicColdJSON(registry, claims, 0600)
 }
 
 func (claims blockClaims) dropBackups(ctx context.Context, c *blockClaim, registry string) error {
-	if err := claims.dropRef(ctx, c, &c.PendingBackup, registry); err != nil {
-		return err
+	for scope, slots := range c.backups {
+		for _, ref := range []backupRef{slots.Pending, slots.Confirmed} {
+			if err := claims.dropRef(ctx, c, scope, ref, registry); err != nil {
+				return err
+			}
+		}
 	}
-	return claims.dropRef(ctx, c, &c.ConfirmedBackup, registry)
+	return nil
 }
 
 // Plan on a copy. Publish the whole group only after verifying every LV.
-func (c blockClaim) promoteBackup(generation string) (blockClaim, error) {
-	parent := c.backupRole(c.ConfirmedBackup)
-	if parent == backupConfirmed && c.ConfirmedBackup.Generation == generation {
+func (c blockClaim) promoteBackup(scope, generation string) (blockClaim, error) {
+	slots := c.slots(scope)
+	parent := c.backupRole(scope, slots.Confirmed)
+	if parent == backupConfirmed && slots.Confirmed.Generation == generation {
 		return c, nil
 	}
-	if parent == backupAmbiguous || c.SnapshotToken != "" || c.PendingBackup.Generation != generation || c.backupRole(c.PendingBackup) != backupPending {
+	if parent == backupAmbiguous || c.SnapshotToken != "" || slots.Pending.Generation != generation || c.backupRole(scope, slots.Pending) != backupPending {
 		return c, errors.New("no matching pending backup")
 	}
-	c.ConfirmedBackup, c.PendingBackup = c.PendingBackup, c.ConfirmedBackup
-	c.PendingBackup.Generation = "" // A delayed confirmation cannot promote the retired parent.
+	slots.Confirmed, slots.Pending = slots.Pending, slots.Confirmed
+	slots.Pending.Generation = "" // A delayed confirmation cannot promote the retired parent.
+	c.setSlots(scope, slots)
 	return c, nil
 }
 
@@ -204,7 +278,7 @@ func (b backupRequest) confirm(ctx context.Context, p blockPolicy, claims blockC
 		if !strings.Contains(c.Target, "/") || !p.trackBackup(c.Target) {
 			continue
 		}
-		next, err := c.promoteBackup(b.Generation)
+		next, err := c.promoteBackup(b.Scope, b.Generation)
 		if err != nil {
 			return err
 		}
@@ -216,12 +290,13 @@ func (b backupRequest) confirm(ctx context.Context, p blockPolicy, claims blockC
 			return err
 		}
 		snap := c
-		snap.SnapshotToken = c.PendingBackup.Token
+		pending := c.slots(b.Scope).Pending
+		snap.SnapshotToken = pending.Token
 		ref, err := snap.backupIdentity(ctx, pool, b.Generation, false)
 		if err != nil {
 			return err
 		}
-		if pool.pressure || ref != c.PendingBackup {
+		if pool.pressure || ref != pending {
 			return errors.New("unsafe backup reference")
 		}
 		changed = append(changed, next)
@@ -236,7 +311,7 @@ func (b backupRequest) confirm(ctx context.Context, p blockPolicy, claims blockC
 		return err
 	}
 	for _, c := range changed {
-		if err := claims.dropRef(ctx, &c, &c.PendingBackup, registry); err != nil {
+		if err := claims.dropRef(ctx, &c, b.Scope, c.slots(b.Scope).Pending, registry); err != nil {
 			return err
 		}
 	}
@@ -260,29 +335,68 @@ func (claims blockClaims) releaseBackup(ctx context.Context, b releaseBackupRequ
 		if c.Name != b.Name {
 			continue
 		}
-		ref := &c.PendingBackup
+		slots := c.slots(b.Scope)
+		ref := slots.Pending
 		if ref.Generation != b.Generation {
-			if !b.Invalidate || c.ConfirmedBackup.Generation != b.Generation {
+			if !b.Invalidate || slots.Confirmed.Generation != b.Generation {
 				continue
 			}
-			ref = &c.ConfirmedBackup
+			ref = slots.Confirmed
 		}
 		if token == "" || token != c.Block.Token || c.Identity == "" || c.State != "" {
 			result = errors.Join(result, errors.New("invalid backup origin claim"))
 			continue
 		}
-		result = errors.Join(result, claims.dropRef(ctx, &c, ref, registry))
+		result = errors.Join(result, claims.dropRef(ctx, &c, b.Scope, ref, registry))
 	}
 	return result
 }
 
+// The backend holds its instance lock across publication and this RPC, and
+// the handler holds the VM lock. Even retained stores have no live candidates.
+func (s *Server) pruneOffsiteBlocks(ctx context.Context, name string, keep []string) error {
+	return (blockRegistry{blockDir, loadBlockState}).pruneOffsite(ctx, name, keep)
+}
+
+func (r blockRegistry) pruneOffsite(ctx context.Context, name string, keep []string) error {
+	registry := filepath.Join(r.dir, "claims.json")
+	if _, err := os.Stat(registry); errors.Is(err, os.ErrNotExist) {
+		return nil // LOCK_EX would create a registry on non-block hosts.
+	} else if err != nil {
+		return err
+	}
+	return r.withLock(ctx, unix.LOCK_EX, false, func(ctx context.Context, _ blockPolicy, claims blockClaims) error {
+		for token, c := range claims {
+			if c.Name != name || c.Offsite == nil {
+				continue
+			}
+			if token == "" || token != c.Block.Token || c.Identity == "" || c.State != "" {
+				return errors.New("invalid backup origin claim")
+			}
+			for scope, slots := range *c.Offsite {
+				if !canonicalColdUUID(scope) {
+					return errors.New("invalid offsite scope")
+				}
+				if err := claims.dropRef(ctx, &c, scope, slots.Pending, registry); err != nil {
+					return err
+				}
+				if !slices.Contains(keep, scope) {
+					if err := claims.dropRef(ctx, &c, scope, slots.Confirmed, registry); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	})
+}
+
 const pendingBackupGrace = 15 * time.Minute
 
-// Start the publication grace period only after acquiring the VM lock: an
-// earlier disk can already be pending while a later disk is still streaming.
-// Startup recovery handles pending slots across runner restarts.
-func (role backupRole) expired(now, firstSeen time.Time) bool {
-	return role == backupRetired || role == backupPending && !firstSeen.IsZero() && now.Sub(firstSeen) >= pendingBackupGrace
+// Only local publication uses a grace period. An offsite upload can outlive
+// the runner's VM lock indefinitely; only the backend can identify orphans.
+func (role backupRole) expired(scope string, now, firstSeen time.Time) bool {
+	return role == backupRetired || scope == "" && role == backupPending && !firstSeen.IsZero() && now.Sub(firstSeen) >= pendingBackupGrace
 }
 
 // A lost confirmation costs a full read, never a false parent.
@@ -312,7 +426,9 @@ func (s *Server) checkBackupPools(ctx context.Context, r blockRegistry, seen map
 	err := r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		state = claims
 		for _, c := range claims {
-			if c.ConfirmedBackup.Token == "" && c.PendingBackup.Token == "" {
+			// A crashed migration comparison can leave a reservation even
+			// when backup tracking is disabled. Only reap backup slots below.
+			if c.ConfirmedBackup.Token == "" && c.PendingBackup.Token == "" && c.Offsite == nil && c.MigrationRefs == ([2]backupRef{}) {
 				continue
 			}
 			if _, ok := reap[c.Target]; ok {
@@ -336,17 +452,20 @@ func (s *Server) checkBackupPools(ctx context.Context, r blockRegistry, seen map
 	}
 	next := make(map[string]time.Time)
 	for token, old := range state {
-		pending := old.PendingBackup
-		if token == "" || token != old.Block.Token || pending.Token == "" && old.ConfirmedBackup.Token == "" {
+		if token == "" || token != old.Block.Token || old.PendingBackup.Token == "" && old.ConfirmedBackup.Token == "" && old.Offsite == nil {
 			continue
 		}
-		since := seen[pending.Token]
-		if !since.IsZero() {
-			next[pending.Token] = since
+		id := old.PendingBackup.Token
+		start := id != "" && seen[id].IsZero()
+		if id != "" && !start {
+			next[id] = seen[id]
 		}
-		role := old.backupRole(pending)
-		candidate := reap[old.Target] || role.expired(time.Now(), since)
-		if !candidate && (pending.Token == "" || !since.IsZero()) {
+		candidate := reap[old.Target]
+		for scope, slots := range old.backups {
+			pending := slots.Pending
+			candidate = candidate || old.backupRole(scope, pending).expired(scope, time.Now(), seen[pending.Token])
+		}
+		if !candidate && !start {
 			continue
 		}
 		wait, cancel := context.WithTimeout(ctx, time.Second)
@@ -354,29 +473,36 @@ func (s *Server) checkBackupPools(ctx context.Context, r blockRegistry, seen map
 		if err == nil {
 			// A pending token is unique. Starting its clock needs no registry
 			// reload; a replacement gets its own clock on the next pass.
-			if pending.Token != "" && since.IsZero() {
-				next[pending.Token] = time.Now()
+			if start {
+				next[id] = time.Now()
 			}
 			if candidate {
 				err = r.withLock(locked, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
-					if claims[token] != old || old.State != "" || old.Identity == "" {
+					if !reflect.DeepEqual(claims[token], old) || old.State != "" || old.Identity == "" {
 						return nil
 					}
 					pool, err := old.readBackupPool(ctx)
 					if err != nil {
 						return err
 					}
-					for _, ref := range []backupRef{pending, old.ConfirmedBackup} {
-						if ref.Token != "" && ref.PoolUUID != pool.uuid {
-							return errors.New("backup pool identity changed")
+					for _, slots := range old.backups {
+						for _, ref := range []backupRef{slots.Pending, slots.Confirmed} {
+							if ref.Token != "" && ref.PoolUUID != pool.uuid {
+								return errors.New("backup pool identity changed")
+							}
 						}
 					}
 					registry := filepath.Join(r.dir, "claims.json")
 					if pool.pressure || !p.trackBackup(old.Target) {
 						return claims.dropBackups(ctx, &old, registry)
 					}
-					if role.expired(time.Now(), since) {
-						return claims.dropRef(ctx, &old, &old.PendingBackup, registry)
+					for scope, slots := range old.backups {
+						pending := slots.Pending
+						if old.backupRole(scope, pending).expired(scope, time.Now(), seen[pending.Token]) {
+							if err := claims.dropRef(ctx, &old, scope, pending, registry); err != nil {
+								return err
+							}
+						}
 					}
 					return nil
 				})

@@ -76,27 +76,27 @@ func TestOffsiteStoreConfig(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"archive":{"directory":"/archive"}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if c, err := readBackupStore(path, "archive"); err != nil || c.Directory != "/archive" {
+	if c, err := offsite.ReadStore(path, "archive"); err != nil || c.Directory != "/archive" {
 		t.Fatalf("named store not loaded: %v", err)
 	}
 	if err := os.Symlink(path, path+".link"); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{path + ".link", filepath.Dir(path)} {
-		if _, err := readBackupStore(p, "archive"); err == nil {
+		if _, err := offsite.ReadStore(p, "archive"); err == nil {
 			t.Errorf("accepted non-regular file %s", p)
 		}
 	}
 	if err := os.WriteFile(path, []byte(`{"archive":{"secret-value":true}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readBackupStore(path, "archive"); err == nil || strings.Contains(err.Error(), "secret-value") {
+	if _, err := offsite.ReadStore(path, "archive"); err == nil || strings.Contains(err.Error(), "secret-value") {
 		t.Errorf("invalid config not rejected safely")
 	}
 	if err := os.Chmod(path, 0640); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readBackupStore(path, "archive"); err == nil || !strings.Contains(err.Error(), "private") {
+	if _, err := offsite.ReadStore(path, "archive"); err == nil || !strings.Contains(err.Error(), "private") {
 		t.Errorf("accepted group-readable file: %v", err)
 	}
 }
@@ -116,7 +116,7 @@ func TestOffsiteDirectoryCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	capture := func(save offsite.SaveDisk) (json.RawMessage, error) {
-		if err := save("volume-db", 512, true, func(_ context.Context, w io.Writer) error {
+		if err := save("volume-db", 512, func(_ context.Context, w io.Writer) error {
 			_, err := w.Write(make([]byte, 512))
 			return err
 		}); err != nil {
@@ -124,7 +124,7 @@ func TestOffsiteDirectoryCommands(t *testing.T) {
 		}
 		return json.RawMessage(`{"version":6,"exported_at":"2026-01-02T00:00:00Z","files":{"rootfs":"rootfs.img"},
 			"volumes":[{"id":"db","size_bytes":512}],"instance":{"id":"01d5dbaf-90a3-43c5-a3c3-431590e772fd",
-			"name":"gone","created_at":"2026-01-01T00:00:00Z","rootfs_size_bytes":4}}`), save("rootfs", 4, false, func(_ context.Context, w io.Writer) error {
+			"name":"gone","created_at":"2026-01-01T00:00:00Z","rootfs_size_bytes":4}}`), save("rootfs", 4, func(_ context.Context, w io.Writer) error {
 				_, err := io.WriteString(w, "disk")
 				return err
 			})
@@ -288,6 +288,15 @@ func TestOffsiteThawWarning(t *testing.T) {
 	}
 }
 
+func TestOffsitePostCommitFailure(t *testing.T) {
+	r := backupResult{Action: "create"}
+	r.finish(r.created(offsite.Info{ID: "committed-id"}, errors.New("secret-url")))
+	res, err := r.render(outputFormatText)
+	if err == nil || !strings.Contains(res.stdout, "backup-id: committed-id") || !strings.Contains(res.stderr, "backup committed; local reference") || strings.Contains(res.stdout+res.stderr, "secret-url") {
+		t.Fatal(res, err)
+	}
+}
+
 func TestOffsiteUnlockFailure(t *testing.T) {
 	unlock := errors.Join(errors.New("secret-url"), offsite.ErrUnlock)
 	created := backupResult{Action: "create"}
@@ -344,7 +353,7 @@ func TestOffsiteJobLifecycle(t *testing.T) {
 	args := []string{"backup", "status", j.initial.JobID}
 	res, err := a.cmdBackup(t.Context(), actor, args, outputFormatJSON)
 	var status backupResult
-	if err != nil || json.Unmarshal([]byte(res.stdout), &status) != nil || status.Status != "running" || status.JobID == "" || a.inFlight != 1 {
+	if err != nil || json.Unmarshal([]byte(res.stdout), &status) != nil || status.Status != "running" || status.JobID == "" {
 		t.Fatalf("status: %+v, %v", res, err)
 	}
 	args[1] = "watch"
@@ -368,9 +377,6 @@ func TestOffsiteJobLifecycle(t *testing.T) {
 		t.Fatal("history must evict completed jobs, not active jobs")
 	}
 	a.backupJobs.shutdown()
-	if a.inFlight != 0 {
-		t.Fatal("leaked gate lease")
-	}
 	for _, action := range []string{"watch", "status"} {
 		args[1] = action
 		res, err := a.cmdBackup(t.Context(), actor, args, outputFormatJSON)
@@ -383,22 +389,14 @@ func TestOffsiteJobLifecycle(t *testing.T) {
 	}
 }
 
-func TestOffsiteGateAndCreateOutput(t *testing.T) {
+func TestOffsiteJobLimitAndCreateOutput(t *testing.T) {
 	a := &App{}
 	for i := range maxBackupJobs {
 		a.backupJobs.jobs = append(a.backupJobs.jobs, &backupJob{initial: backupResult{JobID: strconv.Itoa(i)}, done: make(chan struct{})})
 	}
 	r := offsiteRequest{action: "create", store: "archive", name: "demo", wait: true}
-	if _, err := a.startBackupJob(t.Context(), r, nil); err == nil || a.inFlight != 0 {
-		t.Fatalf("full history: %v, %d in flight", err, a.inFlight)
-	}
-	close(a.backupJobs.jobs[0].done)
-	a.snapshotOn = true
-	if _, err := a.startBackupJob(t.Context(), r, nil); !errors.Is(err, errSnapshotInProgress) {
-		t.Fatalf("snapshot gate: %v", err)
-	}
-	if a.backupJobs.find("0") == nil || len(a.backupJobs.jobs) != maxBackupJobs {
-		t.Fatal("snapshot rejection evicted a completed job")
+	if _, err := a.startBackupJob(t.Context(), r, nil); err == nil {
+		t.Fatal("accepted job with full history of active jobs")
 	}
 	out := r.result()
 	out.ID = "generation"

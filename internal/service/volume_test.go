@@ -181,26 +181,6 @@ func TestOwnerRestoreRetry(t *testing.T) {
 	}
 }
 
-func TestExternalRestoreVolumeTargets(t *testing.T) {
-	app := &App{store: newServiceTestStore(t), cfg: loadServiceTestConfig(t, nil)}
-	app.cfg.AdminUsers = []string{"ops"}
-	inst := serviceTestInstance("alpha", model.StateStopped, time.Now())
-	if err := app.store.CreateInstance(t.Context(), inst); err != nil {
-		t.Fatal(err)
-	}
-	for flags, want := range map[string]string{
-		"--volume-storage data=fast --pool memory --volume-storage logs=btrfs": "refuses to replace",
-		"--fixed-memory --volume-storage data=raw:db":                          "requires --confirm-raw-overwrite",
-		"--fixed-memory --volume-storage data=fast --pool memory":              "memory policy",
-	} {
-		args := strings.Fields("restore-vm id receipt alpha " + flags)
-		sess := newServiceTestSession(t.Context(), "", false, args)
-		if err := app.externalBackup(sess, model.Actor{UserLogin: "ops"}, args, nil); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: %v, want %s", flags, err, want)
-		}
-	}
-}
-
 func TestVolumeBlockAccess(t *testing.T) {
 	ctx := t.Context()
 	st := newServiceTestStore(t)
@@ -299,14 +279,5 @@ func TestVolumeCommand(t *testing.T) {
 	res, err = a.cmdVolume(ctx, owner, strings.Fields("volume create alpha data --size 1G"), outputFormatJSON)
 	if err == nil || !strings.Contains(res.stderr, "stopped VM") {
 		t.Fatalf("create: %+v %v", res, err)
-	}
-}
-
-func TestVolumeSnapshotBarrier(t *testing.T) {
-	a := &App{snapshotOn: true}
-	sess := newServiceTestSession(t.Context(), "", false, strings.Fields("volume delete demo data --confirm"))
-	a.handleSession(sess)
-	if !strings.Contains(sess.stderr.String(), errSnapshotInProgress.Error()) {
-		t.Fatal(sess.stderr.String())
 	}
 }

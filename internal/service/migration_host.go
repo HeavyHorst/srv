@@ -36,25 +36,22 @@ func (a *App) startMigrations(ctx context.Context, publicKey string) (func(), er
 	return stop, nil
 }
 
-// Interactive commands already hold a command lease. Admit each timer round
-// once as well, so a host snapshot cannot interrupt it between steps.
-func (a *App) admitScheduledMigration(login string) (func(), error) {
+func (a *App) admitScheduledMigration(login string) error {
 	if login == "" || identity.IsService(login) && !a.cfg.ProviderNodes.AllowsForwarded(login) {
-		return nil, errors.New("scheduled login no longer configured")
+		return errors.New("scheduled login no longer configured")
 	}
 	if ok, reason := a.authorize(model.Actor{UserLogin: login}, "migrate"); !ok {
-		return nil, errors.New(reason)
+		return errors.New(reason)
 	}
-	lease, err := a.beginCommand()
-	if err != nil {
-		return nil, err
-	}
-	return lease.Release, nil
+	return nil
 }
 
 // Local steps use the same ownership checks and fences as SSH. Never dial
 // ourselves, forward arbitrary commands, or take a target from user input.
 type migrationTransport struct{ app *App }
+
+// Only the in-process router can mark a local prepare as coordinated.
+type localMigrationKey struct{}
 
 func (t migrationTransport) Run(ctx context.Context, h front.Host, actor model.Actor, args []string, in io.Reader, out, stderr io.Writer) error {
 	a := t.app
@@ -74,6 +71,7 @@ func (t migrationTransport) Run(ctx context.Context, h front.Host, actor model.A
 		_, err = a.migrationDisk(ctx, actor, q, in, out)
 		return err
 	case "inspect", "migration":
+		ctx = context.WithValue(ctx, localMigrationKey{}, true)
 		result, err := a.dispatch(ctx, actor, req)
 		if err != nil {
 			return err
@@ -93,6 +91,9 @@ func incomingMigration(args []string) bool {
 	}
 	switch args[0] {
 	case "--json":
+		if len(args) == 7 && args[1] == "migration" && args[2] == "confirm-series" && args[4] != "" && args[5] != "" && args[6] != "" {
+			return true
+		}
 		return args[1] == "import-placement" || len(args) == 5 && args[1] == "migration" && args[2] == "receipt" && args[4] != ""
 	case "start":
 		return len(args) == 4 && args[2] == "--migration-token" && args[3] != ""
@@ -105,7 +106,9 @@ func incomingMigration(args []string) bool {
 			return false
 		}
 		switch q.Action {
-		case "check", "reserve-cutover", "receive-probe", "base-present", "receive-base", "receive-disk", "drop-precopy":
+		case "index-check", "index-status", "index-confirmed", "index-refresh":
+			return q.PreCopy && q.TargetIndex
+		case "check", "reserve-cutover", "receive-probe", "base-present", "receive-base", "receive-disk", "drop-precopy", "stage-ready":
 			return true
 		}
 	}

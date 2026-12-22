@@ -47,19 +47,17 @@ func (p *Provisioner) backupVolumes(ctx context.Context, m *backupManifest, back
 	}
 	if len(volumes) > 0 {
 		dest := filepath.Join(backupDir, "volumes")
-		stage := dest
-		if slices.ContainsFunc(volumes, snapshotLV) {
-			stage += ".work"
-		} else if err := os.Mkdir(stage, 0770); err != nil {
-			return nil, err
+		stage := dest + ".work"
+		if !slices.ContainsFunc(volumes, snapshotLV) {
+			if err := storage.CreateSubvolume(ctx, stage); err != nil {
+				return nil, err
+			}
 		}
 		if err := p.cloneVolumeTree(ctx, name, stage, root, volumes, "", nil); err != nil {
 			return nil, err
 		}
-		if stage != dest {
-			if err := m.sealTree(ctx, dest); err != nil {
-				return nil, err
-			}
+		if err := sealBackupTree(ctx, dest); err != nil {
+			return nil, err
 		}
 		m.Volumes, err = ReadVolumes(dest)
 	}

@@ -13,7 +13,7 @@ but image boot and the Amp connection still need validation on a real srv host.
 | First `spawn` | Create an Orb, wait for its host-only vsock agent, start `amp orb bootstrap` as `user`. |
 | Later `spawn` | Start the same stopped Orb, or reuse the running Orb; restart bootstrap with the fresh token. |
 | `pause` | Shut the Orb down and keep its disk. With `SRV_ORB_RAM_CACHE=true`, also keep its RAM if the host's RAM cache has room. With `ORB_SNAPSHOT_ID`, never keep RAM, and publish an immutable prepared disk template. |
-| `delete` | Remove the native Orb; retain any legacy backups, shared snapshots, project templates and the exact cleanup receipt. |
+| `delete` | Remove the native Orb; retain any legacy backups, project templates and the exact cleanup receipt. |
 
 Orbs use the same Firecracker, capacity accounting and placement infrastructure
 as VMs, but have a separate workload kind and default inventory:
@@ -29,11 +29,9 @@ Names remain unique across both kinds on each backend. Existing records remain
 VMs; they are not inferred or converted from image names. Previously created
 Tailscale-based Orbs need a deliberate rebuild rather than automatic adoption.
 
-Orbs do not support individual backups or restore. `backup create`, `backup list`,
-`backup delete` and `restore` reject Orbs, including for admins. Legacy backups
-are left untouched by deletion and may be cleaned up manually if desired. A reused
-name may also have backups of a former VM. Project templates and shared host
-snapshots are unchanged.
+Orbs are ephemeral. Even admins cannot back them up or restore them with the
+local or offsite VM commands. Deletion leaves project templates and any legacy
+backups untouched. A reused name may also have backups of a former VM.
 
 Common `inspect`, `start`, `stop`, `delete` and capacity commands still
 operate on both kinds. The same list separation applies through srv-front.
@@ -640,8 +638,7 @@ UUID, not a reused name; the original owner and administrators can read it even
 when a different administrator performed deletion. Amp `delete` still records its
 own deletion request before submission. Both paths save the authoritative receipt
 before publishing the deleted state.
-Individual backups, project templates and shared host snapshots remain outside
-deletion scope.
+Deletion does not affect existing backups or project templates.
 
 Failed preflight is rechecked on retry; incomplete SSH deletion resumes under its
 existing fence through srv background reconciliation or another `delete`.
@@ -845,8 +842,7 @@ for a completed migration source or an incomplete destination import.
 
 `never-minted` is derived only for native Orbs with no enrollment-key row and no
 node ID. It says nothing about project-managed Tailscale or external copies.
-Project templates and shared host snapshots are neither scanned nor removed,
-including copies of the Orb's disk/backups. v4 and v5 set `snapshots_absent: false`
+Deletion neither scans nor removes project templates. v4 and v5 set `snapshots_absent: false`
 and `retained_templates: null`: neither makes a copy-erasure or exhaustive template
 inventory claim. Cold-storage cleanup must confirm remote absence; missing local
 files alone do not establish it.

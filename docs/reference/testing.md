@@ -167,7 +167,7 @@ fills a disposable guest disk, checks that an audit write returns `SQLITE_FULL`,
 then frees space and verifies that the same store can write again. It also
 checks recovery of a committed WAL transaction after a process crash.
 The guest tests payload locks and migration snapshots as root, volume transfers
-across filesystems, metrics, snapshot bundles, subvolume operations as UID 1000
+across filesystems, metrics, subvolume operations as UID 1000
 and jail cleanup in isolated mount namespaces. The harness requires a PASS
 line for each test and each unsafe lock path case.
 
@@ -177,6 +177,19 @@ The `release-gate` job fails if either matrix fails or skips. A manual run on
 the default branch builds a Linux amd64 `srv` archive for the tested SHA only
 after the gate passes. Scheduled runs check the gate without building an
 archive. The workflow does not publish releases or restrict manual Git tags.
+
+The `backup` suite uses two QEMU hosts to test offsite VM backups. It boots
+restored guests from S3 and native SSH stores and checks the same marker on
+the root disk and data volume. It also checks the initial and incremental
+RAW uploads to the SSH store and scheduled captures on SSH and S3.
+The `cluster` suite moves a scheduled VM between hosts, checks slot replay
+and boots restores from both sides of the migration on a clean host.
+
+The `lifecycle` suite compares each restored Thin generation against direct
+reads of the stopped VM's LVs. Set `SRV_QEMU_OFFSITE_100G=1` for a sparse
+100 GiB volume. Each `OFFSITE-THIN` line separates capture, full source read
+and restore verification. The verifier streams into SHA-256, so it needs no
+100 GiB temporary file. A scheduled restore test writes and rereads a file.
 
 To enable nested tests:
 
@@ -293,6 +306,9 @@ The mixed-volume host uses two disposable virtual disks for RAW and LVM.
 It fills a separate thin pool past 90%, runs the pool watcher and checks that
 the reference LV disappears while the published backup stays readable. It also
 interrupts a real metadata reservation and checks recovery twice.
+`TestQEMUMigrationSnapshots` discards an extent on the thin origin and checks
+that the next migration delta clears only that extent. On a thick LV it fills
+the COW area after the last read and requires the runner to reject the snapshot.
 
 Each guest checks ext4 growth, its filesystem UUID and a random payload after
 moves through Btrfs and the other pool. The lifecycle runner independently hashes
@@ -325,7 +341,7 @@ removes protection from one disk and expects resume to fail. It checks the
 resumed VMM's memory mapping, then simulates an interrupted unlock and boots
 with `--discard-state`. A clone boots after the template source has been deleted.
 The test checks both data LVs across kernel upgrade and rollback. A fresh host
-restores live and stopped guests from offsite and external backups. It checks
+restores live and stopped guests from offsite VM backups. It checks
 the stopped disks byte for byte and reads a generation marker on each live disk.
 
 To measure the cost of keeping a thin snapshot, run `test/qemu/thin_bench.sh`
@@ -340,8 +356,7 @@ ready. The test switches kernels, fails guest bootstrap and rolls back. It kills
 Firecracker, restarts `srv` during backoff and restarts the runner before draining
 the host. A 20-second guest flush distinguishes forced stops from clean shutdowns.
 
-The source host boots again from the same Btrfs disk. It takes a snapshot,
-reassembles writable copies of its components and starts the VM. After a live
+The source host boots again from the same Btrfs disk. After a live VM
 backup and restore, the test interrupts a portable migration, boots the source
 again and retries. The second host checks the migration receipt and volume
 checksums, including a detached RAW device, before booting. After migration
@@ -367,7 +382,7 @@ The two backends use asymmetric transfer limits. The `TRANSFER capped` line repo
 
 Without the frontend, the driver stops a live receive helper while it holds the storage locks. It waits for a backup to stage its root image before starting a cold migration. The cutover must finish within 60 seconds without the driver releasing the helper. The test then retries the same pending generation, verifies the backup and inspects the migrated VM.
 
-Run `go test -race ./internal/{transfer,vmrunner,provision,service,offsite,hostbackup,coldstore} -run 'Transfer|ColdAndPreCopyMigrationOverSSH|SSHRemoteBudgetWait|Pipeline|ColdHydrateCutover|BackupJob'`. The SSH test sets the sending and receiving host limits in turn, with no job cap, and counts the payload at both ends. The runner writes and verifies three images under a virtual clock. Two pools share a disk budget while the third uses the default group. These tests use temporary files rather than physical LVs.
+Run `go test -race ./internal/{transfer,vmrunner,provision,service,offsite,coldstore} -run 'Transfer|ColdAndPreCopyMigrationOverSSH|SSHRemoteBudgetWait|Pipeline|ColdHydrateCutover|BackupJob'`. The SSH test sets the sending and receiving host limits in turn, with no job cap, and counts the payload at both ends. The runner writes and verifies three images under a virtual clock. Two pools share a disk budget while the third uses the default group. These tests use temporary files rather than physical LVs.
 
 `TestTransferQuotaLifetime` checks the last millisecond of a quota and a failed refill. `TestTransferQuotaThroughput` bounds both elapsed time and the number of requests for 4096 writes. Run `go test ./internal/vmrunner -run '^$' -bench BenchmarkTransferUnix -benchmem` to compare disabled, unrelated and active limits with 1, 4 and 16 jobs. The benchmark sends quota requests over a Unix socket and discards the payload. Compare time per 32 KiB write across runs. Use the cluster test to measure migration throughput.
 
@@ -380,6 +395,29 @@ python3 test/qemu/run.py cluster --kernel "$QEMU_KERNEL" --modules "$MODULE_DIR"
     --busybox /usr/bin/busybox --firecracker "$FIRECRACKER" \
     --guest-kernel "$VMLINUX_A" --logs /tmp/srv-cluster-logs
 ```
+
+To compare migration sources, append `--migration-bench 3 250` to that
+command. This runs only the benchmark, with three repetitions per case and
+a 250 ms pause after each guest write cycle. Repeat with `3 75` for more
+frequent writes. Run one cluster at a time on an otherwise idle host.
+
+Each VM uses the same backend for an 80 MiB root and a 16 or 64 MiB data
+volume, plus a local volume backup. The source rotates between Btrfs, Thin
+and Thick. All cases use a Btrfs target, 8 MiB/s, `--prepare` and an immediate
+`migrate commit` (two live rounds and a final delta). The benchmark checks
+the guest data, source fence and cleanup just like the regular cluster run.
+`LOAD` reports completed write cycles per second up to the last source probe.
+The delay follows synchronous writes, so compare the observed rates too.
+`WARM` reports the guest HTTP gap and total command time. `BENCH` reports
+source runner calls as `tool:count:seconds` (10 ms clock resolution), then
+the median and nearest-rank P95 by case. With three samples P95 is the maximum.
+These small guests measure fixed costs, not production database throughput.
+
+For the sparse Thin comparison, use `--migration-bench 5 250 --migration-large 8192 --block-verify alternate`. This alternates full and incremental verification with an 80 MiB Btrfs root and an 8 GiB Thin data LV without a backup slot. Use `--migration-large all` to add 256, 1024 and 4096 MiB cases. Compare medians; use at least 20 repetitions before reporting P95.
+
+Use `--migration-bench 1 250 --migration-large 102400 --block-verify incremental` for the 100 GiB Thin case. The test creates sparse raw files in `/var/tmp` and resizes the guest staging filesystems between 24 GiB and 256 GiB. It checks interrupted live receive, refusal before shutdown, ordinary commit with enough room, local return and direct sparse commit. `PACK-MATCH` compares full pack hashes independently of the production index. `SPARSE-IO` reports sampled growth and device I/O, not an exact peak. The regular cluster also exercises local return and a fresh direct commit on small disks.
+
+The `btrfs` suite also runs `TestBtrfsIndexedMigration` across two filesystems. It checks 100 incremental generations against full reads, verifies inherited deadlines and exercises receipt recovery. The cluster's shadow runs compare local send counts against the number of successor generations. The first generation uses a full scan on each side.
 
 For a faster check, run `go test ./internal/service -run TestColdAndPreCopyMigrationOverSSH`.
 It uses real SSH and SQLite with a simulated runner. It checks owner permissions,
@@ -421,6 +459,8 @@ and record one successful cutover.
 Cold must send at least 8 MiB. Each pre-copy final stream must stay below
 4 MiB and half the cold stream. Compare the guest probe gap, phase times and NIC bytes from those runs.
 The gap includes probe latency. A single run does not establish a speedup.
+
+The `PRECOPY-ROOT` cases pair each source root (Btrfs, thin, thick) with each data backend. The data backend also selects the target root. Extra disks arrive as images. Before boot, the test compares full hashes of the root, database, backup slot and, where present, WAL and detached archive. It exhausts the source VG during WAL snapshot creation, retries the pending generation and checks that the backup and migration parents remain distinct. The `thin-cold` and `thin-live` runs use the same writer and 8 MiB/s cap. `THIN-LIVE` reports the stream duration, estimate and measured HTTP outage separately.
 
 The receiver pauses after 256 KiB so the harness can fill the target, cut
 connectivity or kill the frontend, source or target. After each host crash
@@ -545,6 +585,33 @@ make bench
 
 Benchmarks cover store reads/list/admission and service parsing. They are not a CI
 gate; run them when changing those paths.
+
+### Offsite resource benchmarks
+
+Run these separately from the Go suite. The largest index case writes two
+256 MiB objects under `TMPDIR`. Allow at least 2 GiB of free RAM and use a
+separate process per measurement: Linux reports peak RSS for the process.
+
+```bash
+GOMAXPROCS=2 go test ./internal/offsite -run '^$' -bench '^BenchmarkS3Presence$' -benchtime=1x -benchmem -count=3
+for size in 1TiB limit; do
+  for op in encode parent; do
+    GOMAXPROCS=2 GOMEMLIMIT=1400MiB go test ./internal/offsite -run '^$' \
+      -bench "^BenchmarkIndexRAM$/$size$/$op$" -benchtime=1x -benchmem
+  done
+done
+```
+
+The S3 fixture counts HEAD requests against a local HTTP server. The 20 ms
+cases delay each response. Both benchmarks use synthetic indexes without disk
+payload. `B/op` counts cumulative allocations, `peak-RSS-KiB` includes setup.
+
+For local disk usage, prefix the [lifecycle command](#vm-lifecycle-with-nested-kvm)
+with `SRV_QEMU_IMAGE_COW=1`. This selects only the disposable Btrfs host.
+Compare the `OFFSITE-COW` rows in `cow.log` against `stage=empty`. The test
+fully rewrites a 32 MiB image before each backup, switches from one store to
+two staggered stores, verifies every restore and deletes the VM. The counter
+excludes metadata and the stores themselves.
 
 ## Known limits
 

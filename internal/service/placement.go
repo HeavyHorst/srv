@@ -14,12 +14,14 @@ import (
 func (a *App) cmdPlacement(ctx context.Context, actor model.Actor, args []string) (commandResult, error) {
 	var owner string
 	var remainingBytes int64
+	var packed bool
 	if len(args) > 0 && args[0] == "import-placement" {
 		if len(args) >= 4 && args[len(args)-2] == "--artifact-owner" {
 			owner = args[len(args)-1]
 			args = args[:len(args)-2]
 		}
-		if len(args) < 4 || args[len(args)-2] != "--remaining-bytes" {
+		packed = len(args) >= 4 && args[len(args)-2] == "--pack-bytes"
+		if len(args) < 4 || !packed && args[len(args)-2] != "--remaining-bytes" {
 			return jsonResult(provision.Placement{Reason: "import placement requires --remaining-bytes"})
 		}
 		var err error
@@ -44,6 +46,9 @@ func (a *App) cmdPlacement(ctx context.Context, actor model.Actor, args []string
 		}
 		if len(integrations) > 0 {
 			return jsonResult(provision.Placement{Reason: "import placement does not support integrations"})
+		}
+		if packed {
+			return jsonResult(a.provisioner.PackedPlacement(ctx, name, opts, remainingBytes))
 		}
 		return jsonResult(a.provisioner.ImportPlacement(ctx, name, opts, remainingBytes))
 	}

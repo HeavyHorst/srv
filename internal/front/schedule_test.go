@@ -21,7 +21,7 @@ func TestSyncSchedulePausesWithoutAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.db.Close()
-	s.admit = func(string) (func(), error) { return nil, errors.New("no longer authorized") }
+	s.admit = func(string) error { return errors.New("no longer authorized") }
 	h := Host{Name: "a", HostKey: "original"}
 	r := Router{Hosts: []Host{h}, schedules: s}
 	j := model.PreCopy{ID: "job", Interval: time.Minute}
@@ -146,8 +146,8 @@ func TestTransferLostCutoverReservation(t *testing.T) {
 	}
 }
 
-func TestScheduledRoundUsesJournalBandwidth(t *testing.T) {
-	job := model.PreCopy{ID: "job", InstanceID: "vm", StartID: "boot", Target: "b", Pending: "next", Interval: time.Minute, Bandwidth: 1 << 20}
+func TestScheduledRoundUsesJournalPolicy(t *testing.T) {
+	job := model.PreCopy{ID: "job", InstanceID: "vm", StartID: "boot", Target: "b", Pending: "next", Interval: time.Minute, Bandwidth: 1 << 20, Storage: "thin", DiskSets: true}
 	stop := errors.New("stop at receiver")
 	for _, scheduled := range []bool{true, false} {
 		r := Router{Transport: scheduleTransport(func(args []string, out io.Writer) error {
@@ -163,6 +163,9 @@ func TestScheduledRoundUsesJournalBandwidth(t *testing.T) {
 				t.Fatalf("scheduled=%t: %+v", scheduled, q)
 			}
 			if q.Action == "prepare" {
+				if q.Job == nil || q.Job.Storage != job.Storage || !q.Job.DiskSets {
+					t.Fatalf("missing disk policy: %+v", q.Job)
+				}
 				_, err := io.WriteString(out, `{"start_request_id":"boot","transfer":{"disk":{"id":"next"}}}`)
 				return err
 			}
@@ -203,7 +206,7 @@ func TestSyncInvalidStartStaysPaused(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.lookup = func(context.Context, string) (model.PreCopy, error) { return session.job, nil }
-			s.admit = func(string) (func(), error) { return func() {}, nil }
+			s.admit = func(string) error { return nil }
 			r := Router{LocalHost: "a", Hosts: []Host{h}, schedules: s}
 			r.Transport = scheduleTransport(func(_ []string, out io.Writer) error {
 				return json.NewEncoder(out).Encode(session.job)

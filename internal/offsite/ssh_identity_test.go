@@ -1,0 +1,99 @@
+package offsite
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"testing"
+
+	gssh "github.com/gliderlabs/ssh"
+	"golang.org/x/crypto/ssh"
+)
+
+func TestSSHIdentityAndRestoreTestRoles(t *testing.T) {
+	ctx, dir, series := t.Context(), t.TempDir(), gcVM(2)
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Directory: dir, EncryptionKey: base64.StdEncoding.EncodeToString(make([]byte, 32))}
+	local, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.StoreID, err = local.Initialize(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest := maintenanceGeneration(t, local, "destination", series, "daily", 0, 2)
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	server := &gssh.Server{HostSigners: []gssh.Signer{signer}, Handler: func(sess gssh.Session) {
+		if err := serveSSH(ctx, "vault", dir, sess.User(), sess.RawCommand(), sess, sess); err != nil {
+			sess.Exit(1)
+		}
+	}}
+	go server.Serve(ln)
+	defer server.Close()
+	remote, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &sshObjects{name: "vault", addr: ln.Addr().String(), config: &ssh.ClientConfig{User: "full", HostKeyCallback: ssh.FixedHostKey(signer.PublicKey())}}
+	remote.objects = client
+	unlock, err := local.Lock(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.verifyIdentity(ctx); err != nil {
+		t.Fatal("identity probe blocked by mutation", err)
+	}
+	remote.storeID = gcVM(1)
+	if err := remote.verifyIdentity(ctx); err == nil {
+		t.Fatal("accepted wrong SSH store")
+	}
+	remote.storeID = cfg.StoreID
+	for _, request := range []string{"delete srv-series-v1", "put srv-store-v1 0", "list manifests/", "get srv-series-v1 257", "sync"} {
+		if err := serveSSH(ctx, "vault", dir, "full", "srv-store-v1 vault identity", strings.NewReader(request+"\nend\n"), io.Discard); err == nil {
+			t.Fatalf("unlocked SSH accepted %q", request)
+		}
+	}
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	var receipt []byte
+	for _, role := range []string{"full", "read", "append"} {
+		client.config.User = role
+		validated := false
+		err := remote.RestoreTest(ctx, latest.ID, func(meta json.RawMessage) error {
+			validated = true
+			if client.canMaintain() != (role == "full") {
+				t.Fatalf("incorrect maintenance permission for %s", role)
+			}
+			return validateFixture(meta)
+		})
+		if err != nil || !validated || client.canMaintain() {
+			t.Fatalf("restore-test as %s: validated=%t, err=%v", role, validated, err)
+		}
+		got, err := local.Get(ctx, receiptKey(series), 4096)
+		if err != nil || len(got) == 0 || receipt != nil && !bytes.Equal(receipt, got) {
+			t.Fatalf("unexpected receipt after %s: %v", role, err)
+		}
+		receipt = got
+	}
+}

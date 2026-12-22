@@ -303,6 +303,15 @@ func (m *volumeMachine) RuleBackupVM(tc hegel.TestCase) {
 	b, err := m.p.CreateBackup(context.Background(), m.r.name)
 	if err != nil {
 		tc.Errorf("backup: %v", err)
+		return
+	}
+	if m.backupID != "" {
+		if _, err := m.p.DeleteBackup(context.Background(), m.r.name, m.backupID); err != nil {
+			tc.Errorf("delete predecessor: %v", err)
+		}
+	}
+	if err := m.p.VerifyBackup(context.Background(), m.r.name, b.ID); err != nil {
+		tc.Errorf("verify independent backup: %v", err)
 	}
 	m.backupID, m.snapshot = b.ID, maps.Clone(m.live)
 }
@@ -354,6 +363,25 @@ func (m *volumeMachine) InvariantVolumes(tc hegel.TestCase) {
 	}
 	if got, err := m.p.ListVolumes(m.r.name); err != nil || !slices.Equal(got, want) {
 		tc.Errorf("inventory: got %+v, want %+v, err=%v", got, want, err)
+	}
+	// A backup slot travels separately even when its volume is detached.
+	if len(want) != 0 {
+		plan, err := m.p.migrationPlan(model.Instance{Name: m.r.name, RootFSSizeBytes: 1024}, model.PreCopy{DiskSets: true})
+		if len(claims) != 0 {
+			if err == nil || !strings.Contains(err.Error(), "RAW") {
+				tc.Errorf("unsafe online RAW inventory: %v", err)
+			}
+		} else {
+			size := int64(65536)
+			for _, v := range m.live {
+				for _, n := range []int{len(v.data), len(v.slot)} {
+					size += int64((n + 65535) / 65536 * 65536)
+				}
+			}
+			if err != nil || plan == nil || plan.Size != size {
+				tc.Errorf("pre-copy requires %d bytes, got %+v: %v", size, plan, err)
+			}
+		}
 	}
 	if got, err := m.p.AttachedVolumes(m.r.name); err != nil || !slices.Equal(got, attached) {
 		tc.Errorf("attached: got %v, want %v, err=%v", got, attached, err)

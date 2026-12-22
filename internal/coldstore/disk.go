@@ -121,7 +121,7 @@ func verifyDisk(ctx context.Context, path string, o Object, received bool) error
 	return nil
 }
 
-func receivedDisk(ctx context.Context, stage string, o Object) (string, error) {
+func singleDisk(stage string) (string, error) {
 	entries, err := os.ReadDir(stage)
 	if err != nil {
 		return "", err
@@ -129,7 +129,14 @@ func receivedDisk(ctx context.Context, stage string, o Object) (string, error) {
 	if len(entries) != 1 {
 		return "", errors.New("receive must contain exactly one disk subvolume")
 	}
-	p := filepath.Join(stage, entries[0].Name())
+	return filepath.Join(stage, entries[0].Name()), nil
+}
+
+func receivedDisk(ctx context.Context, stage string, o Object) (string, error) {
+	p, err := singleDisk(stage)
+	if err != nil {
+		return "", err
+	}
 	if err := verifyDisk(ctx, p, o, true); err != nil {
 		return "", err
 	}

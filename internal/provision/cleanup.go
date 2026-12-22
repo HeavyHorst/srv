@@ -32,6 +32,58 @@ func (p *Provisioner) SetCleanup(backendID string, closeGateways func(context.Co
 	p.backendID, p.closeGateways = backendID, closeGateways
 }
 
+// DiscardMigrationTarget requires direct admin authorization and the instance
+// lock. Commit the decision before cleanup: a late confirmation or peer start
+// requires an imported receipt and cannot take ownership after this point.
+func (p *Provisioner) DiscardMigrationTarget(ctx context.Context, name, token, id string) (model.CleanupReceipt, error) {
+	var empty model.CleanupReceipt
+	inst, err := p.store.GetInstance(ctx, name)
+	if err != nil {
+		return empty, err
+	}
+	if parsed, err := uuid.Parse(id); err != nil || parsed == uuid.Nil || parsed.String() != id || inst.ID != id {
+		return empty, errors.New("migration destination UUID mismatch")
+	}
+	r, err := p.store.GetImportReceipt(ctx, id)
+	if err != nil {
+		return empty, err
+	}
+	if token == "" || r.Token != token || r.MigrationPeer == "" || r.SourceInstanceID == "" || r.BackupSeriesID == "" || inst.BackupSeriesID != "" {
+		return empty, errors.New("no matching unconfirmed migration target")
+	}
+	if r.Phase == "discarding" && inst.State == model.StateDeleted {
+		return p.store.CleanupReceiptForInstance(ctx, id)
+	}
+	if inst.KindName() != model.KindVM || inst.FirecrackerPID != 0 || inst.StartRequestID != "" || inst.StartBootID != "" || inst.TailnetNodeID != "" || inst.RootFSMove != "" ||
+		inst.State != model.StateStopped && !(r.Phase == "discarding" && inst.State == model.StateDeleting) {
+		return empty, errors.New("discard requires a never-started, stopped migration target")
+	}
+	if r.Phase == "imported" {
+		if err := p.store.CheckCleanupFence(ctx, id); err != nil {
+			return empty, err
+		}
+		if err := p.store.CheckPreCopyFence(ctx, id); err != nil {
+			return empty, err
+		}
+		if _, err := p.store.GetMigration(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+			return empty, errors.New("cannot discard a migration source")
+		}
+		if err := p.ramStateFence(name); err != nil {
+			return empty, err
+		}
+		r.Phase = "discarding"
+		if err := p.store.PutImportReceipt(ctx, r); err != nil {
+			return empty, err
+		}
+	} else if r.Phase != "discarding" {
+		return empty, errors.New("migration target is not fully imported")
+	}
+	if _, err := p.Delete(ctx, name); err != nil {
+		return empty, err
+	}
+	return p.store.CleanupReceiptForInstance(ctx, id)
+}
+
 // Delete selects the current instance once. All subsequent work, including
 // background retries, uses the same durable request and incarnation binding.
 func (p *Provisioner) Delete(ctx context.Context, name string) (model.Instance, error) {
@@ -104,7 +156,12 @@ func (p *Provisioner) DeleteWithProof(ctx context.Context, inst model.Instance, 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return r, err
 	}
-	partialImport := err == nil && importReceipt.Phase == "importing"
+	if err == nil && importReceipt.Phase == "imported" && importReceipt.MigrationPeer != "" && inst.BackupSeriesID == "" {
+		return r, errors.New("unconfirmed migration target requires migration discard-target")
+	}
+	// Like an interrupted import, a discarded target has only imported image
+	// volumes and no independent tailnet identity. Remove the whole tree.
+	partialImport := err == nil && (importReceipt.Phase == "importing" || importReceipt.Phase == "discarding")
 	if inst.RootFSMove != "" && (!partialImport || moved) {
 		return r, rootPending(inst)
 	}

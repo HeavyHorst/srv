@@ -1,6 +1,12 @@
 #!/bin/busybox sh
 set -eu
 bb=/bin/busybox
+if [ "${1:-}" = offsite-delta ]; then
+    # This connection is opened only after the first capture has committed.
+    for dir in / /log /thin; do $bb cp /attempt "$dir/offsite-delta"; done
+    $bb sync
+    exec /freeze /db /thin /log /
+fi
 if [ "${1:-}" = stop ]; then
     echo stopping
     if $bb grep -qw slow /proc/cmdline; then $bb sleep 20; fi
@@ -80,7 +86,9 @@ for dir in $dirs; do
 done
 $bb sync
 if $bb grep -qw mixed /proc/cmdline && $bb grep -qw update /proc/cmdline; then
+    $bb nc -l -p 7000 -e /freeze /db /thin /log / &
     $bb nc -l -p 7001 -e /freeze /db /thin /log / &
+    $bb nc -l -p 7002 -e /bin/busybox sh /boot offsite-delta &
 fi
 echo "kernel=$($bb uname -r) generation=$($bb cat /usr/lib/modules/generation.ko)"
 if $bb grep -qw failboot /proc/cmdline; then

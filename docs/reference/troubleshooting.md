@@ -50,7 +50,7 @@ more time than `SRV_GUEST_READY_TIMEOUT` (default `2m`), plus transport overhead
 their runtime cleanup uses the same instance lock.
 
 After startup recovery, a background sweep runs every 30 seconds. Busy instances
-are skipped until a later sweep; snapshots exclude background mutations. Readiness
+are skipped until a later sweep. Readiness
 and outcome lookup get a 10-second attempt budget per instance. Shutdown and
 network cleanup retain their own bounded completion deadlines. Slow sweeps can
 delay later checks; 30 seconds is not a recovery-time guarantee.

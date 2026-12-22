@@ -20,69 +20,15 @@ Hybrid memory pools are now part of the supported runtime model:
 
 ## Backup
 
-Take backups from a quiesced host. Keep the SQLite database and any journal files together with the rest of `SRV_DATA_DIR`.
+Use [local VM backups](../tasks/backup-and-restore.md) for in-place rollback or
+[offsite VM backups](../tasks/offsite-backups.md) to recover a VM on another host.
+Stop the VM for consistency across disks. Orbs are ephemeral and cannot be backed up.
 
-Include `SRV_JAILER_BASE_DIR/.start-receipts` in the same backup and restore it
-with the database. These runner-owned launch records and tombstones fence delayed
-requests. They can live outside `SRV_DATA_DIR`; a data-directory snapshot alone
-does not capture them. Do not delete receipts to unblock a quarantined launch.
-For the archive command below, add the configured receipt directory as a path
-relative to `/` if it is not already covered by `var/lib/srv`.
-
-If you need a fast host-local point-in-time copy without shutting the control plane down first, use the built-in snapshot barrier instead:
-
-```bash
-ssh srv snapshot create
-```
-
-That command is admin-only. It briefly rejects every other SSH command, waits for already admitted commands to finish, flushes the filesystem, and then creates a bundle of readonly root and disk subvolume snapshots with a manifest under `SRV_DATA_DIR/.snapshots/<timestamp>`. Follow the [host snapshot bundle runbook](../tasks/host-snapshots.md) for component layout, replication, restore, and archive migration.
-
-Snapshot semantics are intentionally limited and explicit:
-
-- control-plane consistent
-- stopped guests fully safe
-- running guests crash-consistent per disk only, even within one VM
-- no global atomic point across guest disks; the barrier does not pause guest writes
-
-Important caveats for this path:
-
-- `SRV_DATA_DIR` itself must be a btrfs subvolume root. A plain directory on btrfs is not enough.
-- Root snapshots are not recursive: retain every disk component and the manifest, not just the root. `/etc/srv`, environment files, unit overrides, and external runner receipts still need operator-managed backup.
-- The [external backup job](../tasks/external-backups.md) replicates the sealed bundle with `btrfs send/receive` after the barrier releases. A local snapshot alone cannot protect against host loss.
-- Stop VMs with included RAW or `offline` volumes first. The barrier remains active while srv copies included block devices into the bundle. See [volume policies and capacity](../tasks/volumes.md#choose-what-to-back-up).
-
-1. Stop every VM and Orb and verify no guest remains running, then stop the services.
-
-```bash
-sudo systemctl stop srv srv-net-helper srv-vm-runner
-```
-
-2. Capture the state directory, environment file, and any unit overrides.
-
-```bash
-sudo tar --xattrs --acls --numeric-owner \
-  --ignore-failed-read \
-  -C / \
-  -czf /var/tmp/srv-backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz \
-  etc/srv \
-  var/lib/srv \
-  etc/systemd/system/srv.service.d \
-  etc/systemd/system/srv-net-helper.service.d \
-  etc/systemd/system/srv-vm-runner.service.d \
-  etc/systemd/system.control
-```
-
-3. Start the services again if this was only a backup window.
-
-```bash
-sudo systemctl start srv-vm-runner srv-net-helper srv
-```
-
-Notes:
-
-- Preserve the configured paths in `/etc/srv/srv.env`. Instance rows store absolute runtime paths such as `SRV_DATA_DIR/instances/<name>/disk/rootfs.img` (or the legacy `instances/<name>/rootfs.img` before migration), so changing `SRV_DATA_DIR`, `SRV_JAILER_BASE_DIR`, or the base artifact paths during restore is not a supported relocation workflow.
-- Keep Orb runtime and jail directories in the same subvolume, not merely the same filesystem: only the Orb socket is hard-linked. The runner bind-mounts the disk, kernel, initrd, and logs.
-- A tar archive preserves files, not btrfs subvolume boundaries or readonly properties. Record and recreate those boundaries and properties before starting services; prefer the [bundle restore procedure](../tasks/host-snapshots.md) for btrfs backups.
+VM backups do not cover the control plane. For an upgrade rollback, use your
+own offline recovery process. Keep the SQLite database and journals together
+with the matching `SRV_JAILER_BASE_DIR/.start-receipts`, which may live outside
+`SRV_DATA_DIR`. These runner records fence delayed requests. Do not delete
+receipts to unblock a quarantined launch.
 
 ## Storage Layout Migration
 
@@ -99,7 +45,7 @@ Before upgrading:
 1. Schedule an outage, stop every VM and Orb, verify all guests are stopped, and
    stop all three services. Take and verify an offline backup of the complete data
    tree, database and journal files, configuration, boot artifacts, and matching runner receipts
-   as described above. Keep the original storage untouched until validation.
+   using your own tools. Keep the original storage untouched until validation.
 2. For an existing btrfs host, verify the data directory is a subvolume root and
    every base rootfs is on the same filesystem. Install `btrfs-progs`, configure
    `user_subvol_rm_allowed`, and verify service ownership and directory permissions.
@@ -123,21 +69,18 @@ Before upgrading:
    view**. A bind-mount alias of only the jailer directory does not work: socket
    hard-link publication fails with `EXDEV` even with equal subvolume IDs. Check
    complete socket path lengths and custom unit overrides using the
-   [jailer upgrade checks](#jailer-path-and-custom-unit-upgrades) below. Follow the
-   [snapshot archive migration guidance](../tasks/host-snapshots.md) for an existing
-   `.snapshots` archive; do not treat a legacy single-root snapshot as a full bundle.
+   [jailer upgrade checks](#jailer-path-and-custom-unit-upgrades) below.
 5. Install matching binaries, start services, and start a stopped canary instance
    to exercise automatic journaled disk migration. Verify its new disk path,
    subvolume, guest data, and stop/start behavior before starting the remaining
-   guests. Run the host smoke test and verify a complete host snapshot bundle.
+   guests. Run the host smoke test.
    If validation fails, keep services and guests stopped while restoring the
    matching pre-upgrade data, receipts, configuration, and binaries.
 
 Migration on btrfs can be cheap through reflinks, but shared extents do **not**
 guarantee incremental send lineage. Budget for a first full remote send of the
 new disk subvolumes; later delta sends require suitable retained parent snapshots.
-Remote replication remains outside the snapshot barrier. Cold offload is a
-separate, optional disk lifecycle described below.
+Cold offload is optional and described below.
 
 ### Jailer Path And Custom Unit Upgrades
 
@@ -152,7 +95,7 @@ overwriting their environment or units with defaults: precreate
 `SRV_DATA_DIR/.host-locks/payload.lock` as a root-owned regular file, mode 0660,
 with the stack's service group. The data-root ancestor chain and `.host-locks`
 must be root-owned and not group/world-writable. Runtime does not create this
-lock. Prepare the `.snapshots` subvolume and service-owned storage directories
+lock. Prepare the service-owned storage directories
 as well; replacing only the executables is not a complete upgrade.
 
 For Orb hosts, test both hard-link publication and Unix socket path lengths in a
@@ -202,11 +145,6 @@ Two custom-unit compatibility checks are especially important:
   native Orbs; legacy tailnet-VM proof callers are rejected, not transparently
   migrated to this API.
 
-After successful conversion, future backups must include the data-root subvolume
-and every nested disk subvolume. A parent-only snapshot no longer captures the
-disks. See [host snapshot bundles](../tasks/host-snapshots.md); separately preserve
-external configuration, binaries, receipts and `/boot` where applicable.
-
 ## Optional cold disks over SSH
 
 Cold storage is disabled by default and applies to both VMs and Orbs. It uses
@@ -241,6 +179,11 @@ directories such as `/etc/srv/cold-storage/` (not `/tmp` or a user home).
 
 Upgrade the storage helper and `srv-vm-runner` before enabling cold storage in
 `srv`. The runner validates credentials and required executables at startup.
+Both directions now send Btrfs protocol 2, including when returning an older
+stored disk. Before upgrading either sender, install Linux 6.0 or newer and
+btrfs-progs with protocol 2 support on both hosts. Check `btrfs send --help`
+for `--proto` and perform a round trip on a disposable disk. New sends do
+not downgrade to protocol 1.
 For the zstd transport, install `zstd` on both hosts and upgrade the storage
 helper before the runner. The new helper still accepts older uncompressed
 clients; the new runner requires zstd transfers and fails against an old helper
@@ -314,7 +257,7 @@ The default retention is `0`, which disables the scheduler. Durations use Go
 syntax (`48h`, not `2d`).
 
 The scheduler checks after startup recovery and every five minutes, transferring
-one disk at a time. Busy instances and host snapshots defer work. Stop times
+one disk at a time. The sweep skips busy instances. Stop times
 survive srv restarts; metadata changes do not reset them, but starting and
 stopping again does. Already stopped instances without a recorded stop time get
 a full retention period from the first startup after upgrading. Migration fences
@@ -347,7 +290,7 @@ Hydration uses that base when its exact identity still exists locally; otherwise
 it requests a full stream. Legacy migrations and template clones without a
 matching distribution base use full transfers. Remote snapshots share extents;
 remote base retention is separate from per-instance generation deletion.
-Physical space is reclaimed only when no local backup or host snapshot still
+Physical space is reclaimed only when no other file or subvolume still
 references the same extents. Small permanent deletion records remain on both
 ends to reject delayed requests; do not garbage-collect them independently.
 
@@ -380,7 +323,7 @@ journal or clear deletion records to make Start work**. Stop srv and the runner,
 prevent remote writes, and preserve the database, instance directory, runner
 receipts and remote namespace for inspection. Compare the database instance ID
 with the journal's `instance_id`, disk UUID and remote object ID. Restore the
-matching control-plane/disk/runner backup set using the host restore procedure;
+matching control-plane, disk and runner state together;
 do not combine an older database with newer journals. Restore the original remote
 destination configuration, then use `disk status`, `disk hydrate` and `disk purge`
 for that matching incarnation before deleting/reusing its name. If no matching
@@ -407,10 +350,7 @@ operation rather than substituting a base image. A failed migration hydration
 leaves the source in `preparing`; retry `migration prepare` with the same target,
 token and memory-policy flags after resolving the storage problem.
 
-Complete host snapshots reject cold/transitional disks **and hot disks with
-retained cold-storage state**: hydrate and purge them before taking a bundle.
-This preserves the self-contained snapshot contract rather than silently
-producing a backup that depends on the storage server. Cold storage is not an
+Cold storage is not an
 independent disaster-recovery backup: back up the control-plane metadata,
 runner journals, configuration and remote namespace as well.
 
@@ -446,43 +386,8 @@ Operational notes:
 - The copied rootfs carries the guest's durable Tailscale identity, so do not boot the source and destination copies at the same time.
 - The destination host uses its currently configured `SRV_BASE_KERNEL` and optional `SRV_BASE_INITRD` on the first later `start`; only the writable guest disk and optional logs come from the streamed artifact.
 
-If the exported VM was in pooled mode, import preserves that metadata. The destination host must already have the referenced memory pool state available through the restored control-plane database before the VM can be started successfully.
-
-## Restore Or Rebuild A Host
-
-1. Prepare a fresh host with the normal prerequisites: Tailscale, cgroup v2, `/dev/kvm`, a btrfs data-root subvolume sharing its filesystem with every base rootfs image, `btrfs-progs`, `user_subvol_rm_allowed`, and the repo checkout.
-2. Reinstall the managed assets.
-
-```bash
-make firecracker
-sudo ./contrib/systemd/install.sh
-```
-
-3. Re-enable IPv4 forwarding for guest NAT on the rebuilt host.
-
-```bash
-sudo tee /etc/sysctl.d/90-srv-ip-forward.conf >/dev/null <<'EOF'
-net.ipv4.ip_forward = 1
-EOF
-sudo sysctl --system
-```
-
-4. Restore `/etc/srv/srv.env` from backup and verify that `SRV_FIRECRACKER_BIN`, `SRV_JAILER_BIN`, `SRV_DATA_DIR`, `SRV_BASE_KERNEL`, `SRV_BASE_ROOTFS`, and any optional `SRV_BASE_INITRD` still point at the intended paths.
-5. Restore the saved `SRV_DATA_DIR` tree to the same path, including its subvolume boundaries and readonly snapshot properties. For snapshot bundles use the [bundle restore procedure](../tasks/host-snapshots.md); extracting a tar alone does not recreate subvolumes.
-6. Reload systemd and start the services.
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now srv-vm-runner srv-net-helper srv
-```
-
-7. Run the prepared-host validation gate before handing the host back to users.
-
-```bash
-sudo ./contrib/smoke/host-smoke.sh
-```
-
-That smoke pass is part of the supported restore workflow now, not an optional extra.
+For pooled memory, select an existing destination pool with `import --pool NAME`
+or use `import --fixed-memory` to switch to fixed memory.
 
 ## Upgrade And Rollback
 
@@ -498,7 +403,7 @@ per-launch nonce over the serial channel. An old base image will leave new guest
 pending rather than accepting an unrelated same-name Tailscale record. Existing
 enrolled guests do not need an in-place rootfs update for warm starts.
 
-1. Before upgrading from Firecracker 1.17, resume suspended guests and save their work to disk. The new build cannot restore v12 RAM snapshots. Take the quiesced backup above before starting the upgraded `srv` binary for the first time.
+1. Before upgrading from Firecracker 1.17, resume suspended guests and save their work to disk. The new build cannot restore v12 RAM snapshots. Verify your offline rollback copy before starting the upgraded `srv` binary for the first time.
 2. Build and install the new `srv`, `srv-net-helper`, and `srv-vm-runner` binaries.
 3. Install the [pinned Firecracker and jailer pair](../getting-started/install.md#install-and-configure) with the runner and verify `/etc/srv/srv.env` still points at those paths.
 4. Restart the services.

@@ -392,6 +392,7 @@ type firecrackerSocketClient struct {
 }
 
 type Server struct {
+	verification     migrationVerification
 	transfers        *transfer.Scheduler
 	limits           transfer.Limits
 	log              *slog.Logger
@@ -460,9 +461,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(backupBlocksEndpoint, s.handleBackupBlocks)
 	mux.HandleFunc(confirmBackupEndpoint, s.handleBackupBlocks)
 	mux.HandleFunc(releaseBackupEndpoint, s.handleReleaseBackup)
+	mux.HandleFunc(offsiteBlocksEndpoint, s.handleBackupBlocks)
+	mux.HandleFunc(confirmOffsiteEndpoint, s.handleBackupBlocks)
+	mux.HandleFunc(releaseOffsiteEndpoint, s.handleReleaseBackup)
+	mux.HandleFunc(offsiteImageEndpoint, s.handleOffsiteImage)
+	mux.HandleFunc(finishImagesEndpoint, s.handleOffsiteImage)
+	mux.HandleFunc(pruneImagesEndpoint, s.handlePruneImages)
 	mux.HandleFunc(volumeTargetEndpoint, s.handleVolumeTarget)
-	mux.HandleFunc(createSnapshotEndpoint, s.handleCreateSnapshot)
-	mux.HandleFunc(sealSnapshotEndpoint, s.handleSealSnapshot)
 	mux.HandleFunc("/vm/cold-disk-v1", s.handleColdDisk)
 	mux.HandleFunc("/vm/migration-disk-v1", s.handleMigrationDisk)
 	mux.HandleFunc("/vm/drain", s.handleDrain)
@@ -509,11 +514,14 @@ func (s *Server) ServeUnix(ctx context.Context, socketPath, clientGroup string) 
 	}()
 	balloonDone := make(chan struct{})
 	go func() { defer close(balloonDone); s.runBalloonLoop(workerCtx) }()
+	verifyDone := make(chan struct{})
+	go func() { defer close(verifyDone); s.runMigrationVerification(workerCtx) }()
 
 	err = server.Serve(listener)
 	cancelWorkers()
 	<-shutdownDone
 	<-balloonDone
+	<-verifyDone
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

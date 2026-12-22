@@ -2,6 +2,7 @@ package provision
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -48,7 +49,18 @@ func (r migrationRunner) ColdDisk(context.Context, vmrunner.ColdRequest) (vmrunn
 	return vmrunner.ColdStatus{Phase: "hot"}, r.diskErr
 }
 
+const fixtureReleaseKey = "2db85271-2849-4e73-a089-e2ed190e7453"
+
 func (r migrationRunner) MigrationDisk(_ context.Context, q vmrunner.MigrationDiskRequest, _ io.Reader, _ io.Writer) (vmrunner.MigrationDiskResult, error) {
+	if q.Action == "release-key" {
+		return vmrunner.MigrationDiskResult{ReleaseKey: fixtureReleaseKey}, r.diskErr
+	}
+	if q.Action == "index-check" && q.PreCopy && len(q.Binding) == 64 && q.Token != "" && (q.VerifyReserve == 0 || q.VerifyReserve >= 15*time.Second) {
+		return vmrunner.MigrationDiskResult{Verification: "ok"}, r.diskErr
+	}
+	if q.Action == "check" && q.Plan != nil && q.Plan.Job == q.Token {
+		return vmrunner.MigrationDiskResult{DiskSets: true}, r.diskErr
+	}
 	if q.Action != "cleanup" || q.PreCopy || q.Token == "" || q.InstanceID == "" {
 		return vmrunner.MigrationDiskResult{}, errors.New("expected final snapshot cleanup")
 	}
@@ -104,12 +116,12 @@ func (m *migrationMachine) liveRound(tc hegel.TestCase) {
 		return
 	}
 	// Lose the confirmation response, then recover solely from durable status.
-	sample := model.PreCopySample{Bytes: 1 << 20, Transfer: time.Millisecond, Elapsed: time.Second}
+	sample := model.PreCopySample{Bytes: 1 << 20, Transfer: time.Microsecond, Acknowledged: time.Microsecond, Elapsed: time.Microsecond}
 	if _, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-confirm", j, &sample); err != nil {
 		tc.Errorf("confirm: %v", err)
 	}
 	got, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-status", model.PreCopy{}, nil)
-	if err != nil || got.Generation != j.Generation+1 || got.Confirmed != j.Pending || got.Pending != "" || got.Retired != j.Confirmed || got.Sample != sample {
+	if err != nil || got.Generation != j.Generation+1 || got.Confirmed != j.Pending || got.Pending != "" || got.Retired != j.Confirmed || got.Sample != sample || got.Inventory != j.Inventory {
 		tc.Errorf("wrong generation after lost acknowledgement")
 	}
 	if _, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-confirm", j, &sample); err == nil {
@@ -144,7 +156,7 @@ func (m *migrationMachine) cleanupJob(tc hegel.TestCase) {
 	if err != nil || !j.Aborting {
 		tc.Errorf("cancel: %v", err)
 	}
-	if m.committed {
+	if m.committed || j.Inventory != "" {
 		interrupted := errors.New("runner interrupted during final cleanup")
 		m.src.vmRunner = migrationRunner{diskErr: interrupted}
 		if _, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-remove", j, nil); !errors.Is(err, interrupted) {
@@ -186,7 +198,7 @@ func (m *migrationMachine) liveCutover(tc hegel.TestCase) {
 		tc.Event("migration-live-abort-first")
 		return
 	}
-	journal, err := m.src.PreparePreCopy(m.ctx, m.inst.Name, j.Target, j.ID, j.Confirmed, ImportOptions{})
+	journal, err := m.src.PreparePreCopy(m.ctx, m.inst.Name, j.Target, j.ID, j.Confirmed, ImportOptions{SparseCutover: j.Sparse})
 	if j.Budget != 0 {
 		if err == nil || !strings.Contains(err.Error(), "downtime estimate") {
 			tc.Errorf("cutover ignored downtime budget")
@@ -194,7 +206,32 @@ func (m *migrationMachine) liveCutover(tc hegel.TestCase) {
 		tc.Event("migration-live-budget")
 		return
 	}
-	if err != nil || journal.Phase != "prepared" || !journal.WasRunning {
+	if j.Sparse && err == nil {
+		m.job.SparseCutover = true
+		if journal.Phase != "sealed" {
+			tc.Errorf("missing private stage: %s", journal.Phase)
+		}
+		q := vmrunner.MigrationDiskRequest{Name: j.Name, InstanceID: j.InstanceID, Token: j.ID}
+		q.Transfer.SetID, q.Transfer.Previous, q.Transfer.Disk.ID = j.Inventory, j.Confirmed, j.ID
+		q.Transfer.Layout, q.Transfer.ReleaseHash = j.Inventory, fmt.Sprintf("%x", sha256.Sum256([]byte(fixtureReleaseKey)))
+		for range 2 {
+			m.RuleReopen(tc)
+			if _, err := m.src.FinishMigration(m.ctx, j.Name, j.ID, true); err == nil {
+				tc.Errorf("ordinary recovery bypassed sealed stage")
+			}
+			m.checkFencedStart(tc, m.src, "fenced by migration")
+		}
+		if err := m.src.ReleaseSparseMigration(m.ctx, q); err != nil {
+			tc.Errorf("release: %v", err)
+		}
+		for range 2 {
+			m.RuleReopen(tc)
+			if _, err := m.src.ReturnSparseMigration(m.ctx, j.Name, j.ID); err == nil || m.src.ReleaseSparseMigration(m.ctx, q) == nil {
+				tc.Errorf("replayed decision after release")
+			}
+		}
+		tc.Event("migration-sparse-lost-release")
+	} else if err != nil || journal.Phase != "prepared" || !journal.WasRunning {
 		tc.Errorf("live cutover: %+v: %v", journal, err)
 	}
 	if _, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-abort", j, nil); err == nil {
@@ -205,12 +242,16 @@ func (m *migrationMachine) liveCutover(tc hegel.TestCase) {
 }
 
 func (m *migrationMachine) startJob(tc hegel.TestCase) {
-	plan := model.PreCopy{InstanceID: m.inst.ID, Target: "destination"}
+	plan := model.PreCopy{InstanceID: m.inst.ID, Target: "destination", DiskSets: hegel.Draw(tc, hegel.Booleans())}
+	plan.Sparse = plan.DiskSets && hegel.Draw(tc, hegel.Booleans())
+	if plan.DiskSets && hegel.Draw(tc, hegel.Booleans()) {
+		plan.BlockVerify = "incremental"
+	}
 	if hegel.Draw(tc, hegel.Booleans()) {
 		plan.Budget = time.Second // less than the fixed shutdown allowance
 	}
 	j, err := m.src.AdvancePreCopy(m.ctx, m.inst, "pre-create", plan, nil)
-	if err != nil || j.ID == "" || j.Generation != 0 || j.Pending == "" || j.Confirmed != "" || j.StartID != m.inst.StartRequestID || j.Budget != plan.Budget {
+	if err != nil || j.ID == "" || j.Generation != 0 || j.Pending == "" || j.Confirmed != "" || j.StartID != m.inst.StartRequestID || j.Budget != plan.Budget || (j.Inventory != "") != plan.DiskSets || j.BlockVerify != plan.BlockVerify {
 		tc.Errorf("create live job: %+v: %v", j, err)
 	}
 	m.job, m.owner = j, "source"
@@ -311,6 +352,10 @@ func (m *migrationMachine) RuleRetry(tc hegel.TestCase) {
 	} else if m.owner == "source" || m.committed {
 		if _, err := m.src.FinishMigration(m.ctx, m.inst.Name, m.token, !m.committed); err != nil {
 			tc.Errorf("repeat finish: %v", err)
+		}
+	} else if m.job.Sparse {
+		if _, err := m.src.PrepareMigration(m.ctx, m.inst.Name, "destination", m.token); err == nil {
+			tc.Errorf("reopened released migration")
 		}
 	} else {
 		m.prepare(tc)
@@ -421,6 +466,8 @@ func (m *migrationMachine) InvariantOwnership(tc hegel.TestCase) {
 		want = "aborted"
 	case m.committed:
 		want = "completed"
+	case m.prepared && m.job.Sparse:
+		want = "released"
 	case m.prepared:
 		want = "prepared"
 	}
@@ -462,6 +509,7 @@ func TestMigrationStateMachine(t *testing.T) {
 	if err := os.WriteFile(inst.RootFSPath, []byte("disk"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	writeVolumeFixture(t, filepath.Join(srcCfg.InstancesDir(), inst.Name), "volumes/db/data.img", "D")
 	hegel.Test(t, func(ht *hegel.T) {
 		m := &migrationMachine{ctx: t.Context(), dir: ht.TempDir(), srcCfg: srcCfg, dstCfg: dstCfg, inst: inst, token: "obsolete"}
 		m.RuleReopen(ht)
@@ -469,6 +517,7 @@ func TestMigrationStateMachine(t *testing.T) {
 		live := hegel.Draw(ht, hegel.Booleans())
 		if live {
 			m.inst.State, m.inst.StartRequestID = model.StateReady, "running"
+			m.inst.GuestNetwork = model.GuestNetworkHost
 		}
 		if err := m.src.store.CreateInstance(m.ctx, m.inst); err != nil {
 			ht.Fatal(err)

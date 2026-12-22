@@ -11,6 +11,13 @@ import (
 	"time"
 )
 
+func TestLoadRejectsObsoleteBackupCommand(t *testing.T) {
+	resetFlagsForTest(t, []string{"srv", "backup", "run"})
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "positional arguments") {
+		t.Fatalf("expected command rejection before daemon startup, got %v", err)
+	}
+}
+
 func TestLoadUsesEnvironmentValues(t *testing.T) {
 	resetFlagsForTest(t, []string{"srv.test"})
 
@@ -68,9 +75,6 @@ func TestLoadUsesEnvironmentValues(t *testing.T) {
 	}
 	if cfg.DataDirAbs() != expectedAbs {
 		t.Fatalf("DataDirAbs = %q, want %q", cfg.DataDirAbs(), expectedAbs)
-	}
-	if cfg.SnapshotsDir() != filepath.Join(expectedAbs, ".snapshots") {
-		t.Fatalf("SnapshotsDir = %q, want %q", cfg.SnapshotsDir(), filepath.Join(expectedAbs, ".snapshots"))
 	}
 	if cfg.NetHelperSocketPath != "/run/srv/custom-net-helper.sock" {
 		t.Fatalf("NetHelperSocketPath = %q, want %q", cfg.NetHelperSocketPath, "/run/srv/custom-net-helper.sock")

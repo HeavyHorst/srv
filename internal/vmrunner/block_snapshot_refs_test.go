@@ -30,10 +30,10 @@ func TestBackupRoleRejectsAliases(t *testing.T) {
 		{Generation: "b", Identity: "other"},
 	} {
 		c := blockClaim{ConfirmedBackup: parent, PendingBackup: bad, SnapshotToken: "active"}
-		if c.backupRole(bad) != backupAmbiguous {
+		if c.backupRole("", bad) != backupAmbiguous {
 			t.Fatalf("unsafe candidate %+v", bad)
 		}
-		if next, err := c.promoteBackup(bad.Generation); err == nil || next != c {
+		if next, err := c.promoteBackup("", bad.Generation); err == nil || next != c {
 			t.Fatal("promoted ambiguous snapshot", bad)
 		}
 	}
@@ -53,12 +53,12 @@ func FuzzBackupPromotion(f *testing.F) {
 				pending, c.PendingBackup = "", backupRef{}
 			default:
 				generation := fmt.Sprint(int(event))
-				next, err := c.promoteBackup(generation)
+				next, err := c.promoteBackup("", generation)
 				if (err == nil) != (generation == pending || generation == parent) {
 					t.Fatalf("ack %s: parent=%s pending=%s: %v", generation, parent, pending, err)
 				}
 				if generation == pending {
-					if parent != "" && next.backupRole(next.PendingBackup) != backupRetired {
+					if parent != "" && next.backupRole("", next.PendingBackup) != backupRetired {
 						t.Fatal("lost retirement")
 					}
 					parent, pending = pending, ""
@@ -203,7 +203,7 @@ status*) echo status >> "$LOG"; echo "0 1024 thin-pool 5 1/10 9/10 42 rw";;
 		"lvs": `case "$*" in
 *metadata_lv_uuid*) echo "a:p:m:pool:twi-aotz--:90:1:65536";;
 *vg_name,lv_name*) echo "vg:srv-$TOKEN:a:c";;
-*origin_uuid*) echo "a:c:b:srv-source:srv.$TOKEN:pool:Vri---tz-k:";;
+*origin_uuid*) echo "a:c:b:srv-source:srv.$TOKEN:pool:Vri---tz-k::p:2:4096";;
 *lv_kernel_major*) echo "-1:-1:srv.$TOKEN";;
 *) exit 1;; esac`,
 		"lvremove": `echo "$*" >> "$LOG"`,

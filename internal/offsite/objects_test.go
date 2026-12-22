@@ -17,6 +17,17 @@ import (
 	"testing"
 )
 
+func TestLargeObjectSizeHint(t *testing.T) {
+	const limit = 3 * chunkSize
+	data := strings.Repeat("a", limit)
+	if b, err := readObject(strings.NewReader(data+"x"), limit, limit); !errors.Is(err, errOversize) || b != nil {
+		t.Fatal("accepted trailing byte", err)
+	}
+	if b, err := readObject(strings.NewReader(data[:limit-1]), limit, limit); err != nil || len(b) != limit-1 {
+		t.Fatal("padded short object", len(b), err)
+	}
+}
+
 func checkObjectLock(t *testing.T, c Config) {
 	t.Helper()
 	a, err := openObjects(c)
@@ -67,7 +78,7 @@ func TestEmptyPurgeRetryFencesInterruptedUnlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vm := generation(t, s, "vm", make([]byte, 512))
+	vm := legacyImage(t, s, make([]byte, 512))
 	d := &failedShardSync{s.objects.(*directoryObjects), errors.New("unlink sync"), errors.New("filesystem sync")}
 	s.objects = interruptedUnlink{d}
 	if _, err := s.Purge(t.Context(), vm.InstanceID, false); !errors.Is(err, d.writeErr) {

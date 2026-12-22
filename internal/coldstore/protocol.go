@@ -31,11 +31,12 @@ type Config struct {
 // UUID is the original sending subvolume UUID; ID is the immutable object key.
 // Parent records a remote object dependency, not a local pathname.
 type Object struct {
-	ID     string `json:"id"`
-	UUID   string `json:"uuid"`
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
-	Parent string `json:"parent,omitempty"`
+	ID        string `json:"id"`
+	UUID      string `json:"uuid"`
+	SHA256    string `json:"sha256"`
+	BlockHash string `json:"block_hash,omitempty"`
+	Size      int64  `json:"size"`
+	Parent    string `json:"parent,omitempty"`
 }
 
 type request struct {
@@ -51,14 +52,39 @@ func validID(s string) bool {
 }
 
 func (o Object) validate() error {
+	if o.BlockHash != "" {
+		return errors.New("block hashes require indexed migration")
+	}
+	return o.validateHash(o.SHA256)
+}
+
+func (o Object) validateIndexed() error {
+	if o.SHA256 != "" {
+		return errors.New("unexpected whole-image checksum")
+	}
+	return o.validateHash(o.BlockHash)
+}
+
+func (o Object) validateIdentity() error {
 	if !validID(o.ID) || !validID(o.UUID) || o.Size <= 0 || (o.Parent != "" && (!validID(o.Parent) || o.Parent == o.ID)) {
 		return errors.New("invalid cold object identity, parent, or size")
 	}
-	b, err := hex.DecodeString(o.SHA256)
-	if err != nil || len(b) != 32 || strings.ToLower(o.SHA256) != o.SHA256 {
+	return nil
+}
+
+func (o Object) validateHash(hash string) error {
+	if err := o.validateIdentity(); err != nil {
+		return err
+	}
+	if !validHash(hash) {
 		return errors.New("invalid SHA256")
 	}
 	return nil
+}
+
+func validHash(hash string) bool {
+	b, err := hex.DecodeString(hash)
+	return err == nil && len(b) == 32 && strings.ToLower(hash) == hash
 }
 
 func decode(r io.Reader, dst any) error {

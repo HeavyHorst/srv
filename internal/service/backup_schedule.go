@@ -1,0 +1,467 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"strings"
+	"sync"
+	"time"
+
+	"srv/internal/model"
+	"srv/internal/offsite"
+	"srv/internal/provision"
+	"srv/internal/transfer"
+)
+
+// Local progress is only a polling optimization. On restart or handover the
+// store arbitrates both the slot and the last successful restore drill.
+type scheduleState struct {
+	sync.Mutex
+	byID map[string]scheduledRun
+}
+
+type scheduledRun struct {
+	hash, store  string
+	slot         int64
+	next         time.Time
+	job, problem string
+}
+
+// A full client can revoke a receipt even if the drill never returns success.
+// Keep the slot: refreshing maintenance must not replay the upload.
+func (s *scheduleState) invalidate(store string) {
+	s.Lock()
+	defer s.Unlock()
+	for id, run := range s.byID {
+		if run.store == store {
+			run.next = time.Time{}
+			s.byID[id] = run
+		}
+	}
+}
+
+func (s *scheduleState) get(id string) scheduledRun {
+	s.Lock()
+	defer s.Unlock()
+	return s.byID[id]
+}
+
+func (s *scheduleState) set(id string, r scheduledRun) {
+	s.Lock()
+	defer s.Unlock()
+	if s.byID == nil {
+		s.byID = make(map[string]scheduledRun)
+	}
+	s.byID[id] = r
+}
+
+func (a *App) pruneOffsiteRefs(ctx context.Context, path string) error {
+	images, thin, err := offsite.ReferenceStores(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	instances, err := a.store.ListInstances(ctx, false)
+	if err != nil {
+		return err
+	}
+	for _, vm := range instances {
+		if vm.KindName() != model.KindVM {
+			continue
+		}
+		unlock := a.acquireInstance(vm.Name, false)
+		if unlock == nil {
+			continue
+		}
+		work, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := a.provisioner.PruneOffsiteRefs(work, vm, images, thin)
+		cancel()
+		unlock()
+		if err != nil {
+			a.log.Warn("prune offsite references", "instance", vm.Name, "err", err)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (a *App) runBackupSchedule(ctx context.Context, path string) {
+	ctx = transfer.WithPriority(a.transferContext(ctx), transfer.Backup)
+	var nextPrune time.Time
+	for ctx.Err() == nil {
+		if time.Now().After(nextPrune) {
+			if err := a.pruneOffsiteRefs(ctx, path); err != nil && ctx.Err() == nil {
+				a.log.Warn("image store inventory", "err", err)
+			}
+			nextPrune = time.Now().Add(time.Hour)
+		}
+		if err := a.backupTick(ctx, path); err != nil && ctx.Err() == nil {
+			a.log.Error("backup schedule", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		// Avoid repeatedly racing the 30-second reconciliation sweep for
+		// the same instance lock. Backup slots still use wall-clock time.
+		case <-time.After(59 * time.Second):
+		}
+	}
+}
+
+func (a *App) backupTick(ctx context.Context, path string) error {
+	plan, err := offsite.ReadSchedule(path)
+	if err != nil || plan == nil {
+		return err
+	}
+	instances, err := a.store.ListInstances(ctx, false)
+	if err != nil {
+		return err
+	}
+	live := make(map[string]bool)
+	batches := make(map[string][]scheduledVM)
+	receipts := make(map[string]map[string]bool)
+	for _, inst := range instances {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if inst.KindName() != model.KindVM {
+			continue
+		}
+		p, err := plan.Resolve(path, inst.Name)
+		if p.Name == "exclude" {
+			continue
+		}
+		live[inst.ID] = true
+		prev := a.backupSchedule.get(inst.ID)
+		now := time.Now()
+		if err == nil && prev.hash == p.Hash && now.Before(prev.next) {
+			if prev.problem != "" {
+				continue
+			}
+			// Another host can revoke a drill. One listing per store lets
+			// us notice without checking every manifest or disk again.
+			id := p.Config.StoreID
+			if _, ok := receipts[id]; !ok {
+				s, e := offsite.Open(p.Config)
+				if e == nil {
+					receipts[id], e = s.ReceiptPresence(ctx)
+				}
+				if e != nil {
+					receipts[id] = nil
+				}
+			}
+			if receipts[id] == nil || receipts[id][inst.BackupSeries()] {
+				continue
+			}
+		}
+		run := scheduledRun{hash: p.Hash, store: p.Config.StoreID}
+		if err == nil && prev.hash == p.Hash && prev.slot == p.Slot(now) {
+			run = prev
+		} else if err == nil {
+			err = a.runScheduled(ctx, path, inst, p, now, &run)
+		}
+		if err == nil {
+			batches[p.Config.StoreID] = append(batches[p.Config.StoreID], scheduledVM{inst, p, run})
+		} else {
+			a.recordSchedule(ctx, inst, run, err)
+		}
+	}
+	for _, batch := range batches {
+		a.maintainScheduled(ctx, path, batch)
+	}
+	a.backupSchedule.Lock()
+	for id := range a.backupSchedule.byID {
+		if !live[id] {
+			delete(a.backupSchedule.byID, id)
+		}
+	}
+	a.backupSchedule.Unlock()
+	return ctx.Err()
+}
+
+type scheduledVM struct {
+	inst model.Instance
+	p    offsite.Assignment
+	run  scheduledRun
+}
+
+func (a *App) recordSchedule(ctx context.Context, inst model.Instance, run scheduledRun, err error) {
+	run.problem = ""
+	if err != nil {
+		run.problem = err.Error()
+		if a.backupSchedule.get(inst.ID).problem != run.problem && ctx.Err() == nil {
+			a.log.Warn("scheduled backup deferred", "instance", inst.Name, "reason", run.problem)
+		}
+	}
+	a.backupSchedule.set(inst.ID, run)
+}
+
+func (a *App) runScheduled(ctx context.Context, path string, inst model.Instance, p offsite.Assignment, now time.Time, run *scheduledRun) error {
+	s, err := offsite.Open(p.Config)
+	if err != nil {
+		return errors.New("cannot open policy store")
+	}
+	slot := p.Slot(now)
+	r := offsiteRequest{action: "create", name: inst.Name, instanceID: inst.ID, automatic: true, store: p.Store, storeID: p.Config.StoreID, freezeCommand: p.Config.FreezeCommand, policy: &p, storesPath: path,
+		options: p.Config.CaptureOptions()}
+	r.options.Slot, r.options.PolicyHash = slot, p.Hash
+	j, err := a.startBackupJob(ctx, r, func(work context.Context, out *backupResult) error {
+		return a.runOffsite(work, model.Actor{}, s, r, out)
+	})
+	if err != nil {
+		return err
+	}
+	run.job = j.initial.JobID
+	a.backupSchedule.set(inst.ID, *run)
+	select {
+	case <-ctx.Done():
+		j.cancel()
+		<-j.done
+		return ctx.Err()
+	case <-j.done:
+	}
+	if j.final.Error != "" {
+		return errors.New(j.final.Error)
+	}
+	run.slot = slot
+	return nil
+}
+
+func checkPolicy(path, name string, expected offsite.Assignment) error {
+	plan, err := offsite.ReadSchedule(path)
+	if err != nil || plan == nil {
+		return errors.New("backup schedule unavailable")
+	}
+	current, err := plan.Resolve(path, name)
+	if err != nil || current.Hash != expected.Hash || current.Config.CaptureOptions() != expected.Config.CaptureOptions() {
+		return errors.New("backup policy changed; retry next tick")
+	}
+	return nil
+}
+
+func (a *App) scheduledCapture(ctx context.Context, s *offsite.Store, inst model.Instance, r offsiteRequest, out *backupResult) error {
+	if err := checkPolicy(r.storesPath, r.name, *r.policy); err != nil {
+		return err
+	}
+	if err := a.checkBackupStart(ctx, inst); err != nil {
+		return err
+	}
+	info, rawErr := a.provisioner.CreateOffsite(ctx, inst, r.freezeCommand, s, r.storeID, r.options)
+	captureErr := out.created(info, rawErr)
+	if err := checkPolicy(r.storesPath, r.name, *r.policy); err != nil {
+		return errors.Join(captureErr, err)
+	}
+	if errors.Is(rawErr, offsite.ErrUnlock) || errors.Is(rawErr, provision.ErrThawUnconfirmed) {
+		return captureErr
+	}
+	// A blocked live capture must not suppress a due test of an existing
+	// generation. Only a successful capture authorizes retention.
+	if captureErr != nil {
+		if err := a.provisioner.CheckSeriesOwner(ctx, inst); err != nil {
+			return captureErr
+		}
+		err := s.TestDue(ctx, inst.BackupSeries(), time.Duration(r.policy.TestDays)*24*time.Hour, provision.ValidateOffsite)
+		return errors.Join(captureErr, backupResult{Action: "restore-test"}.storeError(err, false))
+	}
+	return nil
+}
+
+func (a *App) checkBackupStart(ctx context.Context, inst model.Instance) error {
+	pending, err := a.store.HasLiveMigrationStart(ctx, inst)
+	if err != nil {
+		return errors.New("cannot check migration start grant")
+	}
+	if pending {
+		return errors.New("migration start pending")
+	}
+	return nil
+}
+
+func maintenance(series string, p offsite.Assignment) offsite.Maintenance {
+	return offsite.Maintenance{Series: series, PolicyHash: p.Hash, KeepDays: p.KeepDays, TestInterval: time.Duration(p.TestDays) * 24 * time.Hour}
+}
+
+// Never hold a batch of instance locks during remote reads. Recheck the
+// assignment after queued captures and before retiring any generation.
+func (a *App) maintainScheduled(ctx context.Context, path string, batch []scheduledVM) {
+	var requests []offsite.Maintenance
+	var pending []scheduledVM
+	for _, vm := range batch {
+		m := maintenance(vm.inst.BackupSeries(), vm.p)
+		m.Recheck = func() error {
+			unlock := a.acquireInstance(vm.inst.Name, false)
+			if unlock == nil {
+				return errors.New("instance busy during backup maintenance")
+			}
+			defer unlock()
+			current, err := a.store.GetInstance(ctx, vm.inst.Name)
+			if err != nil || current.ID != vm.inst.ID || current.BackupSeries() != m.Series {
+				return errors.New("backup series changed")
+			}
+			if err := a.checkBackupStart(ctx, current); err != nil {
+				return err
+			}
+			if err := a.provisioner.CheckSeriesOwner(ctx, current); err != nil {
+				return err
+			}
+			return checkPolicy(path, current.Name, vm.p)
+		}
+		if err := m.Recheck(); err != nil {
+			a.recordSchedule(ctx, vm.inst, vm.run, err)
+			continue
+		}
+		requests = append(requests, m)
+		pending = append(pending, vm)
+	}
+	if len(requests) == 0 {
+		return
+	}
+	s, err := offsite.Open(pending[0].p.Config)
+	var results map[string]offsite.SeriesResult
+	if err == nil {
+		results, err = s.MaintainBatch(ctx, requests, false, provision.ValidateOffsite)
+	}
+	for i, vm := range pending {
+		result := results[requests[i].Series]
+		problem := err
+		if problem == nil {
+			problem = result.Err
+		}
+		// Bound stale receipts from remote clients without rechecking all
+		// chunk objects. Retry failed maintenance separately from capture.
+		now := time.Now()
+		next := time.Unix(vm.run.slot+int64(vm.p.EveryHours)*3600, 0)
+		refresh := now.Add(time.Hour)
+		if problem != nil {
+			refresh = now.Add(15 * time.Minute)
+			if !errors.Is(problem, offsite.ErrPolicyConflict) {
+				problem = backupResult{Action: "restore-test or retention"}.storeError(problem, false)
+			}
+		} else if result.Latest.ID == "" || result.LastTest.IsZero() {
+			vm.run.slot = 0
+			refresh = now
+			problem = errors.New("cannot confirm restore-test receipt")
+		} else if due := result.LastTest.Add(requests[i].TestInterval); due.Before(refresh) {
+			refresh = due
+		}
+		if refresh.Before(next) {
+			next = refresh
+		}
+		vm.run.next = next
+		a.recordSchedule(ctx, vm.inst, vm.run, problem)
+	}
+}
+
+type scheduleRow struct {
+	Name    string          `json:"name"`
+	Series  string          `json:"series_id"`
+	Policy  string          `json:"policy"`
+	Store   string          `json:"store,omitempty"`
+	Job     string          `json:"job_id,omitempty"`
+	Last    time.Time       `json:"last_backup,omitzero"`
+	Test    time.Time       `json:"last_restore_test,omitzero"`
+	Next    time.Time       `json:"next_backup,omitzero"`
+	Problem string          `json:"problem,omitempty"`
+	Preview *offsite.Report `json:"preview,omitempty"`
+}
+
+func (a *App) showBackupSchedule(ctx context.Context, path string, dry bool, format outputFormat) (commandResult, error) {
+	plan, err := offsite.ReadSchedule(path)
+	if err != nil {
+		return commandFailure(1, err)
+	}
+	rows := []scheduleRow{}
+	if plan != nil {
+		instances, err := a.store.ListInstances(ctx, false)
+		if err != nil {
+			return commandFailure(1, err)
+		}
+		batches := make(map[string][]statusRequest)
+		for _, inst := range instances {
+			if inst.KindName() != model.KindVM {
+				continue
+			}
+			p, err := plan.Resolve(path, inst.Name)
+			row := scheduleRow{Name: inst.Name, Series: inst.BackupSeries(), Policy: p.Name, Store: p.Store}
+			if err == nil && p.Name != "exclude" {
+				if r := a.backupSchedule.get(inst.ID); r.hash == p.Hash {
+					row.Job, row.Problem = r.job, r.problem
+				}
+				id := p.Config.StoreID
+				batches[id] = append(batches[id], statusRequest{len(rows), p})
+			}
+			if err != nil {
+				row.Problem = err.Error()
+			}
+			rows = append(rows, row)
+		}
+		for _, batch := range batches {
+			scheduleStatus(ctx, batch, dry, rows)
+		}
+	}
+	if format == outputFormatJSON {
+		return jsonResult(map[string]any{"enabled": plan != nil, "instances": rows})
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "enabled: %t\n", plan != nil)
+	stamp := func(t time.Time) string {
+		if t.IsZero() {
+			return "-"
+		}
+		return t.UTC().Format(time.RFC3339)
+	}
+	for _, r := range rows {
+		fmt.Fprintf(&b, "%s policy=%s store=%s series=%s last=%s restore-test=%s next=%s job=%s %s\n", r.Name, r.Policy, r.Store, r.Series, stamp(r.Last), stamp(r.Test), stamp(r.Next), r.Job, r.Problem)
+		if r.Preview != nil {
+			fmt.Fprintf(&b, "  would expire: %v\n", r.Preview.Expired)
+		}
+	}
+	return commandResult{stdout: b.String()}, nil
+}
+
+type statusRequest struct {
+	index int
+	p     offsite.Assignment
+}
+
+func scheduleStatus(ctx context.Context, batch []statusRequest, dry bool, rows []scheduleRow) {
+	s, err := offsite.Open(batch[0].p.Config)
+	var results map[string]offsite.SeriesResult
+	if err == nil && dry {
+		var requests []offsite.Maintenance
+		for _, q := range batch {
+			requests = append(requests, maintenance(rows[q.index].Series, q.p))
+		}
+		results, err = s.MaintainBatch(ctx, requests, true, provision.ValidateOffsite)
+	} else if err == nil {
+		var series []string
+		for _, q := range batch {
+			series = append(series, rows[q.index].Series)
+		}
+		results, err = s.SeriesStatuses(ctx, series)
+	}
+	now := time.Now()
+	for _, q := range batch {
+		row := &rows[q.index]
+		r := results[row.Series]
+		if err != nil || r.Err != nil {
+			row.Problem = "cannot read backup inventory or verify replacement"
+			continue
+		}
+		row.Last, row.Test = r.Latest.CreatedAt, r.LastTest
+		slot := q.p.Slot(now)
+		if r.Latest.Slot == slot {
+			slot += int64(q.p.EveryHours) * 3600
+		}
+		row.Next = time.Unix(slot, 0).UTC()
+		if dry {
+			row.Preview = &r.Report
+		}
+	}
+}

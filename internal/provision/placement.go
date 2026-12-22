@@ -24,7 +24,7 @@ type Placement struct {
 }
 
 func (p *Provisioner) Placement(ctx context.Context, name string, opts CreateOptions) (result Placement) {
-	return p.placement(ctx, name, opts, false, 0)
+	return p.placement(ctx, name, opts, false, false, 0)
 }
 
 // ImportPlacement checks the incoming disk, not the destination rootfs template.
@@ -33,10 +33,15 @@ func (p *Provisioner) Placement(ctx context.Context, name string, opts CreateOpt
 // incremental stream bytes. Charge a full rootfs plus the source's measured
 // logs and volume images; the receiver must still measure its write budget.
 func (p *Provisioner) ImportPlacement(ctx context.Context, name string, opts CreateOptions, remainingBytes int64) Placement {
-	return p.placement(ctx, name, opts, true, remainingBytes)
+	return p.placement(ctx, name, opts, true, false, remainingBytes)
 }
 
-func (p *Provisioner) placement(ctx context.Context, name string, opts CreateOptions, importing bool, remainingBytes int64) (result Placement) {
+// PackedPlacement includes the root in the separately budgeted stream.
+func (p *Provisioner) PackedPlacement(ctx context.Context, name string, opts CreateOptions, payload int64) Placement {
+	return p.placement(ctx, name, opts, true, true, payload)
+}
+
+func (p *Provisioner) placement(ctx context.Context, name string, opts CreateOptions, importing, packed bool, remainingBytes int64) (result Placement) {
 	err := func() error {
 		if !validName.MatchString(name) {
 			return fmt.Errorf("invalid instance name %q", name)
@@ -122,7 +127,9 @@ func (p *Provisioner) placement(ctx context.Context, name string, opts CreateOpt
 					return errors.New("disk placement requires measured filesystem availability")
 				}
 				payload := rootStagingBytes(opts.Storage, baseSize, resolved.RootFSSizeBytes)
-				if importing {
+				if packed {
+					payload = remainingBytes
+				} else if importing {
 					if remainingBytes < 0 || resolved.RootFSSizeBytes > math.MaxInt64-remainingBytes {
 						return errors.New("import disk payload estimate overflows")
 					}

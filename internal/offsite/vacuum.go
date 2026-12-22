@@ -46,7 +46,7 @@ func (s *Store) Purge(ctx context.Context, instanceID string, dryRun bool) (Repo
 		}
 		// A previous purge may have stopped after unpublishing the last
 		// manifest. Finish collecting its objects even on an empty retry.
-		return s.sweep(ctx, live, &r, "indexes/", "chunks/", "parts/")
+		return s.sweep(ctx, live, &r, nil)
 	})
 	return r, err
 }
@@ -65,10 +65,33 @@ func (s *Store) Vacuum(ctx context.Context, days int, dryRun bool, validate func
 			return err
 		}
 		cutoff := time.Now().UTC().AddDate(0, 0, -days)
+		// On an initialized store even a v1-only series may already have a
+		// policy, before the first scheduled upload. A legacy caller need not
+		// have configured the store ID, so check the shared marker directly.
+		initialized, err := s.Has(ctx, identityKey)
+		if err != nil {
+			return err
+		}
+		// A migration can leave untagged history under the original UUID.
+		// Discover all managed series before considering even the first v1
+		// manifest: publication order need not match creation time.
+		managed := map[string]bool{}
+		for _, m := range all {
+			if m.SeriesID != "" || m.PolicyHash != "" {
+				managed[m.Series()] = true
+				managed[m.InstanceID] = true
+			}
+		}
 		newest := map[string]manifest{}
 		checked := map[string]bool{}
 		live := map[string]bool{}
 		for _, m := range all {
+			if initialized || managed[m.Series()] {
+				if err := s.mark(ctx, m, live); err != nil {
+					return err
+				}
+				continue
+			}
 			if replacement, ok := newest[m.InstanceID]; !ok {
 				if err := validate(m.VM); err != nil {
 					return fmt.Errorf("invalid replacement %s: %w", m.ID, err)
@@ -90,9 +113,25 @@ func (s *Store) Vacuum(ctx context.Context, days int, dryRun bool, validate func
 				return err
 			}
 		}
-		return s.sweep(ctx, live, &r, "indexes/", "chunks/", "parts/")
+		return s.sweep(ctx, live, &r, nil)
 	})
 	return r, err
+}
+
+func (s *Store) sweepBatch(ctx context.Context, all []manifest, r *Report, recheck func() error) error {
+	expired := make(map[string]bool, len(r.Expired))
+	for _, id := range r.Expired {
+		expired[id] = true
+	}
+	live := map[string]bool{}
+	for _, m := range all {
+		if !expired[m.ID] {
+			if err := s.mark(ctx, m, live); err != nil {
+				return err
+			}
+		}
+	}
+	return s.sweep(ctx, live, r, recheck)
 }
 
 func (s *Store) mark(ctx context.Context, m manifest, live map[string]bool) error {
@@ -140,11 +179,10 @@ func (d *directoryObjects) fenceManifests() error {
 	return err
 }
 
-// Each domain chooses which manifests expire. All domains must validate
-// the entire retained set before deleting even the first manifest.
-func (s *Store) sweep(ctx context.Context, live map[string]bool, r *Report, prefixes ...string) error {
+// Validate the entire retained set before deleting even the first manifest.
+func (s *Store) sweep(ctx context.Context, live map[string]bool, r *Report, recheck func() error) error {
 	var remove []string
-	for _, prefix := range prefixes {
+	for _, prefix := range []string{"indexes/", "chunks/", "parts/"} {
 		keys, err := s.objects.List(ctx, prefix)
 		if err != nil {
 			return err
@@ -170,6 +208,13 @@ func (s *Store) sweep(ctx context.Context, live map[string]bool, r *Report, pref
 	for _, missing := range live {
 		if missing {
 			return errors.New("missing objects in retained backups; refusing vacuum")
+		}
+	}
+	// The mark omitted every planned expiration. If any authorization has
+	// changed, none of this sweep's deletion decisions are safe to reuse.
+	if recheck != nil {
+		if err := recheck(); err != nil {
+			return err
 		}
 	}
 	if r.DryRun {

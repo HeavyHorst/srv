@@ -28,6 +28,7 @@ type ColdRequest struct {
 	Name         string                    `json:"name"`
 	InstanceID   string                    `json:"instance_id"`
 	Action       string                    `json:"action"`
+	Cutover      *storage.Cutover          `json:"cutover,omitempty"`
 	Root         *BlockVolume              `json:"root,omitempty"`
 	ExpectedDisk storage.SubvolumeIdentity `json:"expected_disk"`
 }
@@ -200,6 +201,8 @@ func (s *Server) readCold(q ColdRequest) (*coldDiskRecord, error) {
 	return &r, nil
 }
 
+var syncColdStateDir = storage.SyncPath
+
 func atomicColdJSON(path string, value any, mode os.FileMode) error {
 	b, err := json.Marshal(value)
 	if err != nil {
@@ -218,7 +221,7 @@ func atomicColdJSON(path string, value any, mode os.FileMode) error {
 	if err := os.Rename(f.Name(), path); err != nil {
 		return err
 	}
-	return storage.SyncPath(filepath.Dir(path))
+	return syncColdStateDir(filepath.Dir(path))
 }
 
 func (s *Server) advanceCold(q ColdRequest, r *coldDiskRecord, event coldEvent) error {
@@ -268,6 +271,10 @@ func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	q.Action = action
+	if k := q.Cutover; k != nil && (action != "hydrate" || !k.Source || k.Name != q.Name || k.SourceID != q.InstanceID || k.Token == "") {
+		respondError(w, http.StatusBadRequest, errors.New("invalid source cutover for hydration"))
+		return
+	}
 	if q.Action == "status" {
 		// Journals are atomically replaced. Status is an advisory snapshot, not
 		// lifecycle admission, and must remain available during long transfers.
@@ -291,7 +298,7 @@ func (s *Server) handleColdDisk(w http.ResponseWriter, request *http.Request) {
 	defer cancel()
 	needPayload := q.Action == "hydrate" || managed && q.Action == "offload"
 	if needPayload {
-		leave, err := s.receives.Enter(nil)
+		leave, err := s.receives.Enter(q.Cutover)
 		if err != nil {
 			respondError(w, http.StatusConflict, err)
 			return
@@ -413,6 +420,9 @@ func (s *Server) coldDiskLocked(ctx context.Context, q ColdRequest) (ColdStatus,
 		// Keep a small incarnation tombstone after clearing the generation
 		// journal. An older offload must not publish after delete was acknowledged.
 		if err := atomicColdJSON(s.coldDeletedPath(q), q.InstanceID, 0600); err != nil {
+			return result, err
+		}
+		if err := s.removeOffsiteImages(ctx, q.Name, q.InstanceID); err != nil {
 			return result, err
 		}
 		if err := s.removeRAMState(q.Name, state); err != nil {

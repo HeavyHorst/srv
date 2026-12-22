@@ -51,7 +51,7 @@ func TestProviderDirectAndForwardedIsolation(t *testing.T) {
 	if sess.exitCode != 0 || !strings.Contains(sess.stdout.String(), "service-amp") || strings.Contains(sess.stdout.String(), "alice") || strings.Contains(sess.stdout.String(), "service-other") {
 		t.Fatalf("direct list: %s %s", &sess.stdout, &sess.stderr)
 	}
-	for _, command := range []string{"status", "snapshot", "integration", "pool"} {
+	for _, command := range []string{"status", "integration", "pool"} {
 		if ok, _ := app.authorize(actor, command); ok {
 			t.Fatalf("provider authorized for %s", command)
 		}

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,7 +14,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"golang.org/x/sys/unix"
 
 	"srv/internal/front"
 	"srv/internal/model"
@@ -34,6 +32,10 @@ type offsiteRequest struct {
 	instanceID              string
 	freeze, wait, dryRun    bool
 	automatic               bool
+	storeID                 string
+	options                 offsite.CreateOptions
+	policy                  *offsite.Assignment
+	storesPath              string
 	freezeCommand           []string
 	days                    int
 	targets                 map[string]string
@@ -43,6 +45,12 @@ var offsiteUsage = errors.New("invalid offsite backup arguments; see help backup
 
 func parseOffsite(args []string) (offsiteRequest, error) {
 	var r offsiteRequest
+	if len(args) >= 2 && args[1] == "schedule" && (len(args) == 2 || len(args) == 3 && args[2] == "--dry-run") {
+		return offsiteRequest{action: "schedule", wait: true, dryRun: len(args) == 3}, nil
+	}
+	if len(args) == 4 && args[1] == "init" && args[2] == "--store" && args[3] != "" && !strings.HasPrefix(args[3], "--") {
+		return offsiteRequest{action: "init", wait: true, store: args[3]}, nil
+	}
 	if len(args) < 3 {
 		return r, offsiteUsage
 	}
@@ -133,30 +141,6 @@ func parseOffsite(args []string) (offsiteRequest, error) {
 		return r, errors.New("purge requires --instance-id UUID and exactly one of --dry-run or --confirm")
 	}
 	return r, nil
-}
-
-func readBackupStore(path, name string) (offsite.Config, error) {
-	var zero offsite.Config
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return zero, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
-		return zero, errors.New("backup stores must be a private regular file")
-	}
-	var stores map[string]*offsite.Config
-	dec := json.NewDecoder(f)
-	dec.DisallowUnknownFields()
-	// Decoder errors can include secret values and command errors are audited.
-	if dec.Decode(&stores) != nil || dec.Decode(new(any)) != io.EOF || stores == nil {
-		return zero, errors.New("invalid backup stores configuration")
-	}
-	if stores[name] == nil {
-		return zero, errors.New("unknown backup store")
-	}
-	return *stores[name], nil
 }
 
 type backupResult struct {
@@ -294,15 +278,9 @@ func (a *App) startBackupJob(parent context.Context, r offsiteRequest, run func(
 	if b.closed {
 		return nil, errors.New("server shutting down")
 	}
-	// Acquire before changing history: a snapshot may reject the new job.
-	lease, err := a.beginCommand()
-	if err != nil {
-		return nil, err
-	}
 	if len(b.jobs) == maxBackupJobs {
 		i := slices.IndexFunc(b.jobs, (*backupJob).completed)
 		if i < 0 {
-			lease.Release()
 			return nil, errors.New("too many active backup jobs")
 		}
 		b.jobs = slices.Delete(b.jobs, i, i+1)
@@ -313,7 +291,6 @@ func (a *App) startBackupJob(parent context.Context, r offsiteRequest, run func(
 	b.jobs = append(b.jobs, j)
 	go func() {
 		defer b.finish(j)
-		defer lease.Release()
 		j.final = j.initial.execute(ctx, run)
 	}()
 	return j, nil
@@ -371,9 +348,19 @@ func (a *App) cmdOffsiteBackup(ctx context.Context, actor model.Actor, args []st
 		}
 		defer done()
 	}
-	cfg, err := readBackupStore(storesPath, r.store)
+	if r.action == "schedule" {
+		return a.showBackupSchedule(ctx, storesPath, r.dryRun, format)
+	}
+	cfg, err := offsite.ReadStore(storesPath, r.store)
 	if err != nil {
 		return commandFailure(1, err)
+	}
+	r.storeID, r.options = cfg.StoreID, cfg.CaptureOptions()
+	if r.automatic || r.action == "vacuum" {
+		plan, e := offsite.ReadSchedule(storesPath)
+		if e != nil || plan != nil {
+			return commandFailure(1, errors.New("disable legacy timers and use backup schedule for policy retention"))
+		}
 	}
 	if r.freeze {
 		if len(cfg.FreezeCommand) == 0 || !strings.HasPrefix(cfg.FreezeCommand[0], "/") {
@@ -384,6 +371,16 @@ func (a *App) cmdOffsiteBackup(ctx context.Context, actor model.Actor, args []st
 	s, err := offsite.Open(cfg)
 	if err != nil {
 		return commandFailure(1, errors.New("cannot open backup store"))
+	}
+	if r.action == "init" {
+		id, err := s.Initialize(ctx)
+		if err != nil {
+			return commandFailure(1, r.result().storeError(err, false))
+		}
+		if format == outputFormatJSON {
+			return jsonResult(map[string]string{"store_id": id})
+		}
+		return commandResult{stdout: "store-id: " + id + "\n"}, nil
 	}
 	if r.action == "list" {
 		return r.list(ctx, s, format)
@@ -440,9 +437,14 @@ func (a *App) runOffsite(ctx context.Context, actor model.Actor, s *offsite.Stor
 	var imported bool
 	switch r.action {
 	case "create":
-		return out.created(s.Create(ctx, r.name, func(save offsite.SaveDisk) (json.RawMessage, error) {
-			return a.provisioner.CaptureOffsite(ctx, r.name, r.freezeCommand, save)
-		}))
+		inst, err := a.store.GetInstance(ctx, r.name)
+		if err != nil || r.instanceID != "" && r.instanceID != inst.ID {
+			return errors.New("backup instance missing or replaced")
+		}
+		if r.policy != nil {
+			return a.scheduledCapture(ctx, s, inst, r, out)
+		}
+		return out.created(a.provisioner.CreateOffsite(ctx, inst, r.freezeCommand, s, r.storeID, r.options))
 	case "restore":
 		if inst, found, e := a.store.FindInstance(ctx, r.name); e != nil {
 			return e
@@ -457,12 +459,13 @@ func (a *App) runOffsite(ctx context.Context, actor model.Actor, s *offsite.Stor
 			return e
 		})
 		if err == nil {
-			return a.applyRestoredVolumeTargets(ctx, inst, r.targets, "restored VM", "restored VM")
+			return a.applyRestoredVolumeTargets(ctx, inst, r.targets)
 		}
 	case "verify":
 		err = s.Verify(ctx, r.id, provision.ValidateOffsite)
 	case "restore-test":
 		err = s.RestoreTest(ctx, r.id, provision.ValidateOffsite)
+		a.backupSchedule.invalidate(r.storeID)
 	case "vacuum", "purge":
 		var report offsite.Report
 		if r.action == "purge" {
@@ -477,9 +480,28 @@ func (a *App) runOffsite(ctx context.Context, actor model.Actor, s *offsite.Stor
 	return out.storeError(err, imported)
 }
 
+func (a *App) applyRestoredVolumeTargets(ctx context.Context, inst model.Instance, targets map[string]string) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	if inst.State != model.StateStopped {
+		return errors.New("restored VM is not stopped; volume targets not applied")
+	}
+	if err := a.provisioner.ApplyVolumeTargets(ctx, inst.Name, targets); err != nil {
+		return fmt.Errorf("restored VM stopped; retry remaining conversions with volume move: %w", err)
+	}
+	return nil
+}
+
 func (r *backupResult) created(info offsite.Info, err error) error {
-	if err == nil || info.ID != "" && errors.Is(err, offsite.ErrUnlock) {
+	if blocked, ok := err.(provision.OffsiteBlocked); ok {
+		return blocked
+	}
+	if info.ID != "" {
 		r.Backup, r.ID = &info, info.ID
+		if err != nil && !errors.Is(err, offsite.ErrUnlock) {
+			return errors.New("backup committed; local reference update failed, next backup may require a full scan")
+		}
 	}
 	return r.storeError(err, false)
 }
@@ -506,6 +528,14 @@ func (r backupResult) storeError(err error, imported bool) error {
 	}
 	if thaw {
 		return provision.ErrThawUnconfirmed
+	}
+	if errors.Is(err, offsite.ErrSlotConflict) {
+		return offsite.ErrSlotConflict
+	}
+	for _, reason := range []error{provision.ErrFreezeStopped, provision.ErrOfflineVolume} {
+		if errors.Is(err, reason) {
+			return reason
+		}
 	}
 	return fmt.Errorf("offsite backup %s failed", r.Action)
 }

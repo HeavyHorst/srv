@@ -31,9 +31,9 @@ func sshObjectSize(field string) (int64, bool) {
 	return n, err == nil && n >= 0 && n <= maxIndex
 }
 
-const sshGeneration = `([0-9a-f-]{36}|` + hostIDPattern + `)`
+const sshGeneration = `[0-9a-f-]{36}`
 
-var storeKey = regexp.MustCompile(`^(srv-store-v1|` + partPattern + `|manifests/` + sshGeneration + `\.json|indexes/` + sshGeneration + `/[a-z0-9-]{1,38}\.caibx|chunks/[0-9a-f]{4}/[0-9a-f]{64}\.cacnk\.xchacha20-poly1305-[0-9a-f]{8})$`)
+var storeKey = regexp.MustCompile(`^(srv-store-v1|srv-series-v1|` + partPattern + `|(manifests|restore-tests)/` + sshGeneration + `\.json|indexes/` + sshGeneration + `/[a-z0-9-]{1,38}\.caibx|chunks/[0-9a-f]{4}/[0-9a-f]{64}\.cacnk\.xchacha20-poly1305-[0-9a-f]{8})$`)
 
 // Headers are bounded ASCII lines. Only put and get carry a binary body.
 func readLine(r *bufio.Reader) (string, error) {
@@ -45,7 +45,7 @@ func readLine(r *bufio.Reader) (string, error) {
 }
 
 // ServeSSH binds a key to one existing directory. The client supplies only
-// the version, name and optional workload class, never the role or path.
+// the version, name and optional workload class or identity probe, never the role or path.
 func ServeSSH(name, dir, role, command string, in io.Reader, out io.Writer) error {
 	ctx, err := transfer.StandaloneContext(context.Background())
 	if err != nil {
@@ -59,7 +59,7 @@ func serveSSH(ctx context.Context, name, dir, role, command string, in io.Reader
 		return errors.New("invalid SSH store command or role")
 	}
 	switch command {
-	case sshCommand + name:
+	case sshCommand + name, sshCommand + name + " identity":
 		ctx = transfer.WithPriority(ctx, transfer.Manual)
 	case sshCommand + name + " backup":
 		ctx = transfer.WithPriority(ctx, transfer.Backup)
@@ -81,12 +81,15 @@ func serveSSH(ctx context.Context, name, dir, role, command string, in io.Reader
 		return errors.New("SSH store requires a private directory owned by the store user")
 	}
 	d := &directoryObjects{root: root}
-	unlock, err := d.Lock(ctx)
-	if err != nil {
-		fmt.Fprintln(out, "error lock")
-		return err
+	identityOnly := command == sshCommand+name+" identity"
+	if !identityOnly {
+		unlock, err := d.Lock(ctx)
+		if err != nil {
+			fmt.Fprintln(out, "error lock")
+			return err
+		}
+		defer func() { err = errors.Join(err, unlock()) }()
 	}
-	defer func() { err = errors.Join(err, unlock()) }()
 	r, w := bufio.NewReader(in), bufio.NewWriter(out)
 	fmt.Fprintln(w, command, role)
 	var dirtyChunks bool
@@ -97,6 +100,9 @@ func serveSSH(ctx context.Context, name, dir, role, command string, in io.Reader
 		line, err := readLine(r)
 		if err != nil {
 			return err
+		}
+		if identityOnly && line != "end" && line != "get srv-store-v1 256" && line != "get "+identityKey+" 256" {
+			return errors.New("invalid SSH identity request")
 		}
 		// A full batch has no pending files, but its renames still need a
 		// fence. Also cover older clients that publish without an explicit sync.

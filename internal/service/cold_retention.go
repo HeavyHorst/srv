@@ -37,13 +37,8 @@ func (a *App) offloadExpiredDisks(ctx context.Context, now time.Time) {
 		if inst.State != model.StateStopped {
 			continue
 		}
-		lease, err := a.beginCommand()
-		if err != nil {
-			return // A snapshot owns the mutation barrier.
-		}
 		unlock := a.acquireInstance(inst.Name, false)
 		if unlock == nil {
-			lease.Release()
 			continue
 		}
 		// Recheck the incarnation and stop time under the lifecycle lock; a
@@ -60,7 +55,6 @@ func (a *App) offloadExpiredDisks(ctx context.Context, now time.Time) {
 			}
 		}
 		unlock()
-		lease.Release()
 		if err != nil && ctx.Err() == nil {
 			a.log.Warn("cold retention offload failed", "name", inst.Name, "err", err)
 		}

@@ -114,18 +114,13 @@ SRV_DATA_DIR/
 │   └── <name>/
 │       └── <backup-id>/
 │           └── rootfs.img   # Backup copy
-├── jailer/                 # Jailer workspaces
-└── .snapshots/              # btrfs archive subvolume
-    └── <timestamp>/
+└── jailer/                  # Jailer workspaces
 ```
 
-Host snapshots are [root-and-disk bundles with a manifest](../tasks/host-snapshots.md),
-not recursive snapshots of the data root. They do not provide global disk atomicity.
 Optional [cold storage over SSH](operations.md#optional-cold-disks-over-ssh) moves
 stopped disks to a trusted btrfs server and restores them fully before boot.
 The root runner owns transfer journals and shares its name lock with VM starts;
-the unprivileged control plane gains no filesystem capabilities. Complete host
-snapshots require all cold generations hydrated and purged first.
+the unprivileged control plane gains no filesystem capabilities.
 
 ## Service architecture
 

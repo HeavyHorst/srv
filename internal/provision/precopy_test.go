@@ -46,20 +46,92 @@ func TestPreCopyTransitions(t *testing.T) {
 	}
 }
 
+func TestIndexedCutoverWindow(t *testing.T) {
+	ctx := t.Context()
+	cfg := loadProvisionTestConfig(t, nil)
+	p := &Provisioner{cfg: cfg, store: newProvisionTestStore(t, cfg)}
+	now := time.Now().UTC()
+	inst := provisionTestInstance(cfg, "source", model.StateReady, now)
+	inst.LogPath = filepath.Join(t.TempDir(), "guest.log")
+	if err := p.store.CreateInstance(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	j := model.PreCopy{ID: "job", InstanceID: inst.ID, Confirmed: "snapshot", Generation: 2, Inventory: "set", BlockVerify: "incremental",
+		ConfirmedAt: now.Add(-20 * time.Second).Format(time.RFC3339Nano), RoundStarted: now.Add(-25 * time.Second).UnixNano(), LastStarted: now.Add(-35 * time.Second).UnixNano(),
+		Sample: model.PreCopySample{Bytes: 1 << 20, Transfer: time.Second, Elapsed: 5 * time.Second}}
+	j.Sample.SourceIndex.IndexTime = time.Second
+	j.Sample.TargetIndex = model.IndexWork{IndexTime: time.Second, DeltaTime: time.Second}
+	j.Estimate, _ = estimateDowntime(j, 0, now.Add(-20*time.Second))
+	if err := os.WriteFile(inst.LogPath, make([]byte, 1<<20), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, budget := range []time.Duration{0, 2 * time.Minute} {
+		j.Budget, j.Storage = budget, "btrfs"
+		if budget == 0 {
+			j.Storage = "thin" // No root rates recorded without a budget.
+		}
+		if err := p.store.SavePreCopy(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := p.AdvancePreCopy(ctx, inst, "pre-window", j, nil)
+		// Two extra dirty intervals cost 21s, the additional MiB costs 7.5s.
+		if err != nil || fresh.VerifyWindow() < j.VerifyWindow()+28500*time.Millisecond {
+			t.Fatalf("budget=%s: confirmed=%s fresh=%s: %v", j.Budget, j.VerifyWindow(), fresh.VerifyWindow(), err)
+		}
+		if got, err := p.store.PreCopy(ctx, inst.ID); err != nil || got != j {
+			t.Fatalf("window query changed journal: %+v, %v", got, err)
+		}
+	}
+}
+
+func TestIndexedDowntimeEstimate(t *testing.T) {
+	start := time.Unix(100, 0)
+	j := model.PreCopy{Generation: 2, Inventory: "set", BlockVerify: "incremental", RoundStarted: start.UnixNano(), LastStarted: start.Add(-10 * time.Second).UnixNano(),
+		Sample: model.PreCopySample{Bytes: 1 << 20, Transfer: time.Second, Elapsed: 5 * time.Second}}
+	now := start.Add(5 * time.Second)
+	if est, _ := estimateDowntime(j, 0, now); est != 0 {
+		t.Fatal("accepted missing delta costs")
+	}
+	j.Sample.SourceIndex.IndexTime = time.Second
+	j.Sample.TargetIndex = model.IndexWork{IndexTime: time.Second, DeltaTime: time.Second}
+	// Two dirty intervals: reserve 15, non-stream 4, transfer (1+5)*1.5,
+	// publish 5 and an additional 3 seconds of local verification.
+	if est, _ := estimateDowntime(j, 0, now); est != 36*time.Second {
+		t.Fatal(est)
+	}
+	j.Sample.Bytes--
+	if est, _ := estimateDowntime(j, 0, now); est != 0 {
+		t.Fatal("extrapolated a small sample")
+	}
+}
+
 func TestDowntimeEstimate(t *testing.T) {
 	start := time.Unix(100, 0)
 	j := model.PreCopy{Generation: 2, RoundStarted: start.UnixNano(), LastStarted: start.Add(-30 * time.Second).UnixNano(), RemainingBytes: 300,
 		Sample: model.PreCopySample{Bytes: 100, Transfer: 2 * time.Second, Elapsed: 5 * time.Second}}
 	// 15s fixed, 3s non-stream, 2s stream plus 300 extra bytes at the
 	// acknowledged 20 B/s with 50% reserve, and 5s for publish verification.
-	if got := estimateDowntime(j, start.Add(5*time.Second)); got != 48500*time.Millisecond {
+	if got, _ := estimateDowntime(j, 0, start.Add(5*time.Second)); got != 48500*time.Millisecond {
 		t.Fatal(got)
 	}
+	// Only the three seconds through receiver acknowledgement scale with
+	// extra bytes. Impossible timings must keep the legacy whole-round cost.
+	for ack, want := range map[time.Duration]time.Duration{
+		3 * time.Second: 39500 * time.Millisecond,
+		time.Second:     48500 * time.Millisecond,
+		6 * time.Second: 48500 * time.Millisecond,
+	} {
+		j.Sample.Acknowledged = ack
+		if got, _ := estimateDowntime(j, 0, start.Add(5*time.Second)); got != want {
+			t.Fatalf("ack %v: got %v, want %v", ack, got, want)
+		}
+	}
+	j.Sample.Acknowledged = 0
 	// 45s plus shutdown now spans two snapshot intervals.
-	if got := estimateDowntime(j, start.Add(45*time.Second)); got != 56*time.Second {
+	if got, _ := estimateDowntime(j, 0, start.Add(45*time.Second)); got != 56*time.Second {
 		t.Fatal(got)
 	}
-	if got := estimateDowntime(j, start.Add(-time.Second)); got != 0 {
+	if got, _ := estimateDowntime(j, 0, start.Add(-time.Second)); got != 0 {
 		t.Fatal(got)
 	}
 	// A 4 KiB delta with 100ms overhead must not multiply setup by 256
@@ -68,19 +140,78 @@ func TestDowntimeEstimate(t *testing.T) {
 	j.BulkSample = model.PreCopySample{Bytes: 10 << 20, Transfer: time.Second, Elapsed: 2 * time.Second}
 	j.BulkConfirmedAt = start.Add(-30 * time.Second).Format(time.RFC3339Nano)
 	j.RemainingBytes = 1 << 20
-	if got := estimateDowntime(j, start); got != 15502500*time.Microsecond {
+	if got, _ := estimateDowntime(j, 0, start); got != 15502500*time.Microsecond {
 		t.Fatal(got)
 	}
-	if got := estimateDowntime(j, start.Add(31*time.Second)); got != 0 {
+	if got, why := estimateDowntime(j, 0, start.Add(31*time.Second)); got != 0 || !strings.Contains(why, "1 MiB") {
 		t.Fatal("stale bulk measurement", got)
 	}
 	j.RemainingBytes = 4096
-	if got := estimateDowntime(j, start.Add(31*time.Second)); got <= 0 {
+	if got, _ := estimateDowntime(j, 0, start.Add(31*time.Second)); got <= 0 {
 		t.Fatal("small logs should not require a bulk measurement")
 	}
 	j.Sample.Bytes = 0
-	if got := estimateDowntime(j, start); got != 0 {
+	if got, _ := estimateDowntime(j, 0, start); got != 0 {
 		t.Fatal(got)
+	}
+}
+
+func TestDowntimeTargetLV(t *testing.T) {
+	now := time.Unix(100, 0)
+	j := model.PreCopy{Inventory: "set", Storage: "thin", Generation: 2, RoundStarted: now.UnixNano(), LastStarted: now.Add(-time.Minute).UnixNano(),
+		Sample: model.PreCopySample{Bytes: 512, Transfer: time.Second, Elapsed: 2 * time.Second, SlowestDisk: "volume-data", DiskElapsed: time.Second}}
+	const size = 16 << 20
+	if got, err := (&Provisioner{}).cutoverBytes(model.Instance{RootFSSizeBytes: size}, j); err != nil || got != 0 {
+		t.Fatal(got, err)
+	}
+	for _, rates := range []model.MigrationRootRates{
+		{StagingRead: 8 << 20, PoolWrite: 4 << 20, PoolRead: 2 << 20},
+		{StagingRead: 4 << 20, PoolWrite: 8 << 20, PoolRead: 2 << 20},
+	} {
+		j.RootRates = rates
+		// 19.5s stream and reserve + (4s copy + 8s readback) * 1.5.
+		if got, detail := estimateDowntime(j, size, now); got != 37500*time.Millisecond || !strings.Contains(detail, "limiting-disk=rootfs pool=thin root-copy=4s root-readback=8s") {
+			t.Fatal(got, detail)
+		}
+		j.Sample.Bytes = 1 << 30 // Faster network must not reduce local I/O time.
+	}
+	for _, rates := range []model.MigrationRootRates{
+		{PoolWrite: 1, PoolRead: 1}, {StagingRead: 1, PoolWrite: -1, PoolRead: 1}, {StagingRead: 1, PoolWrite: 1},
+	} {
+		j.RootRates = rates
+		if got, why := estimateDowntime(j, size, now); got != 0 || !strings.Contains(why, "unknown target") {
+			t.Fatal(got, why)
+		}
+	}
+	j.Storage = "btrfs"
+	if got, detail := estimateDowntime(j, size, now); got != 19500*time.Millisecond || !strings.Contains(detail, "limiting-disk=volume-data") {
+		t.Fatal(got, detail)
+	}
+}
+
+func TestRetirePendingKeepsConfirmedParent(t *testing.T) {
+	ctx := t.Context()
+	cfg := loadProvisionTestConfig(t, nil)
+	p := &Provisioner{cfg: cfg, store: newProvisionTestStore(t, cfg)}
+	inst := provisionTestInstance(cfg, "source", model.StateReady, time.Now().UTC())
+	j := model.PreCopy{ID: "job", InstanceID: inst.ID, Inventory: "set", BlockVerify: "incremental", Generation: 4, Confirmed: "parent", Pending: "expired", RoundStarted: 123}
+	if err := p.store.SavePreCopy(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	retired, err := p.AdvancePreCopy(ctx, inst, "pre-retire-pending", j, nil)
+	if err != nil || retired.Confirmed != j.Confirmed || retired.Retired != j.Pending || retired.Pending != "" || retired.RoundStarted != 0 {
+		t.Fatal(retired, err)
+	}
+	if _, err := p.AdvancePreCopy(ctx, inst, "pre-confirm", j, nil); err == nil {
+		t.Fatal("accepted stale confirmation")
+	}
+	stored, err := p.store.PreCopy(ctx, inst.ID)
+	if err != nil || stored != retired {
+		t.Fatal(stored, err)
+	}
+	ready, err := p.AdvancePreCopy(ctx, inst, "pre-prune", stored, nil)
+	if err != nil || ready.Phase() != model.PreCopyReady || ready.Generation != 4 || ready.Confirmed != j.Confirmed {
+		t.Fatal(ready, err)
 	}
 }
 
@@ -105,8 +236,12 @@ func TestPreCopyConfirmationWithoutBudget(t *testing.T) {
 		}
 	}
 	advance("pre-create", nil)
-	bulk := model.PreCopySample{Bytes: 1 << 20, Transfer: time.Millisecond, Elapsed: time.Second}
+	bulk := model.PreCopySample{Bytes: 1 << 20, Transfer: time.Millisecond, Acknowledged: time.Second, Elapsed: time.Minute}
 	advance("pre-confirm", &bulk)
+	bulk.Acknowledged = 0
+	if j.Sample != bulk || j.BulkSample != bulk {
+		t.Fatal("trusted acknowledgement outside source round", j)
+	}
 	if j.RemainingBytes != 512 || j.BulkConfirmedAt == "" || j.BulkConfirmedAt != j.ConfirmedAt || j.Coordinator != "front" || j.CoordinatorLogin != "user" {
 		t.Fatal(j)
 	}
@@ -142,6 +277,37 @@ func TestPreCopyConfirmationWithoutBudget(t *testing.T) {
 	}
 }
 
+func TestPreCopyLVRateJournal(t *testing.T) {
+	ctx := t.Context()
+	cfg := loadProvisionTestConfig(t, nil)
+	p := &Provisioner{cfg: cfg, store: newProvisionTestStore(t, cfg)}
+	inst := provisionTestInstance(cfg, "source", model.StateReady, time.Now().UTC())
+	inst.StartRequestID = "boot"
+	if err := p.store.CreateInstance(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	j := model.PreCopy{InstanceID: inst.ID, Target: "b", DiskSets: true, Storage: "thin", Budget: time.Minute}
+	if _, err := p.AdvancePreCopy(ctx, inst, "pre-create", j, nil); err == nil || !strings.Contains(err.Error(), "staging read") {
+		t.Fatal(err)
+	}
+	rates := model.MigrationRootRates{StagingRead: 128 << 20, PoolWrite: 32 << 20, PoolRead: 64 << 20}
+	j.RootRates = rates
+	sample := model.PreCopySample{Bytes: 512, Transfer: time.Second, Elapsed: 2 * time.Second}
+	for _, action := range []string{"pre-create", "pre-confirm", "pre-sync", "pre-confirm"} {
+		if _, err := p.AdvancePreCopy(ctx, inst, action, j, &sample); err != nil {
+			t.Fatal(action, err)
+		}
+		var err error
+		j, err = p.store.PreCopy(ctx, inst.ID)
+		if err != nil || j.RootRates != rates || j.RemainingBytes != 0 {
+			t.Fatal(action, j, err)
+		}
+	}
+	if err := p.checkDowntime(inst, &j); err == nil || !strings.Contains(err.Error(), "limiting-disk=rootfs") {
+		t.Fatal(j, err)
+	}
+}
+
 func TestPreCopyBudgetDependsOnDirtyRate(t *testing.T) {
 	// Admission delayed the first snapshot by 60s in both cases. Only the
 	// interval over which the guests dirtied 1 MiB differs.
@@ -149,7 +315,10 @@ func TestPreCopyBudgetDependsOnDirtyRate(t *testing.T) {
 		name    string
 		gap     time.Duration
 		cutover bool
-	}{{"quiet", time.Minute, true}, {"busy", 2 * time.Second, false}} {
+		ack     time.Duration
+	}{{"quiet", time.Minute, true, 0}, {"busy", 2 * time.Second, false, 0},
+		{"long transfer", 2 * time.Second, true, 20 * time.Second},
+		{"impossible transfer", 2 * time.Second, false, time.Minute}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			cfg := loadProvisionTestConfig(t, nil)
@@ -170,6 +339,7 @@ func TestPreCopyBudgetDependsOnDirtyRate(t *testing.T) {
 			first := start.Add(-tc.gap)
 			j := model.PreCopy{ID: "job", Name: i.Name, InstanceID: i.ID, StartID: i.StartRequestID, Target: "b",
 				Generation: 1, Confirmed: "base", ConfirmedAt: first.Format(time.RFC3339Nano),
+				Sample:       model.PreCopySample{Bytes: 1 << 20, Transfer: time.Second, Acknowledged: tc.ack, Elapsed: tc.ack + time.Second},
 				RoundStarted: first.Add(-time.Minute).UnixNano(), Budget: 25 * time.Second}
 			if err := p.store.SavePreCopy(ctx, j); err != nil {
 				t.Fatal(err)
@@ -222,6 +392,7 @@ func TestPreparePreCopyRechecksDowntimeBeforeFence(t *testing.T) {
 		{"delayed bulk acknowledgement", ""},
 		{"expired bulk", ""},
 		{"serial log", "serial.log"},
+		{"growth during capacity check", "serial.log"},
 		{"runtime log", "firecracker.log"},
 		{"attached", "volumes/db/data.img"},
 		{"detached", "volumes/archive/data.img"},
@@ -256,12 +427,23 @@ func TestPreparePreCopyRechecksDowntimeBeforeFence(t *testing.T) {
 			if tc.path != "" {
 				j.RemainingBytes = 512
 			}
-			j.Estimate = estimateDowntime(j, now)
-			if err := p.checkDowntime(inst, j); err != nil {
+			j.Estimate, j.EstimateDetail = estimateDowntime(j, inst.RootFSSizeBytes, now)
+			if err := p.checkDowntime(inst, &j); err != nil {
 				t.Fatalf("initial estimate should fit: %v", err)
 			}
 			want := "downtime estimate 25.5s"
 			switch tc.name {
+			case "growth during capacity check":
+				writeVolumeFixture(t, dir, "volumes/db/data.img", "a")
+				j.DiskSets = true
+				plan, err := p.migrationPlan(inst, j)
+				if err != nil {
+					t.Fatal(err)
+				}
+				j.Inventory = plan.Identity()
+				p.vmRunner = cutoverRunner{ready: func() {
+					writeVolumeFixture(t, dir, tc.path, "ab")
+				}}
 			case "buffered delta", "delayed bulk acknowledgement", "expired bulk":
 				writeVolumeFixture(t, dir, "volumes/db/data.img", "a")
 				if err := os.Truncate(filepath.Join(dir, "volumes/db/data.img"), 16<<20); err != nil {

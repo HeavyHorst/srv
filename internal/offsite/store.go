@@ -2,10 +2,10 @@
 package offsite
 
 import (
+	"bytes"
 	"context"
 	"crypto/cipher"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -33,6 +33,7 @@ var ErrUnlock = errors.New("backup store lock release failed")
 
 type Store struct {
 	objects
+	storeID    string
 	converters desync.Converters
 	seal       cipher.AEAD
 	dump       []string
@@ -42,9 +43,28 @@ type Info struct {
 	ID            string    `json:"id"`
 	Name          string    `json:"name"`
 	InstanceID    string    `json:"instance_id"`
+	SeriesID      string    `json:"series_id,omitempty"`
+	PolicyHash    string    `json:"policy_hash,omitempty"`
+	Slot          int64     `json:"slot,omitempty"`
+	SourceBytes   int64     `json:"source_bytes"`
+	Fallback      string    `json:"fallback,omitempty"`
 	CreatedAt     time.Time `json:"created_at"`
 	SizeBytes     int64     `json:"size_bytes"`
 	UploadedBytes int64     `json:"uploaded_bytes"`
+}
+
+func (i Info) Series() string {
+	if i.SeriesID != "" {
+		return i.SeriesID
+	}
+	return i.InstanceID
+}
+
+type CreateOptions struct {
+	SeriesID, PolicyHash string
+	Slot                 int64
+	Incremental          bool
+	ImageMode            string
 }
 
 type manifest struct {
@@ -55,21 +75,48 @@ type manifest struct {
 }
 
 type disk struct {
-	Size      int64    `json:"size"`
-	IndexHash string   `json:"index_sha256,omitempty"`
-	Parts     []string `json:"parts,omitempty"`
-	Hash      string   `json:"sha256"`
+	Size        int64    `json:"size"`
+	IndexHash   string   `json:"index_sha256,omitempty"`
+	Parts       []string `json:"parts,omitempty"`
+	Hash        string   `json:"sha256,omitempty"`
+	BlockDigest string   `json:"block_digest,omitempty"`
+	FullReadAt  int64    `json:"full_read_at,omitempty"`
 }
 
 const diskPattern = `(rootfs|dump|volume-` + model.VolumeIDPattern + `)`
 
 var diskID = regexp.MustCompile(`^` + diskPattern + `$`)
 
+func validImageMode(mode string) bool {
+	return mode == "" || mode == "full" || mode == "delta"
+}
+
+// Only initialized destinations have a stable namespace for local parents.
+func (c Config) CaptureOptions() CreateOptions {
+	opts := CreateOptions{Incremental: c.StoreID != "", ImageMode: c.ImageMode}
+	if c.Incremental != nil {
+		opts.Incremental = *c.Incremental
+	}
+	if opts.ImageMode == "" {
+		opts.ImageMode = "full"
+		if c.StoreID != "" {
+			opts.ImageMode = "delta"
+		}
+	}
+	return opts
+}
+
 func Open(c Config) (*Store, error) {
 	if len(c.DumpCommand) > 0 && !filepath.IsAbs(c.DumpCommand[0]) {
 		return nil, errors.New("dump_command requires an absolute executable path")
 	}
-	s := &Store{converters: desync.Converters{desync.Compressor{}}, dump: c.DumpCommand}
+	if !validImageMode(c.ImageMode) {
+		return nil, errors.New("expected image_mode full or delta")
+	}
+	if (c.StoreID != "" || c.CaptureOptions().Incremental || c.ImageMode == "delta") && !validGenerationID(c.StoreID) {
+		return nil, errors.New("expected store_id UUID for managed backup store")
+	}
+	s := &Store{converters: desync.Converters{desync.Compressor{}}, dump: c.DumpCommand, storeID: c.StoreID}
 	if c.EncryptionKey != "" {
 		key, err := base64.StdEncoding.DecodeString(c.EncryptionKey)
 		if err != nil || len(key) != 32 {
@@ -95,13 +142,9 @@ func Open(c Config) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) locked(ctx context.Context, create bool, fn func() error) error {
-	return s.lockedKind(ctx, create, "vm", fn)
-}
-
 // Pin the retention domain as well as the encryption format. In particular,
 // backup vacuum must never collect the only copy of an evicted cold disk.
-func (s *Store) lockedKind(ctx context.Context, create bool, kind string, fn func() error) (err error) {
+func (s *Store) locked(ctx context.Context, create bool, fn func() error) (err error) {
 	unlock, err := s.Lock(ctx)
 	if err != nil {
 		return err
@@ -111,13 +154,16 @@ func (s *Store) lockedKind(ctx context.Context, create bool, kind string, fn fun
 			err = errors.Join(err, ErrUnlock, e)
 		}
 	}()
-	const key = "srv-store-v1"
-	marker := key
-	if kind != "vm" {
-		marker += ":" + kind
+	if err := s.checkMarkers(ctx, create); err != nil {
+		return err
 	}
+	return fn()
+}
+
+func (s *Store) checkMarkers(ctx context.Context, create bool) error {
+	const key = "srv-store-v1"
 	b, err := s.Get(ctx, key, 256)
-	if errors.Is(err, fs.ErrNotExist) && create {
+	if errors.Is(err, fs.ErrNotExist) && create && s.storeID == "" {
 		keys, e := s.objects.List(ctx, "")
 		if e != nil {
 			return e
@@ -125,15 +171,20 @@ func (s *Store) lockedKind(ctx context.Context, create bool, kind string, fn fun
 		if len(keys) > 0 {
 			return errors.New("expected empty backup namespace")
 		}
-		if err = s.Put(ctx, key, s.encode(key, []byte(marker))); err != nil {
+		if err = s.Put(ctx, key, s.encode(key, []byte(key))); err != nil {
 			return err
 		}
 	} else if err != nil {
 		return err
-	} else if plain, e := s.decode(key, b); e != nil || string(plain) != marker {
+	} else if plain, e := s.decode(key, b); e != nil || string(plain) != key {
 		return errors.New("backup store kind, format or encryption key mismatch")
 	}
-	return fn()
+	if s.storeID != "" {
+		if id, err := s.identity(ctx); err != nil || id != s.storeID {
+			return errors.New("backup store identity mismatch")
+		}
+	}
+	return ctx.Err()
 }
 
 func (s *Store) encode(key string, b []byte) []byte {
@@ -164,14 +215,14 @@ func validGenerationID(id string) bool {
 	return err == nil && u != uuid.Nil && u.String() == id
 }
 
-func (s *Store) manifestIDs(ctx context.Context, valid func(string) bool) ([]string, error) {
+func (s *Store) manifestIDs(ctx context.Context) ([]string, error) {
 	keys, err := s.objects.List(ctx, "manifests/")
 	if err != nil {
 		return nil, err
 	}
 	for i, k := range keys {
 		id := strings.TrimSuffix(strings.TrimPrefix(k, "manifests/"), ".json")
-		if k != manifestKey(id) || !valid(id) {
+		if k != manifestKey(id) || !validGenerationID(id) {
 			return nil, fmt.Errorf("unexpected manifest %q", k)
 		}
 		keys[i] = id
@@ -181,32 +232,29 @@ func (s *Store) manifestIDs(ctx context.Context, valid func(string) bool) ([]str
 	return slices.Compact(keys), nil
 }
 
-func (s *Store) readManifest(ctx context.Context, id string, limit int64, dst any) error {
-	k := manifestKey(id)
-	data, err := s.Get(ctx, k, limit)
-	if err != nil {
-		return err
-	}
-	b, err := s.decode(k, data)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(b, dst)
-}
-
 // Only the manifest makes a generation visible. Never publish a manifest
 // that exceeds the corresponding reader's limit after encryption.
-func (s *Store) publish(ctx context.Context, id string, limit int64, value any) error {
-	b, err := json.Marshal(value)
+func (s *Store) publish(ctx context.Context, m manifest) error {
+	b, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	k := manifestKey(id)
+	k := manifestKey(m.ID)
 	data := s.encode(k, b)
-	if int64(len(data)) > limit {
+	if len(data) > maxVMManifest {
 		return errors.New("oversize backup manifest")
 	}
-	return s.Put(ctx, k, data)
+	if err := s.Put(ctx, k, data); err != nil {
+		return err
+	}
+	got, err := s.Get(ctx, k, maxVMManifest)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(got, data) {
+		return errors.New("backup manifest readback mismatch")
+	}
+	return nil
 }
 
 // Validate the restore inventory before publication and before vacuum can
@@ -261,21 +309,47 @@ func (s *Store) read(ctx context.Context, id string) (m manifest, err error) {
 	if !validGenerationID(id) {
 		return m, errors.New("invalid backup id")
 	}
-	if err = s.readManifest(ctx, id, maxVMManifest, &m); err != nil {
+	k := manifestKey(id)
+	data, err := s.Get(ctx, k, maxVMManifest)
+	if err != nil {
+		return m, err
+	}
+	b, err := s.decode(k, data)
+	if err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
 		return m, err
 	}
 	source, err := m.validateSource()
-	if err != nil || source != m.InstanceID || m.Version != 1 || m.ID != id || m.CreatedAt.IsZero() {
+	if err != nil || source != m.InstanceID || m.ID != id || m.CreatedAt.IsZero() ||
+		(m.Version != 1 && m.Version != 2) || !validGenerationID(m.Series()) || m.Slot < 0 ||
+		(m.Slot > 0 || m.Version == 2) && m.SeriesID == "" {
 		return m, errors.New("invalid backup manifest")
+	}
+	for key, d := range m.Disks {
+		switch {
+		case d.BlockDigest != "" || d.FullReadAt != 0:
+			if m.Version != 2 || key == "dump" || d.Hash != "" || len(d.Parts) != 0 || d.FullReadAt <= 0 ||
+				!digestPattern.MatchString(d.BlockDigest) || !digestPattern.MatchString(d.IndexHash) {
+				return m, errors.New("invalid incremental disk metadata")
+			}
+		case len(d.Parts) > 0:
+			if err := d.validateParts(); err != nil {
+				return m, err
+			}
+		case key == "dump" || !digestPattern.MatchString(d.Hash) || !digestPattern.MatchString(d.IndexHash):
+			return m, errors.New("invalid native disk metadata")
+		}
 	}
 	return m, nil
 }
 
-type SaveDisk = func(id string, size int64, native bool, stream Stream) error
+type SaveDisk = func(id string, size int64, stream Stream) error
 
-// RunProducer owns the process group through stdout draining. CommandContext
+// runProducer owns the process group through stdout draining. CommandContext
 // alone stops watching when the shell exits, even if its children hold the pipe.
-func RunProducer(ctx context.Context, cmd *exec.Cmd) error {
+func runProducer(ctx context.Context, cmd *exec.Cmd) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -323,47 +397,83 @@ func RunProducer(ctx context.Context, cmd *exec.Cmd) error {
 }
 
 func (s *Store) Create(ctx context.Context, name string, capture func(SaveDisk) (json.RawMessage, error)) (Info, error) {
-	m := manifest{Version: 1, Info: Info{ID: uuid.NewString(), Name: name, CreatedAt: time.Now().UTC()}, Disks: make(map[string]disk)}
+	return s.CreateSeries(ctx, name, CreateOptions{}, func(save SaveDisk, _ *DeltaWriter) (json.RawMessage, error) { return capture(save) })
+}
+
+func (s *Store) CreateSeries(ctx context.Context, name string, opts CreateOptions, capture func(SaveDisk, *DeltaWriter) (json.RawMessage, error)) (Info, error) {
+	if !validImageMode(opts.ImageMode) || opts.ImageMode == "delta" && s.storeID == "" {
+		return Info{}, errors.New("invalid image_mode or missing store_id")
+	}
+	incremental := opts.Incremental || opts.ImageMode == "delta"
+	if opts.Slot < 0 || (opts.Slot > 0 || incremental || opts.SeriesID != "") && !validGenerationID(opts.SeriesID) {
+		return Info{}, errors.New("invalid backup series or slot")
+	}
 	var committed Info
 	err := s.locked(ctx, true, func() error {
-		remaining := vmDiskBudget
-		save := func(id string, size int64, native bool, stream Stream) error {
-			if _, ok := m.Disks[id]; ok || !diskID.MatchString(id) || native && id == "dump" {
-				return errors.New("invalid or repeated disk")
-			}
-			if remaining < diskEntryBytes {
-				return errors.New("backup disk inventory exceeds manifest limit")
-			}
-			var d disk
-			var n int64
-			var err error
-			if native {
-				d, n, err = s.upload(ctx, indexKey(m.ID, id), size, stream)
-			} else {
-				d, n, err = s.saveStream(ctx, size, (remaining-diskEntryBytes)/partEntryBytes, stream)
-			}
+		var latest *manifest
+		if opts.Slot > 0 || incremental {
+			all, err := s.inventory(ctx)
 			if err != nil {
+				return err
+			}
+			for i := range all {
+				if all[i].Series() != opts.SeriesID {
+					continue
+				}
+				if opts.Slot > 0 && all[i].Slot == opts.Slot {
+					if all[i].PolicyHash != opts.PolicyHash {
+						return ErrSlotConflict
+					}
+					if err := s.checkPresence(ctx, all[i]); err != nil {
+						return err
+					}
+					committed = all[i].Info
+					return nil
+				}
+				if incremental && latest == nil {
+					latest = &all[i]
+				}
+			}
+		}
+		m := manifest{
+			Version: 1, Disks: make(map[string]disk),
+			Info: Info{
+				ID: uuid.NewString(), Name: name, CreatedAt: time.Now().UTC(),
+				SeriesID: opts.SeriesID, PolicyHash: opts.PolicyHash, Slot: opts.Slot,
+			},
+		}
+		writer := s.newDeltaWriter(ctx, &m, latest)
+		writer.imageMode = opts.ImageMode
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var delta *DeltaWriter
+		if incremental {
+			m.Version = 2
+			delta = writer
+		}
+		save := func(id string, size int64, stream Stream) error {
+			if err := writer.save(id, size, stream); err != nil {
 				return fmt.Errorf("save %s: %w", id, err)
 			}
-			remaining -= diskEntryBytes + len(d.Parts)*partEntryBytes
-			m.Disks[id] = d
-			m.SizeBytes += d.Size
-			m.UploadedBytes += n
 			return nil
 		}
 		if len(s.dump) > 0 {
-			if err := save("dump", -1, false, func(ctx context.Context, w io.Writer) error {
+			if err := save("dump", -1, func(ctx context.Context, w io.Writer) error {
 				cmd := exec.Command(s.dump[0], s.dump[1:]...)
 				cmd.Env = append(os.Environ(), "SRV_BACKUP_VM="+name)
 				cmd.Stdout = transfer.Writer(ctx, w, transfer.Read, "")
-				return RunProducer(ctx, cmd)
+				return runProducer(ctx, cmd)
 			}); err != nil {
 				return err
 			}
 		}
 		var err error
-		m.VM, err = capture(save)
+		m.VM, err = capture(save, delta)
 		if err != nil {
+			return err
+		}
+		if err := writer.finish(); err != nil {
 			return err
 		}
 		m.InstanceID, err = m.validateSource()
@@ -373,7 +483,10 @@ func (s *Store) Create(ctx context.Context, name string, capture func(SaveDisk) 
 		if err := s.syncFiles(); err != nil {
 			return err
 		}
-		if err := s.publish(ctx, m.ID, maxVMManifest, m); err != nil {
+		if err := s.checkPresence(ctx, m); err != nil {
+			return err
+		}
+		if err := s.publish(ctx, m); err != nil {
 			return err
 		}
 		committed = m.Info
@@ -383,7 +496,7 @@ func (s *Store) Create(ctx context.Context, name string, capture func(SaveDisk) 
 }
 
 func (s *Store) inventory(ctx context.Context) ([]manifest, error) {
-	ids, err := s.manifestIDs(ctx, validGenerationID)
+	ids, err := s.manifestIDs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -468,42 +581,27 @@ func (s *Store) check(ctx context.Context, id string, drill bool, validate func(
 		if err != nil {
 			return err
 		}
-		if err := validate(m.VM); err != nil {
-			return err
-		}
-		if !drill {
-			return s.verifyDisks(ctx, m)
-		}
-		for key, d := range m.Disks {
-			f, err := os.CreateTemp("", "srv-restore-test-")
+		var record *testReceipt
+		// The SSH peer negotiates its role for each lock. Restricted clients
+		// can still exercise a restore, but cannot revoke or issue receipts.
+		role, hasRole := s.objects.(interface{ canMaintain() bool })
+		if drill && (m.SeriesID != "" || m.PolicyHash != "") && (!hasRole || role.canMaintain()) {
+			all, err := s.inventory(ctx)
 			if err != nil {
 				return err
 			}
-			if err := os.Remove(f.Name()); err != nil {
-				f.Close()
-				return err
-			}
-			err = s.extract(ctx, m, key, transfer.Writer(ctx, f, transfer.Write, ""))
-			if err == nil {
-				err = ctx.Err()
-			}
-			if err == nil {
-				err = f.Sync()
-			}
-			if err == nil {
-				err = d.checkReadback(ctx, key, transfer.Reader(ctx, io.NewSectionReader(f, 0, d.Size), transfer.Read, ""))
-			}
-			if err = errors.Join(err, f.Close()); err != nil {
-				return err
+			latest := slices.IndexFunc(all, func(candidate manifest) bool { return candidate.Series() == m.Series() })
+			if latest >= 0 && all[latest].ID == id {
+				record = &testReceipt{}
 			}
 		}
-		return ctx.Err()
+		return s.checkLocked(ctx, m, drill, validate, record)
 	})
 }
 
 func (d disk) checkReadback(ctx context.Context, key string, r io.Reader) error {
-	h := sha256.New()
-	buf := make([]byte, min(d.Size, 1<<20))
+	h := newVerifier(d)
+	buf := make([]byte, min(d.Size, chunkSize))
 	for remaining := d.Size; remaining > 0; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -512,10 +610,10 @@ func (d disk) checkReadback(ctx context.Context, key string, r io.Reader) error 
 		if err != nil {
 			return err
 		}
-		h.Write(buf[:n])
+		h.add(buf[:n])
 		remaining -= int64(n)
 	}
-	if fmt.Sprintf("%x", h.Sum(nil)) != d.Hash {
+	if !h.valid(key) {
 		return fmt.Errorf("restore readback failed: %s", key)
 	}
 	return ctx.Err()

@@ -15,8 +15,127 @@ import (
 
 	"github.com/google/uuid"
 	"srv/internal/model"
+	"srv/internal/offsite"
 	"srv/internal/vmrunner"
 )
+
+type imageCaptureRunner struct {
+	cleanupRunner
+	request     vmrunner.OffsiteImageRequest
+	finished    []bool
+	blocks      []bool
+	blockErr    error
+	fail        error
+	interrupted bool
+}
+
+func (r *imageCaptureRunner) OffsiteBlocks(_ context.Context, _, _, _ string, qs []vmrunner.BlockRequest, _ map[string]string, ready func() error, begin func(string, int64, bool) error, write func(string, int64, int64, io.Reader) error) error {
+	if err := ready(); err != nil {
+		return err
+	}
+	if err := begin(qs[0].ID, 512, false); err != nil {
+		return err
+	}
+	return write(qs[0].ID, 0, 512, strings.NewReader(strings.Repeat("L", 512)))
+}
+
+func (r *imageCaptureRunner) FinishOffsiteBlocks(_ context.Context, _, _, _ string, _ []vmrunner.BlockRequest, publish bool) error {
+	r.blocks = append(r.blocks, publish)
+	return r.blockErr
+}
+
+func (r *imageCaptureRunner) OffsiteImage(_ context.Context, q vmrunner.OffsiteImageRequest, begin func(string, int64, bool) error, write func(string, int64, int64, io.Reader) error) error {
+	r.request = q
+	if r.interrupted {
+		return io.ErrUnexpectedEOF
+	}
+	if err := begin(q.ID, q.Size, q.Parent != ""); err != nil || q.Parent != "" {
+		return err
+	}
+	return write(q.ID, 0, q.Size, strings.NewReader(strings.Repeat("R", 512)))
+}
+
+func (r *imageCaptureRunner) FinishOffsiteImages(_ context.Context, name, instance, scope, generation string, publish bool) error {
+	q := r.request
+	if name != q.Name || instance != q.InstanceID || scope != q.Scope || generation != q.Generation {
+		return errors.New("wrong capture identity")
+	}
+	r.finished = append(r.finished, publish)
+	return r.fail
+}
+
+func TestOffsiteImagePublication(t *testing.T) {
+	ctx := t.Context()
+	p, _ := volumeBackupFixture(t)
+	vm := provisionTestInstance(p.cfg, "image", model.StateStopped, time.Now())
+	vm.ID, vm.RootFSSizeBytes = uuid.NewString(), 512
+	if err := p.store.CreateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(p.cfg.InstancesDir(), vm.Name)
+	writeVolumeFixture(t, dir, "disk/rootfs.img", "R")
+	r := &imageCaptureRunner{cleanupRunner: p.vmRunner.(cleanupRunner)}
+	p.vmRunner = r
+	cfg := offsite.Config{Directory: t.TempDir()}
+	s, err := offsite.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.StoreID, err = s.Initialize(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ImageMode = "delta"
+	s, err = offsite.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(slot int64) (offsite.Info, error) {
+		return p.CreateOffsite(ctx, vm, nil, s, cfg.StoreID, offsite.CreateOptions{Incremental: true, ImageMode: cfg.ImageMode, Slot: slot, PolicyHash: "daily"})
+	}
+	first, err := create(1)
+	if err != nil || first.SourceBytes != 512 || r.request.Parent != "" {
+		t.Fatal(first, err)
+	}
+	if replay, err := create(1); err != nil || replay.ID != first.ID || len(r.finished) != 1 {
+		t.Fatal(replay, err, r.finished)
+	}
+	r.fail = errors.New("lost confirmation")
+	second, err := create(2)
+	if !errors.Is(err, r.fail) || second.SourceBytes != 0 || r.request.Parent != first.ID {
+		t.Fatal(second, err, r.request)
+	}
+	r.fail = nil
+	if replay, err := create(2); err != nil || replay.ID != second.ID || !slices.Equal(r.finished, []bool{true, true}) {
+		t.Fatal("unexpected promotion", replay, err, r.finished)
+	}
+	r.interrupted = true
+	if _, err := create(3); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatal("expected interrupted image capture", err)
+	}
+	if !slices.Equal(r.finished, []bool{true, true, false}) {
+		t.Fatal("failed generation promoted")
+	}
+	vol := filepath.Join(dir, "volumes", "live")
+	if err := os.MkdirAll(vol, 0770); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBinding(vol, vmrunner.BlockVolume{Token: "claim-live", Storage: "fast", SizeBytes: 512}); err != nil {
+		t.Fatal(err)
+	}
+	r.interrupted, r.blockErr = false, errors.New("lost thin confirmation")
+	mixed, err := create(4)
+	if !errors.Is(err, r.blockErr) || mixed.ID == "" || mixed.ID != r.request.Generation {
+		t.Fatal(mixed, err)
+	}
+	r.interrupted, r.blockErr = true, nil
+	if _, err := create(5); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatal(err)
+	}
+	if !slices.Equal(r.blocks, []bool{true, false}) || !slices.Equal(r.finished[3:], r.blocks) {
+		t.Fatal("inconsistent publication decisions", r.blocks, r.finished)
+	}
+}
 
 type offsiteRunner struct{ *volumeTestRunner }
 
@@ -87,8 +206,8 @@ func TestOffsiteManagedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	disks := map[string][]byte{}
-	metadata, err := p.CaptureOffsite(ctx, vm.Name, nil, func(id string, size int64, native bool, stream func(context.Context, io.Writer) error) error {
-		if !native || size != 512 {
+	metadata, err := p.CaptureOffsite(ctx, vm.Name, nil, func(id string, size int64, stream func(context.Context, io.Writer) error) error {
+		if size != 512 {
 			t.Fatal("wrong source", id)
 		}
 		var out bytes.Buffer
@@ -165,10 +284,7 @@ func TestOffsiteRoundTrip(t *testing.T) {
 	}
 
 	disks := map[string][]byte{}
-	metadata, err := p.CaptureOffsite(ctx, vm.Name, nil, func(id string, size int64, native bool, stream func(context.Context, io.Writer) error) error {
-		if native != (id == "volume-raw" || id == "volume-live" || id == "volume-offline") {
-			t.Fatalf("%s: native=%t", id, native)
-		}
+	metadata, err := p.CaptureOffsite(ctx, vm.Name, nil, func(id string, size int64, stream func(context.Context, io.Writer) error) error {
 		if id == "rootfs" {
 			writeVolumeFixture(t, dir, "disk/rootfs.img", "X")
 			writeVolumeFixture(t, dir, "volumes/db/data.img", "X")

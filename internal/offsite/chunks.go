@@ -4,42 +4,48 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"sync"
 	"sync/atomic"
 
 	"github.com/folbricht/desync"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
+
+	"srv/internal/diskhash"
 )
 
 const chunkSize = 1 << 20
 const maxIndex = 256 << 20
-const maxIndexChunks = (maxIndex - 128) / 40
+const indexOverhead = 48 + 16 + 40 // index header, table header and tail
+const maxIndexChunks = (maxIndex - indexOverhead) / 40
+const dedupWindow = 4096 // distinct chunk IDs, not a generation-wide inventory
 
 func (s *Store) chunkKey(id desync.ChunkID) string {
 	h := id.String()
 	return "chunks/" + h[:4] + "/" + h + s.converters.StorageExtension()
 }
 
-// Keep fixed disk offsets stable across writes. The producer may be a live
-// snapshot RPC, so close its pipe on failure and join it before unlocking.
-func (s *Store) upload(ctx context.Context, key string, size int64, stream Stream) (disk, int64, error) {
-	if size > maxIndexChunks*chunkSize {
-		return disk{}, 0, errors.New("disk exceeds backup index limit")
-	}
+func newIndex() desync.Index {
+	return desync.Index{Index: desync.FormatIndex{FeatureFlags: desync.CaFormatSHA512256, ChunkSizeMin: chunkSize, ChunkSizeAvg: chunkSize, ChunkSizeMax: chunkSize}}
+}
+
+// Share deduplication, bounded upload concurrency and SSH batching between
+// whole-image streams and changed ranges. Always join before unlocking.
+func (s *Store) uploadChunks(ctx context.Context, seen map[desync.ChunkID]bool, produce func(context.Context, func(*desync.Chunk) error) error) (int64, error) {
 	g, work := errgroup.WithContext(ctx)
 	g.SetLimit(4)
-	r, wait := startStream(work, stream)
-	defer wait()
-	idx := desync.Index{Index: desync.FormatIndex{FeatureFlags: desync.CaFormatSHA512256, ChunkSizeMin: chunkSize, ChunkSizeAvg: chunkSize, ChunkSizeMax: chunkSize}}
-	h := sha256.New()
-	seen := make(map[desync.ChunkID]bool)
 	var uploaded atomic.Int64
+	var inFlight sync.WaitGroup
 	remote, ssh := s.objects.(*sshObjects)
 	queue := func(k string, c *desync.Chunk) {
+		inFlight.Add(1)
 		g.Go(func() error {
+			defer inFlight.Done()
 			if !ssh {
 				if ok, err := s.Has(work, k); err != nil || ok {
 					return err
@@ -75,88 +81,147 @@ func (s *Store) upload(ctx context.Context, key string, size int64, stream Strea
 		pending = pending[:0]
 		return nil
 	}
-	var total int64
-	var readErr error
-	for work.Err() == nil {
-		// A stalled producer can otherwise hold the lock indefinitely with
-		// a partial batch whose writeback errors have not surfaced yet.
-		b, err := readBlock(r, make([]byte, chunkSize))
-		if err != nil || b == nil {
-			readErr = err
-			break
-		}
-		n := len(b)
-		if n == 0 || size >= 0 && total+int64(n) > size || len(idx.Chunks) >= maxIndexChunks {
-			readErr = errors.New("invalid disk or index size")
-			break
-		}
-		h.Write(b)
-		c := desync.NewChunk(b)
+	readErr := produce(work, func(c *desync.Chunk) error {
 		id := c.ID()
-		idx.Chunks = append(idx.Chunks, desync.IndexChunk{ID: id, Start: uint64(total), Size: uint64(n)})
-		total += int64(n)
 		if seen[id] {
-			continue
+			return work.Err()
+		}
+		if len(seen) == dedupWindow {
+			// A cache miss repeats Has. Drain even a partial SSH batch before
+			// eviction so a repeated chunk cannot race its own append-only PUT.
+			if len(pending) > 0 {
+				if err := flushSSH(); err != nil {
+					return err
+				}
+			}
+			inFlight.Wait()
+			if err := work.Err(); err != nil {
+				return err
+			}
+			clear(seen)
 		}
 		seen[id] = true
 		if !ssh {
 			queue(s.chunkKey(id), c)
-			continue
+			return work.Err()
 		}
 		pending = append(pending, c)
 		if len(pending) == sshBatch {
-			if readErr = flushSSH(); readErr != nil {
-				break
-			}
+			return flushSSH()
 		}
-	}
+		return work.Err()
+	})
 	if readErr == nil && work.Err() == nil && len(pending) > 0 {
 		readErr = flushSSH()
 	}
-	if err := errors.Join(readErr, g.Wait(), ctx.Err()); err != nil {
-		return disk{}, 0, err
-	}
-	if err := wait(); err != nil {
-		// Keep complete chunks for retry, but never publish a failed stream.
-		return disk{}, 0, errors.Join(err, s.syncFiles())
-	}
-	if total == 0 || size >= 0 && total != size {
-		return disk{}, 0, io.ErrUnexpectedEOF
-	}
-	var buf bytes.Buffer
-	if _, err := idx.WriteTo(&buf); err != nil {
-		return disk{}, 0, err
-	}
-	if err := s.Put(ctx, key, buf.Bytes()); err != nil {
-		return disk{}, 0, err
-	}
-	return disk{Size: total, Hash: fmt.Sprintf("%x", h.Sum(nil)), IndexHash: fmt.Sprintf("%x", sha256.Sum256(buf.Bytes()))}, uploaded.Load(), nil
+	err := errors.Join(readErr, g.Wait(), ctx.Err())
+	return uploaded.Load(), err
 }
 
-func (s *Store) index(ctx context.Context, m manifest, key string) (desync.Index, error) {
+// FitsIndex includes the verification trailer for incremental format disks,
+// even when the source must be read in full.
+func FitsIndex(size int64, incremental bool) bool {
+	if size <= 0 || size > maxIndexChunks*chunkSize {
+		return false
+	}
+	return !incremental || indexOverhead+40*((size-1)/chunkSize+1)+blockBytes(size) <= maxIndex
+}
+
+func blockBytes(size int64) int64 {
+	return ((size-1)/diskhash.BlockSize + 1) * sha256.Size
+}
+
+// A delta index adds an exact-length diskhash trailer to the caibx object.
+// Both tables share a single checksum, lifetime and publication barrier.
+func (s *Store) putIndex(ctx context.Context, key string, idx desync.Index, blocks []byte) (string, error) {
+	n := indexOverhead + 40*len(idx.Chunks) + len(blocks)
+	if n > maxIndex {
+		return "", errors.New("oversize backup index")
+	}
+	// Write the fixed caibx layout directly into the object. desync.WriteTo
+	// builds a second 40-byte table entry per chunk before encoding it.
+	buf := make([]byte, 0, n)
+	word := func(v uint64) { buf = binary.LittleEndian.AppendUint64(buf, v) }
+	word(48)
+	word(desync.CaFormatIndex)
+	word(idx.Index.FeatureFlags)
+	word(idx.Index.ChunkSizeMin)
+	word(idx.Index.ChunkSizeAvg)
+	word(idx.Index.ChunkSizeMax)
+	word(math.MaxUint64)
+	word(desync.CaFormatTable)
+	var end uint64
+	for _, c := range idx.Chunks {
+		end += c.Size
+		word(end)
+		buf = append(buf, c.ID[:]...)
+	}
+	word(0)
+	word(0)
+	word(48)                           // table offset
+	word(uint64(n - len(blocks) - 48)) // table size including tail
+	word(desync.CaFormatTableTailMarker)
+	buf = append(buf, blocks...)
+	if len(buf) != n {
+		return "", errors.New("incorrect backup index length")
+	}
+	if err := s.Put(ctx, key, buf); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(buf)), nil
+}
+
+type diskIndex struct {
+	desync.Index
+	blocks []byte
+}
+
+func (s *Store) index(ctx context.Context, m manifest, key string) (diskIndex, error) {
 	d := m.Disks[key]
-	b, err := s.Get(ctx, indexKey(m.ID, key), maxIndex)
+	// IndexFromReader stops at the table tail. Require exactly the fixed
+	// index header (48), table header (16), entries (40) and tail (40),
+	// so an unclaimed verification trailer can never pass as a v1 index.
+	table := indexOverhead + 40*((d.Size-1)/chunkSize+1)
+	limit := table
+	if d.BlockDigest != "" {
+		limit += blockBytes(d.Size)
+	}
+	if limit > maxIndex {
+		return diskIndex{}, errors.New("oversize backup index")
+	}
+	b, err := s.Get(ctx, indexKey(m.ID, key), limit)
 	if err != nil {
-		return desync.Index{}, err
+		return diskIndex{}, err
+	}
+	if int64(len(b)) != limit {
+		return diskIndex{}, errors.New("incorrect backup index length")
 	}
 	if fmt.Sprintf("%x", sha256.Sum256(b)) != d.IndexHash {
-		return desync.Index{}, fmt.Errorf("index checksum mismatch: %s", key)
+		return diskIndex{}, fmt.Errorf("index checksum mismatch: %s", key)
+	}
+	var blocks []byte
+	if d.BlockDigest != "" {
+		// A parent keeps only the decoded table and mutable block hashes.
+		b, blocks = b[:table], bytes.Clone(b[table:])
+		if got, err := blockDigest(key, d.Size, blocks); err != nil || got != d.BlockDigest {
+			return diskIndex{}, fmt.Errorf("block index mismatch: %s", key)
+		}
 	}
 	idx, err := desync.IndexFromReader(bytes.NewReader(b))
 	if err != nil {
-		return desync.Index{}, err
+		return diskIndex{}, err
 	}
 	remaining := d.Size
 	for _, c := range idx.Chunks {
 		if remaining <= 0 || c.Size != uint64(min(remaining, chunkSize)) {
-			return desync.Index{}, errors.New("invalid chunk length")
+			return diskIndex{}, errors.New("invalid chunk length")
 		}
 		remaining -= int64(c.Size)
 	}
 	if remaining != 0 {
-		return desync.Index{}, io.ErrUnexpectedEOF
+		return diskIndex{}, io.ErrUnexpectedEOF
 	}
-	return idx, nil
+	return diskIndex{idx, blocks}, nil
 }
 
 func (s *Store) readChunk(ctx context.Context, dec *zstd.Decoder, c desync.IndexChunk) ([]byte, error) {
@@ -192,8 +257,7 @@ func (s *Store) extract(ctx context.Context, m manifest, key string, w io.Writer
 		return err
 	}
 	defer dec.Close()
-	h := sha256.New()
-	dst := io.MultiWriter(w, h)
+	h := newVerifier(m.Disks[key])
 	var prev desync.ChunkID
 	var b []byte
 	for _, c := range idx.Chunks {
@@ -210,11 +274,14 @@ func (s *Store) extract(ctx context.Context, m manifest, key string, w io.Writer
 		if uint64(len(b)) != c.Size {
 			return errors.New("chunk size mismatch")
 		}
-		if _, err := dst.Write(b); err != nil {
+		h.add(b)
+		if n, err := w.Write(b); err != nil {
 			return err
+		} else if n != len(b) {
+			return io.ErrShortWrite
 		}
 	}
-	if fmt.Sprintf("%x", h.Sum(nil)) != m.Disks[key].Hash {
+	if !h.valid(key) {
 		return fmt.Errorf("disk digest mismatch: %s", key)
 	}
 	return nil

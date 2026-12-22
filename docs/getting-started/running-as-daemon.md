@@ -75,7 +75,7 @@ and [jailer/custom-unit upgrade checks](../reference/operations.md#jailer-path-a
 In particular, an ordinary Btrfs directory is not converted by the installer,
 and a short jailer bind-mount alias cannot publish Orb socket hard links.
 
-1. Take a quiesced backup or a [host snapshot](../tasks/host-snapshots.md).
+1. Stop writers and verify your [rollback plan](../reference/operations.md#upgrade-and-rollback).
 2. Build and install the new `srv`, `srv-net-helper`, and `srv-vm-runner` binaries.
 3. If you also refreshed Firecracker, verify `/etc/srv/srv.env` still points at the correct binaries.
 4. Restart:

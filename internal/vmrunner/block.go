@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
@@ -207,15 +208,34 @@ const (
 )
 
 type blockPolicy struct {
-	Pools   map[string]string         `json:"pools"`
-	Devices map[string]string         `json:"devices"`
-	Groups  map[string]transfer.Group `json:"io_groups"`
-	Options map[string]poolOptions    `json:"pool_options"`
+	BlockVerify string                    `json:"block_verify"`
+	MaxAge      verifyInterval            `json:"max_full_verify_age,omitempty"`
+	Pools       map[string]string         `json:"pools"`
+	Devices     map[string]string         `json:"devices"`
+	Groups      map[string]transfer.Group `json:"io_groups"`
+	Options     map[string]poolOptions    `json:"pool_options"`
 }
 
 type poolOptions struct {
-	Group       string `json:"io_group"`
-	Incremental *bool  `json:"incremental_backup"`
+	MaxAge      verifyInterval `json:"max_full_verify_age,omitempty"`
+	Group       string         `json:"io_group"`
+	Incremental *bool          `json:"incremental_backup"`
+}
+
+// Only omission means inheritance. Explicit null, zero and empty values fail.
+type verifyInterval time.Duration
+
+func (v *verifyInterval) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return fmt.Errorf("invalid max_full_verify_age %q", raw)
+	}
+	*v = verifyInterval(d)
+	return nil
 }
 
 // Only this registry, never the frontend-writable device.json, authorizes
@@ -232,9 +252,12 @@ type blockClaim struct {
 	StartSector        uint64
 	BootID             string
 	Rdev               uint64
-	SnapshotToken      string    `json:",omitempty"`
-	ConfirmedBackup    backupRef `json:",omitzero"`
-	PendingBackup      backupRef `json:",omitzero"`
+	SnapshotToken      string                  `json:",omitempty"`
+	ConfirmedBackup    backupRef               `json:",omitzero"`
+	PendingBackup      backupRef               `json:",omitzero"`
+	Offsite            *map[string]backupSlots `json:",omitempty"` // immutable across copies of a claim
+	SnapshotMigration  string                  `json:",omitempty"` // generation owning the in-flight SnapshotToken
+	MigrationRefs      [2]backupRef            `json:",omitzero"`  // predecessor and candidate, in either order
 }
 
 type blockClaims map[string]blockClaim
@@ -258,6 +281,12 @@ func readBlockPolicy() (blockPolicy, error) {
 	var p blockPolicy
 	if err := readBlockJSON([]string{"/etc", "/etc/srv"}, blockConfig, &p); err != nil {
 		return blockPolicy{}, err
+	}
+	if p.BlockVerify == "full" {
+		p.BlockVerify = ""
+	}
+	if p.BlockVerify != "" && p.BlockVerify != "shadow" && p.BlockVerify != "incremental" {
+		return p, errors.New("invalid block_verify")
 	}
 	return p, nil
 }
@@ -526,7 +555,7 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 			}
 		}
 		if q.Action == "snapshot" {
-			f, err := claims.createSnapshot(ctx, c, registry)
+			f, err := claims.createSnapshot(ctx, c, registry, true)
 			return c.Block, f, err
 		}
 		if q.Action == "check" {
@@ -546,6 +575,9 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 			}
 			if q.Action == "inspect-grow" {
 				q.SizeBytes = c.Block.SizeBytes
+			}
+			if err := claims.dropMigrationRefs(ctx, &c, "", registry); err != nil {
+				return empty, nil, err
 			}
 			if err := claims.dropBackups(ctx, &c, registry); err != nil {
 				return empty, nil, err
@@ -731,6 +763,9 @@ func (c blockClaim) rollbackUnpublished(ctx context.Context, registry string) er
 }
 
 func (claims blockClaims) release(ctx context.Context, c blockClaim, registry string) error {
+	if err := claims.dropMigrationRefs(ctx, &c, "", registry); err != nil {
+		return err
+	}
 	if err := claims.dropBackups(ctx, &c, registry); err != nil {
 		return err
 	}

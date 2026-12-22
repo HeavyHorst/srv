@@ -174,6 +174,9 @@ func Load() (Config, error) {
 	flag.StringVar(&cfg.LogLevel, "log-level", getenv("SRV_LOG_LEVEL", "info"), "log level")
 
 	flag.Parse()
+	if flag.NArg() != 0 {
+		return Config{}, errors.New("srv accepts flags only, no positional arguments")
+	}
 
 	cfg.AllowedUsers = splitCSV(*allowedUsers)
 	cfg.AdminUsers = splitCSV(*adminUsers)
@@ -365,10 +368,6 @@ func (c Config) InstancesDir() string {
 
 func (c Config) BackupsDir() string {
 	return filepath.Join(c.dataDirAbs, "backups")
-}
-
-func (c Config) SnapshotsDir() string {
-	return filepath.Join(c.dataDirAbs, ".snapshots")
 }
 
 func getenv(key, fallback string) string {

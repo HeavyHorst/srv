@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -770,6 +771,9 @@ func TestExportAndImportPortableArtifact(t *testing.T) {
 	if imported.ID == "" || imported.ID == sourceInst.ID {
 		t.Fatalf("ImportInstance() id = %q, want a fresh incarnation", imported.ID)
 	}
+	if manifest.BackupSeriesID != sourceInst.ID || imported.BackupSeries() != imported.ID {
+		t.Fatalf("ordinary import of migration archive: source series %q, imported series %q", manifest.BackupSeriesID, imported.BackupSeries())
+	}
 	if imported.Image != "debian-13" {
 		t.Fatalf("ImportInstance() image = %q, want debian-13", imported.Image)
 	}
@@ -1134,7 +1138,7 @@ func TestWriteTarFileTailExportsNewestBytes(t *testing.T) {
 }
 
 func TestImportInstanceReleasesAdmissionLockDuringStreaming(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	cfg := loadProvisionTestConfig(t, nil)
 	st := newProvisionTestStore(t, cfg)
 	p := &Provisioner{
@@ -1162,11 +1166,16 @@ func TestImportInstanceReleasesAdmissionLockDuringStreaming(t *testing.T) {
 	headerWritten := make(chan struct{})
 	allowPayload := make(chan struct{})
 	importDone := make(chan error, 1)
-	go func() {
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		pr.Close()
+		workers.Wait()
+	})
+	workers.Go(func() {
 		_, _, err := p.ImportInstance(ctx, model.Actor{UserLogin: "alice@example.com", NodeName: "workstation"}, pr)
 		importDone <- err
-	}()
-	go func() {
+	})
+	workers.Go(func() {
 		payload, err := json.Marshal(manifest)
 		if err != nil {
 			_ = pw.CloseWithError(err)
@@ -1193,7 +1202,12 @@ func TestImportInstanceReleasesAdmissionLockDuringStreaming(t *testing.T) {
 			return
 		}
 		close(headerWritten)
-		<-allowPayload
+		select {
+		case <-allowPayload:
+		case <-ctx.Done():
+			_ = pw.CloseWithError(ctx.Err())
+			return
+		}
 		if _, err := tw.Write([]byte{'x'}); err != nil {
 			_ = closePortableArtifactTarWriter(tw, zw)
 			_ = pw.CloseWithError(err)
@@ -1204,7 +1218,7 @@ func TestImportInstanceReleasesAdmissionLockDuringStreaming(t *testing.T) {
 			return
 		}
 		_ = pw.Close()
-	}()
+	})
 
 	select {
 	case <-headerWritten:

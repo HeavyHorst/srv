@@ -28,6 +28,9 @@ import (
 
 // Config names a private directory, SSH store or bucket prefix.
 type Config struct {
+	StoreID       string   `json:"store_id,omitempty"`
+	Incremental   *bool    `json:"incremental,omitempty"`
+	ImageMode     string   `json:"image_mode,omitempty"`
 	Directory     string   `json:"directory"`
 	SSH           string   `json:"ssh"`
 	Store         string   `json:"store"`
@@ -139,14 +142,25 @@ func validPrefix(p string) bool {
 
 var errOversize = errors.New("object exceeds size limit")
 
-func readObject(r io.Reader, max int64) ([]byte, error) {
+func readObject(r io.Reader, max, size int64) ([]byte, error) {
 	if max < 0 {
 		return nil, fs.ErrInvalid
 	}
 	if max < math.MaxInt64 {
 		r = io.LimitReader(r, max+1)
 	}
-	b, err := io.ReadAll(r)
+	// Index reads supply the exact size as their limit. Leave room to probe
+	// EOF without growing a full buffer. Never trust the size in lieu of EOF.
+	var b []byte
+	var err error
+	if size == max && size > 2*chunkSize && size <= maxIndex {
+		var buf bytes.Buffer
+		buf.Grow(int(size) + bytes.MinRead)
+		_, err = buf.ReadFrom(r)
+		b = buf.Bytes()
+	} else {
+		b, err = io.ReadAll(r)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +213,13 @@ func (d *directoryObjects) Get(ctx context.Context, k string, max int64) ([]byte
 		return nil, err
 	}
 	defer f.Close()
-	return readObject(transfer.Reader(ctx, f, transfer.Read, ""), max)
+	var size int64
+	if max > 2*chunkSize {
+		if info, err := f.Stat(); err == nil {
+			size = info.Size()
+		}
+	}
+	return readObject(transfer.Reader(ctx, f, transfer.Read, ""), max, size)
 }
 
 const chunkBatch = 128
@@ -393,7 +413,7 @@ func (s *s3Objects) Get(ctx context.Context, k string, max int64) ([]byte, error
 	if !validKey(k) {
 		return nil, fs.ErrInvalid
 	}
-	r, _, _, err := s.client.GetObject(ctx, s.bucket, s.prefix+k, minio.GetObjectOptions{})
+	r, info, _, err := s.client.GetObject(ctx, s.bucket, s.prefix+k, minio.GetObjectOptions{})
 	if minio.ToErrorResponse(err).Code == "NoSuchKey" {
 		return nil, fs.ErrNotExist
 	}
@@ -401,7 +421,7 @@ func (s *s3Objects) Get(ctx context.Context, k string, max int64) ([]byte, error
 		return nil, err
 	}
 	defer r.Close()
-	return readObject(transfer.Reader(ctx, r, transfer.Receive, ""), max)
+	return readObject(transfer.Reader(ctx, r, transfer.Receive, ""), max, info.Size)
 }
 
 func (s *s3Objects) mutate(k string, send func() error) error {

@@ -81,7 +81,7 @@ func TestVolumeBackupRestoreByID(t *testing.T) {
 	}
 	manifest, _, err := p.readBackupManifest("demo", backup.ID)
 	want := []VolumeInfo{{ID: "a", SizeBytes: 512, Attached: true}, {ID: "b", SizeBytes: 1024}}
-	if err != nil || manifest.Version != volumeBackupVersion || !slices.Equal(manifest.Volumes, want) {
+	if err != nil || manifest.Version != indexedBackupVersion || !slices.Equal(manifest.Volumes, want) {
 		t.Fatalf("manifest: %v, %v", manifest, err)
 	}
 	if err := os.Remove(filepath.Join(dir, "volumes/a/attached")); err != nil {

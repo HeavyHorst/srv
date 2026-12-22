@@ -62,20 +62,31 @@ func (q BlockRequest) validBlockRequest() bool {
 	return false
 }
 
+func vgCapacity(ctx context.Context, vg string) (int64, int64, error) {
+	group, err := blockCommand(ctx, "lvm", "vgs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "vg_extent_size,vg_free_count", vg)
+	if err != nil {
+		return 0, 0, err
+	}
+	a, b, _ := strings.Cut(group, ":")
+	extent, e1 := strconv.ParseInt(strings.TrimSpace(a), 10, 64)
+	free, e2 := strconv.ParseInt(strings.TrimSpace(b), 10, 64)
+	if e1 != nil || e2 != nil || extent <= 0 || free < 0 {
+		return 0, 0, errors.New("invalid VG capacity")
+	}
+	return extent, free, nil
+}
+
 // Do not let LVM silently round an image up: the journal, stream and LV must
 // all agree about the exact number of bytes. For thin LVs check the pool's
 // physical data and metadata space, not the VG space outside the pool.
 func (c blockClaim) rootCapacity(ctx context.Context, need int64) error {
 	vg, _, thin := strings.Cut(c.Target, "/")
-	group, err := blockCommand(ctx, "lvm", "vgs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "vg_extent_size,vg_free_count", vg)
+	extent, free, err := vgCapacity(ctx, vg)
 	if err != nil {
 		return err
 	}
-	a, b, _ := strings.Cut(group, ":")
-	extent, e1 := strconv.ParseInt(strings.TrimSpace(a), 10, 64)
-	free, e2 := strconv.ParseInt(strings.TrimSpace(b), 10, 64)
-	if e1 != nil || e2 != nil || extent <= 0 || free < 0 || need <= 0 || need%extent != 0 {
-		return fmt.Errorf("invalid VG capacity or root size not aligned to %d-byte extents", extent)
+	if need <= 0 || need%extent != 0 {
+		return fmt.Errorf("root size not aligned to %d-byte extents", extent)
 	}
 	if !thin {
 		if need/extent > free {

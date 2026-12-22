@@ -32,8 +32,12 @@ func TestLVBackupRangeEquivalence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var delta *backupDelta
+			if mode != "new" {
+				delta = &backupDelta{}
+			}
 			apply := func(offset, n int64, data io.Reader) error {
-				return applyLVRange(t.Context(), f, mode != "new", offset, n, data, make([]byte, chunk), make([]byte, chunk))
+				return applyLVRange(t.Context(), f, delta, offset, n, data, make([]byte, chunk), make([]byte, chunk))
 			}
 			if mode == "delta" {
 				if err := apply(chunk, chunk, nil); err != nil {

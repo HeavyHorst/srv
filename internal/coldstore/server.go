@@ -81,12 +81,26 @@ func lock(ctx context.Context, path string) (*os.File, error) {
 		f.Close()
 		return nil, errors.New("unsafe lock file")
 	}
+	return acquireLock(ctx, f)
+}
+
+// LockGeneration pins a private migration directory, without creating files
+// in it. Source cleanup must hold this same lock through subvolume removal.
+func LockGeneration(ctx context.Context, dir string) (*os.File, error) {
+	f, err := storage.OpenNoSymlinks(dir, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return nil, err
+	}
+	return acquireLock(ctx, f)
+}
+
+func acquireLock(ctx context.Context, f *os.File) (*os.File, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			f.Close()
 			return nil, err
 		}
-		err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
 			return f, nil
 		}
@@ -158,6 +172,7 @@ type server struct {
 	objects, root   string
 	namespaceLock   *os.File
 	forcedOperation string // empty for local RPCs, including uncompressed receives
+	indexed         bool   // local migration operations only
 	// Optional test hook for simulating publication failures such as ENOSPC.
 	syncDeletionPath func(string) error
 }
@@ -270,18 +285,32 @@ func (s server) recoverStages(ctx context.Context) error {
 	return storage.SyncPath(s.root)
 }
 
-func (s server) manifest(id string) (Object, error) {
-	var o Object
-	p := s.path(id)
+func objectLayout(p string) (bool, error) {
 	if err := ordinaryDir(p); err != nil {
-		return o, err
+		return false, err
 	}
 	entries, err := os.ReadDir(p)
 	if err != nil {
-		return o, err
+		return false, err
 	}
-	if len(entries) != 2 || entries[0].Name() != "disk" || entries[1].Name() != "manifest.json" {
-		return o, errors.New("invalid object layout")
+	indexed := len(entries) == 3 && entries[0].Name() == "disk" && entries[1].Name() == "index" && entries[2].Name() == "manifest.json"
+	if !indexed && (len(entries) != 2 || entries[0].Name() != "disk" || entries[1].Name() != "manifest.json") {
+		return false, errors.New("invalid object layout")
+	}
+	if indexed {
+		if err := ordinaryDir(filepath.Join(p, "index")); err != nil {
+			return false, err
+		}
+	}
+	return indexed, nil
+}
+
+func (s server) manifest(id string) (Object, error) {
+	var o Object
+	p := s.path(id)
+	indexed, err := objectLayout(p)
+	if err != nil {
+		return o, err
 	}
 	name := filepath.Join(p, "manifest.json")
 	st, err := os.Lstat(name)
@@ -299,7 +328,11 @@ func (s server) manifest(id string) (Object, error) {
 	if err := decode(f, &o); err != nil {
 		return o, err
 	}
-	if err := o.validate(); err != nil {
+	if indexed {
+		if err := o.validateIndexed(); err != nil || o.Parent != "" {
+			return o, errors.New("invalid indexed manifest")
+		}
+	} else if err := o.validate(); err != nil {
 		return o, err
 	}
 	if o.ID != id {
@@ -319,10 +352,17 @@ func (s server) stat(ctx context.Context, id string) (Object, error) {
 	if err != nil {
 		return o, err
 	}
+	if o.BlockHash != "" && !s.indexed {
+		return o, errors.New("indexed object requires local migration")
+	}
 	return o, verifyDiskIdentity(ctx, filepath.Join(s.path(id), "disk"), o, true)
 }
 
 func (s server) put(ctx context.Context, o Object, in io.Reader, compression string) error {
+	return s.receive(ctx, o, in, compression, nil, 0)
+}
+
+func (s server) receive(ctx context.Context, o Object, in io.Reader, compression string, spec *IndexSpec, age time.Duration) error {
 	ctx = storage.WithInheritedLock(ctx, s.namespaceLock)
 	if deleted, err := s.deletionRecord(o.ID, false); err != nil {
 		return err
@@ -332,7 +372,11 @@ func (s server) put(ctx context.Context, o Object, in io.Reader, compression str
 	if _, err := os.Lstat(s.path(o.ID)); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("object exists or cannot be inspected; refusing overwrite")
 	}
-	if o.Parent != "" {
+	decoder, err := s.receiveDecoder(ctx, o, spec, compression)
+	if err != nil {
+		return err
+	}
+	if decoder == nil && o.Parent != "" {
 		if _, err := s.stat(ctx, o.Parent); err != nil {
 			return fmt.Errorf("parent: %w", err)
 		}
@@ -351,11 +395,18 @@ func (s server) put(ctx context.Context, o Object, in io.Reader, compression str
 	if compression == "zstd" {
 		commands = append([][]string{{"zstd", "-q", "-d", "-c"}}, commands...)
 	}
-	if err := runPipeline(ctx, s.forcedOperation, in, io.Discard, commands...); err != nil {
+	if err := runStreamPipeline(ctx, s.forcedOperation, in, io.Discard, decoder, commands...); err != nil {
 		return err
 	}
-	disk, err := receivedDisk(ctx, stage, o)
+	disk, err := singleDisk(stage)
 	if err != nil {
+		return err
+	}
+	if spec == nil {
+		if err := verifyDisk(ctx, disk, o, true); err != nil {
+			return err
+		}
+	} else if err := verifyDiskIdentity(ctx, disk, o, true); err != nil {
 		return err
 	}
 	if disk != filepath.Join(stage, "disk") {
@@ -369,6 +420,25 @@ func (s server) put(ctx context.Context, o Object, in io.Reader, compression str
 	if err := storage.SyncPath(filepath.Join(stage, "disk")); err != nil {
 		return err
 	}
+	if decoder != nil {
+		// Only now has the receiver exited successfully and the image synced.
+		if err := storage.CheckDiskSpace(s.root, decoder.receive.overhead); err != nil {
+			return err
+		}
+	}
+	if spec != nil {
+		parent := ""
+		if spec.Previous != "" {
+			prior, err := s.stat(ctx, spec.Previous)
+			if err != nil || prior.BlockHash != spec.ParentHash {
+				return errors.New("indexed parent missing or changed")
+			}
+			parent = s.path(spec.Previous)
+		}
+		if _, err := buildIndex(ctx, stage, o, *spec, parent, nil, age, true); err != nil {
+			return err
+		}
+	}
 	f, err := os.OpenFile(filepath.Join(stage, "manifest.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
@@ -380,6 +450,19 @@ func (s server) put(ctx context.Context, o Object, in io.Reader, compression str
 	}
 	if err := storage.SyncPath(stage); err != nil {
 		return err
+	}
+	if spec != nil {
+		if err := CheckIndex(ctx, stage, o, *spec, age); err != nil {
+			return err
+		}
+	}
+	if decoder != nil {
+		if err := storage.CheckDiskSpace(s.root, receiveMetadata); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if err := unix.Renameat2(unix.AT_FDCWD, stage, unix.AT_FDCWD, s.path(o.ID), unix.RENAME_NOREPLACE); err != nil {
 		return err
@@ -425,6 +508,16 @@ func (s server) delete(ctx context.Context, id string) error {
 	o, err := s.manifest(id)
 	if err != nil {
 		return err
+	}
+	if o.BlockHash != "" {
+		if !s.indexed {
+			return errors.New("indexed object requires local migration")
+		}
+		pin, err := LockGeneration(ctx, s.path(id))
+		if err != nil {
+			return err
+		}
+		defer pin.Close()
 	}
 	if err := verifyDiskIdentity(ctx, filepath.Join(s.path(id), "disk"), o, true); err != nil {
 		return err

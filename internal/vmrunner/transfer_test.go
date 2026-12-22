@@ -73,10 +73,23 @@ func TestTransferCutoverCoversImportGap(t *testing.T) {
 	defer cancel()
 	pre := MigrationDiskRequest{Action: "receive-disk", PreCopy: true}
 	finishLive, _ := pre.admitReceive(live, &a, cancel)
+	pack := MigrationDiskRequest{Action: "prepare", PreCopy: true, Plan: &MigrationPlan{}}
+	packing, stop := context.WithCancel(t.Context())
+	defer stop()
+	finishPack, err := pack.admitReceive(packing, &a, stop)
+	if err != nil {
+		t.Fatal(err)
+	}
 	reservation := MigrationDiskRequest{Action: "reserve-cutover", Name: "demo", InstanceID: "source", Token: "final", ReceiverPeer: "frontend"}
 	release, err := a.Reserve(reservation.Cutover())
-	if err != nil || live.Err() == nil {
-		t.Fatal("live receive not interrupted")
+	if err != nil || live.Err() == nil || packing.Err() == nil {
+		t.Fatal("live pack or receive not interrupted")
+	}
+	finishPack()
+	for _, pack.PreCopy = range []bool{true, false} {
+		if _, err := pack.admitReceive(t.Context(), &a, stop); err == nil {
+			t.Fatal("source pack admitted during incoming cutover")
+		}
 	}
 	finishLive()
 	for _, action := range []string{"base-present", "receive-base", "receive-disk"} {

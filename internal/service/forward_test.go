@@ -38,6 +38,23 @@ import (
 	"srv/internal/vmrunner"
 )
 
+func TestIncomingIndexVerification(t *testing.T) {
+	for _, action := range []string{"index-check", "index-status", "index-confirmed", "index-refresh", "index-final"} {
+		for _, live := range []bool{false, true} {
+			for _, target := range []bool{false, true} {
+				q := vmrunner.MigrationDiskRequest{Action: action, PreCopy: live, TargetIndex: target}
+				b, err := json.Marshal(q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if incomingMigration([]string{"migration-disk", base64.RawURLEncoding.EncodeToString(b)}) != (live && target && action != "index-final") {
+					t.Fatalf("%s: live=%t target=%t", action, live, target)
+				}
+			}
+		}
+	}
+}
+
 func TestForwardedCommandsPreserveUserIsolation(t *testing.T) {
 	ctx := context.Background()
 	st := newServiceTestStore(t)
@@ -255,13 +272,14 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 			}
 			switch q.Action {
 			case "check":
-			case "reserve-cutover":
+			case "reserve-cutover", "reserve-source":
 				if refuseCutover.Swap(false) {
 					http.Error(w, "target busy", http.StatusConflict)
 					return
 				}
-				reserved.Store(q.Token, runner)
-				defer reserved.Delete(q.Token)
+				key := [2]string{q.Token, runner}
+				reserved.Store(key, q.Action)
+				defer reserved.Delete(key)
 				io.WriteString(w, "ready\n")
 				w.(http.Flusher).Flush()
 				<-r.Context().Done()
@@ -276,6 +294,9 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 				bindings.Delete(q.Token)
 				receivedDisks.Delete(q.Token)
 			case "prepare":
+				if action, _ := reserved.Load([2]string{q.Token, runner}); !q.PreCopy && action != "reserve-source" {
+					t.Error("missing source reservation during final prepare")
+				}
 				for _, a := range apps {
 					inst, err := a.store.GetInstance(r.Context(), q.Name)
 					if err == nil && inst.ID == q.InstanceID {
@@ -297,12 +318,7 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 			case "receive-disk":
 				if !q.PreCopy {
 					for _, app := range apps {
-						// Only a local coordinator already holds its source
-						// command lease across all steps instead of reserving it.
-						if direct.Load() && filepath.Base(app.cfg.VMRunnerSocketPath) != runner {
-							continue
-						}
-						checkCutoverExcludesSnapshot(t, app)
+						checkCutoverReserved(t, app)
 					}
 				}
 				if prior, _ := bindings.LoadOrStore(q.Token, binding); prior != binding {
@@ -319,7 +335,7 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 				}
 				receivedDisks.Store(q.Token, data)
 			case "publish":
-				if owner, _ := reserved.Load(q.Token); owner != runner {
+				if action, _ := reserved.Load([2]string{q.Token, runner}); action != "reserve-cutover" {
 					t.Error("cutover reservation lost before metadata publication")
 				}
 				for _, a := range apps {
@@ -624,7 +640,8 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "no usable downtime estimate") || halted.Load() {
 			t.Fatal("buffered sample allowed shutdown", err, &stderr)
 		}
-		if job, err := apps[0].store.PreCopy(ctx, source.ID); err != nil || job.Estimate != 0 || job.RemainingBytes != (2<<20)+2048 || job.Sample.Elapsed < 100*time.Millisecond {
+		if job, err := apps[0].store.PreCopy(ctx, source.ID); err != nil || job.Estimate != 0 || job.RemainingBytes != (2<<20)+2048 ||
+			job.Sample.Acknowledged < 100*time.Millisecond || job.Sample.Elapsed < job.Sample.Acknowledged {
 			t.Fatal(job, err)
 		}
 		if err := r.Run(ctx, actor, []string{"migrate", "abort", "demo"}, nil, &out, &stderr); err != nil {
@@ -813,6 +830,9 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 	if err != nil || returned.State != model.StateStopped || returned.CreatedByUser != source.CreatedByUser {
 		t.Fatalf("returned instance: %+v %v", returned, err)
 	}
+	if dest.BackupSeries() != source.ID || returned.BackupSeries() != source.ID || dest.ID == source.ID || returned.ID == dest.ID || returned.ID == source.ID {
+		t.Fatalf("backup series or local incarnation changed incorrectly: %s -> %s/%s -> %s/%s", source.ID, dest.ID, dest.BackupSeries(), returned.ID, returned.BackupSeries())
+	}
 	got, err = os.ReadFile(returned.RootFSPath)
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("return payload mismatch: %v", err)
@@ -864,7 +884,8 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 		}
 		direct.Store(true)
 		transport := &migrationStartRecorder{Transport: migrationTransport{apps[0]}, beforeStart: func() {
-			checkCutoverExcludesSnapshot(t, apps[1])
+			checkCutoverReserved(t, apps[0])
+			checkCutoverReserved(t, apps[1])
 		}}
 		r := front.Router{LocalHost: "a", Hosts: hosts, Transport: transport}
 		for _, args := range [][]string{{"migrate", "demo", "--to", "b", "--prepare", "--max-downtime", "1h"}, {"migrate", "sync", "demo"}} {
@@ -922,18 +943,11 @@ func TestColdAndPreCopyMigrationOverSSH(t *testing.T) {
 
 var errTargetBoot = errors.New("target boot unavailable")
 
-func checkCutoverExcludesSnapshot(t *testing.T, app *App) {
+func checkCutoverReserved(t *testing.T, app *App) {
 	t.Helper()
-	lease, err := app.beginCommand()
-	if err != nil {
-		t.Error(err)
-		return
-	}
-	defer lease.Release()
-	probe, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	if err := lease.PromoteToSnapshot(probe); err == nil || !strings.Contains(err.Error(), "cutover in progress") {
-		t.Errorf("snapshot during cutover on %s: %v", app.cfg.Hostname, err)
+	if app.cutoverMu.TryLock() {
+		app.cutoverMu.Unlock()
+		t.Errorf("cutover not reserved on %s", app.cfg.Hostname)
 	}
 }
 

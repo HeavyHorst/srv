@@ -254,10 +254,19 @@ func (f *coldFixture) contents() string {
 }
 
 func TestColdHydrateCutoverAdmission(t *testing.T) {
+	for _, action := range []string{"reserve-cutover", "reserve-source"} {
+		t.Run(action, func(t *testing.T) { testColdHydrateCutoverAdmission(t, action) })
+	}
+}
+
+func testColdHydrateCutoverAdmission(t *testing.T, action string) {
 	f := newColdFixture(t)
 	f.s.config.MigrationStoreDir = t.TempDir()
 	f.must("offload", "cold")
-	q := MigrationDiskRequest{Action: "reserve-cutover", Name: "other", InstanceID: uuid.NewString(), Token: uuid.NewString(), ReceiverPeer: "frontend"}
+	q := MigrationDiskRequest{Action: action, Name: f.q.Name, InstanceID: f.q.InstanceID, Token: uuid.NewString()}
+	if action == "reserve-cutover" {
+		q.ReceiverPeer = "frontend"
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	// Hold the reservation after the runner has released its probe flock.
@@ -276,6 +285,26 @@ func TestColdHydrateCutoverAdmission(t *testing.T) {
 	case <-done:
 		t.Fatalf("reservation failed: %s", w.Body)
 	}
+	_, release, err := storage.AcquirePayload(ctx, filepath.Dir(f.s.config.InstancesDir))
+	if err != nil {
+		t.Fatalf("reservation retained the payload flock: %v", err)
+	}
+	release()
+	pack := q
+	pack.Action = "prepare"
+	finish, err := pack.admitReceive(ctx, &f.s.receives, nil)
+	if action == "reserve-source" {
+		if err != nil {
+			t.Fatalf("matching source pack: %v", err)
+		}
+		finish()
+		pack.ReceiverPeer = "different"
+		if _, err := pack.admitReceive(ctx, &f.s.receives, nil); err == nil {
+			t.Fatal("different coordinator admitted after final pack")
+		}
+	} else if err == nil {
+		t.Fatal("target reservation admitted source pack with same identity")
+	}
 	for _, action := range []string{"base-present", "receive-base", "receive-disk"} {
 		other := q
 		other.Action, other.ReceiverPeer = action, "different"
@@ -287,6 +316,23 @@ func TestColdHydrateCutoverAdmission(t *testing.T) {
 		t.Fatalf("hydrate during reservation: %v", err)
 	}
 	f.must("status", "cold")
+	key := q.Cutover()
+	key.Source = true
+	hydrate := f.q
+	hydrate.Action, hydrate.Cutover = "hydrate", &key
+	key.Token = uuid.NewString()
+	if _, err := f.c.ColdDisk(ctx, hydrate); err == nil || !strings.Contains(err.Error(), "cutover in progress") {
+		t.Fatalf("wrong migration token: %v", err)
+	}
+	key.Token = q.Token
+	status, err := f.c.ColdDisk(ctx, hydrate)
+	if action == "reserve-source" {
+		if err != nil || status.Phase != "hot" {
+			t.Fatalf("source hydration: %+v, %v", status, err)
+		}
+	} else if err == nil || !strings.Contains(err.Error(), "cutover in progress") {
+		t.Fatalf("target admitted source hydration: %v", err)
+	}
 	cancel()
 	<-done
 	f.must("hydrate", "hot")
@@ -951,6 +997,44 @@ func TestPreCopySourceRuntimeFloor(t *testing.T) {
 		}
 	}
 	denied(q)
+	t.Run("packed generations", func(t *testing.T) {
+		previous := checkPreCopySpace
+		defer func() { checkPreCopySpace = previous }()
+		packed := q
+		packed.Plan = &MigrationPlan{Layout: strings.Repeat("a", 64), Job: uuid.NewString(), Start: "boot", Size: 2 << 20, Parts: []MigrationPart{{Size: 1 << 20}, {ID: "db", Size: 1 << 20}}}
+		free := storage.DiskRuntimeFloorBytes + packed.Plan.Size
+		dir := f.s.migrationSource(packed)
+		checkPreCopySpace = func(path string, payload int64) error {
+			if path != f.s.config.MigrationStoreDir {
+				t.Fatalf("wrong staging path %s", path)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("interrupted candidate still present at capacity check: %v", err)
+			}
+			return storage.CheckAvailableSpace(free, payload)
+		}
+		interrupt := func() {
+			t.Helper()
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".cold-state-tmp"), []byte("partial"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		interrupt()
+		denied(packed)
+		if err := packed.Plan.checkCutover(t.Context(), packed, f.s.config.MigrationStoreDir); err != nil {
+			t.Fatal(err)
+		}
+		free--
+		packed.Previous = uuid.NewString()
+		interrupt()
+		denied(packed)
+		if err := packed.Plan.checkCutover(t.Context(), packed, f.s.config.MigrationStoreDir); err == nil {
+			t.Fatal("accepted cutover without space for the final generation")
+		}
+	})
 	available++
 	parent, err := prepare(q)
 	if err != nil {
@@ -1108,6 +1192,28 @@ func TestColdOffloadOriginalImageBase(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestIndexedPublicationExpiry(t *testing.T) {
+	root := t.TempDir()
+	s := NewServer(nil, ServerConfig{MigrationStoreDir: root})
+	q := MigrationDiskRequest{Action: "publish", Name: "demo", Token: uuid.NewString(), SourceID: uuid.NewString(), ReceiverLogin: "alice", ReceiverPeer: "source"}
+	q.Transfer = MigrationDisk{Disk: coldstore.Object{ID: q.Token}, Index: &coldstore.IndexSpec{}}
+	bound := migrationDiskReceipt{Name: q.Name, InstanceID: q.SourceID, ReceiverLogin: q.ReceiverLogin, ReceiverPeer: q.ReceiverPeer, Transfer: q.Transfer}
+	path := filepath.Join(root, ".incoming-"+q.Token)
+	for _, stamp := range []time.Time{{}, time.Now().Add(time.Hour), time.Now().Add(-time.Minute)} {
+		receipt := bound
+		receipt.ReceivedAt = stamp
+		if err := atomicColdJSON(path, receipt, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if complete, err := beginMigrationReceive(root, path, bound); err != nil || !complete {
+			t.Fatal(complete, err)
+		}
+		if _, _, err := s.migrationDiskLocked(t.Context(), q, nil, nil); err == nil || !strings.Contains(err.Error(), "grant expired") {
+			t.Fatalf("stamp %v: %v", stamp, err)
+		}
 	}
 }
 
@@ -1313,6 +1419,56 @@ func preCopyBetweenFilesystems(t *testing.T, source, other string) {
 		return q
 	}
 	live := MigrationDiskRequest{Name: "demo", InstanceID: uuid.NewString(), Token: uuid.NewString(), ExpectedDisk: id, PreCopy: true, ReceiverLogin: "alice@example.com", ReceiverPeer: "source"}
+	t.Run("final cleanup before intent", func(t *testing.T) {
+		q := live
+		q.PreCopy, q.PackedCleanup, q.Token = false, true, uuid.NewString()
+		dir := src.migrationSource(q)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			call(src, q, "cleanup", nil, 200)
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("final staging survived cleanup: %v", err)
+			}
+		}
+	})
+	t.Run("interrupted pack creation", func(t *testing.T) {
+		for step := range 3 {
+			q := live
+			q.Token, q.PackedCleanup = uuid.NewString(), true
+			dir := src.migrationSource(q)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			intent := preCopyIntent{InstanceID: q.InstanceID, Disk: id, Token: q.Token, Scratch: uuid.NewString()}
+			path := filepath.Join(dir, intent.Scratch)
+			if err := storage.CreateSubvolume(ctx, path); err != nil {
+				t.Fatal(err)
+			}
+			if step > 0 {
+				created, err := storage.InspectSubvolume(ctx, path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				intent.Pack = created.UUID
+			}
+			if err := atomicColdJSON(filepath.Join(dir, "intent"), intent, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if step == 2 {
+				if err := os.Rename(path, filepath.Join(dir, "disk")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				call(src, q, "cleanup", nil, 200)
+				if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("step %d: staging survived cleanup: %v", step, err)
+				}
+			}
+		}
+	})
 	stage := src.migrationSource(live)
 	if err := os.MkdirAll(stage, 0700); err != nil {
 		t.Fatal(err)

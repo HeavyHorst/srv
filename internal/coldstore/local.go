@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"srv/internal/storage"
 )
@@ -33,19 +34,38 @@ func Receive(ctx context.Context, root string, o Object, in io.Reader) error {
 	if err := o.validate(); err != nil {
 		return err
 	}
+	return receive(ctx, root, o, in, nil, 0)
+}
+
+// ReceiveIndexed independently derives a packed generation's block index.
+func ReceiveIndexed(ctx context.Context, root string, o Object, in io.Reader, spec IndexSpec, age time.Duration) error {
+	if err := spec.Validate(o); err != nil {
+		return err
+	}
+	if age <= 0 {
+		return errors.New("invalid full verification age")
+	}
+	return receive(ctx, root, o, in, &spec, age)
+}
+
+func receive(ctx context.Context, root string, o Object, in io.Reader, spec *IndexSpec, age time.Duration) error {
 	ctx, cancel := bounded(ctx, 0)
 	defer cancel()
 	return withServer(ctx, root, func(s server) error {
+		s.indexed = spec != nil
 		if actual, err := s.stat(ctx, o.ID); err == nil {
 			if actual != o {
 				return errors.New("immutable object already exists with different metadata")
 			}
 			_, err = io.Copy(io.Discard, contextReader{ctx, in})
+			if err == nil && spec != nil {
+				return CheckIndex(ctx, s.path(o.ID), o, *spec, age)
+			}
 			return err
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return s.put(ctx, o, in, "")
+		return s.receive(ctx, o, in, "", spec, age)
 	})
 }
 
@@ -60,6 +80,7 @@ func LocalStat(ctx context.Context, root, id string) (Object, error) {
 	var o Object
 	err := withServer(ctx, root, func(s server) error {
 		var err error
+		s.indexed = true
 		o, err = s.stat(ctx, id)
 		return err
 	})
@@ -75,9 +96,23 @@ func Clone(ctx context.Context, root string, o Object, dest string) error {
 	if err := o.validate(); err != nil {
 		return err
 	}
+	return clone(ctx, root, o, dest, nil, 0)
+}
+
+// CloneIndexed is only for immediate packed migration import. Hold both
+// namespace and generation locks from proof verification through snapshot.
+func CloneIndexed(ctx context.Context, root string, o Object, dest string, spec IndexSpec, age time.Duration) error {
+	if err := spec.Validate(o); err != nil {
+		return err
+	}
+	return clone(ctx, root, o, dest, &spec, age)
+}
+
+func clone(ctx context.Context, root string, o Object, dest string, spec *IndexSpec, age time.Duration) error {
 	ctx, cancel := bounded(ctx, 0)
 	defer cancel()
 	return withServer(ctx, root, func(s server) error {
+		s.indexed = spec != nil
 		ctx := storage.WithInheritedLock(ctx, s.namespaceLock)
 		actual, err := s.stat(ctx, o.ID)
 		if err != nil {
@@ -87,7 +122,17 @@ func Clone(ctx context.Context, root string, o Object, dest string) error {
 			return errors.New("stored object metadata mismatch")
 		}
 		disk := filepath.Join(s.path(o.ID), "disk")
-		if err := verifyDisk(ctx, disk, o, true); err != nil {
+		if spec != nil {
+			pin, err := LockGeneration(ctx, s.path(o.ID))
+			if err != nil {
+				return err
+			}
+			defer pin.Close()
+			ctx = storage.WithInheritedLock(ctx, pin)
+			if _, err := checkIndex(ctx, s.path(o.ID), o, *spec, age); err != nil {
+				return err
+			}
+		} else if err := verifyDisk(ctx, disk, o, true); err != nil {
 			return err
 		}
 		return storage.SnapshotSubvolume(ctx, disk, dest, false)
@@ -118,14 +163,21 @@ func Remove(ctx context.Context, root, id string) error {
 	}
 	ctx, cancel := bounded(ctx, 0)
 	defer cancel()
-	return withServer(ctx, root, func(s server) error { return s.delete(ctx, id) })
+	return withServer(ctx, root, func(s server) error {
+		s.indexed = true
+		return s.delete(ctx, id)
+	})
 }
 
 // Send streams an original or previously received read-only snapshot without SSH.
 // The parent, if supplied, must also be a read-only disk snapshot. Object.Parent
 // names the receiving store's dependency, not a local path or subvolume UUID.
 func Send(ctx context.Context, o Object, snapshotPath, parentPath string, out io.Writer) error {
-	if err := o.validate(); err != nil {
+	if o.BlockHash != "" {
+		if err := o.validateIndexed(); err != nil {
+			return err
+		}
+	} else if err := o.validate(); err != nil {
 		return err
 	}
 	if (parentPath == "") != (o.Parent == "") {
@@ -133,6 +185,9 @@ func Send(ctx context.Context, o Object, snapshotPath, parentPath string, out io
 	}
 	ctx, cancel := bounded(ctx, 0)
 	defer cancel()
+	if o.BlockHash != "" {
+		return sendIndexed(ctx, o, snapshotPath, parentPath, out)
+	}
 	id, err := storage.InspectSubvolume(ctx, snapshotPath)
 	if err != nil {
 		return err
@@ -149,13 +204,18 @@ func Send(ctx context.Context, o Object, snapshotPath, parentPath string, out io
 			return err
 		}
 	}
-	return pipeline(ctx, nil, out, append([]string{"btrfs"}, sendArgs(snapshotPath, parentPath)...))
+	return sendLocal(ctx, snapshotPath, parentPath, out)
+}
+
+// Pin the local migration protocol to the bounded receiver's decoder.
+func sendLocal(ctx context.Context, path, parent string, out io.Writer) error {
+	return pipeline(ctx, nil, out, append([]string{"btrfs"}, sendArgs(path, parent)...))
 }
 
 func sendArgs(snapshotPath, parentPath string) []string {
-	args := []string{"send"}
+	args := []string{"send", "--proto", "2"}
 	if parentPath != "" {
 		args = append(args, "-p", parentPath)
 	}
-	return append(args, snapshotPath)
+	return append(args, "--", snapshotPath)
 }

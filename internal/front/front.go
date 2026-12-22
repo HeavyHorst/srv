@@ -6,10 +6,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -192,7 +195,7 @@ func (r *Router) choose(ctx context.Context, a model.Actor, args []string) (Host
 	return candidates[0].h, nil
 }
 
-var hostBackupActions = []string{"restore", "verify", "restore-test", "vacuum", "purge", "status", "watch"}
+var offsiteHostActions = []string{"restore", "verify", "restore-test", "vacuum", "purge", "status", "watch", "init", "schedule"}
 
 type BackupRoute int
 
@@ -208,7 +211,7 @@ func ClassifyBackup(args []string) BackupRoute {
 	if len(args) < 2 || args[0] != "backup" {
 		return LocalBackup
 	}
-	if slices.Contains(hostBackupActions, args[1]) {
+	if slices.Contains(offsiteHostActions, args[1]) {
 		return OffsiteHost
 	}
 	if !slices.Contains(args[2:], "--store") {
@@ -288,18 +291,19 @@ backup list NAME --store STORE       Require --host or HOST/NAME
 backup %s  Require --host
 disk status|offload|hydrate|purge NAME Manage optional cold storage
 export NAME / import --host HOST [--storage POOL|btrfs]  Stream portable VM artifacts
-migrate NAME --to HOST [--cold [--storage POOL|btrfs] | --pre-copy | --max-downtime DURATION] [--bandwidth RATE]
-migrate NAME --to HOST --prepare [--sync-interval DURATION] [--max-downtime DURATION] [--bandwidth RATE]
-migrate status|sync|commit|abort HOST/NAME         Manage staged rootfs generations
+migrate NAME --to HOST [--cold | --pre-copy | --max-downtime DURATION] [--storage POOL|btrfs] [--bandwidth RATE]
+migrate NAME --to HOST --prepare [--storage POOL|btrfs] [--sync-interval DURATION] [--max-downtime DURATION] [--bandwidth RATE]
+migrate status|verify|sync|commit|abort HOST/NAME  Manage staged disk generations
+migrate commit HOST/NAME --sparse                Allow local reboot on failure before release
+migrate confirm-series HOST/NAME                Retry backup handoff after source completion
 migrate abort HOST/NAME --job-id ID               Retry a pending cleanup from migrate status
-pool / integration / snapshot         Require --host
-external-backup                       Admin only, requires --host
+pool / integration                    Require --host
 project-template create|delete        Require --host
 migration status|receipt NAME         Require --host
 
 Use HOST/NAME when a name is ambiguous or another host is unavailable.
 Use direct backend SSH for top/PTY and migration recovery mutations.
-`, strings.Join(hostBackupActions, "|"))
+`, strings.Join(offsiteHostActions, "|"))
 		return err
 	}
 	if cmd == "forward" || cmd == "migration-disk" || cmd == "migration-stream" {
@@ -335,12 +339,12 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 		if asJSON {
 			response := map[string]any{"hosts": results}
 			if cmd == "help" {
-				requiresHost := []string{"external-backup", "import", "pool", "integration", "snapshot", "project-template", "migration status", "migration receipt", "cleanup-receipt", "operation-result", "operation-cancel", "new --template", "delete --expect", "backup list --store"}
-				for _, action := range hostBackupActions {
+				requiresHost := []string{"import", "pool", "integration", "project-template", "migration status", "migration receipt", "cleanup-receipt", "operation-result", "operation-cancel", "new --template", "delete --expect", "backup list --store"}
+				for _, action := range offsiteHostActions {
 					requiresHost = append(requiresHost, "backup "+action)
 				}
 				response["frontend"] = map[string]any{
-					"commands":      []string{"node list [--host HOST]", "migrate NAME --to HOST [--cold [--storage POOL|btrfs] | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE] [--pool POOL | --fixed-memory] (no --json)", "migrate status|sync|commit|abort HOST/NAME", "migrate abort HOST/NAME --job-id ID"},
+					"commands":      []string{"node list [--host HOST]", "migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--storage POOL|btrfs] [--max-downtime DURATION] [--bandwidth RATE] [--pool POOL | --fixed-memory] (no --json)", "migrate status|sync|commit|abort HOST/NAME", "migrate abort HOST/NAME --job-id ID"},
 					"requires_host": requiresHost,
 					"direct_only":   []string{"top", "migration prepare", "migration complete", "migration abort", "placement", "import-placement"},
 				}
@@ -432,7 +436,7 @@ Use direct backend SSH for top/PTY and migration recovery mutations.
 				return fmt.Errorf("conflicting host")
 			}
 		}
-	case "list", "status", "pool", "integration", "snapshot", "external-backup", "migration", "import", "project-template", "help", "cleanup-receipt", "operation-result", "operation-cancel":
+	case "list", "status", "pool", "integration", "migration", "import", "project-template", "help", "cleanup-receipt", "operation-result", "operation-cancel":
 		if hostName == "" {
 			return fmt.Errorf("%s requires --host", cmd)
 		}
@@ -472,9 +476,12 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	var bandwidth int64
 	var cold bool
 	var policy []string
-	if len(args) == 5 && args[1] == "abort" && args[3] == "--job-id" && args[4] != "" {
+	sparse := len(args) == 4 && args[1] == "commit" && args[3] == "--sparse" && scheduled == nil
+	if sparse {
+		operation, reference = "commit", args[2]
+	} else if len(args) == 5 && args[1] == "abort" && args[3] == "--job-id" && args[4] != "" {
 		operation, reference, cleanupID = args[1], args[2], args[4]
-	} else if len(args) == 3 && slices.Contains([]string{"status", "sync", "commit", "abort"}, args[1]) && args[2] != "--to" {
+	} else if len(args) == 3 && slices.Contains([]string{"status", "verify", "sync", "commit", "abort", "confirm-series"}, args[1]) && args[2] != "--to" {
 		operation, reference = args[1], args[2]
 	} else if len(args) >= 4 && args[2] == "--to" {
 		reference, destination = args[1], args[3]
@@ -555,7 +562,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 			operation = "auto"
 		}
 	} else {
-		return fmt.Errorf("usage: migrate NAME --to HOST [--cold [--storage POOL|btrfs] | --pre-copy | --prepare [--sync-interval DURATION]] [--max-downtime DURATION] [--bandwidth RATE] [--pool TARGET_POOL | --fixed-memory] or migrate status|sync|commit|abort HOST/NAME")
+		return fmt.Errorf("usage: migrate NAME --to HOST [--cold | --pre-copy | --prepare [--sync-interval DURATION]] [--storage POOL|btrfs] [--max-downtime DURATION] [--bandwidth RATE] [--pool TARGET_POOL | --fixed-memory] or migrate status|sync|commit|abort HOST/NAME")
 	}
 	pool := ""
 	fixed := false
@@ -565,12 +572,6 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		pool = policy[1]
 	} else if len(policy) != 0 {
 		return fmt.Errorf("specify either --pool TARGET_POOL or --fixed-memory")
-	}
-	if storage != "" {
-		if operation != "" {
-			return errors.New("--storage requires cold migration, not pre-copy")
-		}
-		policy = append(policy, "--storage", storage)
 	}
 	if r.LocalHost != "" {
 		if override != "" && override != r.LocalHost {
@@ -613,7 +614,34 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if operation == "status" {
 		return session.list(ctx, out)
 	}
-	existing := operation == "sync" || operation == "commit" || operation == "abort"
+	if operation == "confirm-series" {
+		data, err := r.query(ctx, source, a, []string{"--json", "migration", "status", name})
+		if err != nil {
+			return err
+		}
+		var completed struct {
+			model.Migration
+			Series string `json:"backup_series_id"`
+		}
+		if json.Unmarshal(data, &completed) != nil || completed.Phase != "completed" || completed.InstanceID == "" || completed.Token == "" || completed.Series == "" {
+			return errors.New("no completed source handoff")
+		}
+		target, err := r.host(completed.Target)
+		if err != nil {
+			return err
+		}
+		data, err = r.query(ctx, target, a, []string{"--json", "migration", "receipt", name, completed.Token})
+		if err != nil {
+			return err
+		}
+		var receipt model.ImportReceipt
+		if json.Unmarshal(data, &receipt) != nil || receipt.Phase != "imported" || receipt.Token != completed.Token || receipt.SourceInstanceID != completed.InstanceID || receipt.BackupSeriesID != completed.Series || receipt.InstanceID == "" || receipt.InstanceID == completed.InstanceID {
+			return errors.New("target backup series receipt mismatch")
+		}
+		_, err = r.commandJSON(ctx, target, a, []string{"--json", "migration", "confirm-series", name, completed.Token, completed.InstanceID, receipt.InstanceID})
+		return err
+	}
+	existing := operation == "sync" || operation == "commit" || operation == "abort" || operation == "verify"
 	if scheduled == nil {
 		var bind *preCopySession
 		if existing {
@@ -640,6 +668,9 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 				return err
 			}
 		}
+		if sparse && (!session.job.Sparse || session.job.Inventory == "") {
+			return errors.New("--sparse requires a new packed pre-copy on compatible hosts")
+		}
 		if operation == "commit" && session.job.Interval > 0 {
 			if err := session.advance(ctx, "pre-pause"); err != nil {
 				return err
@@ -652,12 +683,16 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		}
 		budget = session.job.Budget
 		bandwidth = session.job.Bandwidth
+		storage = session.job.Storage
 		destination, pool, fixed = session.job.Target, session.job.Pool, session.job.Fixed
 		if fixed {
 			policy = []string{"--fixed-memory"}
 		} else if pool != "" {
 			policy = []string{"--pool", pool}
 		}
+	}
+	if storage != "" {
+		policy = append(policy, "--storage", storage)
 	}
 	if operation == "abort" {
 		if err := session.remove(ctx); err != nil {
@@ -679,6 +714,24 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	session.target = target
 	if session.job.ID != "" && session.job.HostKey != target.HostKey {
 		return errors.New("pre-copy target host key changed")
+	}
+	if operation == "verify" {
+		if session.indexed() && session.job.Confirmed == "" && session.job.Pending != "" {
+			return errors.New("no confirmed parent; if the first snapshot expired, abort and prepare again")
+		}
+		if !session.indexed() || session.job.Confirmed == "" {
+			return errors.New("no confirmed indexed disk set")
+		}
+		if err := session.verify(ctx, "index-refresh", session.job.Confirmed, 0, out); err != nil {
+			return err
+		}
+		if session.job.Pending != "" {
+			if err := session.advance(ctx, "pre-retire-pending"); err != nil {
+				return err
+			}
+			fmt.Fprintln(out, "discarding unfinished round; run migrate sync to take a fresh snapshot")
+		}
+		return session.prune(ctx)
 	}
 	data, err := r.query(ctx, source, a, []string{"--json", "inspect", name})
 	if err != nil {
@@ -705,7 +758,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	}
 	v := inspect.Instance
 	if v.Storage != "" && v.Storage != "btrfs" && storage == "" {
-		return errors.New("managed root requires cold migration with --storage POOL or --storage btrfs")
+		return errors.New("managed root requires --storage POOL or --storage btrfs")
 	}
 	if storage != "" && v.Kind == model.KindOrb {
 		return errors.New("--storage requires a VM")
@@ -731,9 +784,12 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	}
 	token := uuid.NewString()
 	q := vmrunner.MigrationDiskRequest{Action: "check", DirectBtrfs: true, BoundReceipts: true, Name: name, InstanceID: v.ID, Token: token, Bandwidth: bandwidth}
-	checkPlacement := func() error {
+	var rootRates model.MigrationRootRates
+	var logReserve int64
+	checkPlacement := func(packed bool, estimate int64) error {
 		measure := q
 		measure.Action = "remaining-bytes"
+		measure.SparseLive = packed
 		data, err := r.query(ctx, source, a, migrationDiskArgs(measure))
 		if err != nil {
 			return err
@@ -742,7 +798,16 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		if json.Unmarshal(data, &remaining) != nil || remaining < 0 {
 			return errors.New("invalid source migration payload size")
 		}
-		args := append(preflight, "--remaining-bytes", fmt.Sprint(remaining))
+		flag := "--remaining-bytes"
+		if packed {
+			flag = "--pack-bytes"
+			logReserve = remaining
+			if estimate < 0 || estimate > math.MaxInt64-remaining {
+				return errors.New("invalid pack estimate")
+			}
+			remaining += estimate
+		}
+		args := append(preflight, flag, fmt.Sprint(remaining))
 		if v.Owner != "" {
 			args = append(args, "--artifact-owner", v.Owner)
 		}
@@ -764,29 +829,56 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 				return err
 			}
 			var support struct {
-				PortableRoot bool `json:"portable_root"`
+				PortableRoot bool                     `json:"portable_root"`
+				RootRates    model.MigrationRootRates `json:"root_rates"`
 			}
 			if json.Unmarshal(data, &support) != nil || !support.PortableRoot {
 				return errors.New("target lacks portable root support")
 			}
+			if budget > 0 && storage != "btrfs" {
+				if missing := support.RootRates.Missing(); missing != "" {
+					return fmt.Errorf("cannot estimate downtime for disk=rootfs pool=%s: unknown %s rate", storage, missing)
+				}
+				if session.job.ID != "" && session.job.RootRates != support.RootRates {
+					return fmt.Errorf("target I/O limits changed for disk=rootfs pool=%s; abort and prepare again", storage)
+				}
+				rootRates = support.RootRates
+			}
 		}
 		return nil
 	}
-	if err := checkPlacement(); err != nil {
-		return fmt.Errorf("migration placement failed (source not prepared): %w", err)
-	}
+	sparsePacks := operation != "" && (!existing || session.job.Sparse)
+	diskSets := true
+	mode := "incremental"
+	var binding string
 	for _, h := range []Host{source, target} {
-		capabilities, err := r.commandJSON(ctx, h, a, migrationDiskArgs(q))
+		probe := q
+		probe.CheckVolumes = sparsePacks && h.Name == source.Name && (v.Storage == "" || v.Storage == "btrfs") && (storage == "" || storage == "btrfs")
+		capabilities, err := r.commandJSON(ctx, h, a, migrationDiskArgs(probe))
 		if err != nil {
 			return fmt.Errorf("host %s native migration unavailable (source not prepared): %w", h.Name, err)
 		}
-		var result vmrunner.MigrationDiskResult
+		var result struct {
+			vmrunner.MigrationDiskResult
+			Binding string `json:"offsite_binding"`
+		}
 		if json.Unmarshal(capabilities, &result) != nil || !result.DirectBtrfs || !result.SerializedPayload {
 			return fmt.Errorf("host %s requires direct Btrfs migration support (source not prepared)", h.Name)
 		}
 		if !result.PeerMigration || !result.BoundReceipts {
 			return fmt.Errorf("host %s lacks authenticated migration start support (source not prepared)", h.Name)
 		}
+		if h.Name == source.Name {
+			binding = result.Binding
+			if binding != "disabled" {
+				if _, err := hex.DecodeString(binding); err != nil || len(binding) != 64 || strings.ToLower(binding) != binding {
+					return errors.New("unknown source offsite store or policy (source not prepared)")
+				}
+			}
+		} else if binding != result.Binding {
+			return errors.New("offsite store or policy mismatch (source not prepared)")
+		}
+		sparsePacks = sparsePacks && result.SparsePacks && result.DiskSets
 		if bandwidth != 0 && !result.BandwidthSupport {
 			return fmt.Errorf("host %s lacks --bandwidth support (source not prepared)", h.Name)
 		}
@@ -796,6 +888,23 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		if operation != "" && (!result.PreCopy || !result.Generations || (budget != 0 || interval != 0) && !result.BudgetSupport) {
 			return fmt.Errorf("host %s lacks Btrfs pre-copy support (source not prepared)", h.Name)
 		}
+		if result.BlockVerify != "incremental" && result.BlockVerify != "shadow" {
+			mode = ""
+		} else if mode != "" && result.BlockVerify == "shadow" {
+			mode = "shadow"
+		}
+		if operation != "" && !result.DiskSets {
+			if storage != "" || session.job.DiskSets {
+				return fmt.Errorf("host %s lacks disk set pre-copy support (source not prepared); use --cold", h.Name)
+			}
+			diskSets = false
+		}
+	}
+	if existing && session.job.Sparse && !sparsePacks {
+		return errors.New("sparse pack support changed; source remains online")
+	}
+	if err := checkPlacement(sparsePacks, 0); err != nil {
+		return fmt.Errorf("migration placement failed (source not prepared): %w", err)
 	}
 	// Frontend reachability does not imply the source can dial the destination.
 	// Exercise the same pinned SSH path and one-use ticket as a real transfer.
@@ -805,8 +914,16 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		return fmt.Errorf("direct migration check %s -> %s failed (source not prepared): %w", source.Name, target.Name, err)
 	}
 	if operation != "" {
+		if !diskSets {
+			mode = ""
+		}
+		if session.indexed() && (mode == "" || mode == "shadow" && session.job.BlockVerify != "shadow") {
+			return errors.New("block verification policy unavailable; source remains online")
+		}
 		if operation == "prepare" || operation == "auto" {
-			session.job = model.PreCopy{InstanceID: v.ID, Target: target.Name, HostKey: target.HostKey, Pool: pool, Fixed: fixed, Interval: interval, Budget: budget, Bandwidth: bandwidth}
+			session.job = model.PreCopy{InstanceID: v.ID, Target: target.Name, HostKey: target.HostKey, Pool: pool, Fixed: fixed, Storage: storage, RootRates: rootRates, DiskSets: diskSets, Interval: interval, Budget: budget, Bandwidth: bandwidth}
+			session.job.BlockVerify = mode
+			session.job.Sparse = sparsePacks
 			if interval > 0 {
 				session.job.Scheduler = r.schedules.binding(&session)
 			}
@@ -823,7 +940,7 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 			operation = "commit"
 		}
 		if operation != "commit" {
-			session.status(out)
+			session.status(ctx, out)
 			return nil
 		}
 		token = session.job.ID
@@ -833,10 +950,22 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if operation == "commit" {
 		prepare = append(prepare, "--expect-start", session.job.StartID, "--expect-generation", q.Previous)
 	}
+	if sparse {
+		prepare = append(prepare, "--sparse")
+		q.SparseCutover = true
+		q.EstimatedBytes = max(session.job.Sample.Bytes, session.job.Sample.PackWrites)
+		if q.EstimatedBytes <= 0 {
+			return errors.New("missing live pack measurement; source remains online")
+		}
+	}
 	// A live round can consume target space while logs continue to grow.
 	// Recheck both hosts before fencing, including for cold migrations.
-	if err := checkPlacement(); err != nil {
+	packed := session.job.Sparse && session.job.Inventory != ""
+	if err := checkPlacement(packed, q.EstimatedBytes); err != nil {
 		return fmt.Errorf("migration placement failed (source not prepared): %w", err)
+	}
+	if packed {
+		q.OfflineBytes = logReserve
 	}
 	parentCtx := ctx
 	transferCtx, cancelTransfer := context.WithCancelCause(parentCtx)
@@ -847,15 +976,11 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if err != nil {
 		return fmt.Errorf("cutover admission failed (source not prepared): %w", err)
 	}
-	releaseSource := func() {}
-	if r.LocalHost == "" {
-		// A local coordinator already holds the source command lease and
-		// runs its source steps in-process without re-entering the gate.
-		releaseSource, err = r.reserveCutover(parentCtx, source, a, q, "reserve-source", cancelTransfer)
-		if err != nil {
-			releaseTarget()
-			return fmt.Errorf("source cutover admission failed (source not prepared): %w", err)
-		}
+	// Reserve the source even for local transfers to exclude other payload writers.
+	releaseSource, err := r.reserveCutover(parentCtx, source, a, q, "reserve-source", cancelTransfer)
+	if err != nil {
+		releaseTarget()
+		return fmt.Errorf("source cutover admission failed (source not prepared): %w", err)
 	}
 	release := sync.OnceFunc(func() {
 		releaseTarget()
@@ -866,10 +991,52 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		return fmt.Errorf("cutover admission failed (source not prepared): %w", cause)
 	}
 	ctx = transferCtx
+	if packed {
+		check := q
+		check.Binding, check.TargetIndex = session.job.Inventory, true
+		if _, err := r.commandJSON(ctx, target, a, migrationDiskArgs(check)); err != nil {
+			return fmt.Errorf("pack target capacity (source not prepared): %w", err)
+		}
+	}
+	if session.indexed() {
+		// Placement and reservation can take time while the guest keeps writing.
+		// Ask the source for a fresh estimate without replacing the journal.
+		current := session
+		if err := current.advance(ctx, "pre-window"); err != nil {
+			return fmt.Errorf("refresh cutover estimate (source not prepared): %w", err)
+		}
+		if err := session.verify(ctx, "index-check", session.job.Confirmed, current.job.VerifyWindow(), stderr); err != nil {
+			return fmt.Errorf("block verification before cutover (source not prepared): %w", err)
+		}
+	}
+	// The last live round can run for minutes. Refresh the target now;
+	// prepare checks the source again under its instance lock.
+	probe := vmrunner.MigrationDiskRequest{Action: "check", DirectBtrfs: true, BoundReceipts: true, Name: name, InstanceID: v.ID, Token: token}
+	data, err = r.commandJSON(ctx, target, a, migrationDiskArgs(probe))
+	if err != nil {
+		return fmt.Errorf("offsite target check (source not prepared): %w", err)
+	}
+	var current struct {
+		Binding string `json:"offsite_binding"`
+	}
+	if json.Unmarshal(data, &current) != nil || current.Binding != binding {
+		return errors.New("target offsite store or policy changed (source not prepared)")
+	}
+	prepare = append(prepare, "--expect-offsite", binding)
+	canReturn := sparse
 	defer func() {
 		if err != nil {
 			if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, ctx.Err()) {
 				err = errors.Join(err, cause)
+			}
+			if canReturn {
+				release()
+				if back := session.returnSource(ctx, stderr); back == nil {
+					err = fmt.Errorf("sparse migration aborted; source retained locally: %w", err)
+					return
+				} else {
+					err = errors.Join(err, back)
+				}
 			}
 			err = fmt.Errorf("migration source=%s target=%s name=%s token=%s: %w; do not retry automatically; inspect migration status on source and receipt on target and recover manually; do not start source while target may exist", source.Name, target.Name, name, token, err)
 		}
@@ -881,20 +1048,22 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		return err
 	}
 	var prepared struct {
-		InstanceID string `json:"instance_id"`
-		Token      string `json:"token"`
-		Target     string `json:"target"`
-		WasRunning bool   `json:"was_running"`
-		Phase      string `json:"phase"`
+		model.Migration
+		BackupSeriesID string `json:"backup_series_id"`
 	}
 	if err = json.Unmarshal(data, &prepared); err != nil {
 		return err
 	}
-	if prepared.InstanceID != v.ID || prepared.Token != token || prepared.Target != target.Name || prepared.Phase != "prepared" {
+	phase := "prepared"
+	if sparse {
+		phase = "sealed"
+	}
+	if prepared.InstanceID != v.ID || prepared.Token != token || prepared.Target != target.Name || prepared.Phase != phase {
 		return fmt.Errorf("prepare response mismatch")
 	}
 	fmt.Fprintf(stderr, "migration: source preparation %s\n", time.Since(cutover))
-	if storage != "" {
+	portable := storage != "" && operation == ""
+	if portable {
 		q.Action = "portable"
 	} else {
 		final, err := r.copyMigrationDisk(ctx, a, source, target, q, stderr)
@@ -903,6 +1072,29 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 		}
 		q.Transfer = final.Transfer
 		q.Previous = ""
+		if sparse {
+			if q.Transfer.ReleaseHash == "" || q.Transfer.SetID != session.job.Inventory || q.Transfer.Previous != session.job.Confirmed {
+				return errors.New("unbound sparse final pack")
+			}
+			if err := checkPlacement(true, 0); err != nil {
+				return fmt.Errorf("final import capacity: %w", err)
+			}
+			q.Action, q.EstimatedBytes = "stage-ready", logReserve
+			ack, err := r.commandJSON(ctx, target, a, migrationDiskArgs(q))
+			if err != nil {
+				return err
+			}
+			var ready vmrunner.MigrationDiskResult
+			if json.Unmarshal(ack, &ready) != nil || !reflect.DeepEqual(ready.Transfer, q.Transfer) {
+				return errors.New("sealed target receipt mismatch")
+			}
+			q.Action = "sparse-release"
+			// Once sent, even an unanswered release may have committed.
+			canReturn = false
+			if _, err := r.commandJSON(ctx, source, a, migrationDiskArgs(q)); err != nil {
+				return err
+			}
+		}
 		q.Action = "metadata"
 	}
 	importStart := time.Now()
@@ -921,34 +1113,39 @@ func (r *Router) migrate(ctx context.Context, a model.Actor, args []string, over
 	if err != nil {
 		return err
 	}
-	var receipt struct {
-		Token            string `json:"token"`
-		SourceInstanceID string `json:"source_instance_id"`
-		Phase            string `json:"phase"`
-	}
+	var receipt model.ImportReceipt
 	if err = json.Unmarshal(data, &receipt); err != nil {
 		return err
 	}
 	if prepared.InstanceID == "" || receipt.SourceInstanceID != prepared.InstanceID || receipt.Token != prepared.Token || receipt.Phase != "imported" {
 		return fmt.Errorf("target import receipt mismatch")
 	}
-	// A durable receipt ends the transfer, not snapshot exclusion. Keep
-	// both reservations through completion and the target start attempt.
+	if receipt.InstanceID == "" || receipt.InstanceID == v.ID || receipt.BackupSeriesID == "" || receipt.BackupSeriesID != prepared.BackupSeriesID {
+		return errors.New("target backup series receipt mismatch")
+	}
+	// Keep both reservations through completion and the target start attempt.
 	ctx = parentCtx
 	fmt.Fprintf(stderr, "migration: import and receipt %s\n", time.Since(importStart))
 	fmt.Fprintln(stderr, "migration: completing source")
-	_, err = r.commandJSON(ctx, source, a, []string{"--json", "migration", "complete", name, token})
+	data, err = r.commandJSON(ctx, source, a, []string{"--json", "migration", "complete", name, token})
 	if err != nil {
 		if operation == "commit" {
 			fmt.Fprintf(stderr, "if source completion is confirmed, retry cleanup with migrate abort %s/%s --job-id %s\n", source.Name, name, token)
 		}
 		return err
 	}
+	var completed model.Migration
+	if json.Unmarshal(data, &completed) != nil || completed.InstanceID != v.ID || completed.Token != token || completed.Target != target.Name || completed.Phase != "completed" {
+		return errors.New("source completion mismatch; target backup series remains fenced")
+	}
+	if _, err := r.commandJSON(ctx, target, a, []string{"--json", "migration", "confirm-series", name, token, v.ID, receipt.InstanceID}); err != nil {
+		return fmt.Errorf("source completed; verify target backup series confirmation: %w", err)
+	}
 	// Don't spend the target's start grant on snapshot removal. For staged
 	// migrations pre-remove cleans the final snapshot before retiring the job.
 	defer func() {
 		release()
-		if storage != "" {
+		if portable {
 			return // Portable transfers create no native source snapshot.
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
@@ -1003,6 +1200,12 @@ func (r *Router) copyMigrationDisk(ctx context.Context, a model.Actor, source, t
 		return transfer, errors.New("missing pre-copy start binding")
 	}
 	fmt.Fprintf(stderr, "migration: snapshot and hashing %s\n", time.Since(started))
+	for _, disk := range transfer.Disks {
+		fmt.Fprintf(stderr, "migration: disk=%s method=%s read=%d bytes written=%d bytes elapsed=%s\n", disk.ID, disk.Method, disk.Read, disk.Written, disk.Elapsed)
+		if disk.Logical > 0 {
+			fmt.Fprintf(stderr, "migration: disk=%s logical=%d estimate=%d via=%s punched=%d min-free=%d reserve=%d\n", disk.ID, disk.Logical, disk.EstimatedBytes, disk.EstimateSource, disk.Punched, disk.MinFree, disk.Reserve)
+		}
+	}
 	started = time.Now()
 	q.Transfer = transfer.Transfer
 	receive := q
@@ -1024,13 +1227,17 @@ func (r *Router) copyMigrationDisk(ctx context.Context, a model.Actor, source, t
 			return transfer, err
 		}
 	}
-	if q.PreCopy && q.Previous != "" {
-		fmt.Fprintln(stderr, "migration: transferring live delta directly with Btrfs")
-	} else if q.Previous != "" {
-		fmt.Fprintln(stderr, "migration: transferring final delta directly with Btrfs")
-	} else {
-		fmt.Fprintln(stderr, "migration: transferring disk snapshot directly with Btrfs")
+	label, content := "rootfs", "disk snapshot"
+	if len(transfer.Disks) > 0 || transfer.Transfer.Layout != "" {
+		label, content = "disk set", "disk set snapshot"
 	}
+	if q.Previous != "" {
+		content = "final delta"
+		if q.PreCopy {
+			content = "live delta"
+		}
+	}
+	fmt.Fprintf(stderr, "migration: transferring %s directly with Btrfs\n", content)
 	q.Action = "send-disk"
 	receive.Action = "receive-disk"
 	var report bytes.Buffer
@@ -1041,9 +1248,10 @@ func (r *Router) copyMigrationDisk(ctx context.Context, a model.Actor, source, t
 		if err := json.Unmarshal(report.Bytes(), &transfer.Sample); err != nil {
 			return transfer, err
 		}
+		transfer.Sample.Acknowledged = time.Since(started)
 		transfer.Sample.Elapsed = time.Since(roundStart)
 		if q.PreCopy {
-			fmt.Fprintf(stderr, "migration: rootfs stream %d bytes\n", transfer.Sample.Bytes)
+			fmt.Fprintf(stderr, "migration: %s stream %d bytes transfer_ns=%d\n", label, transfer.Sample.Bytes, transfer.Sample.Transfer)
 		} else {
 			fmt.Fprintf(stderr, "migration: final-stream=%d bytes\n", transfer.Sample.Bytes)
 		}

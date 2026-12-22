@@ -91,7 +91,7 @@ func (p *Provisioner) backupSources(ctx context.Context, name, root string) ([]V
 	volumes = slices.DeleteFunc(volumes, func(v VolumeInfo) bool { return v.BackupPolicy == "exclude" })
 	if slices.ContainsFunc(volumes, VolumeInfo.NeedsOfflineBackup) {
 		if _, err := p.requireStoppedInstance(ctx, name); err != nil {
-			return nil, fmt.Errorf("offline volume backup: %w", err)
+			return nil, errors.Join(ErrOfflineVolume, err)
 		}
 	}
 	for i := range volumes {

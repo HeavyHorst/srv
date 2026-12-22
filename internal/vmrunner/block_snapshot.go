@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,9 +41,21 @@ func (c blockClaim) snapshotLV() blockClaim {
 	return blockClaim{Target: c.Target, Block: b}
 }
 
-func (claims blockClaims) createSnapshot(ctx context.Context, c blockClaim, registry string) (_ *os.File, err error) {
+// Reserve a quarter of the origin, rounded up to whole sectors.
+func (c blockClaim) snapshotSectors() int64 {
+	return (c.Block.SizeBytes/512 + 3) / 4
+}
+
+func (c blockClaim) checkSnapshotOrigin() error {
 	if c.Block.Device != "" || c.Block.Storage == "" || c.Partition || !strings.HasPrefix(c.Identity, "dm/uuid:LVM-") {
-		return nil, errors.New("snapshot requires a managed LV")
+		return errors.New("snapshot requires a managed LV")
+	}
+	return nil
+}
+
+func (claims blockClaims) createSnapshot(ctx context.Context, c blockClaim, registry string, active bool) (_ *os.File, err error) {
+	if err := c.checkSnapshotOrigin(); err != nil {
+		return nil, err
 	}
 	origin, err := os.Open("/dev/" + c.lv())
 	if err != nil {
@@ -68,14 +81,20 @@ func (claims blockClaims) createSnapshot(ctx context.Context, c blockClaim, regi
 		}
 	}()
 	snap := c.snapshotLV()
-	args := []string{"-y", "-s", "-p", "r", "-a", "y", "--addtag", "srv." + c.SnapshotToken, "-n", filepath.Base(snap.lv())}
+	args := []string{"-y", "-s", "-p", "r", "--addtag", "srv." + c.SnapshotToken, "-n", filepath.Base(snap.lv())}
+	if !active {
+		// Migration validates the inactive candidate with backupIdentity
+		// before thin_delta. Only activate it once the ranges are known.
+		_, err = blockCommand(ctx, "lvcreate", append(args, "-a", "n", c.lv())...)
+		return nil, err
+	}
+	args = append(args, "-a", "y")
 	if strings.Contains(c.Target, "/") {
 		// Thin snapshots default to activation skip. Supplying a size
 		// would create a classic COW snapshot instead.
 		args = append(args, "-K")
 	} else {
-		// Reserve a quarter of the origin, rounded up to whole sectors.
-		args = append(args, "-L", fmt.Sprintf("%ds", (c.Block.SizeBytes/512+3)/4))
+		args = append(args, "-L", fmt.Sprintf("%ds", c.snapshotSectors()))
 	}
 	if _, err = blockCommand(ctx, "lvcreate", append(args, c.lv())...); err != nil {
 		return nil, err
@@ -93,29 +112,37 @@ func (claims blockClaims) createSnapshot(ctx context.Context, c blockClaim, regi
 
 type lvSnapshotStatus struct {
 	identity, attr, percent string
+	poolUUID, thinID, size  string
 }
 
 // Ownership must be provable independently of health: even inactive or
 // overflowed snapshots need to be removed after a crash.
 func (c blockClaim) snapshotStatus(ctx context.Context) (lvSnapshotStatus, error) {
 	var empty lvSnapshotStatus
-	report, err := blockCommand(ctx, "lvs", "--noheadings", "--separator", ":", "-o",
-		"vg_uuid,lv_uuid,origin_uuid,origin,lv_tags,pool_lv,lv_attr,data_percent", c.snapshotLV().lv())
+	_, pool, thin := strings.Cut(c.Target, "/")
+	columns := "vg_uuid,lv_uuid,origin_uuid,origin,lv_tags,pool_lv,lv_attr,data_percent"
+	kind, fields := "s", 8
+	if thin {
+		// Read ownership and the thin mapping from the same LVM report.
+		columns += ",pool_lv_uuid,thin_id,lv_size"
+		kind, fields = "V", 11
+	}
+	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", columns, c.snapshotLV().lv())
 	if err != nil {
 		return empty, err
 	}
 	f := strings.Split(report, ":")
-	_, pool, thin := strings.Cut(c.Target, "/")
-	kind := "s"
-	if thin {
-		kind = "V"
-	}
-	if len(f) != 8 || strings.Contains(report, "\n") || f[0] == "" || f[1] == "" || f[2] == "" || f[1] == f[2] ||
+	if len(f) != fields || strings.Contains(report, "\n") || f[0] == "" || f[1] == "" || f[2] == "" || f[1] == f[2] ||
 		"dm/uuid:LVM-"+strings.ReplaceAll(f[0]+f[2], "-", "") != c.Identity || f[3] != filepath.Base(c.lv()) ||
 		!slices.Contains(strings.Split(f[4], ","), "srv."+c.SnapshotToken) || f[5] != pool || !strings.HasPrefix(f[6], kind) {
 		return empty, errors.New("unexpected LVM snapshot ownership or origin")
 	}
-	return lvSnapshotStatus{"dm/uuid:LVM-" + strings.ReplaceAll(f[0]+f[1], "-", ""), f[6], f[7]}, nil
+	s := lvSnapshotStatus{identity: "dm/uuid:LVM-" + strings.ReplaceAll(f[0]+f[1], "-", ""), attr: f[6], percent: f[7]}
+	if thin && f[8] != "" {
+		s.poolUUID = "LVM-" + strings.ReplaceAll(f[0]+f[8], "-", "")
+		s.thinID, s.size = f[9], f[10]
+	}
+	return s, nil
 }
 
 func (s lvSnapshotStatus) healthy() error {
@@ -157,7 +184,7 @@ func (s *Server) recoverBlockSnapshots(ctx context.Context) {
 		return
 	}
 	for token, old := range pending {
-		if old.SnapshotToken == "" && old.PendingBackup.Token == "" {
+		if old.SnapshotToken == "" && old.PendingBackup.Token == "" && old.Offsite == nil {
 			continue
 		}
 		locked, unlock, err := s.lockNameInherited(ctx, old.Name)
@@ -175,7 +202,7 @@ func (s *Server) recoverBlockSnapshots(ctx context.Context) {
 
 func (claims blockClaims) recoverSnapshot(ctx context.Context, token string, old blockClaim, registry string) error {
 	// Another runner may have finished or replaced the stream while we waited.
-	if claims[token] != old {
+	if !reflect.DeepEqual(claims[token], old) {
 		return nil
 	}
 	if token == "" || token != old.Block.Token || old.State != "" || old.Identity == "" {
@@ -186,13 +213,23 @@ func (claims blockClaims) recoverSnapshot(ctx context.Context, token string, old
 			return err
 		}
 	}
-	return claims.dropRef(ctx, &old, &old.PendingBackup, registry)
+	for scope, slots := range old.backups {
+		// The backend can still be publishing across a runner restart.
+		// Only its instance-locked cleanup can discard an active candidate.
+		if scope != "" && old.backupRole(scope, slots.Pending) == backupPending {
+			continue
+		}
+		if err := claims.dropRef(ctx, &old, scope, slots.Pending, registry); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (claims blockClaims) removeSnapshot(ctx context.Context, c *blockClaim, registry string, checkHealth bool) error {
 	var health error
-	if c.SnapshotToken != "" && (c.SnapshotToken == c.PendingBackup.Token || c.SnapshotToken == c.ConfirmedBackup.Token) {
-		return errors.New("snapshot intent aliases a backup reference")
+	if c.SnapshotToken != "" && (c.hasBackupToken(c.SnapshotToken) || c.hasMigrationToken(c.SnapshotToken)) {
+		return errors.New("snapshot intent aliases a retained reference")
 	}
 	if err := claims.deleteSnapshotLV(ctx, *c, "", &health); err != nil {
 		return errors.Join(health, err)
@@ -200,7 +237,7 @@ func (claims blockClaims) removeSnapshot(ctx context.Context, c *blockClaim, reg
 	if !checkHealth {
 		health = nil
 	}
-	c.SnapshotToken = ""
+	c.SnapshotToken, c.SnapshotMigration = "", ""
 	claims[c.Block.Token] = *c
 	return errors.Join(health, atomicColdJSON(registry, claims, 0600))
 }

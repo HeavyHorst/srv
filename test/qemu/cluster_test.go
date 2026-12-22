@@ -6,12 +6,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +25,25 @@ import (
 	"srv/internal/front"
 	"srv/internal/model"
 )
+
+// Read the entire confirmed pack, including holes, independently of the
+// runner's change ranges, index and receipts. BusyBox SHA is slow at 100 GiB.
+func TestClusterPack(t *testing.T) {
+	path := os.Getenv("CLUSTER_PACK")
+	if path == "" {
+		t.Skip("cluster backend only")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	if n, err := io.Copy(h, f); err != nil || n != (102400+80)<<20 {
+		t.Fatalf("pack size=%d err=%v", n, err)
+	}
+	fmt.Printf("PACK-HASH %x\n", h.Sum(nil))
+}
 
 func TestClusterClean(t *testing.T) {
 	if os.Getenv("SRV_DATA_DIR") != "/disk/data" {
@@ -106,8 +127,15 @@ func TestClusterClient(t *testing.T) {
 	// The client doubles as a second trusted frontend for the completion cut.
 	fmt.Println("CONTROL", control.HTTPTestServer.URL, login, status.Self.ID)
 	scanner := bufio.NewScanner(os.Stdin)
+	sshTimeout := 65 * time.Second
+	if _, err := os.Stat("/benchmark"); err == nil {
+		sshTimeout = 175 * time.Second
+	}
+	if _, err := os.Stat("/benchmark-sparse"); err == nil {
+		sshTimeout = 30 * time.Minute
+	}
 	run := func(host, cmd string) ([]byte, error) {
-		ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), sshTimeout)
 		defer cancel()
 		pub, err := os.ReadFile("/" + host + ".pub")
 		if err != nil {
@@ -298,6 +326,10 @@ func TestClusterClient(t *testing.T) {
 			data = append(progress.Bytes(), out.Bytes()...)
 		case "front", "node-a", "node-b":
 			data, err = run(host, cmd)
+		case "extract-dump":
+			extract := exec.CommandContext(t.Context(), "/srv-store", "--extract-dump", "/disk/shared", cmd)
+			extract.Env = append(os.Environ(), "SRV_TRANSFER_STANDALONE=1")
+			data, err = extract.CombinedOutput()
 		default:
 			t.Fatal("unexpected command", host)
 		}

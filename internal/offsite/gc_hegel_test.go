@@ -3,7 +3,6 @@ package offsite
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,16 +20,19 @@ import (
 )
 
 type gcGeneration struct {
-	id, vm string
-	data   byte
-	old    bool
+	id, vm  string
+	data    byte
+	old     bool
+	managed bool
 }
 
 type gcMachine struct {
-	ctx   context.Context
-	store *Store
-	live  []gcGeneration // newest first; never draw from random generation IDs
-	seq   int
+	ctx     context.Context
+	store   *Store
+	peer    *Store
+	receipt bool
+	live    []gcGeneration // newest first; never draw from random generation IDs
+	seq     int
 }
 
 func gcVM(n int) string {
@@ -38,24 +40,80 @@ func gcVM(n int) string {
 }
 
 func (m *gcMachine) create(tc hegel.TestCase, vm int, data byte, old bool) {
-	g := gcGeneration{vm: gcVM(vm), data: data, old: old}
+	g := gcGeneration{vm: gcVM(vm), data: data, old: old, managed: vm >= 2}
+	var opts CreateOptions
+	host := m.store
+	if g.managed {
+		opts = CreateOptions{SeriesID: gcVM(2), PolicyHash: "weekly", Slot: int64(m.seq + 1), Incremental: true}
+		if vm == 3 {
+			host = m.peer
+		}
+	}
 	// Different instances reuse the same display name. Each disk fits in
 	// one object, so reachability follows directly from the input bytes.
-	info, err := m.store.Create(m.ctx, "vm", func(save SaveDisk) (json.RawMessage, error) {
+	capture := func(save SaveDisk, delta *DeltaWriter) (json.RawMessage, error) {
 		meta := fmt.Sprintf(`{"instance":{"name":"vm","id":%q,"rootfs_size_bytes":4},"volumes":[{"id":"db","size_bytes":512}]}`, g.vm)
-		if err := save("rootfs", 4, false, func(_ context.Context, w io.Writer) error {
+		if delta != nil {
+			inc := delta.Parents["rootfs"] != ""
+			if err := delta.Begin("rootfs", 4, inc); err != nil {
+				return nil, err
+			}
+			if !inc {
+				if err := delta.Write("rootfs", 0, 4, bytes.NewReader([]byte("root"))); err != nil {
+					return nil, err
+				}
+			}
+		} else if err := save("rootfs", 4, func(_ context.Context, w io.Writer) error {
 			_, err := io.WriteString(w, "root")
 			return err
 		}); err != nil {
 			return nil, err
 		}
-		return json.RawMessage(meta), save("volume-db", 512, true, func(_ context.Context, w io.Writer) error {
+		if delta != nil {
+			inc := delta.Parents["volume-db"] != ""
+			if err := delta.Begin("volume-db", 512, inc); err != nil {
+				return nil, err
+			}
+			for _, prior := range m.live {
+				if inc && prior.id == delta.Parents["volume-db"] && prior.data == data {
+					return json.RawMessage(meta), nil
+				}
+			}
+			return json.RawMessage(meta), delta.Write("volume-db", 0, 512, bytes.NewReader(bytes.Repeat([]byte{data}, 512)))
+		}
+		return json.RawMessage(meta), save("volume-db", 512, func(_ context.Context, w io.Writer) error {
 			_, err := w.Write(bytes.Repeat([]byte{data}, 512))
 			return err
 		})
-	})
+	}
+	if g.managed {
+		d := host.objects.(*directoryObjects)
+		host.objects = &publicationCut{directoryObjects: d, before: vm == 2}
+		_, err := host.CreateSeries(m.ctx, "vm", opts, capture)
+		host.objects = d
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			tc.Errorf("missed publication cut: %v", err)
+		}
+	}
+	info, err := host.CreateSeries(m.ctx, "vm", opts, capture)
 	if err != nil {
 		tc.Errorf("create: %v", err)
+	}
+	if g.managed {
+		// A lost response is retried from the other host, without capture.
+		for _, peer := range []*Store{m.store, m.peer} {
+			retry, err := peer.CreateSeries(m.ctx, "vm", opts, func(SaveDisk, *DeltaWriter) (json.RawMessage, error) {
+				return nil, errors.New("duplicate slot")
+			})
+			if err != nil || retry.ID != info.ID {
+				tc.Errorf("retry: %+v, %v; want %s", retry, err, info.ID)
+			}
+		}
+		if vm == 2 {
+			if _, err := host.Vacuum(m.ctx, 365000, false, validateFixture); err != nil {
+				tc.Errorf("collect aborted upload: %v", err)
+			}
+		}
 	}
 	g.id = info.ID
 	if old {
@@ -64,7 +122,7 @@ func (m *gcMachine) create(tc hegel.TestCase, vm int, data byte, old bool) {
 			tc.Errorf("read seed: %v", err)
 		}
 		manifest.CreatedAt = time.Unix(1_600_000_000+int64(m.seq), 0).UTC()
-		if err := m.store.publish(m.ctx, g.id, maxVMManifest, manifest); err != nil {
+		if err := m.store.publish(m.ctx, manifest); err != nil {
 			tc.Errorf("age seed: %v", err)
 		}
 	}
@@ -72,15 +130,55 @@ func (m *gcMachine) create(tc hegel.TestCase, vm int, data byte, old bool) {
 	m.live = append([]gcGeneration{g}, m.live...)
 }
 
+type publicationCut struct {
+	*directoryObjects
+	before bool
+}
+
+func (d *publicationCut) Put(ctx context.Context, key string, b []byte) error {
+	if len(key) > 10 && key[:10] == "manifests/" {
+		if !d.before {
+			if err := d.directoryObjects.Put(ctx, key, b); err != nil {
+				return err
+			}
+		}
+		return io.ErrUnexpectedEOF
+	}
+	return d.directoryObjects.Put(ctx, key, b)
+}
+
 func (m *gcMachine) RuleCreate(tc hegel.TestCase) {
-	m.create(tc, hegel.Draw(tc, hegel.Integers(0, 2)), byte(hegel.Draw(tc, hegel.Integers(0, 3))), false)
+	m.create(tc, hegel.Draw(tc, hegel.Integers(0, 3)), byte(hegel.Draw(tc, hegel.Integers(0, 3))), false)
+}
+
+func (m *gcMachine) RuleMaintain(tc hegel.TestCase) {
+	seen := false
+	var expired []string
+	m.live = slices.DeleteFunc(m.live, func(g gcGeneration) bool {
+		if !g.managed {
+			return false
+		}
+		if seen && g.old {
+			expired = append(expired, g.id)
+			return true
+		}
+		seen = true
+		return false
+	})
+	for _, dry := range []bool{true, false} {
+		r, err := m.peer.Maintain(m.ctx, gcVM(2), "weekly", 30, 7*24*time.Hour, dry, validateFixture)
+		if err != nil || !slices.Equal(r.Expired, expired) {
+			tc.Errorf("maintain: %+v, %v; want expired %v", r, err, expired)
+		}
+	}
+	m.receipt = m.receipt || seen
 }
 
 func (m *gcMachine) RuleVacuum(tc hegel.TestCase) {
 	seen := map[string]bool{}
 	var expired []string
 	m.live = slices.DeleteFunc(m.live, func(g gcGeneration) bool {
-		if seen[g.vm] && g.old {
+		if !g.managed && seen[g.vm] && g.old {
 			expired = append(expired, g.id)
 			return true
 		}
@@ -149,10 +247,14 @@ func (m *gcMachine) checkLive(tc hegel.TestCase) {
 func (m *gcMachine) InvariantReachability(tc hegel.TestCase) {
 	m.checkLive(tc)
 	want := map[string]bool{"srv-store-v1": true}
+	if m.receipt {
+		want[receiptKey(gcVM(2))] = true
+	}
 	for _, g := range m.live {
 		want[manifestKey(g.id)] = true
 		want[indexKey(g.id, "volume-db")] = true
-		want[partKey(fmt.Sprintf("%x", sha256.Sum256([]byte("root"))))] = true
+		want[indexKey(g.id, "rootfs")] = true
+		want[m.store.chunkKey(desync.Digest.Sum([]byte("root")))] = true
 		want[m.store.chunkKey(desync.Digest.Sum(bytes.Repeat([]byte{g.data}, 512)))] = true
 	}
 	keys, err := m.store.objects.List(m.ctx, "")
@@ -165,17 +267,25 @@ func (m *gcMachine) InvariantReachability(tc hegel.TestCase) {
 func TestBackupGCStateMachine(t *testing.T) {
 	steps, opts := lifecycle.Profile(t, 12, 8, 24)
 	hegel.Test(t, func(ht *hegel.T) {
-		s, err := Open(Config{Directory: ht.TempDir()})
+		cfg := Config{Directory: ht.TempDir()}
+		s, err := Open(cfg)
 		if err != nil {
 			ht.Fatal(err)
 		}
-		m := &gcMachine{ctx: t.Context(), store: s}
+		peer, err := Open(cfg)
+		if err != nil {
+			ht.Fatal(err)
+		}
+		m := &gcMachine{ctx: t.Context(), store: s, peer: peer}
 		m.create(ht, 0, 1, true)
 		m.create(ht, 1, 1, true)
 		m.create(ht, 0, 1, true)
+		m.create(ht, 2, 1, true)
+		m.create(ht, 3, 2, true)
 		m.create(ht, 0, 2, false)
 		hegel.RunStateful(ht, m, hegel.WithStatefulStepCount(steps), hegel.WithAlwaysCheckInvariants("InvariantReachability"))
 		m.RuleVacuum(ht)
+		m.RuleMaintain(ht)
 		m.InvariantReachability(ht)
 	}, opts...)
 }

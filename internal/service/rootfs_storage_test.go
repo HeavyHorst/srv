@@ -9,7 +9,6 @@ import (
 	"github.com/google/uuid"
 
 	"srv/internal/model"
-	"srv/internal/provision"
 )
 
 func TestRootFSStorageCommands(t *testing.T) {
@@ -54,7 +53,7 @@ func TestRootFSStorageCommands(t *testing.T) {
 	}
 }
 
-func TestRootFSStorageInspectAndSnapshot(t *testing.T) {
+func TestRootFSStorageInspect(t *testing.T) {
 	ctx := t.Context()
 	a := App{store: newServiceTestStore(t), cfg: loadServiceTestConfig(t, nil)}
 	inst := serviceTestInstance("pg", model.StateStopped, time.Now().UTC())
@@ -78,42 +77,6 @@ func TestRootFSStorageInspectAndSnapshot(t *testing.T) {
 		res, err := a.cmdInspect(ctx, model.Actor{UserLogin: inst.CreatedByUser}, []string{"inspect", inst.Name}, format)
 		if err != nil || !strings.Contains(res.stdout, want) || strings.Contains(res.stdout, binding.Token) {
 			t.Fatalf("inspect: %+v, %v", res, err)
-		}
-	}
-	p, err := provision.New(a.cfg, nil, a.store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.provisioner = p
-	if instances, err := p.SnapshotInstances(ctx); err != nil || len(instances) != 1 || instances[0].RootFSBinding != binding {
-		t.Fatalf("managed snapshot inventory: %+v, %v", instances, err)
-	}
-	if err := a.store.UpdateRootFS(ctx, &inst, binding, "grow:8589934592", inst.RootFSSizeBytes); err != nil {
-		t.Fatal(err)
-	}
-	for _, command := range []string{"snapshot create", "snapshot create --automatic"} {
-		_, want := p.SnapshotInstances(ctx)
-		if want == nil {
-			t.Fatalf("%s passed the pending journal check", command)
-		}
-		lease, err := a.beginCommand()
-		if err != nil {
-			t.Fatal(err)
-		}
-		res, err := a.cmdSnapshot(ctx, strings.Fields(command), lease)
-		lease.Release()
-		if err == nil || !strings.Contains(res.stderr, want.Error()) || res.stdout != "" || res.exitCode != 1 {
-			t.Fatalf("snapshot: %+v, %v", res, err)
-		}
-		if command == "snapshot create" {
-			// A switch back to the image still has pending LV cleanup.
-			prev, err := a.store.GetInstance(ctx, inst.Name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := a.store.UpdateRootFS(ctx, &prev, model.RootFSBinding{}, `{}`, prev.RootFSSizeBytes); err != nil {
-				t.Fatal(err)
-			}
 		}
 	}
 }

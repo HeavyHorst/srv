@@ -3,6 +3,7 @@ package vmrunner
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,11 +13,36 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
+	"srv/internal/diskhash"
 	"srv/internal/storage"
 )
+
+// Both decoders check bounds, but Btrfs may revisit earlier offsets or
+// report changes within a previous range. Expand and merge in place,
+// reading even left_only extents from the fixed snapshot: a discarded thin
+// chunk may share a verification block with unchanged, nonzero data.
+func offsiteRanges(ranges []backupRange, size int64) []backupRange {
+	const block = diskhash.BlockSize
+	slices.SortFunc(ranges, func(a, b backupRange) int { return cmp.Compare(a.Offset, b.Offset) })
+	out := ranges[:0]
+	for _, r := range ranges {
+		start := r.Offset / block * block
+		end := r.Offset + max(r.Length, -r.Length)
+		if rem := end % block; rem != 0 {
+			end += min(block-rem, size-end)
+		}
+		if n := len(out); n > 0 && start <= out[n-1].Offset+out[n-1].Length {
+			out[n-1].Length = max(out[n-1].Length, end-out[n-1].Offset)
+		} else {
+			out = append(out, backupRange{start, end - start})
+		}
+	}
+	return out
+}
 
 // DM reports the held metadata root, not an owner. Root "-" records an
 // uncertain operation and never authorizes release. Only a successful reserve

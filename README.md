@@ -47,9 +47,14 @@ has its own backup and restore. VM backups include attached and detached volumes
 unless excluded by policy. Exports and migrations carry all volumes as images.
 Stop the VM for a consistent multi-disk backup.
 See [restart and shutdown policies](docs/getting-started/running-as-daemon.md#vm-policies),
-[Prometheus](docs/tasks/prometheus.md), [VM backups over SSH, to S3 or to a directory](docs/tasks/offsite-backups.md)
-and [Btrfs host backups and restore drills](docs/tasks/external-backups.md).
+[Prometheus](docs/tasks/prometheus.md), [local VM backups](docs/tasks/backup-and-restore.md)
+and [VM backups over SSH, to S3 or to a directory](docs/tasks/offsite-backups.md).
 Monitoring and scheduled transfers are off by default.
+
+**Before upgrading:** Disable and stop `srv-backup.timer` and `srv-backup-maintain.timer`
+where installed. srv no longer creates or restores host snapshots or external host
+archives. The upgrade leaves existing artifacts untouched. Keep a compatible older
+version for recovery. The per-VM `srv-offsite.timer` is unaffected.
 
 ## Upgrade a VM's kernel and modules
 
@@ -128,8 +133,7 @@ remain fenced; `upgrade NAME --rollback` restores the old kernel and modules and
 fence. A failed rollback can be retried. Upgrade recovery lives in the instance
 directory, separately from `backup list`; older generations remain there until
 the instance is deleted, so retained backups can still reference their kernels.
-The most recent upgrade is the rollback target. Include the instance directory
-and database together in host snapshots; a guest disk alone is not a boot pair.
+The most recent upgrade is the rollback target. A guest disk alone is not a boot pair.
 
 ## Use Cases
 
@@ -206,9 +210,8 @@ ssh srv start demo
 ssh srv restart demo
 ssh srv delete demo
 
-# host-local snapshot barrier
+# host summary
 ssh srv status
-ssh srv snapshot create
 
 # stopped-VM backups
 ssh srv backup create demo
@@ -239,8 +242,6 @@ can evict a stopped VM or Orb's local disk after verified remote publication:
 `ssh srv disk offload demo`, `disk status demo`, `disk hydrate demo`, and
 `disk purge demo`. Start hydrates the entire disk before booting. Cold storage is
 disabled by default; it is not a substitute for backups.
-
-`snapshot create` briefly blocks SSH commands, checkpoints SQLite, flushes the filesystem, and creates a bundle of readonly root and disk subvolume snapshots with a manifest under `SRV_DATA_DIR/.snapshots/<timestamp>`. Running guests are crash-consistent per disk only. Stop writers before capture if disks must agree. See [host snapshot bundles](docs/tasks/host-snapshots.md) for backup and restore requirements.
 
 `status` is an admin-only host summary. It reports instance counts plus host CPU, memory, and disk headroom. CPU is intentionally advisory so hosts can be overcommitted; memory uses reservation budgets. Disk uses measured physical usage and available space with a 1 GiB runtime floor, not virtual rootfs reservations (the existing `DISK RSV` label is retained). `FS SPACE` includes backups, reflink divergence, logs, and unrelated data. Shared reflink extents contribute once to filesystem usage, while divergence and new metadata consume additional space. Bulk import/receive/hydration admission additionally checks an estimated payload under a host lock; neither this estimate nor the runtime floor guarantees physical fit. See [disk admission and migration](docs/getting-started/multi-host.md#enable-native-transfer).
 
@@ -307,7 +308,6 @@ When debugging a failed host run, start with `ssh srv inspect <name>`, then comp
 - The control plane mints a one-off Tailscale auth key for each guest and injects it through Firecracker MMDS metadata.
 - When provider API keys such as `SRV_ZEN_API_KEY` or `SRV_DEEPSEEK_API_KEY` are configured, `srv` also binds per-instance HTTP proxies on that instance's host/gateway IP and forwards `/v1/...` requests to the upstream provider APIs with host keys injected. The proxies only serve requests from that instance's guest IP, and guest bootstrap writes both `/root/.config/opencode/opencode.json` and Pi config under `/root/.pi/agent/` so the preinstalled `opencode` and `pi` CLIs target those per-VM gateways by default without storing the real provider keys inside the guest.
 - Generic HTTP integrations use a separate per-instance host-side gateway on `SRV_INTEGRATION_GATEWAY_PORT`. Admins define integrations once, reference only host env secret names such as `SRV_SECRET_OPENAI_PROD`, enable them per VM, and guests reach them under `/integrations/<name>/...` on their gateway IP without learning the underlying credentials.
-- `snapshot create` is an admin-only control-plane barrier; while it is active, all other SSH commands are rejected until the local readonly snapshot bundle has been created.
 - Existing guests retain their stored kernel and initrd paths on start or restart. Use [`upgrade`](#upgrade-a-vms-kernel-and-modules) to switch the kernel and modules together.
 - Rootfs changes only affect newly created guests after you rebuild the base image artifacts and refresh `SRV_BASE_ROOTFS`.
 
@@ -316,7 +316,7 @@ The current Arch guest image expects a boot-time service that reads MMDS, sets t
 ## Docs
 
 - [Multi-host operations](docs/getting-started/multi-host.md): [direct migration between hosts](docs/getting-started/multi-host.md#migrate-without-srv-front), plus optional `srv-front` for combined listings and automatic placement
-- [`docs/reference/operations.md`](docs/reference/operations.md): backup, restore, rebuild, upgrade, rollback, and host hardening
+- [`docs/reference/operations.md`](docs/reference/operations.md): VM backups, cold storage, upgrade, rollback, and host hardening
 - [`contrib/smoke/README.md`](contrib/smoke/README.md): smoke-test prerequisites, behavior, overrides, and artifacts
 - [`docs/cheatsheet.md`](docs/cheatsheet.md): operator command reference
 - [`docs/examples/amp-orbs.md`](docs/examples/amp-orbs.md): native self-hosted Orb dispatcher, opt-in guest preparation, provider setup, and current limitations

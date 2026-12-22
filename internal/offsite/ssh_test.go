@@ -239,7 +239,8 @@ func TestSSHChunkBatches(t *testing.T) {
 	defer peer.Close()
 	var requests bytes.Buffer
 	s := &Store{objects: &sshObjects{conn: conn, r: bufio.NewReader(strings.NewReader(replies)), w: &requests}, converters: desync.Converters{desync.Compressor{}}}
-	_, uploaded, err := s.upload(t.Context(), "index", -1, func(_ context.Context, w io.Writer) error {
+	m := manifest{Disks: make(map[string]disk)}
+	err := s.newDeltaWriter(t.Context(), &m, nil).save("rootfs", -1, func(_ context.Context, w io.Writer) error {
 		buf := make([]byte, chunkSize)
 		for i := range sshBatch {
 			buf[0] = byte(i)
@@ -250,8 +251,8 @@ func TestSSHChunkBatches(t *testing.T) {
 		_, err := io.WriteString(w, "tail")
 		return err
 	})
-	if err != nil || uploaded == 0 {
-		t.Fatalf("uploaded %d bytes: %v", uploaded, err)
+	if err != nil || m.UploadedBytes == 0 {
+		t.Fatalf("uploaded %d bytes: %v", m.UploadedBytes, err)
 	}
 	key := s.chunkKey(desync.Digest.Sum([]byte("tail")))
 	if !strings.Contains(requests.String(), "\nhas "+key+"\nput "+key+" ") {

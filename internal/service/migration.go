@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 
 	"srv/internal/front"
 	"srv/internal/model"
+	"srv/internal/offsite"
 	"srv/internal/storage"
 	"srv/internal/transfer"
 	"srv/internal/vmrunner"
@@ -114,6 +116,22 @@ func (a *App) sendMigration(ctx context.Context, in io.Reader, produce func(io.W
 	return 0, nil
 }
 
+func (a *App) migrationRootRates(ctx context.Context, pool string) (model.MigrationRootRates, error) {
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	budget, err := vmrunner.NewClient(a.cfg.VMRunnerSocketPath).TransferBudget(probe, &a.cfg.Transfers)
+	if err != nil {
+		return model.MigrationRootRates{}, err
+	}
+	// Match transfer's fallback for pools without a dedicated I/O group.
+	staging := budget.Rates[""]
+	target, ok := budget.Rates[pool]
+	if !ok {
+		target = staging
+	}
+	return model.MigrationRootRates{StagingRead: staging[transfer.Read], PoolWrite: target[transfer.Write], PoolRead: target[transfer.Read]}, nil
+}
+
 // Network callers have already passed the trusted-node forwarding checks.
 func (a *App) handleMigrationDisk(sess gssh.Session, actor model.Actor, args []string, via string) (int, error) {
 	if err := rejectPTY(sess, "migration-disk"); err != nil {
@@ -130,7 +148,14 @@ func (a *App) handleMigrationDisk(sess gssh.Session, actor model.Actor, args []s
 		if err := a.provisioner.CheckMigrationStorage(sess.Context(), args[2], args[3], size); err != nil {
 			return 1, err
 		}
-		_, err = io.WriteString(sess, "{\"portable_root\":true}\n")
+		rates, err := a.migrationRootRates(sess.Context(), args[3])
+		if err != nil {
+			return 1, err
+		}
+		err = json.NewEncoder(sess).Encode(struct {
+			PortableRoot bool                     `json:"portable_root"`
+			RootRates    model.MigrationRootRates `json:"root_rates"`
+		}{true, rates})
 		return 0, err
 	}
 	if len(args) >= 2 && args[1] == "import" {
@@ -192,28 +217,6 @@ func (a *App) handleMigrationDisk(sess gssh.Session, actor model.Actor, args []s
 		ctx, cancel = context.WithCancel(ctx)
 		defer cancel()
 		go watchCutover(ctx, cancel, sess)
-		if q.Action == "reserve-source" {
-			// External coordinators use separate SSH commands for prepare,
-			// send and complete. Protect the gaps without reserving receiver
-			// resources or holding the instance lock across those commands.
-			inst, err := a.lookupVisibleInstance(ctx, actor, q.Name)
-			if err != nil {
-				return 1, err
-			}
-			if inst.ID != q.InstanceID {
-				return 1, errors.New("migration source changed")
-			}
-			release, err := a.beginCutover()
-			if err != nil {
-				return 1, err
-			}
-			defer release()
-			if _, err := io.WriteString(sess, "ready\n"); err != nil {
-				return 1, err
-			}
-			<-ctx.Done()
-			return 0, nil
-		}
 	}
 	return a.migrationDisk(ctx, actor, q, sess, sess)
 }
@@ -245,7 +248,7 @@ func decodeMigrationDisk(args []string) (vmrunner.MigrationDiskRequest, error) {
 		return q, errors.New("invalid internal migration command")
 	}
 	data, err := base64.RawURLEncoding.DecodeString(args[1])
-	if err != nil || json.Unmarshal(data, &q) != nil || q.Bandwidth < 0 {
+	if err != nil || json.Unmarshal(data, &q) != nil || q.Bandwidth < 0 || q.Plan != nil || q.ReleaseKey != "" {
 		return q, errors.New("invalid migration request")
 	}
 	q.ReceiverLogin, q.ReceiverPeer, q.ReceiverAdmin = "", "", false
@@ -355,6 +358,9 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 		if err != nil {
 			return 1, err
 		}
+		if q.Action == "pre-create" && (q.Job.Storage != "" || inst.RootFSBinding.Managed()) && !a.isAdmin(actor) {
+			return 1, errBlockAdmin
+		}
 		job, err := a.provisioner.AdvancePreCopy(ctx, inst, q.Action, *q.Job, q.Sample)
 		unlock()
 		if err != nil {
@@ -370,6 +376,23 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 		}
 		return 0, nil
 	}
+	if q.Action == "sparse-release" {
+		inst, err := a.lookupVisibleInstance(ctx, actor, q.Name)
+		if err != nil {
+			return 1, err
+		}
+		job, err := a.store.PreCopy(ctx, inst.ID)
+		if err != nil {
+			return 1, err
+		}
+		if err := checkCoordinator(job, q.ReceiverPeer, actor.UserLogin); err != nil {
+			return 1, err
+		}
+		if err := a.provisioner.ReleaseSparseMigration(ctx, q); err != nil {
+			return 1, err
+		}
+		return 0, json.NewEncoder(reply).Encode(struct{}{})
+	}
 	if q.Action == "remaining-bytes" {
 		inst, err := a.lookupVisibleInstance(ctx, actor, q.Name)
 		if err != nil {
@@ -378,7 +401,12 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 		if inst.ID != q.InstanceID {
 			return 1, errors.New("migration source changed")
 		}
-		remaining, err := a.provisioner.MigrationAdmissionBytes(inst)
+		var remaining int64
+		if q.SparseLive || q.SparseCutover {
+			remaining, err = a.provisioner.PackedAdmissionBytes(inst)
+		} else {
+			remaining, err = a.provisioner.MigrationAdmissionBytes(inst)
+		}
 		unlock()
 		if err != nil {
 			return 1, err
@@ -400,7 +428,7 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 		if q.PreCopy && inst.ID != q.InstanceID {
 			return 1, errors.New("pre-copy source changed")
 		}
-		if q.Action == "prepare" {
+		if q.Action == "prepare" && !inst.RootFSBinding.Managed() {
 			// Bind the disk while the authorized incarnation still owns the name.
 			q.ExpectedDisk, err = storage.ValidateDiskSubvolume(ctx, filepath.Dir(inst.RootFSPath))
 			if err != nil {
@@ -413,6 +441,36 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 				return 1, errors.New("pre-copy requires a bound VM start")
 			}
 		}
+	} else if q.Action == "index-status" || q.Action == "index-refresh" || q.Action == "index-check" || q.Action == "index-confirmed" {
+		if !q.PreCopy {
+			return 1, errors.New("verification requires a live generation")
+		}
+		if q.TargetIndex {
+			q.ReceiverLogin, q.ReceiverAdmin = actor.UserLogin, a.isAdmin(actor)
+		} else {
+			inst, err := a.lookupVisibleInstance(ctx, actor, q.Name)
+			if err != nil {
+				return 1, err
+			}
+			if inst.ID != q.InstanceID {
+				return 1, errors.New("verification source changed")
+			}
+		}
+	} else if q.Action == "reserve-source" || q.Action == "check" && q.Binding != "" && !q.TargetIndex {
+		inst, err := a.lookupVisibleInstance(ctx, actor, q.Name)
+		if err != nil {
+			return 1, err
+		}
+		if inst.ID != q.InstanceID {
+			return 1, errors.New("migration source changed")
+		}
+	} else if q.Action == "check" && q.Binding != "" {
+		q.ReceiverLogin, q.ReceiverAdmin = actor.UserLogin, a.isAdmin(actor)
+	} else if q.Action == "stage-ready" {
+		if err := a.authorizeReplacement(ctx, actor, q.Name, actor.UserLogin); err != nil {
+			return 1, err
+		}
+		q.ReceiverLogin, q.SourceID = actor.UserLogin, q.InstanceID
 	} else if q.Action == "drop-precopy" && q.PreCopy {
 		// A new VM may own the name. The runner authorizes against the
 		// original receive binding under the same lock as deletion.
@@ -431,14 +489,13 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 	if q.Action == "send-probe" {
 		return a.sendMigration(ctx, in, func(io.Writer) error { return nil })
 	}
-	if q.Action == "reserve-cutover" {
+	if q.Action == "reserve-cutover" || q.Action == "reserve-source" {
 		unlock()
-		release, err := a.beginCutover()
-		if err != nil {
-			return 1, err
+		if !a.cutoverMu.TryLock() {
+			return 1, errors.New("migration cutover in progress")
 		}
-		defer release()
-		_, err = a.provisioner.TransferMigrationDisk(ctx, q, nil, reply)
+		defer a.cutoverMu.Unlock()
+		_, err := a.provisioner.TransferMigrationDisk(ctx, q, nil, reply)
 		if err != nil {
 			return 1, err
 		}
@@ -449,8 +506,18 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 		if err != nil {
 			return 1, err
 		}
-		if m.Phase != "prepared" || m.Token != q.Token || m.InstanceID != q.InstanceID {
+		released := m.Phase == "released" && q.Action == "metadata" && q.Transfer.ReleaseHash != ""
+		if m.Phase != "prepared" && !released || m.Token != q.Token || m.InstanceID != q.InstanceID {
 			return 1, fmt.Errorf("migration token mismatch")
+		}
+		if released {
+			job, err := a.store.PreCopy(ctx, m.InstanceID)
+			if err != nil {
+				return 1, err
+			}
+			if err := checkCoordinator(job, q.ReceiverPeer, actor.UserLogin); err != nil {
+				return 1, err
+			}
 		}
 		return a.sendMigration(ctx, in, func(out io.Writer) error {
 			if q.Action == "portable" {
@@ -485,10 +552,34 @@ func (a *App) migrationDisk(ctx context.Context, actor model.Actor, q vmrunner.M
 	if result.ScannedBytes > 0 {
 		a.migrationMetrics.fullScan(result.ScannedBytes)
 	}
+	if q.Action == "check" && q.CheckVolumes && result.SparsePacks {
+		inst, err := a.lookupVisibleInstance(ctx, actor, q.Name)
+		if err != nil || inst.ID != q.InstanceID {
+			return 1, errors.New("migration source changed")
+		}
+		volumes, err := a.provisioner.ListVolumes(inst.Name)
+		if err != nil {
+			return 1, err
+		}
+		result.SparsePacks = len(volumes) > 0
+	}
 	result.StartRequestID = startRequestID
 	result.BudgetSupport = q.Action == "check" && result.Generations
 	result.BandwidthSupport = q.Action == "check"
 	result.PeerMigration = q.Action == "check"
+	if q.Action == "check" && q.Binding == "" {
+		binding, err := offsite.BindingFor(ctx, q.Name)
+		if err != nil {
+			return 1, err
+		}
+		if binding == "" {
+			binding = "disabled" // Distinguish an explicit opt-out from an old backend.
+		}
+		return 0, json.NewEncoder(reply).Encode(struct {
+			vmrunner.MigrationDiskResult
+			Binding string `json:"offsite_binding"`
+		}{result, binding})
+	}
 	if err = json.NewEncoder(reply).Encode(result); err != nil {
 		return 1, err
 	}
@@ -513,6 +604,22 @@ func (m *migrationStreamMeter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// Under the instance lock a direct retry can reuse the coordinator's admission,
+// never an aborted attempt. Provision rechecks the live assignment and options.
+func (a *App) directPrepareBinding(ctx context.Context, id, target, token string) (string, error) {
+	m, err := a.store.GetMigration(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if m.Token == token && m.Target == target && (m.Phase == "preparing" || m.Phase == "prepared" || m.Phase == "completed") {
+		return m.OffsiteBinding, nil
+	}
+	return "", nil
+}
+
 // cmdMigration takes the full command argv, including "migration". Responses
 // are JSON regardless of output mode, for reconnect-safe frontend orchestration.
 func (a *App) cmdMigration(ctx context.Context, actor model.Actor, args []string, via string) (commandResult, error) {
@@ -520,7 +627,7 @@ func (a *App) cmdMigration(ctx context.Context, actor model.Actor, args []string
 		return commandResult{stderr: err.Error() + "\n", exitCode: 1}, err
 	}
 	if len(args) < 3 {
-		return fail(fmt.Errorf("usage: migration prepare NAME TARGET TOKEN | complete NAME TOKEN | status NAME | receipt NAME | cancel-precopy NAME JOB_ID | abort NAME TOKEN --confirm-destination-destroyed"))
+		return fail(fmt.Errorf("usage: migration prepare NAME TARGET TOKEN | complete NAME TOKEN | status NAME | receipt NAME | cancel-precopy NAME JOB_ID | return NAME TOKEN [--repair] | discard-target NAME TOKEN UUID --confirm-source-not-completed | abort NAME TOKEN --confirm-destination-destroyed"))
 	}
 	unlock := a.lockInstance(args[2])
 	defer func() { unlock(); a.syncManagedGatewaysBestEffort() }()
@@ -556,7 +663,34 @@ func (a *App) cmdMigration(ctx context.Context, actor model.Actor, args []string
 				generation, policy = policy[1], policy[2:]
 			}
 		}
+		sparse := len(policy) > 0 && policy[0] == "--sparse"
+		if sparse {
+			if generation == "" || via == "" && ctx.Value(localMigrationKey{}) != true {
+				return fail(errors.New("use migrate commit NAME --sparse"))
+			}
+			policy = policy[1:]
+		}
+		var binding string
+		if len(policy) >= 2 && policy[0] == "--expect-offsite" {
+			if via == "" && ctx.Value(localMigrationKey{}) != true {
+				return fail(errors.New("offsite handoff requires a migration coordinator"))
+			}
+			binding, policy = policy[1], policy[2:]
+			if binding == "disabled" {
+				binding = ""
+			}
+		} else if via != "" || ctx.Value(localMigrationKey{}) == true {
+			return fail(errors.New("missing offsite preflight; upgrade migration coordinator"))
+		} else {
+			binding, err = a.directPrepareBinding(ctx, inst.ID, args[3], args[4])
+			if err != nil {
+				return fail(err)
+			}
+		}
 		opts, parseErr := parseImportOptions(append([]string{"import"}, policy...))
+		opts.OffsiteBinding = binding
+		opts.MigrationPeer = via
+		opts.SparseCutover = sparse
 		if parseErr != nil {
 			return fail(parseErr)
 		}
@@ -571,12 +705,57 @@ func (a *App) cmdMigration(ctx context.Context, actor model.Actor, args []string
 			if err := checkCoordinator(job, via, actor.UserLogin); err != nil {
 				return fail(err)
 			}
+			// Direct recovery and the local coordinator share an empty peer,
+			// but only the coordinator checks the target before stopping.
+			if job.Inventory != "" && via == "" && ctx.Value(localMigrationKey{}) != true {
+				return fail(errors.New("packed pre-copy requires target verification via migrate commit; source not prepared"))
+			}
 			m, err = a.provisioner.PreparePreCopy(ctx, args[2], args[3], args[4], generation, opts)
 		} else {
 			m, err = a.provisioner.PrepareMigration(ctx, args[2], args[3], args[4], opts)
 		}
+	case args[1] == "return" && len(args) == 5 && args[4] == "--repair":
+		if via != "" || !a.isAdmin(actor) {
+			return fail(errors.New("return --repair requires direct admin access on the source"))
+		}
+		m, err = a.provisioner.RepairSparseReturn(ctx, inst.Name, args[3])
+	case args[1] == "return" && len(args) == 4:
+		job, lookupErr := a.store.PreCopyByID(ctx, args[3])
+		if lookupErr != nil || job.ID == "" || job.InstanceID != inst.ID || !job.Sparse {
+			return fail(errors.New("no matching sparse cutover"))
+		}
+		if via != "" || !a.isAdmin(actor) {
+			if err := checkCoordinator(job, via, actor.UserLogin); err != nil {
+				return fail(err)
+			}
+		}
+		m, err = a.provisioner.ReturnSparseMigration(ctx, inst.Name, args[3])
 	case args[1] == "complete" && len(args) == 4:
 		m, err = a.provisioner.FinishMigration(ctx, args[2], args[3], false)
+	case args[1] == "discard-target":
+		if via != "" || ctx.Value(localMigrationKey{}) == true || !a.isAdmin(actor) {
+			return fail(errors.New("discard-target requires direct admin access on the destination"))
+		}
+		if len(args) != 6 || args[5] != "--confirm-source-not-completed" {
+			return fail(errors.New("usage: migration discard-target NAME TOKEN UUID --confirm-source-not-completed"))
+		}
+		proof, err := a.provisioner.DiscardMigrationTarget(ctx, inst.Name, args[3], args[4])
+		if err != nil {
+			return fail(err)
+		}
+		return jsonResult(proof)
+	case args[1] == "confirm-series" && len(args) == 6:
+		if via == "" || inst.ID != args[5] {
+			return fail(errors.New("backup series confirmation requires the importing peer and incarnation"))
+		}
+		binding, err := offsite.BindingFor(ctx, inst.Name)
+		if err != nil {
+			return fail(err)
+		}
+		if err := a.store.ConfirmBackupSeries(ctx, inst.ID, args[4], args[3], via, binding); err != nil {
+			return fail(err)
+		}
+		return jsonResult(struct{}{})
 	case args[1] == "status" && len(args) == 3:
 		m, err = a.provisioner.MigrationStatus(ctx, args[2])
 	case args[1] == "receipt" && (len(args) == 3 || len(args) == 4):
@@ -623,6 +802,12 @@ func (a *App) cmdMigration(ctx context.Context, actor model.Actor, args []string
 	}
 	if err != nil {
 		return fail(err)
+	}
+	if args[1] == "prepare" || args[1] == "status" && m.Phase == "completed" {
+		return jsonResult(struct {
+			model.Migration
+			BackupSeriesID string `json:"backup_series_id"`
+		}{m, inst.BackupSeries()})
 	}
 	return jsonResult(m)
 }

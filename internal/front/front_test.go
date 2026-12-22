@@ -24,7 +24,6 @@ type fake func(front.Host, []string, io.Reader, io.Writer) error
 
 type checkedTransport struct {
 	*migrationBackend
-	router   *front.Router
 	held     sync.Map
 	drop     chan struct{}
 	transfer context.Context
@@ -32,7 +31,7 @@ type checkedTransport struct {
 
 func (b *migrationBackend) router() *front.Router {
 	r := router(b.run)
-	r.Transport = &checkedTransport{migrationBackend: b, router: r, drop: make(chan struct{})}
+	r.Transport = &checkedTransport{migrationBackend: b, drop: make(chan struct{})}
 	return r
 }
 
@@ -44,7 +43,7 @@ func (c *checkedTransport) Run(ctx context.Context, h front.Host, a model.Actor,
 			return err
 		}
 		if q.Action == "reserve-cutover" || q.Action == "reserve-source" {
-			if h.Name == c.router.LocalHost || (h.Name == "a") != (q.Action == "reserve-source") || c.failure == q.Action {
+			if (h.Name == "a") != (q.Action == "reserve-source") || c.failure == q.Action {
 				return errors.New("admission refused")
 			}
 			c.held.Store(h.Name, ctx)
@@ -66,7 +65,7 @@ func (c *checkedTransport) Run(ctx context.Context, h front.Host, a model.Actor,
 	mutation := len(args) > 2 && args[0] == "--json" && args[1] == "migration" && (args[2] == "prepare" || args[2] == "complete")
 	if mutation || args[0] == "start" {
 		for _, host := range []string{"a", "b"} {
-			if host == c.router.LocalHost || args[0] == "start" && (host == "a" || c.failure == "disconnect-"+host) {
+			if args[0] == "start" && c.failure == "disconnect-"+host {
 				continue
 			}
 			if control, ok := c.held.Load(host); !ok || control.(context.Context).Err() != nil {
@@ -114,8 +113,8 @@ func TestSourceMigrationDelegation(t *testing.T) {
 					t.Fatal(args)
 				}
 				local := &front.Router{LocalHost: "a", Hosts: []front.Host{{Name: "a"}, {Name: "b", HostKey: "different"}}}
-				stop, err := local.StartSchedules(t.Context(), t.TempDir(), func(string) (func(), error) {
-					return nil, errors.New("unexpected scheduled sync")
+				stop, err := local.StartSchedules(t.Context(), t.TempDir(), func(string) error {
+					return errors.New("unexpected scheduled sync")
 				}, nil)
 				if err != nil {
 					t.Fatal(err)
@@ -247,7 +246,7 @@ func TestPlacementEligibilityAndNoRetry(t *testing.T) {
 	}
 }
 func TestMigrationPortableRoot(t *testing.T) {
-	for _, failure := range []string{"success", "old-target", "missing-storage", "pre-copy", "wrong-token"} {
+	for _, failure := range []string{"success", "old-target", "missing-storage", "wrong-token"} {
 		t.Run(failure, func(t *testing.T) {
 			policy := []string{"--fixed-memory", "--storage", "thick"}
 			if failure == "missing-storage" {
@@ -258,9 +257,6 @@ func TestMigrationPortableRoot(t *testing.T) {
 			r := b.router()
 			r.LocalHost = "a"
 			args := append([]string{"migrate", "vm", "--to", "b"}, policy...)
-			if failure == "pre-copy" {
-				args = append(args, "--pre-copy")
-			}
 			_, _, err := run(r, args...)
 			if (err == nil) != (failure == "success") || b.count("a/disk-prepare") != 0 || b.count("a/cleanup") != 0 {
 				t.Fatal(b.events, err)
@@ -337,6 +333,18 @@ func TestMigrationAdmission(t *testing.T) {
 	}
 }
 
+func TestMigrationOffsitePreflight(t *testing.T) {
+	for _, failure := range []string{"unknown-offsite", "mismatch-offsite", "changed-offsite"} {
+		t.Run(failure, func(t *testing.T) {
+			b := newMigrationBackend(t, nil, failure)
+			_, _, err := run(b.router(), "migrate", "a/vm", "--to", "b")
+			if err == nil || !strings.Contains(err.Error(), "offsite") || b.count("a/prepare") != 0 {
+				t.Fatalf("expected offsite refusal before prepare: %v, %v", err, b.events)
+			}
+		})
+	}
+}
+
 func TestMigrationLostCommitReplies(t *testing.T) {
 	for _, point := range []string{"import", "complete"} {
 		t.Run(point, func(t *testing.T) {
@@ -348,8 +356,14 @@ func TestMigrationLostCommitReplies(t *testing.T) {
 			if !backend.imported[backend.tokens["vm"]] || backend.count("b/import") != 1 || backend.completed["vm"] != (point == "complete") {
 				t.Fatalf("unexpected committed state after lost %s reply: %v", point, backend.events)
 			}
-			if backend.count("a/prepare") != 1 || backend.count("a/complete") != backend.count("b/receipt") || backend.count("a/complete") > 1 || backend.count("a/cleanup")+backend.count("a/start")+backend.count("b/start") != 0 {
+			if backend.count("a/prepare") != 1 || backend.count("a/complete") != backend.count("b/receipt") || backend.count("a/complete") > 1 || backend.count("a/cleanup")+backend.count("a/start")+backend.count("b/start")+backend.count("b/confirm-series") != 0 {
 				t.Fatalf("migration continued or retried after lost %s reply: %v", point, backend.events)
+			}
+			for range 2 {
+				_, _, err := run(backend.router(), "migrate", "confirm-series", "a/vm")
+				if (err == nil) != (point == "complete") || backend.count("b/start") != 0 || backend.count("b/import") != 1 {
+					t.Fatalf("unsafe handoff retry: %v, %v", err, backend.events)
+				}
 			}
 		})
 	}
@@ -360,10 +374,14 @@ func TestMigrationLostCommitReplies(t *testing.T) {
 // concurrently, so only the event log is shared between their goroutines.
 type migrationBackend struct {
 	t           *testing.T
+	sparse      bool
+	verify      map[string]string
 	rootStorage string
+	rootRates   model.MigrationRootRates
 	policy      []string
 	failure     string
 	preCopy     string
+	job         model.PreCopy
 	bandwidth   int64
 	mu          sync.Mutex
 	events      []string
@@ -426,18 +444,49 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 				switch action {
 				case "pre-create":
 					j.ID, j.StartID, j.Pending = "job-id", "boot-id", "snapshot-id"
+					if b.verify != nil || b.sparse {
+						j.Inventory = "inventory"
+					}
 					if b.failure == "lost-bandwidth" {
 						j.Bandwidth = 0
 					}
+					if b.failure == "lost-storage" {
+						j.Storage = ""
+					}
+					if b.failure == "lost-rates" {
+						j.RootRates = model.MigrationRootRates{}
+					}
+				case "pre-status":
+					j = b.job
+				case "pre-window":
+					if j != b.job || !j.Phase().CanCutover() {
+						return errors.New("window for stale job")
+					}
+					j.Estimate = 45 * time.Second
+					return json.NewEncoder(out).Encode(j)
+				case "pre-sync":
+					j.Pending = fmt.Sprintf("snapshot-%d", j.Generation+1)
 				case "pre-confirm":
-					if j.Pending != b.preCopy || b.count("b/receive-disk") != 1 {
+					if j.Pending != b.preCopy || b.count("b/receive-disk") != j.Generation+1 {
 						return errors.New("confirmation without matching transfer")
 					}
-					j.Confirmed, j.Pending, j.Generation = j.Pending, "", 1
+					j.Retired, j.Confirmed, j.Pending, j.Generation = j.Confirmed, j.Pending, "", j.Generation+1
+					j.Sample = *q.Sample
+					if j.Budget > 0 && j.Generation > 1 {
+						j.LastStarted, j.Estimate = 1, time.Second
+					}
+				case "pre-prune":
+					j.Retired = ""
 				case "pre-abort":
 					j.Aborting = true
+					j.SparseCutover = b.job.SparseCutover
+					j.Completed = b.completed[j.Name]
 				case "pre-remove":
-					if !j.Aborting || b.count("b/drop-precopy") != 1 {
+					drops := j.Generation
+					if j.SparseCutover && !j.Completed {
+						drops++
+					}
+					if !j.Aborting || b.count("b/drop-precopy") != drops {
 						return errors.New("journal removed before cleanup")
 					}
 					b.mu.Lock()
@@ -446,16 +495,36 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 				default:
 					return errors.New("unexpected transition: " + action)
 				}
+				b.job = j
 				return json.NewEncoder(out).Encode(j)
 			}
 			if q.InstanceID != "source-id" || q.Name == "" || q.Token == "" {
 				return fmt.Errorf("incomplete native request: %+v", q)
 			}
+			if strings.HasPrefix(action, "index-") {
+				if !q.PreCopy || q.TargetIndex != (h.Name == "b") || q.Binding != b.job.Inventory {
+					return errors.New("unbound verification")
+				}
+				if action == "index-confirmed" && q.Token != b.job.Confirmed {
+					return errors.New("ack before commit")
+				}
+				if q.VerifyReserve > 0 && q.VerifyReserve != 45*time.Second+model.PublicationWindow {
+					return fmt.Errorf("stale cutover window on %s: %s", h.Name, q.VerifyReserve)
+				}
+				if q.TargetIndex && q.VerifyReserve > 0 && b.failure == "expired" {
+					return errors.New("expired target")
+				}
+				return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{Verification: "ok"})
+			}
 			if q.PreCopy && action == "prepare" {
 				b.preCopy = q.Token
 			}
 			if q.PreCopy {
-				if q.Token != b.preCopy || q.Previous != "" {
+				if action == "cleanup" || action == "drop-precopy" {
+					if q.Token != b.job.Retired && q.Token != b.job.Confirmed && !(b.job.SparseCutover && b.job.Aborting && q.Token == b.job.ID) {
+						return errors.New("unexpected cleanup token")
+					}
+				} else if q.Token != b.preCopy || q.Previous != b.job.Confirmed {
 					return errors.New("pre-copy generation mismatch")
 				}
 			} else if action != "remaining-bytes" && action != "check" && action != "send-probe" && action != "receive-probe" && q.Token != b.tokens[q.Name] {
@@ -491,11 +560,18 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 		return err
 	case "import-placement":
 		want := []string{"--json", "import-placement", args[2], "--image", "arch", "--cpus", "1", "--ram", "512MiB", "--rootfs-size", "1000B"}
-		if len(b.policy) == 2 {
-			want = append(want, b.policy...)
+		if len(b.policy) >= 2 && b.policy[0] == "--pool" {
+			want = append(want, b.policy[:2]...)
 		}
 		checks := b.count("b/import-placement")
-		want = append(want, "--remaining-bytes", fmt.Sprint(5000+checks), "--artifact-owner", "owner")
+		flag, remaining := "--remaining-bytes", 5000+b.count("a/remaining-bytes")
+		if b.sparse {
+			flag = "--pack-bytes"
+			if b.job.Generation == 2 && b.count("a/prepare") == 0 {
+				remaining += 1234
+			}
+		}
+		want = append(want, flag, fmt.Sprint(remaining), "--artifact-owner", "owner")
 		if h.Name != "b" || !reflect.DeepEqual(args, want) {
 			return fmt.Errorf("preflight on %s: %v want %v", h.Name, args, want)
 		}
@@ -511,11 +587,18 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 		case "prepare":
 			expected := []string{"--expect", "source-id"}
 			if b.preCopy != "" {
-				if b.count("b/receive-disk") != 1 || args[5] == b.preCopy {
+				if b.count("b/receive-disk") != b.job.Generation || args[5] == b.preCopy {
 					return errors.New("missing pre-copy or reused live generation")
 				}
 				expected = append(expected, "--expect-start", "boot-id", "--expect-generation", b.preCopy)
 			}
+			phase := "prepared"
+			if b.sparse {
+				expected = append(expected, "--sparse")
+				b.job.SparseCutover = true
+				phase = "sealed"
+			}
+			expected = append(expected, "--expect-offsite", strings.Repeat("a", 64))
 			if h.Name != "a" || args[4] != "b" || !reflect.DeepEqual(args[6:], append(expected, b.policy...)) {
 				return fmt.Errorf("unexpected prepare: %s %v", h.Name, args)
 			}
@@ -526,7 +609,12 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 				b.t.Error("source fenced before direct route check")
 			}
 			b.tokens[name] = args[5]
-			return json.NewEncoder(out).Encode(map[string]any{"instance_id": "source-id", "token": args[5], "target": args[4], "was_running": true, "phase": "prepared"})
+			return json.NewEncoder(out).Encode(map[string]any{"instance_id": "source-id", "token": args[5], "target": args[4], "was_running": true, "phase": phase, "backup_series_id": "series"})
+		case "return":
+			if h.Name != "a" || args[4] != b.job.ID || b.count("a/sparse-release") != 0 {
+				return errors.New("unsafe source return")
+			}
+			return json.NewEncoder(out).Encode(model.Migration{InstanceID: "source-id", Token: b.job.ID, Phase: "aborted"})
 		case "receipt":
 			if h.Name != "b" || !b.imported[b.tokens[name]] {
 				return errors.New("receipt requested before target import")
@@ -535,7 +623,18 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 			if b.failure == "wrong-token" {
 				token = "stale-token"
 			}
-			return json.NewEncoder(out).Encode(map[string]any{"source_instance_id": "source-id", "phase": "imported", "token": token})
+			return json.NewEncoder(out).Encode(model.ImportReceipt{InstanceID: "target-id", SourceInstanceID: "source-id", Phase: "imported", Token: token, BackupSeriesID: "series"})
+		case "status":
+			phase := "prepared"
+			if b.completed[name] {
+				phase = "completed"
+			}
+			return json.NewEncoder(out).Encode(map[string]any{"phase": phase, "instance_id": "source-id", "token": b.tokens[name], "target": "b", "backup_series_id": "series"})
+		case "confirm-series":
+			if h.Name != "b" || !b.completed[name] || !reflect.DeepEqual(args[4:], []string{b.tokens[name], "source-id", "target-id"}) {
+				return errors.New("unbound series confirmation or source not completed")
+			}
+			return json.NewEncoder(out).Encode(struct{}{})
 		case "complete":
 			if h.Name != "a" || args[4] != b.tokens[name] || !b.imported[b.tokens[name]] || b.count("b/receipt") == 0 {
 				return errors.New("source completion before verified target receipt")
@@ -544,12 +643,11 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 			if b.failure == "lost-complete" {
 				return io.ErrUnexpectedEOF
 			}
-			_, err := io.WriteString(out, `{}`)
-			return err
+			return json.NewEncoder(out).Encode(model.Migration{InstanceID: "source-id", Token: args[4], Target: "b", Phase: "completed"})
 		}
 	case "migration-disk":
 		wantHost := "a"
-		if action == "base-present" || action == "receive-probe" || action == "receive-base" || action == "receive-disk" || action == "import" || action == "check-storage" || action == "drop-precopy" {
+		if action == "base-present" || action == "receive-probe" || action == "receive-base" || action == "receive-disk" || action == "import" || action == "check-storage" || action == "drop-precopy" || action == "stage-ready" {
 			wantHost = "b"
 		}
 		if action != "check" && h.Name != wantHost {
@@ -557,10 +655,13 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 		}
 		switch action {
 		case "check-storage":
-			if !reflect.DeepEqual(args[2:], []string{"vm", "thick", "1000"}) {
+			if !reflect.DeepEqual(args[2:], []string{"vm", b.policy[len(b.policy)-1], "1000"}) {
 				return errors.New("wrong storage preflight")
 			}
-			return json.NewEncoder(out).Encode(map[string]bool{"portable_root": b.failure != "old-target"})
+			if b.failure == "changed-rates" && b.count("b/check-storage") == 2 {
+				b.rootRates.PoolRead++
+			}
+			return json.NewEncoder(out).Encode(map[string]any{"portable_root": b.failure != "old-target", "root_rates": b.rootRates})
 		case "portable":
 			data, err := io.ReadAll(in)
 			if err != nil || !bytes.HasSuffix(data, []byte("\nmetadata-ticket")) || q.Transfer.Disk.ID != "" {
@@ -582,7 +683,27 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 			if b.failure == "legacy-"+h.Name {
 				return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{SerializedPayload: true})
 			}
-			return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{DirectBtrfs: true, SerializedPayload: true, PeerMigration: true, BoundReceipts: true, Generations: true, PreCopy: b.failure != "old-"+h.Name, BandwidthSupport: b.failure != "no-bandwidth-"+h.Name, CutoverAdmission: b.failure != "no-admission"})
+			binding := strings.Repeat("a", 64)
+			if b.failure == "unknown-offsite" {
+				binding = ""
+			} else if h.Name == "b" && (b.failure == "mismatch-offsite" || b.failure == "changed-offsite" && b.count("b/check") == 2) {
+				binding = strings.Repeat("b", 64)
+			}
+			result := vmrunner.MigrationDiskResult{SparsePacks: b.sparse, BlockVerify: b.verify[h.Name], DirectBtrfs: true, SerializedPayload: true, PeerMigration: true, BoundReceipts: true, Generations: true, BudgetSupport: true, DiskSets: b.failure != "no-sets-"+h.Name, PreCopy: b.failure != "old-"+h.Name, BandwidthSupport: b.failure != "no-bandwidth-"+h.Name, CutoverAdmission: b.failure != "no-admission"}
+			return json.NewEncoder(out).Encode(struct {
+				vmrunner.MigrationDiskResult
+				Binding string `json:"offsite_binding"`
+			}{result, binding})
+		case "stage-ready":
+			if !q.SparseCutover || !b.disks[q.Token] {
+				return errors.New("missing sealed pack")
+			}
+			return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{Transfer: q.Transfer})
+		case "sparse-release":
+			if b.count("b/stage-ready") != 1 {
+				return errors.New("release before target receipt")
+			}
+			return json.NewEncoder(out).Encode(struct{}{})
 		case "receive-probe":
 			_, err := io.WriteString(out, "probe-ticket")
 			return err
@@ -593,9 +714,22 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 			}
 			return nil
 		case "prepare":
-			return json.NewEncoder(out).Encode(vmrunner.MigrationDiskResult{StartRequestID: "boot-id", Transfer: vmrunner.MigrationDisk{
+			result := vmrunner.MigrationDiskResult{StartRequestID: "boot-id", Transfer: vmrunner.MigrationDisk{
 				Disk: coldstore.Object{ID: q.Token, Parent: "shared-base"}, Base: &coldstore.Object{ID: "shared-base"},
-			}})
+			}}
+			if b.job.DiskSets {
+				result.Disks = []vmrunner.MigrationDiskStat{
+					{ID: "root", Method: "full", Read: 1000, Written: 800, Elapsed: time.Second},
+					{ID: "data", Method: "delta", Read: 300, Written: 42, Elapsed: time.Millisecond},
+				}
+				if b.verify != nil && q.Previous == "" {
+					result.Disks[1].Method = "thin-full"
+				}
+			}
+			if q.SparseCutover {
+				result.Transfer.ReleaseHash, result.Transfer.SetID, result.Transfer.Previous = "locked", b.job.Inventory, b.job.Confirmed
+			}
+			return json.NewEncoder(out).Encode(result)
 		case "base-present":
 			if q.Transfer.Base == nil || q.Transfer.Disk.Parent != q.Transfer.Base.ID || q.Transfer.Disk.ID != q.Token {
 				return errors.New("source transfer objects not forwarded to destination")
@@ -608,6 +742,9 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 			}
 			if !strings.HasSuffix(string(data), "\n"+action+"-ticket") || q.Transfer.Disk.ID != q.Token || q.Transfer.Base == nil {
 				return errors.New("transfer stream or objects mismatch")
+			}
+			if action == "send-disk" {
+				return json.NewEncoder(out).Encode(model.PreCopySample{Bytes: 1234})
 			}
 			return nil
 		case "receive-base":
@@ -634,7 +771,7 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 			if _, err := io.WriteString(out, "metadata-ticket"); err != nil {
 				return err
 			}
-			if b.rootStorage != "" {
+			if b.rootStorage != "" && b.preCopy == "" {
 				b.imported[b.tokens["vm"]] = true
 				return nil
 			}
@@ -663,12 +800,35 @@ func (b *migrationBackend) run(h front.Host, args []string, in io.Reader, out io
 		if len(args) != 4 || args[2] != "--migration-token" || args[3] != b.tokens[args[1]] {
 			return errors.New("target start lacks matching token")
 		}
-		if h.Name != "b" || !b.completed[args[1]] || b.count("a/cleanup") >= b.count("b/start") {
+		if h.Name != "b" || !b.completed[args[1]] || b.count("a/cleanup") >= b.count("b/start")+max(0, b.job.Generation-1) {
 			return errors.New("target must start after source completion and before snapshot cleanup")
 		}
 		return nil
 	}
 	return fmt.Errorf("unexpected command on %s: %v", h.Name, args)
+}
+
+func TestSparseCommitBoundary(t *testing.T) {
+	for _, failure := range []string{"", "stage-ready", "sparse-release", "import"} {
+		t.Run("failure-"+failure, func(t *testing.T) {
+			b := newMigrationBackend(t, nil, failure)
+			b.sparse = true
+			r := b.router()
+			if _, _, err := run(r, "migrate", "a/vm", "--to", "b", "--prepare"); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := run(r, "migrate", "commit", "a/vm", "--sparse")
+			if (err != nil) != (failure != "") || b.count("b/stage-ready") != 1 {
+				t.Fatalf("commit: %v %v", err, b.events)
+			}
+			if (b.count("a/return") == 1) != (failure == "stage-ready") || (b.count("b/start") == 1) != (failure == "") {
+				t.Fatalf("wrong source return or start: %v", b.events)
+			}
+			if failure == "stage-ready" && (b.count("a/sparse-release") != 0 || b.count("b/import") != 0 || b.count("a/pre-remove") != 1) {
+				t.Fatalf("unsafe abort: %v %v", err, b.events)
+			}
+		})
+	}
 }
 
 func TestMigrationCleanupAfterFailedStart(t *testing.T) {
@@ -744,6 +904,144 @@ func TestMigrationPreCopy(t *testing.T) {
 	}
 }
 
+func TestMigrationBlockVerification(t *testing.T) {
+	for _, tc := range []struct{ source, target, mode string }{
+		{"incremental", "", ""}, {"", "incremental", ""},
+		{"incremental", "shadow", "shadow"}, {"shadow", "incremental", "shadow"},
+		{"incremental", "incremental", "incremental"},
+	} {
+		b := newMigrationBackend(t, nil, "expired")
+		b.verify = map[string]string{"a": tc.source, "b": tc.target}
+		_, _, err := run(b.router(), "migrate", "a/vm", "--to", "b", "--pre-copy")
+		if b.job.BlockVerify != tc.mode {
+			t.Fatalf("%+v: mode=%q: %v", tc, b.job.BlockVerify, err)
+		}
+		if tc.mode == "" {
+			if err != nil || b.count("b/start") != 1 {
+				t.Fatalf("legacy: %v %v", b.events, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "expired target") || b.count("a/prepare") != 0 || b.job.Generation != 2 {
+			t.Fatalf("%+v: generation=%d events=%v err=%v", tc, b.job.Generation, b.events, err)
+		}
+	}
+}
+
+func TestMigrationBudgetedLV(t *testing.T) {
+	rates := model.MigrationRootRates{StagingRead: 1000, PoolWrite: 500, PoolRead: 800}
+	for _, tc := range []struct{ failure, want string }{
+		{"unknown-rates", "unknown target staging read"},
+		{"lost-rates", "disk policy changed"},
+		{"changed-rates", "target I/O limits changed"},
+		{"staged", "target I/O limits changed"},
+	} {
+		t.Run(tc.failure, func(t *testing.T) {
+			b := newMigrationBackend(t, []string{"--pool", "memory", "--storage", "thin"}, tc.failure)
+			if tc.failure != "unknown-rates" {
+				b.rootRates = rates
+			}
+			r := b.router()
+			r.LocalHost = "a"
+			args := []string{"migrate", "vm", "--to", "b", "--pool", "memory", "--storage", "thin", "--max-downtime", "1m"}
+			if tc.failure == "staged" {
+				args = append(args, "--prepare")
+			}
+			_, _, err := run(r, args...)
+			if tc.failure == "staged" {
+				if err != nil || b.job.RootRates != rates {
+					t.Fatal(b.job, err)
+				}
+				if _, _, err = run(r, "migrate", "sync", "a/vm"); err != nil || b.job.Generation != 2 || b.job.Sample.SlowestDisk != "root" {
+					t.Fatal(b.job, err)
+				}
+				b.rootRates.PoolWrite--
+				_, _, err = run(r, "migrate", "commit", "a/vm")
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) || b.count("a/prepare") != 0 {
+				t.Fatal(b.events, err)
+			}
+		})
+	}
+}
+
+func TestMigrationPreCopyStorage(t *testing.T) {
+	for _, mode := range []string{"--pre-copy", "--prepare"} {
+		t.Run(mode, func(t *testing.T) {
+			storage := "thick"
+			if mode == "--prepare" {
+				storage = "btrfs"
+			}
+			b := newMigrationBackend(t, []string{"--pool", "memory", "--storage", storage}, "")
+			b.rootStorage = "thin"
+			r := b.router()
+			r.LocalHost = "a"
+			out, progress, err := run(r, "migrate", "vm", "--to", "b", "--storage", storage, mode, "--pool", "memory")
+			if err != nil || !b.job.DiskSets || b.job.Storage != storage || b.job.Pool != "memory" {
+				t.Fatalf("job=%+v events=%v err=%v", b.job, b.events, err)
+			}
+			rounds := 2
+			if mode == "--prepare" {
+				if b.count("a/prepare") != 0 || !strings.Contains(out, "storage="+storage) {
+					t.Fatal(out, b.events)
+				}
+				for _, action := range []string{"sync", "commit"} {
+					_, report, err := run(r, "migrate", action, "a/vm")
+					if err != nil {
+						t.Fatal(action, b.events, err)
+					}
+					progress += report
+				}
+				rounds = 4
+			}
+			for event, want := range map[string]int{"b/check-storage": rounds, "a/send-disk": rounds, "b/receive-disk": rounds, "a/portable": 0, "a/metadata": 1, "a/pre-remove": 1, "b/start": 1} {
+				if b.count(event) != want {
+					t.Errorf("want %d %s: %v", want, event, b.events)
+				}
+			}
+			for line, want := range map[string]int{
+				"disk=root method=full read=1000 bytes written=800 bytes elapsed=1s": rounds,
+				"disk=data method=delta read=300 bytes written=42 bytes elapsed=1ms": rounds,
+				"disk set stream 1234 bytes":                                         rounds - 1,
+				"final-stream=1234 bytes":                                            1,
+				"transfer and verification":                                          rounds,
+			} {
+				if strings.Count(progress, line) != want {
+					t.Errorf("want %d occurrences of %q: %s", want, line, progress)
+				}
+			}
+		})
+	}
+}
+
+func TestMigrationDiskSetNegotiation(t *testing.T) {
+	for _, failure := range []string{"no-sets-a", "no-sets-b", "lost-storage"} {
+		t.Run(failure, func(t *testing.T) {
+			policy := []string{"--fixed-memory", "--storage", "thick"}
+			b := newMigrationBackend(t, policy, failure)
+			_, _, err := run(b.router(), append([]string{"migrate", "a/vm", "--to", "b", "--pre-copy"}, policy...)...)
+			if err == nil || !strings.Contains(err.Error(), "source not prepared") || b.count("a/prepare") != 0 || b.count("a/disk-prepare") != 0 {
+				t.Fatal(b.events, err)
+			}
+			if failure == "lost-storage" {
+				return
+			}
+			b = newMigrationBackend(t, nil, failure)
+			_, progress, err := run(b.router(), "migrate", "a/vm", "--to", "b", "--pre-copy")
+			if err != nil || b.job.DiskSets || !strings.Contains(progress, "rootfs stream") || b.count("a/send-disk") != 2 {
+				t.Fatal(b.events, progress, err)
+			}
+		})
+	}
+	b := newMigrationBackend(t, nil, "")
+	r := b.router()
+	if _, _, err := run(r, "migrate", "a/vm", "--to", "b", "--prepare"); err != nil || !b.job.DiskSets {
+		t.Fatal(b.job, err)
+	}
+	b.failure = "no-sets-b"
+	if _, _, err := run(r, "migrate", "commit", "a/vm"); err == nil || !strings.Contains(err.Error(), "disk set") || b.count("a/prepare") != 0 {
+		t.Fatal(b.events, err)
+	}
+}
+
 func TestMigrationReusesSharedBase(t *testing.T) {
 	backend := newMigrationBackend(t, nil, "")
 	r := backend.router()
@@ -752,7 +1050,7 @@ func TestMigrationReusesSharedBase(t *testing.T) {
 			t.Fatalf("out=%s stderr=%s err=%v", out, stderr, err)
 		}
 	}
-	for event, want := range map[string]int{"a/check": 2, "b/check": 2, "a/prepare": 2, "a/disk-prepare": 2, "b/base-present": 2, "a/send-base": 1, "b/receive-base": 1, "a/send-disk": 2, "b/receive-disk": 2, "a/metadata": 2, "b/import": 2, "a/complete": 2, "a/cleanup": 2, "b/start": 2} {
+	for event, want := range map[string]int{"a/check": 2, "b/check": 4, "a/prepare": 2, "a/disk-prepare": 2, "b/base-present": 2, "a/send-base": 1, "b/receive-base": 1, "a/send-disk": 2, "b/receive-disk": 2, "a/metadata": 2, "b/import": 2, "a/complete": 2, "b/confirm-series": 2, "a/cleanup": 2, "b/start": 2} {
 		if got := backend.count(event); got != want {
 			t.Errorf("%s count=%d want=%d; events=%v", event, got, want, backend.events)
 		}

@@ -337,10 +337,6 @@ install_data_dirs() {
 	install -d -m 0770 -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" "${data_dir}/backups"
 	install -d -m 0770 -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" "${data_dir}/instances"
 	install -d -m 0770 -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" "${data_dir}/image-bases"
-	if [[ ! -e "${data_dir}/.snapshots" ]]; then
-		btrfs subvolume create "${data_dir}/.snapshots"
-	fi
-	chown "${SERVICE_USER}:${SERVICE_GROUP}" "${data_dir}/.snapshots"
 	# Project templates are confidential copies of guest disks.
 	install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" "${data_dir}/templates"
 	# Never recursively chown immutable disk snapshots on an upgrade.

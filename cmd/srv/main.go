@@ -11,7 +11,6 @@ import (
 	_ "tailscale.com/feature/condregister/oauthkey"
 
 	"srv/internal/config"
-	"srv/internal/hostbackup"
 	"srv/internal/service"
 )
 
@@ -22,16 +21,6 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if len(os.Args) > 1 && os.Args[1] == "backup" {
-		// A disconnected SSH reader must not bypass deferred Btrfs cleanup.
-		ctx, cancel := signal.NotifyContext(ctx, syscall.SIGPIPE, syscall.SIGHUP)
-		defer cancel()
-		if err := hostbackup.Run(ctx, os.Args[2:], os.Stdin, os.Stdout); err != nil {
-			slog.Error("backup", "err", err)
-			os.Exit(1)
-		}
-		return
-	}
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("load config", "err", err)

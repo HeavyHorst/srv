@@ -15,11 +15,23 @@ esac
 ip addr add 192.0.2.$id/24 dev eth0
 ip route add default via 192.0.2.1
 export HOME=/tmp TS_NO_LOGS_NO_SUPPORT=true TS_AUTHKEY=test-key
+if [ ! -f /benchmark ]; then
+    # Disposable encryption fixture shared by the two writers and dump reader.
+    export SRV_STORE_ENCRYPTION_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+fi
 if [ "$1" = store ]; then
     mkdir -p /run/sshd /disk/store
     chmod 700 /disk/store
+    if [ ! -f /benchmark ]; then
+        mkdir -p /disk/shared
+        chmod 700 /disk/shared
+        echo "restrict,command=\"SRV_TRANSFER_STANDALONE=1 /srv-store shared /disk/shared full\" $(cat /shared.pub)" >>/allowed
+    fi
     /sbin/sshd -e -f /dev/null -h /server -o AuthorizedKeysFile=/allowed -o PasswordAuthentication=no -o AllowUsers=root
-    exec /front.test -test.v -test.run '^TestClusterClient$' -test.timeout=25m
+    timeout=25m
+    if [ -f /benchmark ]; then timeout=2h; fi
+    if [ -f /benchmark-sparse ]; then timeout=12h; fi
+    exec /front.test -test.v -test.run '^TestClusterClient$' -test.timeout="$timeout"
 fi
 echo WAIT-CONTROL
 read -r TS_CONTROL_URL login trusted source
@@ -51,6 +63,12 @@ mkdir -p /etc/srv
 echo '{"load":{"directory":"/disk/backup-load"}}' >/etc/srv/backup-stores.json
 chmod 600 /etc/srv/backup-stores.json
 pools='{}'
+devices='{}'
+if [ -b /dev/vdc ]; then
+    test "$1" = a && test "$(cat /sys/block/vdc/serial)" = srv-test-raw || exit 1
+    if [ ! -d /disk/data ]; then mkfs.ext4 -q /dev/vdc; fi
+    devices='{"raw":"/dev/vdc"}'
+fi
 if [ -b /dev/vdb ]; then
     grep -qw "srv.mode=cluster-$1" /proc/cmdline
     test "$(cat /sys/block/vdb/serial)" = "srv-test-pv-$1"
@@ -62,11 +80,26 @@ if [ -b /dev/vdb ]; then
 activation { udev_sync=0 udev_rules=0 monitoring=0 }
 backup { backup=0 archive=0 }
 EOF
-    vgcreate vg /dev/vdb
-    lvcreate --type thin-pool -L 384M -n pool vg
+    if [ ! -d /disk/data ]; then
+        vgcreate vg /dev/vdb
+        pool_size=384M
+        if [ -f /benchmark-large ]; then pool_size=10G; fi
+        lvcreate --type thin-pool -L "$pool_size" -n pool vg
+        mkdir -m 700 /disk/srv-block
+    else
+        # Activate origins, respecting the skip flag on inactive thin parents.
+        lvm vgchange -ay vg
+    fi
+    mkdir /var/lib/srv-block
+    mount --bind /disk/srv-block /var/lib/srv-block
     pools='{"thin":"vg/pool","thick":"vg"}'
 fi
-printf '{"pools":%s,"io_groups":{"default":{"read":"1200MiB/s","write":"600MiB/s"}}}\n' "$pools" >/etc/srv/volumes.json
+configure_volumes() {
+    printf '{"block_verify":"%s","pools":%s,"devices":%s,"io_groups":{"default":{"read":"1200MiB/s","write":"600MiB/s"}}}\n' \
+        "$1" "$pools" "$devices" >/etc/srv/volumes.tmp
+    mv /etc/srv/volumes.tmp /etc/srv/volumes.json
+}
+if [ -f /benchmark ]; then configure_volumes full; else configure_volumes shadow; fi
 export SRV_DATA_DIR=/disk/data SRV_VM_RUNNER_SOCKET=/run/runner.sock SRV_NET_HELPER_SOCKET=/run/net.sock
 export SRV_COLD_STORAGE_HOST=192.0.2.2 SRV_COLD_STORAGE_KEY=/client SRV_COLD_STORAGE_KNOWN_HOSTS=/known_hosts
 export SRV_MIGRATION_STORE=/disk/transfer SRV_OUTBOUND_IFACE=eth0 SRV_EXTRA_KERNEL_ARGS=quiet
@@ -84,6 +117,21 @@ mkdir -p /var/lib/srv-net-helper /var/run
 /srv-net-helper -client-group root &
 chmod 755 /receive
 ln -s /receive /run/btrfs
+if [ -f /benchmark ]; then
+    # Only the runner has /run on PATH. Keep the tools' stdout and exit codes intact.
+    cat >/run/timed <<'EOF'
+#!/bin/sh
+name=${0##*/}
+read -r start _ </proc/uptime
+"/sbin/$name" "$@"
+rc=$?
+read -r end _ </proc/uptime
+echo "$name $start $end" >>/run/times
+exit "$rc"
+EOF
+    chmod +x /run/timed
+    for tool in lvm lvs lvcreate lvremove lvchange dmsetup thin_delta; do ln -s /run/timed /run/"$tool"; done
+fi
 start_runner() {
     PATH=/run:$PATH /runner -client-group root -firecracker-bin /firecracker -jailer-bin /jailer -cgroup-root /runner &
     runner=$!
@@ -96,8 +144,85 @@ start_srv() {
 }
 start_srv "$1"
 echo NODE-UP
+origin_lv() {
+    # Matrix origins have distinct sizes. Ignore retained snapshots and
+    # don't trust a migration manifest to select the source LV.
+    lv=$(lvs --noheadings --units b --nosuffix -o lv_name,lv_size,origin vg |
+        awk -v size="$1" '$1 ~ /^srv-/ && $2 == size && NF == 2 {print $1}')
+    test -b "/dev/vg/$lv"
+}
 while read -r action; do
     case "$action" in
+        shared-store|shared-store\ *|disk-only-store\ *|full-store\ *)
+            echo "$1" >/run/backup-host
+            settings=
+            if [ "$action" != shared-store ]; then
+                settings="\"store_id\":\"${action#* }\","
+            fi
+            dump=',"dump_command":["/bin/sh","-c","echo $SRV_BACKUP_VM $(cat /run/backup-host)"]'
+            case "$action" in
+                disk-only-store\ *) dump= ;;
+                full-store\ *) settings="$settings\"image_mode\":\"full\"," ;;
+            esac
+            cat >/etc/srv/stores.tmp <<EOF
+{"load":{"directory":"/disk/backup-load"},"shared":{${settings}
+"ssh":"root@192.0.2.2","store":"shared","identity_file":"/shared","known_hosts":"/known_hosts",
+"encryption_key":"$SRV_STORE_ENCRYPTION_KEY"${dump}}}
+EOF
+            chmod 600 /etc/srv/stores.tmp
+            mv /etc/srv/stores.tmp /etc/srv/backup-stores.json ;;
+        backup-clock\ *) date -u -s "@${action#backup-clock }" ;;
+        enable-policy)
+            echo '{"default":"hourly","policies":{"hourly":{"store":"shared","every_hours":1,"keep_days":30,"restore_test_days":7}}}' >/etc/srv/policies.tmp
+            chmod 600 /etc/srv/policies.tmp
+            mv /etc/srv/policies.tmp /etc/srv/backup-policies.json ;;
+        disable-policy) rm /etc/srv/backup-policies.json ;;
+        isolate-restore)
+            /sbin/nft -f - <<'EOF'
+table ip recovery {
+    chain forward { type filter hook forward priority -300; policy drop; }
+}
+EOF
+            ;;
+        restore-empty)
+            test ! -e /disk/data/instances/series
+            test ! -e /disk/data/instances/recovered
+            # Keep the pinned SSH and tsnet identity, but never let a restore
+            # see a writer's DB or any previous recovery's SQLite sidecars.
+            kill "$daemon"
+            wait "$daemon" || :
+            old=$(mktemp -d /disk/recovery.XXXXXX)
+            mv /disk/data/state/*.db* "$old/"
+            test ! -e /disk/data/state/app.db
+            start_srv "$1" ;;
+        end-isolation) /sbin/nft delete table ip recovery ;;
+        verify\ full|verify\ shadow|verify\ incremental) configure_volumes "${action#verify }" ;;
+        reset-deltas) : >/run/local-deltas ;;
+        local-deltas)
+            echo LOCAL-DELTAS "$(wc -l </run/local-deltas)"
+            rm /run/local-deltas ;;
+        reset-times) : >/run/times ;;
+        times) awk '{n[$1]++; t[$1]+=$3-$2} END {printf "TIMES "; for (k in n) printf "%s:%d:%.3f ", k,n[k],t[k]; print "end"}' /run/times ;;
+        staging\ *)
+            test -f /benchmark-sparse
+            # Change real statfs capacity without allocating a 200 GiB filler.
+            btrfs filesystem resize "${action#staging }" /disk
+            sync
+            echo AVAILABLE "$(df -kP /disk/transfer | awk 'END {print $4}')" ;;
+        usage)
+            # Sample the shared Btrfs and both block devices separately from
+            # stream bytes; neither logical size nor st_blocks measures IO.
+            free=$(df -kP /disk/transfer | awk 'END {print $4}')
+            awk -v free="$free" '{r+=$3; w+=$7} END {printf "USAGE %s %.0f %.0f\n", free, r, w}' /sys/block/vda/stat /sys/block/vdb/stat ;;
+        pack-hash\ *)
+            token=${action#pack-hash }
+            if [ "$1" = a ]; then
+                image=$(echo /disk/transfer/sources/*/pre-"$token"/disk/rootfs.img)
+            else
+                image=/disk/transfer/objects/$token/disk/rootfs.img
+            fi
+            echo PACK-BLOCKS "$(stat -c %b "$image")"
+            CLUSTER_PACK="$image" /front.test -test.v -test.run '^TestClusterPack$' -test.timeout=30m ;;
         io-probe)
             # Use a separate, disposable helper cgroup. Never move the runner
             # or the guests. Buffered CoW writeback may not follow the writer.
@@ -117,6 +242,13 @@ while read -r action; do
         local-disk) test -f /disk/data/instances/cold/disk/rootfs.img ;;
         evicted) test ! -e /disk/data/instances/cold/disk/rootfs.img ;;
         lv-clean) test "$(lvs --noheadings -o lv_name vg | xargs)" = pool ;;
+        vg-fill) lvcreate -y -l 100%FREE -n filler vg ;;
+        vg-free) lvremove -y vg/filler ;;
+        archive-tail\ *)
+            # One final sector beyond the ext4 blocks of the detached image.
+            image="/disk/data/instances/${action#archive-tail }/volumes/archive/data.img"
+            test "$(stat -c %s "$image")" = 16777728
+            dd if=/dev/urandom of="$image" bs=512 count=1 seek=32768 conv=notrunc,fsync ;;
         lv-proof)
             # Exactly one managed root in this otherwise idle VG.
             lv=$(echo /dev/vg/srv-*)
@@ -171,11 +303,42 @@ while read -r action; do
                 shared-base\ *) grep -q '"base"' "$manifest" ;;
                 no-base\ *) if grep -q '"base"' "$manifest"; then exit 1; fi ;;
             esac ;;
+        series-clean)
+            test ! -e /disk/data/instances/series
+            if [ -d /disk/data/.offsite-refs ]; then test -z "$(ls -A /disk/data/.offsite-refs)"; fi ;;
+        series-write\ btrfs|series-write\ thin)
+            # The stopped guest boots directly from a kernel, not the first
+            # sector. Leave the ext4 superblock and shutdown markers intact.
+            root_path=/disk/data/instances/series/disk/rootfs.img
+            if [ "$action" = 'series-write thin' ]; then
+                origin_lv $((80 << 20))
+                root_path=/dev/vg/$lv
+            fi
+            dd if=/dev/urandom of="$root_path" bs=512 count=1 conv=notrunc,fsync ;;
         root-hash\ *)
             digest=$(sha256sum "/disk/data/instances/${action#root-hash }/disk/rootfs.img")
             echo ROOT-HASH "${digest%% *}" ;;
+        lv-hash\ *)
+            origin_lv "${action#lv-hash }"
+            digest=$(sha256sum "/dev/vg/$lv")
+            echo LV-HASH "${digest%% *}" ;;
+        lv-parent\ *)
+            # Retained snapshots are inactive. Query LVM metadata, not /dev.
+            generation=${action#lv-parent }
+            ref=$(sed -n 's/.*"Generation":"'"$generation"'","Token":"\([0-9a-f-]*\)".*/\1/p' /var/lib/srv-block/claims.json)
+            test -n "$ref"
+            uuid=$(lvs --noheadings -o lv_uuid,origin,lv_attr "vg/srv-$ref" | awk '$2 ~ /^srv-/ && $3 ~ /^Vr/ {print $1}')
+            test -n "$uuid"
+            echo LV-PARENT "$uuid" ;;
+        backup-parent)
+            # During this case there is one thin origin and one local
+            # backup. No migration snapshots may remain after cleanup.
+            parent=$(lvs --noheadings -o lv_uuid,origin vg | awk '$2 ~ /^srv-/ {print $1}')
+            test -n "$parent"
+            echo BACKUP-PARENT $parent ;;
         volume-hash\ *)
-            digest=$(sha256sum "/disk/data/instances/durable/volumes/${action#volume-hash }")
+            path=${action#volume-hash }
+            digest=$(sha256sum "/disk/data/instances/${path%%/*}/volumes/${path#*/}")
             echo VOLUME-HASH "${digest%% *}" ;;
         shutdown-load\ *)
             grep '^shutdown-load ' "/disk/data/instances/${action#shutdown-load }/serial.log" | tail -1 ;;
@@ -241,6 +404,8 @@ EOF
         backup-active)
             timeout 15 sh -c 'until test -f /disk/data/instances/saving/.offsite-*/rootfs; do sleep .01; done' ;;
         hold-live) touch /run/live /run/hold ;;
+        fail-next-receive) touch /run/fail-next-receive; rm /run/hold ;;
+        check-receive-fault) test ! -f /run/fail-next-receive ;;
         truncate) touch /run/truncate; rm /run/hold ;;
         lose-ack)
             intent=$(echo /disk/transfer/.precopy-*.intent)

@@ -3,7 +3,6 @@ package provision
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"math"
@@ -12,8 +11,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"testing/iotest"
-	"time"
 
 	"srv/internal/host"
 	"srv/internal/model"
@@ -80,62 +77,6 @@ func TestPortableVolumeRoundTrip(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(root, "volumes/archive/data.img")); err != nil || !bytes.Equal(data, got) {
 		t.Fatalf("sparse image mismatch: %v", err)
 	}
-}
-
-func TestRecoveredVMImport(t *testing.T) {
-	ctx := t.Context()
-	src, dir := volumeFixture(t)
-	vm, err := src.store.GetInstance(ctx, "demo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	vm.State, vm.RootFSSizeBytes = model.StateReady, 512
-	vm.RootFSPath = "/unavailable/source/disk/rootfs.img"
-	writeVolumeFixture(t, dir, "disk/rootfs.img", "r")
-	writeVolumeFixture(t, dir, "volumes/db/data.img", "d")
-	writeVolumeFixture(t, dir, "volumes/db/backup.img", "b")
-	var data bytes.Buffer
-	if err := ExportRecoveredVM(ctx, &data, vm, dir, time.Now(), true); err != nil {
-		t.Fatal(err)
-	}
-	opts := ImportOptions{RestoreVM: vm.Name, Storage: "btrfs"}
-	restored, info, err := volumeDestination(t).ImportInstanceWithOptions(ctx, model.Actor{}, &data, opts)
-	if err != nil || !info.ManagedRoot || restored.State != model.StateStopped || restored.RootFSBinding.Managed() {
-		t.Fatalf("restore with explicit btrfs: %+v, %v", restored, err)
-	}
-	data.Reset()
-	if err := ExportRecoveredVM(t.Context(), &data, vm, dir, time.Now(), false); err != nil {
-		t.Fatal(err)
-	}
-	dst := volumeDestination(t)
-	failed := errors.New("remote exited without success")
-	for _, tc := range []struct {
-		name string
-		tail io.Reader
-		want string
-	}{
-		{"other", nil, "requested VM"},
-		{"demo", iotest.ErrReader(failed), failed.Error()},
-		{"demo", nil, ""},
-		{"demo", nil, "refuses to replace"},
-	} {
-		var r io.Reader = bytes.NewReader(data.Bytes())
-		if tc.tail != nil {
-			r = io.MultiReader(r, tc.tail)
-		}
-		inst, _, err := dst.ImportInstanceWithOptions(ctx, model.Actor{}, r, ImportOptions{RestoreVM: tc.name})
-		if tc.want != "" {
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("want %q, got %v", tc.want, err)
-			}
-		} else if err != nil || inst.State != model.StateStopped {
-			t.Fatalf("restore: %s, %v", inst.State, err)
-		}
-	}
-	root := filepath.Join(dst.cfg.InstancesDir(), vm.Name)
-	checkVolumeFixture(t, root, "disk/rootfs.img", "r")
-	checkVolumeFixture(t, root, "volumes/db/data.img", "d")
-	checkVolumeFixture(t, root, "volumes/db/backup.img", "b")
 }
 
 func TestPortableVolumeRejectsInvalidTransfer(t *testing.T) {

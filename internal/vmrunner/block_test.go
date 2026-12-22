@@ -12,10 +12,40 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 )
+
+func TestBlockPolicyVerifyAgeJSON(t *testing.T) {
+	for _, input := range []string{
+		`{"max_full_verify_age":null}`,
+		`{"max_full_verify_age":""}`,
+		`{"max_full_verify_age":"0"}`,
+		`{"max_full_verify_age":"-1h"}`,
+		`{"max_full_verify_age":"1year"}`,
+		`{"max_full_verify_age":"24h","pool_options":{"fast":{"max_full_verify_age":null}}}`,
+	} {
+		var p blockPolicy
+		if err := json.Unmarshal([]byte(input), &p); err == nil {
+			t.Errorf("accepted %s", input)
+		}
+	}
+	for input, want := range map[string]time.Duration{
+		`{"pool_options":{"fast":{}}}`:                                                       168 * time.Hour,
+		`{"max_full_verify_age":"24h","pool_options":{"fast":{}}}`:                           24 * time.Hour,
+		`{"max_full_verify_age":"24h","pool_options":{"fast":{"max_full_verify_age":"4h"}}}`: 4 * time.Hour,
+	} {
+		var p blockPolicy
+		if err := json.Unmarshal([]byte(input), &p); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.verifyAge("fast"); got != want {
+			t.Errorf("%s: got %v; want %v", input, got, want)
+		}
+	}
+}
 
 func TestBlockRejected(t *testing.T) {
 	for _, status := range []int{400, 409, 500, 503, 200} {

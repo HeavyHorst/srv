@@ -24,6 +24,63 @@ import (
 	"tailscale.com/client/tailscale/v2"
 )
 
+func TestCheckOffsiteOwner(t *testing.T) {
+	ctx := t.Context()
+	p, dir := volumeBackupFixture(t)
+	i, err := p.store.GetInstance(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(allowed bool) {
+		t.Helper()
+		if err := p.CheckOffsiteOwner(ctx, i); (err == nil) != allowed {
+			t.Fatalf("expected owner=%t, got %v", allowed, err)
+		}
+	}
+	check(true)
+	if err := p.store.SavePreCopy(ctx, model.PreCopy{InstanceID: i.ID, ID: "token", Sparse: true, Inventory: "set"}); err != nil {
+		t.Fatal(err)
+	}
+	check(true) // A live round does not transfer ownership.
+	for _, phase := range []string{"preparing", "stopping", "sealed", "released", "prepared", "completed", "aborted"} {
+		if err := p.store.PutMigration(ctx, model.Migration{InstanceID: i.ID, Token: "token", Phase: phase}); err != nil {
+			t.Fatal(err)
+		}
+		check(phase == "aborted")
+	}
+	r := model.ImportReceipt{InstanceID: i.ID, Token: "token", SourceInstanceID: "source", Phase: "importing", BackupSeriesID: "original", MigrationPeer: "peer"}
+	for _, r.Phase = range []string{"importing", "imported"} {
+		if err := p.store.PutImportReceipt(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		check(false)
+	}
+	if err := p.store.ConfirmBackupSeries(ctx, i.ID, r.SourceInstanceID, r.Token, r.MigrationPeer, ""); err != nil {
+		t.Fatal(err)
+	}
+	check(false) // stale scheduler inventory
+	i, err = p.store.GetInstance(ctx, i.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := os.Mkdir(filepath.Join(dir, "ram-state"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := os.Remove(filepath.Join(dir, "ram-state")); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(coldDiskMarker{InstanceID: i.ID, Phase: "cold", Remote: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cold-disk.json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
 type cutoverRunner struct {
 	noopVMRunner
 	ready func()
@@ -49,11 +106,12 @@ func TestTransferPayloadAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = reserve()
-	release()
-	if err == nil || !strings.Contains(err.Error(), "target busy") {
-		t.Fatalf("cutover during block backup: %v", err)
+	for _, q.Action = range []string{"reserve-source", "reserve-cutover"} {
+		if err := reserve(); err == nil || !strings.Contains(err.Error(), "target busy") {
+			t.Fatalf("%s during payload transfer: %v", q.Action, err)
+		}
 	}
+	release()
 	staged := errors.New("reached staging")
 	tryImport := func(manifest portableManifest, opts ImportOptions) error {
 		_, _, err := p.importManifest(t.Context(), model.Actor{}, manifest, opts, func(ctx context.Context, _ stageImportFile) error {
@@ -69,7 +127,7 @@ func TestTransferPayloadAdmission(t *testing.T) {
 		})
 		return err
 	}
-	restore := ImportOptions{RestoreVM: q.Name}
+	restore := ImportOptions{offsiteRestore: true}
 	if err := tryImport(m, restore); !errors.Is(err, staged) {
 		t.Fatal(err)
 	}
@@ -95,14 +153,18 @@ func TestTransferPayloadAdmission(t *testing.T) {
 		native.Instance.Name = "other"
 		blocked(tryImport(native, opts))
 		native.Instance.Name = q.Name
-		if err := tryImport(native, opts); !errors.Is(err, staged) {
+		if q.Action == "reserve-source" {
+			blocked(tryImport(native, opts))
+		} else if err := tryImport(native, opts); !errors.Is(err, staged) {
 			t.Fatalf("matching native import: %v", err)
 		}
 		// The coordinator has not yet checked the receipt.
 		blocked(p.backupBlockSlot(t.Context(), q.Name, "", VolumeInfo{}))
 	}}
-	if err := reserve(); err != nil {
-		t.Fatal(err)
+	for _, q.Action = range []string{"reserve-source", "reserve-cutover"} {
+		if err := reserve(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := tryImport(m, ImportOptions{}); !errors.Is(err, staged) {
 		t.Fatalf("after reservation: %v", err)
@@ -346,13 +408,17 @@ func TestRecoveredMigrationRequiresFreshToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	available := p.vmRunner
+	disk := vmrunner.MigrationDiskRequest{Name: inst.Name, InstanceID: inst.ID, Token: "old", ReceiverPeer: "front", Action: "reserve-source"}
 	p.vmRunner = coldTestRunner{call: func(q vmrunner.ColdRequest) (vmrunner.ColdStatus, error) {
 		if q.Action == "hydrate" {
+			if q.Cutover == nil || *q.Cutover != disk.Cutover() || !q.Cutover.Source || q.Cutover.Peer != "front" {
+				t.Fatalf("forwarded hydration cutover: %+v", q.Cutover)
+			}
 			return vmrunner.ColdStatus{}, errors.New("remote unavailable")
 		}
 		return vmrunner.ColdStatus{Phase: "cold", Remote: true, JournalPresent: true}, nil
 	}}
-	if _, err := p.PrepareMigration(ctx, inst.Name, "destination", "old"); err == nil || !strings.Contains(err.Error(), "remote unavailable") {
+	if _, err := p.PrepareMigration(ctx, inst.Name, "destination", "old", ImportOptions{MigrationPeer: "front"}); err == nil || !strings.Contains(err.Error(), "remote unavailable") {
 		t.Fatalf("unavailable source must fail preparation: %v", err)
 	}
 	if m, err := p.MigrationStatus(ctx, inst.Name); err != nil || m.Phase != "preparing" {
@@ -361,7 +427,13 @@ func TestRecoveredMigrationRequiresFreshToken(t *testing.T) {
 	if _, err := os.Stat(inst.RootFSPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed hydration fabricated a disk: %v", err)
 	}
-	p.vmRunner = available
+	disk.Action, disk.ReceiverPeer = "prepare", ""
+	p.vmRunner = coldTestRunner{call: func(q vmrunner.ColdRequest) (vmrunner.ColdStatus, error) {
+		if q.Action == "hydrate" && (q.Cutover == nil || *q.Cutover != disk.Cutover() || q.Cutover.Peer != "") {
+			t.Fatalf("direct retry cutover: %+v", q.Cutover)
+		}
+		return available.(coldTestRunner).call(q)
+	}}
 	if _, err := p.PrepareMigration(ctx, inst.Name, "destination", "old"); err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +458,7 @@ func TestRecoveredMigrationRequiresFreshToken(t *testing.T) {
 }
 
 func TestMigrationDestinationPolicyPersists(t *testing.T) {
-	for _, opts := range []ImportOptions{{MemoryPoolName: "destination-pool"}, {FixedMemory: true}} {
+	for _, opts := range []ImportOptions{{MemoryPoolName: "destination-pool", Storage: "thin"}, {FixedMemory: true}} {
 		t.Run(opts.MemoryPoolName, func(t *testing.T) {
 			ctx := context.Background()
 			cfg := loadProvisionTestConfig(t, nil)
@@ -410,7 +482,7 @@ func TestMigrationDestinationPolicyPersists(t *testing.T) {
 				t.Fatal(err)
 			}
 			m, err := p.MigrationStatus(ctx, inst.Name)
-			if err != nil || m.MemoryPoolName != opts.MemoryPoolName || m.FixedMemory != opts.FixedMemory {
+			if err != nil || m.MemoryPoolName != opts.MemoryPoolName || m.FixedMemory != opts.FixedMemory || m.Storage != opts.Storage {
 				t.Fatalf("policy lost: %+v %v", m, err)
 			}
 			if _, err := p.PrepareMigration(ctx, inst.Name, "target", "token", opts); err != nil {
@@ -418,6 +490,10 @@ func TestMigrationDestinationPolicyPersists(t *testing.T) {
 			}
 			if _, err := p.PrepareMigration(ctx, inst.Name, "target", "token", ImportOptions{MemoryPoolName: "changed"}); err == nil {
 				t.Fatal("retry changed policy")
+			}
+			opts.Storage = "btrfs"
+			if _, err := p.PrepareMigration(ctx, inst.Name, "target", "token", opts); err == nil {
+				t.Fatal("retry changed destination storage")
 			}
 		})
 	}
@@ -569,6 +645,15 @@ func TestFailedMigrationStopRetainsFence(t *testing.T) {
 	}
 	if _, err := p.ExportInstance(ctx, inst.Name, io.Discard); err == nil {
 		t.Fatal("unconfirmed source exported")
+	}
+	job := model.PreCopy{InstanceID: inst.ID, ID: m.Token, Confirmed: "parent", Inventory: "set", BlockVerify: "incremental"}
+	if err := st.SavePreCopy(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	for _, generation := range []string{job.Confirmed, ""} {
+		if _, err := p.PreparePreCopy(ctx, inst.Name, m.Target, m.Token, generation, ImportOptions{}); err == nil || !strings.Contains(err.Error(), "repeat admission") {
+			t.Fatalf("indexed retry with generation %q reached stop: %v", generation, err)
+		}
 	}
 }
 

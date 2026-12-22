@@ -23,9 +23,9 @@ Add these optional fields to the root-owned `/etc/srv/volumes.json` on a VM host
 
 `fast` and `thin` share the production budget. Btrfs, raw devices and pools without a group share `default`. An omitted group rate adds no restriction to the [host limits](../getting-started/multi-host.md#limit-transfer-traffic). Assign all aliases of the same pool to the same group. An unknown pool or group, conflicting aliases or an invalid rate prevents runner startup.
 
-The runner and service share logical transfer budgets. A backup from `thin` to a local image consumes production reads and default writes. Verification consumes reads. A local copy uses no network budget. The example timers use `--automatic` for low priority.
+The runner and service share logical transfer budgets. A backup from `thin` to a local image consumes production reads and default writes. Verification consumes reads. A local copy uses no network budget. The offsite VM backup timer uses `--automatic` for low priority.
 
-`srv backup`, `srv-store` and `srv-cold-store` require a reachable runner with transfer support. Upgrade the vault commands before the source. On a dedicated vault without a runner, set `SRV_TRANSFER_STANDALONE=1` in the command environment and leave `SRV_VM_RUNNER_SOCKET` unset. This makes each process enforce its own environment limits, so two concurrent sessions can use twice the configured rate. Never give a vault account access to the privileged runner just to enable metering.
+`srv-store` and `srv-cold-store` require a reachable runner with transfer support. Upgrade the vault commands before the source. On a dedicated vault without a runner, set `SRV_TRANSFER_STANDALONE=1` in the command environment and leave `SRV_VM_RUNNER_SOCKET` unset. This makes each process enforce its own environment limits, so two concurrent sessions can use twice the configured rate. Never give a vault account access to the privileged runner just to enable metering.
 
 Disk rates count image bytes and Btrfs stream bytes. A reader can fetch one buffer (up to 128 KiB per stream) before it gets credit to deliver those bytes. A reflink or snapshot alone consumes no stream budget. The kernel can read ahead, cache data, or write extra CoW metadata. These limits do not set physical device `io.max`, limit live guest I/O, or control DRBD replication.
 
@@ -92,7 +92,7 @@ ssh srv volume policy demo data --backup default
 ssh srv volume list demo
 ```
 
-| Policy | VM backup, host snapshot and external backup |
+| Policy | Local and offsite VM backups |
 | --- | --- |
 | `snapshot` | Capture a running VM using Btrfs or a temporary LVM snapshot. Unsupported on RAW. |
 | `offline` | Require a stopped VM even for a detached disk. Read block devices directly. |
@@ -107,9 +107,13 @@ Local VM backups keep one read-only reference snapshot per tracked thin LV. Inst
 
 Set `incremental_backup` to `false` for a pool to avoid holding references between runs. This also disables tracking for aliases of that pool. Thick and untracked LVs use a full comparison.
 
+New local VM backups store a complete SHA-256 index for each disk (32 bytes per 4 MiB block). This is independent of the migration setting `block_verify`. A tracked LV can reuse hashes from a verified local backup until `max_full_verify_age` expires (default `168h`). Deleting older backups does not remove hashes from the backups you keep.
+
+Run `ssh srv backup verify-local NAME BACKUP-ID` to read every indexed disk and compare it with the saved hashes. Restore also checks all indexed blocks, even after a recent verification. A failed or interrupted scan invalidates inherited verification receipts. A successful scan refreshes only that backup. Older backups without indexes still use their original restore path. Before downgrading srv, make sure the version you plan to run can read the backups you need.
+
 At 90% data or metadata usage the runner refuses new thin captures on the local VM backup path and tries to release idle references. This provisional threshold does not guarantee enough headroom. Monitor the pool independently: guest writes can exhaust it between the runner's one-minute checks.
 
-[Offsite backups](offsite-backups.md) read the device or its snapshot directly and upload missing chunks. Independent volume backup slots and host snapshot bundles contain their own sparse images. Allow space for each copy and for staging replacements. The host snapshot barrier stays active during the copy; running guests continue writing.
+[Offsite backups](offsite-backups.md) read the device or its snapshot directly and upload missing chunks. Independent volume backup slots contain their own sparse images. Allow space for each copy and for staging replacements.
 
 ## Back up and restore
 
@@ -133,11 +137,11 @@ Local VM restore keeps the current pool of each managed disk. Reserve space for 
 
 ```bash
 ssh srv restore demo "$BACKUP" --volume-storage data=fast --volume-storage logs=thin
-ssh srv external-backup restore-vm "$ID" "$RECEIPT" demo --volume-storage data=fast
+ssh srv backup restore "$ID" demo-recovery --store remote --volume-storage data=fast --wait
 ssh srv volume move demo data --storage fast
 ```
 
-The last command moves an existing image, for example after `volume restore`. It does not copy from an existing block binding. The target must match the image size exactly, including any LV extent rounding. Local VM restore commits image and LV changes together. External and offsite restores place data volumes separately after import. If a placement fails, keep the VM stopped and retry that ID with `volume move` and the original target.
+The last command moves an existing image, for example after `volume restore`. It does not copy from an existing block binding. The target must match the image size exactly, including any LV extent rounding. Local VM restore commits image and LV changes together. Offsite restores place data volumes separately after import. If a placement fails, keep the VM stopped and retry that ID with `volume move` and the original target.
 
 **`--volume-storage data=raw:db --confirm-raw-overwrite` destroys the old contents of the configured device.** The same confirmation is required for `volume move demo data --storage raw:db`. Verify the host alias first. An interrupted write may leave partial data on RAW. srv keeps the source image and never resumes an overwrite on startup.
 
@@ -165,7 +169,7 @@ Detaching leaves the disk with its VM. `volume delete` removes the image or mana
 
 You can detach and delete a raw binding even if the device is offline or its alias has been removed from the host configuration.
 
-If the runner stops responding during a block operation, keep the VM stopped and repeat the same command with the same arguments. On startup, srv cancels unpublished allocations and retries pending releases. It blocks boot and snapshots while cleanup is pending. If srv cannot confirm a VM restore or reports an unexpected staging entry, preserve the operation marker and both disk copies for offline inspection. Do not remove the LV by hand.
+If the runner stops responding during a block operation, keep the VM stopped and repeat the same command with the same arguments. On startup, srv cancels unpublished allocations and retries pending releases. It blocks boot while cleanup is pending. If srv cannot confirm a VM restore or reports an unexpected staging entry, preserve the operation marker and both disk copies for offline inspection. Do not remove the LV by hand.
 
 ### Recover an uncertain thin metadata reservation
 

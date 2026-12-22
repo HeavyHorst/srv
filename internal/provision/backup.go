@@ -18,9 +18,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/unix"
 
 	"srv/internal/format"
 	"srv/internal/model"
+	"srv/internal/offsite"
 	"srv/internal/storage"
 	"srv/internal/transfer"
 	"srv/internal/vmrunner"
@@ -29,9 +31,12 @@ import (
 const (
 	backupManifestVersion   = 1
 	volumeBackupVersion     = 2
+	indexedBackupVersion    = 3
 	portableManifestVersion = 2
 	nativeBlockVersion      = 7
 	managedRootVersion      = 8
+	packedNativeVersion     = 9
+	indexedNativeVersion    = 10
 	portableManifestMaxSize = 1 << 20
 	portableLogMaxSize      = 256 << 20
 	backupManifestName      = "manifest.json"
@@ -75,6 +80,9 @@ type ImportProgress struct {
 }
 
 type backupManifest struct {
+	Index          *backupIndex `json:"index,omitempty"`
+	deltas         map[string]*backupDelta
+	Pools          []string          `json:"pools,omitempty"`
 	ManagedVolumes []string          `json:"managed_volumes,omitempty"`
 	Generation     string            `json:"generation,omitempty"`
 	Trees          map[string]string `json:"trees,omitempty"`
@@ -97,6 +105,9 @@ type portableManifest struct {
 	Volumes        []VolumeInfo            `json:"volumes,omitempty"`
 	Version        int                     `json:"version"`
 	MigrationToken string                  `json:"migration_token,omitempty"`
+	BackupSeriesID string                  `json:"backup_series_id,omitempty"`
+	OffsiteBinding string                  `json:"offsite_binding,omitempty"`
+	ReleaseKey     string                  `json:"release_key,omitempty"`
 	ExportedAt     time.Time               `json:"exported_at"`
 	Instance       portableInstance        `json:"instance"`
 	Files          backupFiles             `json:"files"`
@@ -198,10 +209,11 @@ func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo
 	}()
 
 	manifest := backupManifest{
-		Version:   backupManifestVersion,
+		Version:   indexedBackupVersion,
 		ID:        backupID,
 		CreatedAt: createdAt,
 		Instance:  inst,
+		Trees:     make(map[string]string),
 		Files: backupFiles{
 			RootFS: filepath.Join("disk", backupRootFSName),
 		},
@@ -249,8 +261,11 @@ func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo
 	if err != nil {
 		return BackupInfo{}, fmt.Errorf("backup volumes for %q: %w", name, err)
 	}
-	if len(manifest.Volumes) != 0 {
-		manifest.Version = volumeBackupVersion
+	if manifest.Generation == "" {
+		manifest.Generation = uuid.NewString()
+	}
+	if err := manifest.buildBackupIndex(ctx, backupDir); err != nil {
+		return BackupInfo{}, fmt.Errorf("index backup for %q: %w", name, err)
 	}
 
 	serialCopied, err := cloneBackupFileIfPresent(ctx, inst.SerialLogPath, filepath.Join(backupDir, backupSerialLogName))
@@ -289,6 +304,9 @@ func (p *Provisioner) CreateBackup(ctx context.Context, name string) (BackupInfo
 		return BackupInfo{}, fmt.Errorf("write backup manifest: %w", err)
 	}
 
+	if err := manifest.checkParentAge(time.Now()); err != nil {
+		return BackupInfo{}, err
+	}
 	if err := os.Rename(backupDir, final); err != nil {
 		return BackupInfo{}, err
 	}
@@ -450,6 +468,11 @@ func (p *Provisioner) restoreImages(ctx context.Context, name, backupID string, 
 	}
 	if manifest.ID != backupID {
 		return model.Instance{}, BackupInfo{}, fmt.Errorf("backup directory %q contains manifest for backup %q", backupID, manifest.ID)
+	}
+	if manifest.Version == indexedBackupVersion {
+		if err := p.verifyBackup(ctx, manifest, backupDir); err != nil {
+			return model.Instance{}, BackupInfo{}, err
+		}
 	}
 	if err := p.store.RevokeMigrationStart(ctx, inst.ID); err != nil {
 		return model.Instance{}, BackupInfo{}, err
@@ -704,11 +727,22 @@ func (p *Provisioner) readBackupManifest(name, backupID string) (backupManifest,
 	if err := json.Unmarshal(payload, &manifest); err != nil {
 		return backupManifest{}, "", fmt.Errorf("parse backup manifest for %q backup %q: %w", name, backupID, err)
 	}
-	if manifest.Version != backupManifestVersion && manifest.Version != volumeBackupVersion {
+	switch manifest.Version {
+	case indexedBackupVersion:
+		if err := manifest.validateBackupIndex(name, backupID); err != nil {
+			return backupManifest{}, "", err
+		}
+	case backupManifestVersion, volumeBackupVersion:
+		if (manifest.Version == volumeBackupVersion) != (len(manifest.Volumes) > 0) {
+			return backupManifest{}, "", fmt.Errorf("backup %q has inconsistent volume metadata", backupID)
+		}
+		for _, marker := range []string{backupIndexDir, backupReceiptName} {
+			if _, err := os.Lstat(filepath.Join(backupDir, marker)); manifest.Index != nil || len(manifest.Pools) > 0 || !errors.Is(err, os.ErrNotExist) {
+				return backupManifest{}, "", fmt.Errorf("backup %q has unexpected index", backupID)
+			}
+		}
+	default:
 		return backupManifest{}, "", fmt.Errorf("backup %q uses unsupported manifest version %d", backupID, manifest.Version)
-	}
-	if (manifest.Version == volumeBackupVersion) != (len(manifest.Volumes) > 0) {
-		return backupManifest{}, "", fmt.Errorf("backup %q has inconsistent volume metadata", backupID)
 	}
 	f := manifest.Files
 	if (f.RootFS != backupRootFSName && f.RootFS != filepath.Join("disk", backupRootFSName)) ||
@@ -737,8 +771,8 @@ func (p *Provisioner) ExportInstance(ctx context.Context, name string, w io.Writ
 	return p.exportInstance(ctx, name, w, nil)
 }
 
-// The root and its base travel separately via Btrfs send/receive. Only
-// live RAW/LVM data uses chunk encoding; image files stay in the tar.
+// Packed transfers carry every disk via Btrfs send/receive. Legacy native
+// transfers send only the root separately and keep volumes in this stream.
 func (p *Provisioner) ExportNativeMetadata(ctx context.Context, name string, w io.Writer, transfer vmrunner.MigrationDisk) (PortableArtifactInfo, error) {
 	return p.exportInstance(ctx, name, w, &transfer)
 }
@@ -751,7 +785,7 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 
 	exportedAt := time.Now().UTC()
 	manifest := portableManifestFromInstance(exportedAt, inst)
-	if native != nil && manifest.ManagedRoot {
+	if native != nil && native.Layout == "" && manifest.ManagedRoot {
 		return PortableArtifactInfo{}, errors.New("managed roots require portable cold migration")
 	}
 	volumeRoot, err := p.volumesDir(name)
@@ -767,33 +801,53 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 	}
 	if len(manifest.Volumes) > 0 {
 		manifest.Version = max(manifest.Version, 6) // Older readers must reject rather than silently omit disks.
-		if err := manifest.validate(); err != nil {
-			return PortableArtifactInfo{}, err
-		}
 	}
 	migration, migrationErr := p.store.GetMigration(ctx, inst.ID)
 	if migrationErr != nil && !errors.Is(migrationErr, sql.ErrNoRows) {
 		return PortableArtifactInfo{}, migrationErr
 	}
 	if migrationErr == nil && migration.Phase != "aborted" {
-		if migration.Phase != "prepared" {
+		if migration.Phase == "released" && native != nil && native.ReleaseHash != "" {
+			q := vmrunner.MigrationDiskRequest{Action: "release-key", Name: name, InstanceID: inst.ID, Token: migration.Token, Transfer: *native}
+			result, err := p.migrationDiskRPC(ctx, q, nil, nil)
+			if err != nil {
+				return PortableArtifactInfo{}, err
+			}
+			manifest.ReleaseKey = result.ReleaseKey
+		} else if migration.Phase != "prepared" {
 			return PortableArtifactInfo{}, fmt.Errorf("export requires a prepared migration, not %s", migration.Phase)
 		}
 		manifest.MigrationToken = migration.Token
+		manifest.BackupSeriesID = inst.BackupSeries()
+		manifest.OffsiteBinding = migration.OffsiteBinding
 		manifest.Instance.ID = inst.ID // Required for the destination receipt.
 	}
 	if native != nil {
-		if manifest.MigrationToken == "" || native.Disk.ID != manifest.MigrationToken || native.Disk.Size != inst.RootFSSizeBytes {
+		if manifest.MigrationToken == "" || native.Disk.ID != manifest.MigrationToken || native.Layout == "" && native.Disk.Size != inst.RootFSSizeBytes {
 			return PortableArtifactInfo{}, errors.New("native metadata requires the prepared migration disk")
 		}
 		manifest.NativeDisk = native
-		manifest.NativeBlocks = make(map[string]bool)
-		for _, v := range manifest.Volumes {
-			if v.Block.Token != "" {
-				manifest.NativeBlocks[v.ID] = true
-				manifest.Version = nativeBlockVersion
+		if native.Layout != "" {
+			manifest.Version = packedNativeVersion
+			if native.Index != nil {
+				q := vmrunner.MigrationDiskRequest{Action: "index-final", Name: name, InstanceID: inst.ID, Token: migration.Token, Transfer: *native}
+				if _, err := p.migrationDiskRPC(ctx, q, nil, nil); err != nil {
+					return PortableArtifactInfo{}, fmt.Errorf("final source verification: %w", err)
+				}
+				manifest.Version = indexedNativeVersion
+			}
+		} else {
+			manifest.NativeBlocks = make(map[string]bool)
+			for _, v := range manifest.Volumes {
+				if v.Block.Token != "" {
+					manifest.NativeBlocks[v.ID] = true
+					manifest.Version = nativeBlockVersion
+				}
 			}
 		}
+	}
+	if err := manifest.validate(); err != nil {
+		return PortableArtifactInfo{}, err
 	}
 	serialPresent, err := regularFileExists(inst.SerialLogPath)
 	if err != nil {
@@ -826,49 +880,14 @@ func (p *Provisioner) exportInstance(ctx context.Context, name string, w io.Writ
 	return info, nil
 }
 
-// ExportRecoveredVM reads only the isolated restore tree. In particular, the
-// absolute disk and log paths in the saved database belong to another host.
-func ExportRecoveredVM(ctx context.Context, w io.Writer, inst model.Instance, dir string, at time.Time, managedRoot bool) error {
-	if !validName.MatchString(inst.Name) || inst.KindName() != model.KindVM || inst.State == model.StateDeleted || inst.DeletedAt != nil {
-		return errors.New("backup does not contain an active VM with this name")
-	}
-	inst.RootFSPath = filepath.Join(dir, "disk", backupRootFSName)
-	if _, err := os.Lstat(filepath.Join(dir, "disk")); errors.Is(err, os.ErrNotExist) {
-		inst.RootFSPath = filepath.Join(dir, backupRootFSName)
-	}
-	if err := storage.ValidatePath(inst.RootFSPath); err != nil {
-		return err
-	}
-	st, err := os.Lstat(inst.RootFSPath)
-	if err != nil {
-		return err
-	}
-	if !st.Mode().IsRegular() || st.Size() != inst.RootFSSizeBytes || st.Size() <= 0 {
-		return errors.New("restored root disk does not match VM metadata")
-	}
-	manifest := portableManifestFromInstance(at, inst)
-	if managedRoot {
-		manifest.ManagedRoot = true
-		manifest.Version = managedRootVersion
-		manifest.Instance.ID = ""
-	}
-	volumeRoot := filepath.Join(dir, "volumes")
-	manifest.Volumes, err = ReadVolumes(volumeRoot)
-	if err != nil {
-		return err
-	}
-	if len(manifest.Volumes) > 0 {
-		manifest.Version = max(manifest.Version, 6)
-	}
-	if err := manifest.validate(); err != nil {
-		return err
-	}
-	var logs exportLogs
-	_, err = logs.write(ctx, w, manifest, inst, volumeRoot, nil)
-	return err
-}
-
 type exportLogs struct{ serialTruncated, firecrackerTruncated bool }
+
+// Packed disk bytes have already been admitted and received separately.
+func (m portableManifest) streamDiskHeaders(yield func(*tar.Header, VolumeInfo) bool) {
+	if m.Version < packedNativeVersion {
+		m.diskHeaders(yield)
+	}
+}
 
 // diskHeaders yields the rootfs (zero VolumeInfo) and each volume image in
 // archive order. File-backed exports use the file's actual size and mtime.
@@ -905,12 +924,10 @@ func (logs *exportLogs) write(ctx context.Context, w io.Writer, manifest portabl
 		_ = closePortableArtifactTarWriter(tw, zw)
 		return PortableArtifactInfo{}, fmt.Errorf("write portable artifact manifest: %w", err)
 	}
-	for hdr, v := range manifest.diskHeaders {
+	for hdr, v := range manifest.streamDiskHeaders {
 		file := filepath.Base(hdr.Name)
 		switch {
-		case v.ID == "" && manifest.ManagedRoot && copyBlock != nil:
-			// Recovered trees already contain an image; live exports must
-			// read only the claim belonging to this incarnation.
+		case v.ID == "" && manifest.ManagedRoot:
 			if err = tw.WriteHeader(hdr); err == nil {
 				err = copyBlock(rootVolume(inst, inst.RootFSBinding), tw)
 			}
@@ -980,11 +997,13 @@ func (p *Provisioner) ImportInstance(ctx context.Context, actor model.Actor, r i
 }
 
 type ImportOptions struct {
+	OffsiteBinding  string
+	SparseCutover   bool
 	Storage         string
 	MemoryPoolName  string
 	FixedMemory     bool
-	RestoreVM       string
 	MigrationPeer   string
+	offsiteRestore  bool
 	nativeMigration bool
 }
 
@@ -1009,10 +1028,7 @@ func (opts ImportOptions) Validate(pooledSource bool) error {
 }
 
 func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model.Actor, r io.Reader, opts ImportOptions, progressFns ...func(ImportProgress)) (model.Instance, PortableArtifactInfo, error) {
-	if opts.RestoreVM != "" {
-		ctx = transfer.WithPriority(ctx, transfer.Restore)
-	}
-	verifyStream := opts.RestoreVM != "" || opts.nativeMigration || opts.Storage != ""
+	verifyStream := opts.nativeMigration || opts.Storage != ""
 	var decoderOpts []zstd.DOption
 	if verifyStream {
 		// Do not wait on a background reader when rejecting a live SSH stream.
@@ -1027,13 +1043,24 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 	if err != nil {
 		return model.Instance{}, PortableArtifactInfo{}, err
 	}
+	// Authenticated migrations with --storage share this entry point with
+	// portable cold transfers. Storage alone never authorizes publication.
+	if opts.MigrationPeer != "" && opts.Storage != "" && manifest.NativeDisk != nil {
+		if manifest.NativeDisk.Layout == "" && opts.Storage == "btrfs" {
+			opts.Storage = "" // An explicit image target needs no conversion.
+		}
+		opts.nativeMigration = true
+	}
 	if opts.nativeMigration != (manifest.NativeDisk != nil) {
 		return model.Instance{}, PortableArtifactInfo{}, errors.New("native migration metadata requires the internal trusted-frontend path")
+	}
+	if manifest.Version >= packedNativeVersion && manifest.NativeDisk.Storage != opts.Storage {
+		return model.Instance{}, PortableArtifactInfo{}, errors.New("migration destination storage changed")
 	}
 	if opts.MigrationPeer != "" && (manifest.MigrationToken == "" || manifest.Instance.ID == "" || !opts.nativeMigration && opts.Storage == "") {
 		return model.Instance{}, PortableArtifactInfo{}, errors.New("missing cold migration identity or destination storage")
 	}
-	if manifest.NativeDisk != nil && (manifest.MigrationToken == "" || manifest.NativeDisk.Disk.ID != manifest.MigrationToken || manifest.NativeDisk.Disk.Size != manifest.Instance.RootFSSizeBytes) {
+	if manifest.NativeDisk != nil && manifest.Version < packedNativeVersion && (manifest.MigrationToken == "" || manifest.NativeDisk.Disk.ID != manifest.MigrationToken || manifest.NativeDisk.Disk.Size != manifest.Instance.RootFSSizeBytes) {
 		return model.Instance{}, PortableArtifactInfo{}, errors.New("native disk does not match the migration manifest")
 	}
 	var progress func(ImportProgress)
@@ -1047,7 +1074,7 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 		}
 		targets := make(map[string]target)
 		var blocks []target
-		for hdr, v := range manifest.diskHeaders {
+		for hdr, v := range manifest.streamDiskHeaders {
 			t := target{hdr.Name, hdr.Name, hdr.Size}
 			if v.ID == "" {
 				t.label = "rootfs"
@@ -1125,6 +1152,76 @@ func (p *Provisioner) ImportInstanceWithOptions(ctx context.Context, actor model
 
 type stageImportFile func(name string, write func(*os.File) error) error
 
+// Only mutate the private clone published by the runner. Stage every volume
+// before truncating the root so the normal import commit syncs all images and
+// attach markers under the same importing receipt.
+func (m portableManifest) unpackMigrationDisk(ctx context.Context, path string, stage stageImportFile) error {
+	if err := storage.ValidatePath(path); err != nil {
+		return err
+	}
+	root, err := os.OpenFile(path, os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(root.Fd()), &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || st.Size != m.NativeDisk.Disk.Size {
+		return errors.New("published migration disk is not a private regular file of the expected size")
+	}
+	offset := vmrunner.MigrationSpan(m.Instance.RootFSSizeBytes)
+	for hdr := range m.diskHeaders {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := stage(hdr.Name, func(dst *os.File) error {
+			return cloneMigrationRange(ctx, dst, root, offset, hdr.Size)
+		}); err != nil {
+			return fmt.Errorf("stage %s: %w", hdr.Name, err)
+		}
+		offset += vmrunner.MigrationSpan(hdr.Size)
+	}
+	if offset != st.Size {
+		return errors.New("packed migration ranges do not cover the disk")
+	}
+	if err := root.Truncate(m.Instance.RootFSSizeBytes); err != nil {
+		return err
+	}
+	return root.Sync()
+}
+
+func cloneMigrationRange(ctx context.Context, dst, src *os.File, offset, size int64) error {
+	err := unix.IoctlFileCloneRange(int(dst.Fd()), &unix.FileCloneRange{
+		Src_fd: int64(src.Fd()), Src_offset: uint64(offset), Src_length: uint64(vmrunner.MigrationSpan(size)),
+	})
+	if err == nil {
+		return dst.Truncate(size)
+	} else {
+		if err != unix.EOPNOTSUPP && err != unix.ENOTTY {
+			return err
+		}
+		if err := storage.CheckDiskSpace(dst.Name(), size); err != nil {
+			return err
+		}
+		if err := dst.Truncate(0); err != nil {
+			return err
+		}
+		if err := copySparse(ctx, dst, transfer.Reader(ctx, io.NewSectionReader(src, offset, size), transfer.Read, "")); err != nil {
+			return err
+		}
+	}
+	st, err := dst.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() != size {
+		return errors.New("incomplete migration range")
+	}
+	return nil
+}
+
 // Both sources stage only validated manifest paths, after admission and before
 // publishing any file. Returning an error rolls back the whole reservation.
 func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, manifest portableManifest, opts ImportOptions, read func(context.Context, stageImportFile) error) (model.Instance, PortableArtifactInfo, error) {
@@ -1135,15 +1232,12 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 	if manifest.ManagedRoot && opts.Storage == "" {
 		return model.Instance{}, info, errors.New("managed root requires explicit --storage POOL or --storage btrfs")
 	}
-	if opts.Storage != "" && (manifest.Instance.Kind == model.KindOrb || manifest.NativeDisk != nil) {
+	if opts.Storage != "" && (manifest.Instance.Kind == model.KindOrb || manifest.NativeDisk != nil && manifest.Version < packedNativeVersion) {
 		return model.Instance{}, info, errors.New("--storage requires a portable VM image")
 	}
 
 	targetName := manifest.Instance.Name
-	if opts.RestoreVM != "" {
-		if targetName != opts.RestoreVM || manifest.Instance.Kind == model.KindOrb || manifest.MigrationToken != "" {
-			return model.Instance{}, info, errors.New("backup did not return the requested VM")
-		}
+	if opts.offsiteRestore {
 		if existing, found, err := p.store.FindInstance(ctx, targetName); err != nil {
 			return model.Instance{}, info, err
 		} else if found && existing.State != model.StateDeleted {
@@ -1152,6 +1246,21 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 	}
 	if !validName.MatchString(targetName) {
 		return model.Instance{}, PortableArtifactInfo{}, fmt.Errorf("invalid instance name %q", targetName)
+	}
+	// Portable imports may replay an exported migration manifest. Only an
+	// authenticated stream can reserve a series, never an ordinary restore.
+	receipt := model.ImportReceipt{Token: info.MigrationToken, SourceInstanceID: manifest.Instance.ID, ExportedAt: info.ExportedAt.Format(time.RFC3339Nano), Phase: "importing"}
+	if opts.MigrationPeer != "" && !opts.offsiteRestore {
+		binding, err := offsite.BindingFor(ctx, targetName)
+		if err != nil {
+			return model.Instance{}, info, err
+		}
+		if binding != manifest.OffsiteBinding || binding != "" && manifest.BackupSeriesID == "" {
+			return model.Instance{}, info, errors.New("migration offsite store, policy or series mismatch")
+		}
+		if manifest.BackupSeriesID != "" {
+			receipt.MigrationPeer, receipt.BackupSeriesID, receipt.OffsiteBinding = opts.MigrationPeer, manifest.BackupSeriesID, binding
+		}
 	}
 	if manifest.Instance.RootFSSizeBytes <= 0 {
 		return model.Instance{}, PortableArtifactInfo{}, errors.New("portable artifact manifest is missing rootfs_size_bytes")
@@ -1184,7 +1293,7 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 	}
 	defer releasePayload()
 	payload := int64(0)
-	for hdr := range manifest.diskHeaders {
+	for hdr := range manifest.streamDiskHeaders {
 		if payload > math.MaxInt64-hdr.Size {
 			return model.Instance{}, PortableArtifactInfo{}, errors.New("portable payload size overflows")
 		}
@@ -1282,7 +1391,8 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 		}
 		// Persist a destination fence before making the reservation visible.
 		// Crash recovery must never boot a partially imported rootfs.
-		if err := p.store.ReserveImportReceipt(ctx, model.ImportReceipt{InstanceID: imported.ID, Token: info.MigrationToken, SourceInstanceID: manifest.Instance.ID, ExportedAt: info.ExportedAt.Format(time.RFC3339Nano), Phase: "importing"}); err != nil {
+		receipt.InstanceID = imported.ID
+		if err := p.store.ReserveImportReceipt(ctx, receipt); err != nil {
 			_ = cleanupInstanceTree(ctx, instanceDir)
 			return err
 		}
@@ -1307,7 +1417,7 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 	var staged stagedFiles
 	defer staged.cleanup()
 
-	if err := read(ctx, func(name string, write func(*os.File) error) error {
+	stageFile := func(name string, write func(*os.File) error) error {
 		dest := filepath.Join(instanceDir, name)
 		if name == manifest.Files.RootFS {
 			dest = imported.RootFSPath
@@ -1317,7 +1427,8 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 			staged = append(staged, file)
 		}
 		return err
-	}); err != nil {
+	}
+	if err := read(ctx, stageFile); err != nil {
 		return model.Instance{}, info, err
 	}
 
@@ -1325,11 +1436,16 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 	if manifest.NativeDisk != nil {
 		stage = vmrunner.MigrationDiskRequest{
 			Action: "publish", Name: imported.Name, InstanceID: imported.ID, SourceID: manifest.Instance.ID,
-			Token: manifest.MigrationToken, Transfer: *manifest.NativeDisk,
+			Token: manifest.MigrationToken, Transfer: *manifest.NativeDisk, ReleaseKey: manifest.ReleaseKey,
 			ReceiverLogin: actor.UserLogin, ReceiverPeer: opts.MigrationPeer,
 		}
 		if _, err := p.migrationDiskRPC(ctx, stage, nil, nil); err != nil {
 			return model.Instance{}, PortableArtifactInfo{}, err
+		}
+		if manifest.Version >= packedNativeVersion {
+			if err := manifest.unpackMigrationDisk(ctx, imported.RootFSPath, stageFile); err != nil {
+				return model.Instance{}, info, fmt.Errorf("unpack migration disk: %w", err)
+			}
 		}
 	}
 	if _, err := commitStagedRestoreFiles(staged); err != nil {
@@ -1501,10 +1617,47 @@ func readPortableManifest(tr *tar.Reader) (portableManifest, error) {
 }
 
 func (m portableManifest) validate() error {
-	if m.Version < 1 || m.Version > managedRootVersion {
+	if m.Version < 1 || m.Version > indexedNativeVersion {
 		return fmt.Errorf("portable artifact uses unsupported manifest version %d", m.Version)
 	}
-	if (m.Version == managedRootVersion) != m.ManagedRoot || m.ManagedRoot && (m.NativeDisk != nil || m.Instance.Kind == model.KindOrb) {
+	if (m.Version >= packedNativeVersion) != (m.NativeDisk != nil && m.NativeDisk.Layout != "") {
+		return errors.New("packed disks require native migration version 9 or 10")
+	}
+	if (m.Version == indexedNativeVersion) != (m.NativeDisk != nil && m.NativeDisk.Index != nil) {
+		return errors.New("indexed disks require native migration version 10")
+	}
+	if m.NativeDisk != nil {
+		if !m.NativeDisk.AllowsRelease(m.ReleaseKey) {
+			return errors.New("missing or mismatched migration release")
+		}
+		if err := m.NativeDisk.ValidateIndex(); err != nil {
+			return err
+		}
+	}
+	if m.Version >= packedNativeVersion {
+		d := m.NativeDisk
+		if m.Instance.Kind == model.KindOrb || m.Instance.ID == "" || m.MigrationToken == "" || d.Disk.ID != m.MigrationToken || d.Base != nil || d.Disk.Parent != "" || m.NativeBlocks != nil || len(d.SetID) != 64 || d.Previous == "" || d.Previous == d.Disk.ID {
+			return errors.New("invalid packed migration identity or disk metadata")
+		}
+		layout, size, err := migrationLayout(m.Instance.RootFSSizeBytes, m.Volumes)
+		if err != nil {
+			return err
+		}
+		if layout != d.Layout || size != d.Disk.Size {
+			return errors.New("packed migration disk does not match the manifest layout or size")
+		}
+		if d.Index != nil {
+			plan := vmrunner.MigrationPlan{Parts: []vmrunner.MigrationPart{{Size: m.Instance.RootFSSizeBytes}}}
+			for _, v := range m.Volumes {
+				for i := range v.images() {
+					plan.Parts = append(plan.Parts, vmrunner.MigrationPart{ID: v.ID, Size: v.SizeBytes, Backup: i != 0})
+				}
+			}
+			if !slices.Equal(plan.Geometry(), d.Index.Disks) {
+				return errors.New("block index does not match manifest disks")
+			}
+		}
+	} else if (m.Version == managedRootVersion) != m.ManagedRoot || m.ManagedRoot && (m.NativeDisk != nil || m.Instance.Kind == model.KindOrb) {
 		return errors.New("managed root requires portable VM manifest version 8")
 	}
 	if (m.Version == nativeBlockVersion) != (len(m.NativeBlocks) > 0) || len(m.NativeBlocks) > 0 && m.NativeDisk == nil {

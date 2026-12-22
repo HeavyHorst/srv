@@ -7,16 +7,45 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"srv/internal/front"
 	"srv/internal/model"
 	"srv/internal/provision"
 	"srv/internal/store"
+	"srv/internal/transfer"
 )
+
+func TestMigrationRootRates(t *testing.T) {
+	s, err := transfer.New(transfer.Limits{Rates: [4]int64{transfer.Read: 2000, transfer.Write: 500, transfer.Receive: 10}},
+		map[string]transfer.Group{"default": {Read: "400B/s"}, "ssd": {Read: "1000B/s", Write: "800B/s"}}, map[string]string{"thin": "ssd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a App
+	policy := make(chan transfer.Status, 1)
+	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(<-policy)
+	})
+	policy <- transfer.Status{Budget: s.Budget}
+	if got, err := a.migrationRootRates(t.Context(), "thin"); err != nil || got != (model.MigrationRootRates{StagingRead: 400, PoolWrite: 500, PoolRead: 1000}) {
+		t.Fatal(got, err)
+	}
+	policy <- transfer.Status{Budget: transfer.Budget{Rates: map[string][4]int64{"": {transfer.Read: 300, transfer.Write: 200}}}}
+	if got, err := a.migrationRootRates(t.Context(), "thin"); err != nil || got != (model.MigrationRootRates{StagingRead: 300, PoolWrite: 200, PoolRead: 300}) {
+		t.Fatal(got, err)
+	}
+	policy <- transfer.Status{Limits: transfer.Limits{Rates: [4]int64{transfer.Read: 1}}}
+	if _, err := a.migrationRootRates(t.Context(), "thin"); err == nil {
+		t.Fatal("accepted incompatible runner limits")
+	}
+}
 
 func TestMigrationStorageOptions(t *testing.T) {
 	for _, args := range []string{"import --storage thin --pool memory", "import --pool memory --storage thin"} {
@@ -146,6 +175,134 @@ func TestMigrationFenceSurvivesReopenAndRejectsRestart(t *testing.T) {
 	stored, err := st.GetInstance(ctx, inst.Name)
 	if err != nil || stored.State != model.StateStopped || stored.FirecrackerPID != 0 {
 		t.Fatalf("runtime changed: %+v, %v", stored, err)
+	}
+}
+
+func TestMigrationDirectPrepareBinding(t *testing.T) {
+	ctx := t.Context()
+	f := newCacheStopReconcileFixture(t, ctx)
+	i := serviceTestInstance("demo", model.StateStopped, time.Now().UTC())
+	if err := f.st.CreateInstance(ctx, i); err != nil {
+		t.Fatal(err)
+	}
+	m := model.Migration{InstanceID: i.ID, Target: "target", Token: "token", OffsiteBinding: "scheduled"}
+	check := func(id, target, token, want string) {
+		t.Helper()
+		if got, err := f.a.directPrepareBinding(ctx, id, target, token); err != nil || got != want {
+			t.Fatalf("direct binding: %q, %v; want %q", got, err, want)
+		}
+	}
+	check(i.ID, m.Target, m.Token, "")
+	for _, phase := range []string{"aborted", "preparing", "prepared"} {
+		m.Phase = phase
+		if err := f.st.PutMigration(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		if phase == "aborted" {
+			check(i.ID, m.Target, m.Token, "")
+			continue
+		}
+		check(i.ID, m.Target, m.Token, m.OffsiteBinding)
+		check("replacement", m.Target, m.Token, "")
+		check(i.ID, "other", m.Token, "")
+		check(i.ID, m.Target, "fresh", "")
+	}
+	args := []string{"migration", "prepare", i.Name, m.Target, m.Token}
+	// The scheduled policy is now absent. Direct recovery must revalidate it;
+	// neither kind of coordinator may rely on the saved preflight.
+	for _, tc := range []struct{ via, flag, want string }{
+		{"", "", "offsite store or policy mismatch"},
+		{"", "scheduled", "requires a migration coordinator"},
+		{"front", "", "missing offsite preflight"},
+		{"front", "scheduled", "offsite store or policy mismatch"},
+		{"front", "disabled", "migration already exists"},
+	} {
+		cmd := args
+		if tc.flag != "" {
+			cmd = append(cmd, "--expect-offsite", tc.flag)
+		}
+		if _, err := f.a.cmdMigration(ctx, f.actor, cmd, tc.via); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+	}
+	if got, err := f.st.GetMigration(ctx, i.ID); err != nil || got != m {
+		t.Fatal("rejected retries changed fence", got, err)
+	}
+}
+
+func TestIndexedPrepareRequiresCoordinator(t *testing.T) {
+	ctx := t.Context()
+	f := newCacheStopReconcileFixture(t, ctx)
+	i := serviceTestInstance("demo", model.StateReady, time.Now().UTC())
+	i.ID, i.StartRequestID, i.StartBootID, i.FirecrackerPID = uuid.NewString(), uuid.NewString(), uuid.NewString(), os.Getpid()
+	if err := f.st.CreateInstance(ctx, i); err != nil {
+		t.Fatal(err)
+	}
+	j := model.PreCopy{ID: uuid.NewString(), InstanceID: i.ID, Name: i.Name, StartID: i.StartRequestID, Target: "target", CoordinatorLogin: f.actor.UserLogin,
+		Confirmed: uuid.NewString(), Inventory: strings.Repeat("a", 64), DiskSets: true}
+	args := []string{"migration", "prepare", i.Name, j.Target, j.ID, "--expect", i.ID, "--expect-start", j.StartID, "--expect-generation", j.Confirmed}
+	for _, verify := range []string{"incremental", ""} { // Full verification has no index mode.
+		j.BlockVerify = verify
+		if err := f.st.SavePreCopy(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.a.cmdMigration(ctx, f.actor, args, ""); err == nil || !strings.Contains(err.Error(), "target verification") {
+			t.Fatalf("manual prepare (block verify %q): %v", verify, err)
+		}
+	}
+	// Both coordinators must reach the provisioner's generation check.
+	args[len(args)-1] = "stale"
+	args = append(args, "--expect-offsite", "disabled")
+	local := front.Host{Name: f.a.cfg.Hostname}
+	if err := (migrationTransport{f.a}).Run(ctx, local, f.actor, args, nil, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "pre-copy changed before cutover") {
+		t.Fatalf("local prepare: %v", err)
+	}
+	j.Coordinator = "srv-front"
+	if err := f.st.SavePreCopy(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.a.cmdMigration(ctx, f.actor, args, j.Coordinator); err == nil || !strings.Contains(err.Error(), "pre-copy changed before cutover") {
+		t.Fatalf("forwarded prepare: %v", err)
+	}
+	if _, err := f.st.GetMigration(ctx, i.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("source fenced: %v", err)
+	}
+}
+
+func TestMigrationDiscardTargetRequiresDirectAdmin(t *testing.T) {
+	ctx := t.Context()
+	f := newCacheStopReconcileFixture(t, ctx)
+	admin := model.Actor{UserLogin: "ops@example.com"}
+	f.a.cfg.AdminUsers = []string{admin.UserLogin}
+	args := []string{"migration", "discard-target", f.i.Name, "token", uuid.NewString(), "--confirm-source-not-completed"}
+	if _, err := f.a.cmdMigration(ctx, f.actor, args, ""); err == nil || !strings.Contains(err.Error(), "direct admin") {
+		t.Fatalf("owner discard: %v", err)
+	}
+	if _, err := f.a.cmdMigration(ctx, admin, args, "frontend"); err == nil || !strings.Contains(err.Error(), "direct admin") {
+		t.Fatalf("forwarded discard: %v", err)
+	}
+	if _, err := f.a.cmdMigration(ctx, admin, args[:5], ""); err == nil || !strings.Contains(err.Error(), "usage:") {
+		t.Fatalf("missing confirmation: %v", err)
+	}
+	if _, err := f.a.cmdMigration(ctx, admin, args, ""); err == nil || !strings.Contains(err.Error(), "UUID mismatch") {
+		t.Fatalf("stale admin discard: %v", err)
+	}
+}
+
+func TestMigrationReturnRepairRequiresDirectAdmin(t *testing.T) {
+	ctx := t.Context()
+	f := newCacheStopReconcileFixture(t, ctx)
+	admin := model.Actor{UserLogin: "ops@example.com"}
+	f.a.cfg.AdminUsers = []string{admin.UserLogin}
+	args := []string{"migration", "return", f.i.Name, "token", "--repair"}
+	if _, err := f.a.cmdMigration(ctx, f.actor, args, ""); err == nil || !strings.Contains(err.Error(), "direct admin") {
+		t.Fatalf("owner repair: %v", err)
+	}
+	if _, err := f.a.cmdMigration(ctx, admin, args, "frontend"); err == nil || !strings.Contains(err.Error(), "direct admin") {
+		t.Fatalf("forwarded repair: %v", err)
+	}
+	if _, err := f.a.cmdMigration(ctx, admin, args, ""); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("direct admin did not reach migration lookup: %v", err)
 	}
 }
 

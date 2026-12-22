@@ -1,9 +1,0 @@
-[Unit]
-Description=Weekly srv restore drill and retention
-
-[Timer]
-OnCalendar=Sun *-*-* 12:00:00 UTC
-Persistent=true
-
-[Install]
-WantedBy=timers.target

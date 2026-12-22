@@ -119,6 +119,7 @@ func (b RootFSBinding) Valid() bool {
 
 type Instance struct {
 	ID              string
+	BackupSeriesID  string `json:"-"`
 	Name            string
 	Kind            string
 	Image           string
@@ -156,6 +157,14 @@ type Instance struct {
 	DeletedAt       *time.Time
 	UpdatedAt       time.Time
 	GuestNetwork    string `json:",omitempty"`
+}
+
+// BackupSeries preserves pre-migration history without reusing local IDs.
+func (i Instance) BackupSeries() string {
+	if i.BackupSeriesID != "" {
+		return i.BackupSeriesID
+	}
+	return i.ID
 }
 
 // GuestTailnet reports whether the guest enrolls in the tailnet. Only

@@ -1,11 +1,11 @@
 # Back up individual VMs over SSH, to S3 or to a directory
 
-Use `ssh srv backup create NAME --store STORE` as an admin. Without `--store`, `backup create` makes a [local backup](backup-and-restore.md). Give each VM backup store a dedicated directory or bucket prefix. Keep it separate from [whole-host archives](external-backups.md) and [cold disks](../reference/operations.md#optional-cold-disks-over-ssh), which use Btrfs send/receive and different SSH commands.
+Use `ssh srv backup create NAME --store STORE` as an admin. Without `--store`, `backup create` makes a [local backup](backup-and-restore.md). Give each VM backup store a dedicated directory or bucket prefix. Keep it separate from [cold disks](../reference/operations.md#optional-cold-disks-over-ssh), which use Btrfs send/receive and different SSH commands.
 
 One generation covers the root disk, included data volumes and any database dump. Recovery needs its manifest and every object it references, but no earlier generation. A directory on the same host does not protect against host loss.
 
-- srv captures Btrfs images by reflink. The manifest lists images and dumps as ordered sequences of parts, each up to 16 MiB before zstd compression. srv reuses parts with the same SHA-256 and checks each part and the complete payload during recovery.
-- For LVM and RAW disks, srv reads each device or snapshot in full and uses desync to upload missing 1 MiB chunks. The index is `rootfs.caibx` for an LVM root and `volume-ID.caibx` for a data disk. Multiple generations and VMs can share those chunks.
+- srv pins Btrfs images by reflink. Btrfs, LVM and RAW disks share desync chunks of 1 MiB. The index is `rootfs.caibx` for a root disk and `volume-ID.caibx` for a data disk. Only missing chunks need uploading. LVM Thin and Btrfs can also skip unchanged source reads.
+- Application dumps and disks above the classic index limit use parts of up to 16 MiB before zstd compression. srv checks each part and the complete payload during recovery. Old image backups remain readable.
 
 ## Configure the store on the srv host
 
@@ -64,7 +64,9 @@ On the client, replace the `remote` entry in `/etc/srv/backup-stores.json` with 
 
 Use absolute paths, mode 0600 and an SSH private key without a passphrase. Verify the host key independently and pin it in OpenSSH `known_hosts` format. The Go client connects directly to `user@host` or `user@host:port` (bracket IPv6 addresses). It does not use `ssh_config` or an agent. The `store` value must match the forced command. The local alias for `--store remote` can differ.
 
-Each operation holds an exclusive directory lock over one SSH connection. Local maintenance uses the same lock. A busy store rejects the second operation. After a disconnect, let the server process exit and retry the operation. Configure `ClientAliveInterval` and `ClientAliveCountMax` in sshd to detect unreachable clients. Never remove individual chunks to free space.
+Backup and maintenance operations hold an exclusive directory lock over one SSH connection. Local maintenance uses the same lock. The migration identity probe can read only the two store markers and needs no lock. A busy store rejects a second locked operation. After a disconnect, let the server process exit and retry the operation. Configure `ClientAliveInterval` and `ClientAliveCountMax` in sshd to detect unreachable clients. Never remove individual chunks to free space.
+
+All three SSH roles can run `restore-test`. Only `full` can issue or revoke a receipt for the latest generation. A successful test with a restricted key does not authorize expiration.
 
 ## Create and check a backup
 
@@ -119,7 +121,51 @@ SRV_TRANSFER_STANDALONE=1 srv-store --extract-dump /recovery "$ID" > database.du
 
 Wait for the command to succeed before importing the dump. A failed check can leave a partial file.
 
+## Choose how to back up Btrfs images
+
+With a configured `store_id`, srv defaults to incremental reads for Btrfs and Thin. Without it, srv reads all disks in full. Upgrade the runner, backend and recovery tools on every participating host first. Test a restore before changing retention.
+
+| `image_mode` | What srv reads | What the store keeps |
+| --- | --- | --- |
+| `full` (default without ID) | Entire image | desync chunks and index |
+| `delta` (default with ID) | First the entire image, then changed 4 MiB blocks | desync chunks, complete index and verification hashes |
+
+For `delta`, initialize the store as described below. Use a Btrfs filesystem for the instance directory and its parent, with Linux 6.0 or newer and btrfs-progs supporting `send --proto 2 --no-data`. The runner compares two read-only snapshots locally after thaw. No send stream goes to the store. Budget for old extents retained by one reference per disk and store plus a candidate during capture. After migration or loss of the local reference, expect a full read. A restore never needs that reference.
+
+To stop comparing snapshots, let running jobs finish and set `"image_mode": "full"`. The hourly cleanup removes local image references for disabled or removed stores. Keep a valid stores file (use `{}` when retiring the last store). Old parts and new chunks coexist until retention removes unused objects, so allow space for both. The 256 MiB index limit covers about 5.33 TiB per disk with verification hashes or 6.4 TiB without them. Above the first limit srv falls back to full reads, above the second to parts. Dumps always use parts.
+
 ## Schedule backups and retention
+
+Upgrade all readers, backends, runners, migration coordinators and SSH store helpers first. Stop the old timer and exclude old writers and cleanup jobs from this store. Use an SSH `full` role for policy maintenance. **Do not initialize a store until you have checked its mount or bucket prefix.** Initialization writes a random identity and protects the store from blanket expiration. It leaves existing generations intact.
+
+1. Run `ssh srv backup init --store remote` once. On each backend add the returned UUID as `"store_id"` to the `remote` entry. Repeat the command to verify the same store on every host. A second independent local directory is not a shared store.
+2. On Thin, the first run reads each disk in full and keeps a read-only local reference. Subsequent runs use `thin_delta` and read only the affected 4 MiB blocks, including discards. Set `"incremental": false` to disable this independently of Btrfs. Migration, missing references, invalid deltas or a seven-day-old full read can require another full scan. Check `source_bytes`, `uploaded_bytes` and `fallback` in `--json backup list NAME --store remote`.
+3. Install `/etc/srv/backup-policies.json` as a private regular file (0600) on each backend. Its presence enables the scheduler. This example backs up normal VMs daily, captures `db` every six hours with the configured freeze hook and skips `scratch`. Orbs never participate.
+
+```json
+{
+  "default": "daily",
+  "policies": {
+    "daily": {"store":"remote", "every_hours":24, "keep_days":30, "restore_test_days":7},
+    "database": {"store":"remote", "every_hours":6, "keep_days":90, "restore_test_days":2, "freeze":true}
+  },
+  "overrides": {"db":"database", "scratch":"exclude"}
+}
+```
+
+Run `ssh srv backup schedule` directly on the backend. The scheduler checks inventory about once a minute and processes one VM at a time. Slots start at multiples of `every_hours` since the Unix epoch. After downtime, srv catches up only the current slot. The store serializes publication per series and slot. A busy VM, uncertain ownership, cold disk, saved RAM or unmet volume or hook requirement can defer the backup. srv never stops a VM for this job. A configured dump runs for every new capture.
+
+`ssh srv backup schedule --dry-run` checks replacement data and previews expiration. A scheduled restore test writes and rereads one temporary disk at a time, including the first run. Allow space for the largest disk in the service's temporary directory. The test does not boot a guest. Expiration requires a current successful test and a full check of the replacement. srv retains the newest generation, generations without the matching policy fingerprint and backups of VMs no longer scheduled. Check for retained history after changing policies. `purge` remains a separate administrative decision.
+
+After capture, srv groups maintenance by store. It checks the owner and policy again before expiration and sweeps unused objects once for the batch. If store maintenance fails, srv retries it after 15 minutes or at the next slot, whichever comes first. A maintenance retry in the same slot skips the completed upload.
+
+Migration requires both hosts to agree on the store identity, alias, policy and hooks. Each host uses its own credentials. Only a confirmed migration carries the series forward. A pending migration start grant defers scheduled capture. Restores and names reused after deletion start new series. When retrying a direct migration, repeat the original storage selection, including `--storage` if specified.
+
+If confirmation was interrupted after source completion, keep the source record and retry `ssh srv migrate confirm-series NAME` on the source coordinator (or `migrate confirm-series SOURCE/NAME` through the original frontend). This checks both records without importing or starting the guest again.
+
+To roll back scheduling, remove the policy file from all participating hosts and let active jobs finish. Set `incremental` to `false` and `image_mode` to `full` for future full captures. Keep compatible readers for v2 generations. Do not restart an older vacuum against this store.
+
+### Legacy timer for unmanaged stores only
 
 Set up a noninteractive SSH admin alias with a pinned host key for the timer user (root by default). Point `SRV_ADMIN` **directly at the srv backend** that hosts every VM in `BACKUP_VMS`. The example script does not pass `--host`, which `srv-front` requires for `restore-test` and `vacuum`. List at least one VM in `/etc/srv/offsite.env`:
 
@@ -167,5 +213,7 @@ ssh srv backup purge --store remote --instance-id UUID --confirm --wait
 ```
 
 ## Recover an interrupted operation
+
+If publication succeeded but the local Thin reference was never confirmed, the next capture reads the affected disk in full. Replaying the same scheduled slot reuses its published generation. For an interrupted ownership transfer, follow [migration recovery](../getting-started/multi-host.md#interrupted-migrations) before allowing another writer.
 
 Retry a busy VM or store later. After a crash or uncertain S3 write, the prefix may retain `.lock`. Stop all clients and timers sharing the prefix, confirm no requests are still in flight, then remove only that stale S3 object. Never remove a directory lock file while it may be held. List and verify the latest generation before retrying: an unlock error can follow a successful upload or import. Check for an existing stopped destination before repeating a restore.

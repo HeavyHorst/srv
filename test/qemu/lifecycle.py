@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import tempfile
 
 
 def prepare(args, base, root):
@@ -26,6 +27,8 @@ def prepare(args, base, root):
     if args.mode in ('orb-cold', 'cluster'):
         shutil.copy2(args.guest_kernel, root / 'new')
         return
+    if os.environ.get('SRV_QEMU_IMAGE_100') == '1':
+        (root / 'image-100').touch()
     subprocess.run(['go', 'build', '-o', inner / 'freeze', './cmd/srv-backup-freeze'],
                    cwd=Path(__file__).resolve().parents[2], check=True,
                    env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'})
@@ -37,6 +40,34 @@ def prepare(args, base, root):
 
 
 def run(base, guest, args, archive):
+    if os.environ.get('SRV_QEMU_IMAGE_COW') == '1':
+        data = base / 'data'
+        with data.open('xb') as f:
+            f.truncate(4096 << 20)
+        subprocess.run(['mkfs.btrfs', '-q', data], check=True)
+        with guest(args, archive, base / 'cow.log', 'life-cow', disk=data) as a:
+            a.until('OFFSITE-COW stage=deleted ', timeout=500)
+            a.until('SRV-PASS cow')
+        return
+    # SRV_QEMU_OFFSITE_100G=1 selects a larger virtual LV, not a larger PV.
+    # Release this host's disks before creating the mixed-volume fixtures.
+    large = os.environ.get('SRV_QEMU_OFFSITE_100G') == '1'
+    phase = 'offsite-large' if large else 'offsite'
+    with tempfile.TemporaryDirectory(dir=base) as tmp:
+        disks = []
+        for name, mib in (('data', 4096), ('raw', 32), ('pv', 768)):
+            path = Path(tmp) / name
+            with path.open('xb') as f:
+                f.truncate(mib << 20)
+            disks.append(path)
+        subprocess.run(['mkfs.btrfs', '-q', disks[0]], check=True)
+        with guest(args, archive, base / 'offsite.log', 'life-' + phase, extra_disks=disks) as a:
+            rounds = 119 if os.environ.get('SRV_QEMU_IMAGE_100') == '1' else 7
+            a.until(f'OFFSITE-IMAGE verified={rounds} cleaned', timeout=900 if rounds > 7 else 180)
+            for stage in ('full', 'unchanged', 'scatter', 'discard'):
+                a.until(f'OFFSITE-THIN stage={stage} ', timeout=3600 if large else 180)
+            a.until('SRV-PASS ' + phase)
+
     # Only this disposable host sees the RAW disk and LVM physical volume.
     data, raw, pv = base / 'data', base / 'raw', base / 'pv'
     # Restore keeps both 384 MiB XFS LVs until the journal commits.
@@ -47,6 +78,7 @@ def run(base, guest, args, archive):
     with guest(args, archive, base / 'volumes.log', 'life-volumes', extra_disks=(data, raw, pv)) as a:
         a.until('--- PASS: TestBlockJailIntegration (')
         a.until('--- PASS: TestBackupPoolPressureIntegration (')
+        a.until('--- PASS: TestQEMUMigrationSnapshots (')
         a.until('--- PASS: TestRestoreCrashRecovery (')
         for cut in ('root-only', 'cloning', 'prepared', 'partial', 'root', 'exchange', 'committed'):
             a.until(f'--- PASS: TestRestoreCrashRecovery/{cut} (')
@@ -68,7 +100,6 @@ def run(base, guest, args, archive):
             f.truncate(mib << 20)
     subprocess.run(['mkfs.btrfs', '-q', fresh], check=True)
     with guest(args, archive, base / 'recovery.log', 'life-recovery', extra_disks=(fresh, data, newpv)) as b:
-        b.until('--- PASS: TestExternalLifecycleExport (')
         for pool in ('thin', 'fast'):
             for state in ('stopped', 'live'):
                 b.until(f'--- PASS: TestQEMULifecycle/recovery-{pool}/{state} (')

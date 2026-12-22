@@ -890,7 +890,9 @@ func startReceiptSocketProcess(t *testing.T, cfg ServerConfig, name string, env 
 	t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if _, err := os.Stat(path); err == nil {
+		// bind creates the socket file before listen accepts connections.
+		if conn, err := net.DialTimeout("unix", path, time.Second); err == nil {
+			conn.Close()
 			return cmd.Process.Pid, done
 		}
 		if time.Now().After(deadline) {

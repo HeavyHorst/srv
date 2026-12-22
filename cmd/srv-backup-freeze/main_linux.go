@@ -1,4 +1,4 @@
-// srv-backup-freeze holds guest filesystems frozen for a host snapshot.
+// srv-backup-freeze holds guest filesystems frozen during VM backup capture.
 package main
 
 import (

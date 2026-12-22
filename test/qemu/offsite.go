@@ -43,7 +43,8 @@ func image(ctx context.Context, w io.Writer, n int, interrupt bool) error {
 	for i := range n {
 		if interrupt && i == n-1 {
 			// The four upload workers can still be finishing their Put calls.
-			for count("chunks/*/*") != first+batch || count(".tmp-*") != 8 {
+			// The four-byte rootfs occupies a separate desync chunk.
+			for count("chunks/*/*") != 1+first+batch || count(".tmp-*") != 8 {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -67,11 +68,11 @@ func image(ctx context.Context, w io.Writer, n int, interrupt bool) error {
 
 func create(ctx context.Context, s *offsite.Store, n int, interrupt bool) string {
 	info, err := s.Create(ctx, "vm", func(save offsite.SaveDisk) (json.RawMessage, error) {
-		if err := save("rootfs", 4, false, func(_ context.Context, w io.Writer) error { _, err := io.WriteString(w, "root"); return err }); err != nil {
+		if err := save("rootfs", 4, func(_ context.Context, w io.Writer) error { _, err := io.WriteString(w, "root"); return err }); err != nil {
 			return nil, err
 		}
 		meta := fmt.Sprintf(`{"instance":{"name":"vm","id":"01d5dbaf-90a3-43c5-a3c3-431590e772fd","rootfs_size_bytes":4},"volumes":[{"id":"db","size_bytes":%d}]}`, n*chunk)
-		return json.RawMessage(meta), save("volume-db", int64(n*chunk), true, func(work context.Context, w io.Writer) error {
+		return json.RawMessage(meta), save("volume-db", int64(n*chunk), func(work context.Context, w io.Writer) error {
 			return image(work, w, n, interrupt)
 		})
 	})

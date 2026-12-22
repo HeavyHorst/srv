@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
@@ -31,22 +33,16 @@ func snapshotRequests(i model.Instance, volumes []VolumeInfo) []vmrunner.BlockRe
 	return requests
 }
 
-func (m *backupManifest) sealTree(ctx context.Context, dest string) error {
+func sealBackupTree(ctx context.Context, dest string) error {
 	if err := storage.SnapshotSubvolume(ctx, dest+".work", dest, true); err != nil {
 		return err
 	}
-	id, err := storage.InspectSubvolume(ctx, dest)
-	if err != nil {
-		return err
-	}
-	m.Trees[filepath.Base(dest)] = id.UUID
 	return removePathAll(dest + ".work")
 }
 
 // Only the exact read-only tree published for this generation may supply
 // unchanged bytes. A replacement at the same path is not a valid parent.
-func (p *Provisioner) previousTrees(ctx context.Context, inst model.Instance, dir string) (string, map[string]string) {
-	trees := make(map[string]string)
+func (p *Provisioner) previousTrees(ctx context.Context, inst model.Instance, dir string, pools []string) (string, map[string]*backupDelta) {
 	entries, err := os.ReadDir(filepath.Dir(dir))
 	if err != nil {
 		return "", nil
@@ -57,16 +53,39 @@ func (p *Provisioner) previousTrees(ctx context.Context, inst model.Instance, di
 			continue
 		}
 		m, base, err := p.readBackupManifest(inst.Name, e.Name())
-		if err != nil || m.ID != e.Name() || m.Instance.ID != inst.ID || m.Instance.Name != inst.Name || uuid.Validate(m.Generation) != nil {
-			continue
+		if err != nil || m.Version != indexedBackupVersion || m.Instance.ID != inst.ID || m.checkBackupTrees(ctx, base) != nil {
+			return "", nil
 		}
-		for _, tree := range []string{"disk", "volumes"} {
-			path := filepath.Join(base, tree)
-			if id, err := storage.InspectSubvolume(ctx, path); err == nil && id.UUID != "" && id.UUID == m.Trees[tree] && storage.RequireReadonly(ctx, path) == nil {
-				trees[tree] = path
+		// Include the local Btrfs store and both sets of LV pools. An
+		// unreadable policy requires a full copy, not a guessed default.
+		age, err := vmrunner.FullVerifyAge(slices.Concat([]string{""}, pools, m.Pools)...)
+		verified := m.lastFullVerification(base)
+		if err != nil || !freshBackup(verified, time.Now(), age) {
+			return "", nil
+		}
+		deltas := make(map[string]*backupDelta)
+		for _, d := range m.backupDisks() {
+			if err := d.checkIndex(base); err != nil {
+				return "", nil
+			}
+			if slices.Contains(m.Index.Parents, d.ID) {
+				deltas[d.ID] = &backupDelta{base: base, disk: d, verified: verified, maxAge: age}
 			}
 		}
-		return m.Generation, trees
+		if len(deltas) == 0 {
+			return "", nil
+		}
+		epoch := backupEpoch(base)
+		if epoch == "" {
+			epoch = uuid.NewString()
+			if err := publishBackupEpoch(base, epoch); err != nil {
+				return "", nil
+			}
+		}
+		for _, delta := range deltas {
+			delta.epoch = epoch
+		}
+		return m.Generation, deltas
 	}
 	return "", nil
 }
@@ -76,7 +95,7 @@ type backupReleaser interface {
 }
 
 func (p *Provisioner) releaseLocalLVs(ctx context.Context, m backupManifest, invalidate bool) error {
-	if m.Generation == "" {
+	if m.Generation == "" || m.Version == indexedBackupVersion && len(m.Pools) == 0 {
 		return nil
 	}
 	runner, ok := p.vmRunner.(backupReleaser)
@@ -95,14 +114,19 @@ func (p *Provisioner) captureLocalLVs(ctx context.Context, m *backupManifest, di
 	if !ok {
 		return nil, errors.New("runner lacks grouped LV backup support")
 	}
-	previous, trees := p.previousTrees(ctx, m.Instance, dir)
+	for _, q := range requests {
+		m.Pools = append(m.Pools, q.Block.Storage)
+	}
+	previous, candidates := p.previousTrees(ctx, m.Instance, dir, m.Pools)
+	m.Index = &backupIndex{}
+	m.deltas = make(map[string]*backupDelta)
 	parents := make(map[string]string)
 	files := make(map[string]*os.File)
 	created := make(map[string]bool)
 	for _, q := range requests {
-		tree, rel, leaf := "volumes", filepath.Join(q.ID, "data.img"), ".lv-"+q.ID
+		tree, leaf := "volumes", ".lv-"+q.ID
 		if q.ID == vmrunner.RootClaimID(m.Instance.ID) {
-			tree, rel, leaf = "disk", backupRootFSName, backupRootFSName
+			tree, leaf = "disk", backupRootFSName
 		}
 		stage := filepath.Join(dir, tree+".work")
 		if !created[tree] {
@@ -117,13 +141,11 @@ func (p *Provisioner) captureLocalLVs(ctx context.Context, m *backupManifest, di
 		}
 		defer f.Close()
 		files[q.ID] = f
-		if trees[tree] != "" {
-			base, err := storage.OpenNoSymlinks(filepath.Join(trees[tree], rel), unix.O_RDONLY|unix.O_NONBLOCK)
-			if err == nil {
-				if st, err := base.Stat(); err == nil && st.Mode().IsRegular() && st.Size() == q.Block.SizeBytes && unix.IoctlFileClone(int(f.Fd()), int(base.Fd())) == nil {
-					parents[q.ID] = previous
-				}
-				base.Close()
+		if checksummedBackupLV(f) {
+			m.Index.Parents = append(m.Index.Parents, q.ID)
+			if delta := candidates[q.ID]; delta != nil && delta.disk.Size == q.Block.SizeBytes && delta.clone(f) {
+				parents[q.ID] = previous
+				m.deltas[q.ID] = delta
 			}
 		}
 		if parents[q.ID] == "" {
@@ -136,9 +158,10 @@ func (p *Provisioner) captureLocalLVs(ctx context.Context, m *backupManifest, di
 		}
 	}
 	buf, old := make([]byte, len(zeroBlock)), make([]byte, len(zeroBlock))
-	m.Generation, m.Trees = uuid.NewString(), make(map[string]string)
+	var window storage.WriteWindow
+	m.Generation = uuid.NewString()
 	err := runner.BackupBlocks(ctx, m.Instance.Name, m.Generation, requests, parents, func(id string, off, length int64, data io.Reader) error {
-		return applyLVRange(ctx, files[id], parents[id] != "", off, length, data, buf, old)
+		return applyLVRangeWindow(ctx, files[id], m.deltas[id], off, length, data, buf, old, &window)
 	})
 	if err != nil {
 		return nil, err
@@ -149,25 +172,38 @@ func (p *Provisioner) captureLocalLVs(ctx context.Context, m *backupManifest, di
 		}
 	}
 	if created["disk"] {
-		if err := m.sealTree(ctx, filepath.Join(dir, "disk")); err != nil {
+		if err := sealBackupTree(ctx, filepath.Join(dir, "disk")); err != nil {
 			return nil, err
 		}
 	}
-	return func() error { return runner.ConfirmBackup(ctx, m.Instance.Name, m.Generation, requests) }, nil
+	return func() error {
+		if err := m.checkParentAge(time.Now()); err != nil {
+			return err
+		}
+		return runner.ConfirmBackup(ctx, m.Instance.Name, m.Generation, requests)
+	}, nil
 }
 
 // The runner bounds and orders frames. Full streams over a reflink compare
 // locally, so unchanged extents stay shared even without thin tracking.
-func applyLVRange(ctx context.Context, f *os.File, cloned bool, off, length int64, data io.Reader, buf, old []byte) error {
+func applyLVRange(ctx context.Context, f *os.File, delta *backupDelta, off, length int64, data io.Reader, buf, old []byte) error {
+	return applyLVRangeWindow(ctx, f, delta, off, length, data, buf, old, &storage.WriteWindow{})
+}
+
+func applyLVRangeWindow(ctx context.Context, f *os.File, delta *backupDelta, off, length int64, data io.Reader, buf, old []byte, window *storage.WriteWindow) error {
+	cloned := delta != nil
 	if data == nil {
 		if !cloned {
 			return nil
 		}
-		return unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, length)
+		if err := unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, length); err != nil {
+			return err
+		}
+		delta.changed(off, length)
+		return nil
 	}
 	read := transfer.Reader(ctx, io.NewSectionReader(f, off, length), transfer.Read, "")
 	var write io.Writer
-	var checked int64
 	for length > 0 {
 		n := min(int64(len(buf)), length)
 		block := buf[:n]
@@ -191,21 +227,15 @@ func applyLVRange(ctx context.Context, f *os.File, cloned bool, off, length int6
 			if write == nil {
 				write = transfer.Writer(ctx, io.NewOffsetWriter(f, off), transfer.Write, "")
 			}
-			if off+n > checked {
-				// Budget at most 8 MiB. Near the runtime floor only the
-				// current block must fit: the rest may be holes or shared.
-				window := min(length, 8<<20)
-				if err := storage.CheckDiskSpace(f.Name(), window); err != nil {
-					if window == n || storage.CheckDiskSpace(f.Name(), n) != nil {
-						return err
-					}
-					window = n
-				}
-				checked = off + window
+			if err := window.Reserve(f, n); err != nil {
+				return err
 			}
 			if _, err := write.Write(block); err != nil {
 				return err
 			}
+		}
+		if cloned && !unchanged {
+			delta.changed(off, n)
 		}
 		off += n
 		length -= n

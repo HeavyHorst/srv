@@ -22,7 +22,7 @@ ssh srv -- --json status
 ssh srv help
 ssh srv help volume create
 ssh srv -- --json help | jq -r '.commands[] | select(.allowed) | .synopsis'
-ssh srv -- --json help external-backup restore-vm
+ssh srv -- --json help backup create
 ```
 
 Text and JSON use the same catalog. Each entry reports its syntax, purpose,
@@ -85,7 +85,7 @@ stops the runtime, removes any remote cold disk without hydration, and only mark
 the instance deleted after cleanup succeeds. Once cleanup has begun, a failure
 leaves it `deleting`; background reconciliation or another `delete` resumes the
 same request. A preflight rejection need not change the instance's state. All backups
-(including legacy Orb backups), project templates and shared host snapshots are
+(including legacy Orb backups) and project templates are
 retained. A fresh `delete NAME` selects the current incarnation: automation replaying
 an old request after name reuse must use `delete NAME --expect …` instead. Bound
 deletion and receipt queries require an explicit `--host` through srv-front.
@@ -242,7 +242,7 @@ Supports `--json` and backend-qualified names through srv-front. Mutations on
 native Orbs require admin access. `start`, migration preparation, export,
 backup/restore, template creation, resize and fsck hydrate automatically when
 needed. Offline commands still require a stopped instance; migration can stop
-the source itself. Host snapshots still require explicit hydration and purge. See
+the source itself. See
 [configuration, outage behavior and recovery](operations.md#optional-cold-disks-over-ssh).
 
 ## Resize command
@@ -279,8 +279,7 @@ If ext4 repair fails during growth, leave the VM stopped. Have the host admin
 repair the verified LV offline, then retry the same resize. Never shrink the LV
 or clear the pending operation by hand.
 
-Finish pending moves and kernel upgrades before a host snapshot. Local VM
-restore keeps the current root pool. For managed roots, specify `--storage`
+Local VM restore keeps the current root pool. For managed roots, specify `--storage`
 on import, offsite restore and cold migration. Choose a destination alias or
 `btrfs`. Pre-copy still requires an image root. Cold hydration needs the
 original pool mapping. See [backup space and restore targets](../tasks/volumes.md#restore-to-a-specific-disk).
@@ -324,26 +323,6 @@ Backup and restore commands support normal VMs only. Orbs reject these
 commands, including for admins. Old Orb backups remain untouched even when the Orb
 is deleted; clean them up manually if desired. Project templates remain supported.
 
-`snapshot create` is an admin command for a local [host snapshot](../tasks/host-snapshots.md).
-Stop VMs with included RAW or `offline` volumes first.
-
-### External backups (admin only)
-
-Configure [restricted backup roles](../tasks/external-backups.md#admin-commands-over-ssh)
-first. Use `--host HOST` on the frontend. These commands require a non-PTY
-session and do not support `--json`.
-
-| Command | Description |
-| --- | --- |
-| `external-backup run` | Start a host backup and wait for the vault receipt |
-| `external-backup status` | Show the last acknowledged source checkpoint |
-| `external-backup list` | Show generations, receipts, depths and parents |
-| `external-backup verify ID RECEIPT` | Check the chain including all file hashes |
-| `external-backup restore-test ID RECEIPT` | Reconstruct and check a disposable host tree |
-| `external-backup export-vm ID RECEIPT NAME` | Stream one portable VM to stdout |
-| `external-backup restore-vm ID RECEIPT NAME [--storage POOL] [--pool POOL\|--fixed-memory] [--volume-storage ID=POOL]... [--confirm-raw-overwrite]` | Import one stopped VM without replacing an existing instance. See [restore targets](../tasks/volumes.md#restore-to-a-specific-disk). |
-| `external-backup maintain [--apply]` | Preview expiry, or test the latest restore and prune |
-
 ## Project templates
 
 | Command | Description |
@@ -383,7 +362,6 @@ cold migration, host-qualified names, and `node list` across servers, see the
 | `pool inspect <name>` | Admin-only show a memory pool and its member VMs |
 | `pool delete <name>` | Admin-only delete an empty memory pool |
 | `status` | Admin-only host capacity and allocation summary |
-| `snapshot create` | Admin-only host-local [readonly root-and-disk snapshot bundle](../tasks/host-snapshots.md) with a manifest |
 | `wazuh enable <name>` | Admin-only opt a tailnet VM in to Wazuh enrollment; VMs are opted out by default ([Wazuh agent](../../images/arch-base/README.md#wazuh-agent)) |
 | `wazuh disable <name>` | Admin-only opt a tailnet VM out of Wazuh enrollment again |
 

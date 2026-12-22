@@ -206,6 +206,10 @@ func sshPipe(ctx context.Context, f *os.File) (*os.File, error) {
 // Keep throttled copies separate from Cmd.Wait. A child failure must cancel
 // outstanding grants, and successful exit must not truncate a slow final copy.
 func runPipeline(ctx context.Context, forcedOperation string, in io.Reader, out io.Writer, commands ...[]string) error {
+	return runStreamPipeline(ctx, forcedOperation, in, out, nil, commands...)
+}
+
+func runStreamPipeline(ctx context.Context, forcedOperation string, in io.Reader, out io.Writer, receive *deltaState, commands ...[]string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmds := make([]*exec.Cmd, len(commands))
@@ -249,7 +253,7 @@ func runPipeline(ctx context.Context, forcedOperation string, in io.Reader, out 
 				from = "ssh"
 			}
 			if f, ok := in.(*os.File); ok {
-				if directPipelineFile(ctx, from, command[0], f) {
+				if receive == nil && directPipelineFile(ctx, from, command[0], f) {
 					cmd.Stdin = f
 					continue
 				}
@@ -278,6 +282,9 @@ func runPipeline(ctx context.Context, forcedOperation string, in io.Reader, out 
 				defer upstream.Close()
 			}
 			defer w.Close()
+			if receive != nil && i == 0 {
+				return receive.forward(ctx, src, w)
+			}
 			_, err := io.Copy(w, src)
 			return err
 		})

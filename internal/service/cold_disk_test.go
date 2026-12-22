@@ -34,7 +34,6 @@ func TestColdRetentionEligibility(t *testing.T) {
 		state    string
 		disabled bool
 		busy     bool
-		snapshot bool
 		wantDue  bool
 	}{
 		{name: "old", age: 72 * time.Hour, state: model.StateStopped, wantDue: true},
@@ -43,7 +42,6 @@ func TestColdRetentionEligibility(t *testing.T) {
 		{name: "running", age: 72 * time.Hour, state: model.StateReady},
 		{name: "disabled", age: 72 * time.Hour, state: model.StateStopped, disabled: true},
 		{name: "busy", age: 72 * time.Hour, state: model.StateStopped, busy: true},
-		{name: "snapshot", age: 72 * time.Hour, state: model.StateStopped, snapshot: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := loadServiceTestConfig(t, nil)
@@ -61,7 +59,7 @@ func TestColdRetentionEligibility(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			a := &App{cfg: cfg, store: st, log: logger, provisioner: p, snapshotOn: tc.snapshot}
+			a := &App{cfg: cfg, store: st, log: logger, provisioner: p}
 			inst := serviceTestInstance("alpha", tc.state, now.Add(-tc.age))
 			inst.UpdatedAt = now.Add(-tc.age)
 			if err := st.CreateInstance(ctx, inst); err != nil {
@@ -380,18 +378,5 @@ func TestColdDiskMutationsFailClosedWithoutRunner(t *testing.T) {
 				t.Fatalf("failed mutation changed rootfs: %q %v", data, err)
 			}
 		})
-	}
-}
-
-func TestSnapshotRejectsAllColdMarkers(t *testing.T) {
-	for _, marker := range []string{`{"phase":"hot","remote":true}`, `{"phase":"cold","remote":true}`, "invalid"} {
-		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "cold-disk.json"), []byte(marker), 0600); err != nil {
-			t.Fatal(err)
-		}
-		_, err := snapshotDiskImage(dir, true, func(string) (bool, error) { t.Fatal("must reject before probing disk"); return false, nil })
-		if err == nil || !strings.Contains(err.Error(), "cold disk marker") {
-			t.Fatalf("marker %s: %v", marker, err)
-		}
 	}
 }

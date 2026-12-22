@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
+
 	"srv/internal/model"
 	"srv/internal/offsite"
 	"srv/internal/transfer"
@@ -20,6 +22,8 @@ import (
 )
 
 var ErrThawUnconfirmed = errors.New("guest filesystem thaw not confirmed; check the guest before retrying")
+var ErrFreezeStopped = errors.New("--freeze requires a running VM")
+var ErrOfflineVolume = errors.New("offline volume backup requires a stopped VM")
 
 // The guest has its own thaw watchdog. Require a positive acknowledgement:
 // a lost connection or early watchdog expiry invalidates the entire capture.
@@ -77,14 +81,116 @@ func freezeGuest(ctx context.Context, name string, argv []string) (func() error,
 
 // CaptureOffsite runs under the caller's instance lock. Each save must consume
 // its stream synchronously. Without freeze, live captures are per disk only.
-func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []string, save offsite.SaveDisk) (_ json.RawMessage, retErr error) {
+func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []string, save offsite.SaveDisk) (json.RawMessage, error) {
 	vm, err := p.requireBackupVM(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	if err := p.liveMigrationFence(ctx, vm); err != nil {
+	if err := p.CheckSeriesOwner(ctx, vm); err != nil {
 		return nil, err
 	}
+	return p.captureOffsite(ctx, vm, freeze, save, &offsiteCapture{})
+}
+
+type offsiteBlockRunner interface {
+	OffsiteBlocks(context.Context, string, string, string, []vmrunner.BlockRequest, map[string]string, func() error, func(string, int64, bool) error, func(string, int64, int64, io.Reader) error) error
+	FinishOffsiteBlocks(context.Context, string, string, string, []vmrunner.BlockRequest, bool) error
+}
+
+type offsiteImageRunner interface {
+	OffsiteImage(context.Context, vmrunner.OffsiteImageRequest, func(string, int64, bool) error, func(string, int64, int64, io.Reader) error) error
+	FinishOffsiteImages(context.Context, string, string, string, string, bool) error
+}
+
+// Only runners that actually started a capture have a candidate to finish.
+type offsiteCapture struct {
+	opts     offsite.CreateOptions
+	scope    string
+	writer   *offsite.DeltaWriter
+	blocks   offsiteBlockRunner
+	requests []vmrunner.BlockRequest
+	images   offsiteImageRunner
+}
+
+func offsiteScope(storeID, series string) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(storeID+":"+series)).String()
+}
+
+func (p *Provisioner) PruneOffsiteRefs(ctx context.Context, inst model.Instance, images, thin []string) error {
+	r, ok := p.vmRunner.(interface {
+		PruneOffsiteRefs(context.Context, string, string, []string, []string) error
+	})
+	if !ok {
+		return nil
+	}
+	scopes := func(stores []string) []string {
+		keep := make([]string, len(stores))
+		for i, id := range stores {
+			keep[i] = offsiteScope(id, inst.BackupSeries())
+		}
+		return keep
+	}
+	return r.PruneOffsiteRefs(ctx, inst.Name, inst.ID, scopes(images), scopes(thin))
+}
+
+func offsiteKey(inst model.Instance, id string) string {
+	if id == vmrunner.RootClaimID(inst.ID) {
+		return "rootfs"
+	}
+	return "volume-" + id
+}
+
+// The owner check runs before opening the store, so callers can distinguish
+// a local lifecycle fence from a potentially sensitive remote error.
+type OffsiteBlocked struct{ error }
+
+// CreateOffsite holds the caller's instance lock across capture, publication
+// and reference promotion. A replayed slot never calls the capture callback.
+func (p *Provisioner) CreateOffsite(ctx context.Context, inst model.Instance, freeze []string, s *offsite.Store, storeID string, opts offsite.CreateOptions) (offsite.Info, error) {
+	if err := p.CheckOffsiteOwner(ctx, inst); err != nil {
+		return offsite.Info{}, OffsiteBlocked{err}
+	}
+	if storeID != "" || inst.BackupSeriesID != "" {
+		opts.SeriesID = inst.BackupSeries()
+	}
+	c := offsiteCapture{opts: opts}
+	info, err := s.CreateSeries(ctx, inst.Name, opts, func(save offsite.SaveDisk, d *offsite.DeltaWriter) (json.RawMessage, error) {
+		if d != nil {
+			if storeID == "" {
+				return nil, errors.New("incremental backup requires store identity")
+			}
+			c.writer = d
+			c.scope = offsiteScope(storeID, opts.SeriesID)
+		}
+		return p.captureOffsite(ctx, inst, freeze, save, &c)
+	})
+	if c.writer == nil {
+		return info, err
+	}
+	cleanup := context.WithoutCancel(ctx)
+	generation := c.writer.Generation
+	// Both sets follow the same publication decision, even if one runner
+	// confirmation fails. Neither can invalidate the published manifest.
+	published := err == nil && info.ID == generation
+	if c.blocks != nil {
+		err = errors.Join(err, c.blocks.FinishOffsiteBlocks(cleanup, inst.Name, c.scope, generation, c.requests, published))
+	}
+	cleanup, cancel := context.WithTimeout(cleanup, time.Minute)
+	defer cancel()
+	if c.images != nil {
+		err = errors.Join(err, c.images.FinishOffsiteImages(cleanup, inst.Name, inst.ID, c.scope, generation, published))
+	} else if published && opts.ImageMode == "delta" {
+		if r, ok := p.vmRunner.(interface {
+			ClearOffsiteImages(context.Context, string, string, string) error
+		}); ok {
+			err = errors.Join(err, r.ClearOffsiteImages(cleanup, inst.Name, inst.ID, c.scope))
+		}
+	}
+	return info, err
+}
+
+func (p *Provisioner) captureOffsite(ctx context.Context, expected model.Instance, freeze []string, save offsite.SaveDisk, c *offsiteCapture) (_ json.RawMessage, retErr error) {
+	name := expected.Name
 	if err := p.checkDiskBudget(0); err != nil {
 		return nil, err
 	}
@@ -92,8 +198,11 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 	if err != nil {
 		return nil, err
 	}
+	if inst.ID != expected.ID || inst.BackupSeries() != expected.BackupSeries() {
+		return nil, errors.New("backup source changed")
+	}
 	if len(freeze) > 0 && (inst.State != model.StateReady || inst.FirecrackerPID <= 1) {
-		return nil, errors.New("--freeze requires a running VM")
+		return nil, ErrFreezeStopped
 	}
 	root, err := p.volumesDir(name)
 	if err != nil {
@@ -110,7 +219,6 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 	m := portableManifestFromInstance(time.Now().UTC(), inst)
 	// Retention groups generations by VM incarnation, even after name reuse.
 	m.Instance.ID = inst.ID
-	requests := snapshotRequests(inst, volumes)
 	for _, v := range volumes {
 		// Rollback slots, policy and device claims are local to this host.
 		m.Version = max(m.Version, 6)
@@ -145,7 +253,7 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 		}
 		return checkImageSize(dest, size)
 	}
-	var thaw func() error
+	thaw := func() error { return nil }
 	if len(freeze) > 0 {
 		thaw, err = freezeGuest(ctx, name, freeze)
 		if err != nil {
@@ -169,51 +277,11 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 			}
 		}
 	}
-	if thaw != nil || len(requests) > 0 {
-		if len(requests) == 0 {
-			err = thaw()
-		} else {
-			if thaw == nil {
-				thaw = func() error { return nil }
-			}
-			runner, ok := p.vmRunner.(interface {
-				SnapshotBlocks(context.Context, string, []vmrunner.BlockRequest, func() error, func(string, int64, io.Reader) error) error
-			})
-			if !ok {
-				return nil, errors.New("runner lacks grouped LVM snapshots")
-			}
-			group, cancel := context.WithCancel(ctx)
-			defer cancel()
-			err = runner.SnapshotBlocks(group, name, requests, thaw, func(id string, size int64, r io.Reader) error {
-				key := "volume-" + id
-				if id == vmrunner.RootClaimID(inst.ID) {
-					key = "rootfs"
-				}
-				return save(key, size, true, func(work context.Context, w io.Writer) error {
-					stop := context.AfterFunc(work, cancel)
-					defer stop()
-					_, err := io.CopyN(w, r, size)
-					return err
-				})
-			})
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	saveImage := func(id string, size int64) error {
-		return save(id, size, false, func(work context.Context, w io.Writer) error {
-			f, err := os.Open(filepath.Join(stage, id))
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			_, err = io.CopyN(w, transfer.Reader(work, f, transfer.Read, ""), size)
-			return err
-		})
+	if err := p.captureOffsiteBlocks(ctx, inst, snapshotRequests(inst, volumes), thaw, save, c); err != nil {
+		return nil, err
 	}
 	if !m.ManagedRoot {
-		if err := saveImage("rootfs", inst.RootFSSizeBytes); err != nil {
+		if err := p.saveOffsiteImage(ctx, inst, stage, "rootfs", inst.RootFSSizeBytes, save, c); err != nil {
 			return nil, err
 		}
 	}
@@ -223,9 +291,9 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 		}
 		id := "volume-" + v.ID
 		if v.Block.Token == "" {
-			err = saveImage(id, v.SizeBytes)
+			err = p.saveOffsiteImage(ctx, inst, stage, id, v.SizeBytes, save, c)
 		} else if !snapshotLV(v) {
-			err = save(id, v.SizeBytes, true, func(ctx context.Context, w io.Writer) error {
+			err = save(id, v.SizeBytes, func(ctx context.Context, w io.Writer) error {
 				return p.captureBlock(ctx, name, v, w)
 			})
 		}
@@ -234,6 +302,82 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 		}
 	}
 	return metadata, ctx.Err()
+}
+
+func (p *Provisioner) captureOffsiteBlocks(ctx context.Context, inst model.Instance, requests []vmrunner.BlockRequest, thaw func() error, save offsite.SaveDisk, c *offsiteCapture) error {
+	if len(requests) == 0 {
+		return thaw()
+	}
+	group, cancel := context.WithCancel(ctx)
+	defer cancel()
+	full := func(id string, size int64, r io.Reader) error {
+		return save(offsiteKey(inst, id), size, func(work context.Context, w io.Writer) error {
+			stop := context.AfterFunc(work, cancel)
+			defer stop()
+			_, err := io.CopyN(w, r, size)
+			return err
+		})
+	}
+	if !c.opts.Incremental {
+		runner, ok := p.vmRunner.(interface {
+			SnapshotBlocks(context.Context, string, []vmrunner.BlockRequest, func() error, func(string, int64, io.Reader) error) error
+		})
+		if !ok {
+			return errors.New("runner lacks grouped LVM snapshots")
+		}
+		return runner.SnapshotBlocks(group, inst.Name, requests, thaw, full)
+	}
+	c.blocks, _ = p.vmRunner.(offsiteBlockRunner)
+	if c.blocks == nil {
+		return errors.New("runner lacks incremental block backups")
+	}
+	c.requests = requests
+	parents := make(map[string]string)
+	for _, q := range requests {
+		if parent := c.writer.Parents[offsiteKey(inst, q.ID)]; parent != "" && offsite.FitsIndex(q.Block.SizeBytes, true) {
+			parents[q.ID] = parent
+		}
+	}
+	// A disk without a delta index arrives as one complete range. Keep
+	// all LVs in the same snapshot group, even when their indexes differ.
+	var fullSize int64
+	return c.blocks.OffsiteBlocks(group, inst.Name, c.scope, c.writer.Generation, requests, parents, thaw, func(id string, size int64, incremental bool) error {
+		fullSize = 0
+		if !incremental && !offsite.FitsIndex(size, true) {
+			fullSize = size
+			return nil
+		}
+		return c.writer.Begin(offsiteKey(inst, id), size, incremental)
+	}, func(id string, offset, length int64, data io.Reader) error {
+		if fullSize != 0 {
+			if offset != 0 || length != fullSize {
+				return errors.New("incomplete full backup range")
+			}
+			return full(id, length, data)
+		}
+		return c.writer.Write(offsiteKey(inst, id), offset, length, data)
+	})
+}
+
+func (p *Provisioner) saveOffsiteImage(ctx context.Context, inst model.Instance, stage, id string, size int64, save offsite.SaveDisk, c *offsiteCapture) error {
+	if c.opts.ImageMode == "delta" && offsite.FitsIndex(size, true) {
+		c.images, _ = p.vmRunner.(offsiteImageRunner)
+		if c.images == nil {
+			return errors.New("runner lacks incremental image backups")
+		}
+		q := vmrunner.OffsiteImageRequest{Name: inst.Name, InstanceID: inst.ID, Scope: c.scope, Generation: c.writer.Generation,
+			Parent: c.writer.Parents[id], Stage: filepath.Base(stage), ID: id, Size: size}
+		return c.images.OffsiteImage(ctx, q, c.writer.Begin, c.writer.Write)
+	}
+	return save(id, size, func(work context.Context, w io.Writer) error {
+		f, err := os.Open(filepath.Join(stage, id))
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.CopyN(w, transfer.Reader(work, f, transfer.Read, ""), size)
+		return err
+	})
 }
 
 // ValidateOffsite checks the same metadata as restore before retention can
@@ -285,7 +429,7 @@ func (p *Provisioner) RestoreOffsite(ctx context.Context, actor model.Actor, nam
 			m.Version = max(m.Version, 5)
 		}
 	}
-	opts := ImportOptions{RestoreVM: name, FixedMemory: true, Storage: pool}
+	opts := ImportOptions{offsiteRestore: true, FixedMemory: true, Storage: pool}
 	inst, _, err := p.importManifest(ctx, actor, m, opts, func(ctx context.Context, stage stageImportFile) error {
 		for hdr, v := range m.diskHeaders {
 			if err := ctx.Err(); err != nil {

@@ -26,8 +26,15 @@ type sshObjects struct {
 	config     *ssh.ClientConfig
 	mu         sync.Mutex // Serialize complete frames, including parallel chunk writes.
 	conn       net.Conn
+	lockedRole string
 	r          *bufio.Reader
 	w          io.Writer
+}
+
+func (s *sshObjects) canMaintain() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lockedRole == "full"
 }
 
 func openSSH(c Config) (*sshObjects, error) {
@@ -81,6 +88,10 @@ func (s *sshObjects) command(ctx context.Context) string {
 // One SSH process holds the directory lock for the entire transaction. A
 // broken connection can never resume on a new lock, even for a read.
 func (s *sshObjects) Lock(ctx context.Context) (func() error, error) {
+	return s.connect(ctx, s.command(ctx))
+}
+
+func (s *sshObjects) connect(ctx context.Context, command string) (func() error, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.conn != nil {
@@ -115,7 +126,6 @@ func (s *sshObjects) Lock(ctx context.Context) (func() error, error) {
 	if err != nil {
 		return nil, err
 	}
-	command := s.command(ctx)
 	if err := session.Start(command); err != nil {
 		return nil, err
 	}
@@ -132,12 +142,16 @@ func (s *sshObjects) Lock(ctx context.Context) (func() error, error) {
 		return err
 	})
 	s.conn, s.r, s.w = conn, r, in
+	if command == s.command(ctx) {
+		s.lockedRole = role
+	}
 	return sync.OnceValue(func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		defer stop()
 		defer stopHeartbeat()
 		defer conn.Close()
+		s.lockedRole = ""
 		s.conn, s.r, s.w = nil, nil, nil
 		// Bound shutdown independently of transport liveness.
 		timer := time.AfterFunc(30*time.Second, func() { conn.Close() })

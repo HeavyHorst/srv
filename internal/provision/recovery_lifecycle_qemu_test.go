@@ -45,12 +45,12 @@ func testManagedCapture(t *testing.T, p *Provisioner, pool string, live bool) {
 		must(exec.Command("ip", "link", "set", tap, "up").Run())
 	}
 	// Compare every byte, including filesystem metadata, before the first
-	// guest mount on either restore path. The guest also checks file contents.
-	digest := func(vm model.Instance, target string) []byte {
+	// guest mount after restore. The guest also checks file contents.
+	digest := func(vm model.Instance) []byte {
 		t.Helper()
 		vols, err := p.ListVolumes(vm.Name)
 		must(err)
-		if vm.State != model.StateStopped || !vm.RootFSBinding.Managed() || vm.RootFSBinding.Pool != target ||
+		if vm.State != model.StateStopped || !vm.RootFSBinding.Managed() || vm.RootFSBinding.Pool != pool ||
 			len(vols) != 2 || vols[0].ID != "db" || vols[1].ID != "log" || !vols[0].Attached || !vols[1].Attached ||
 			vols[0].Block.Storage != "thin" || vols[1].Block.Storage != "fast" {
 			t.Fatalf("unexpected %s placement: %s %s %+v", vm.Name, vm.State, vm.RootFSBinding.Pool, vols)
@@ -133,7 +133,7 @@ func testManagedCapture(t *testing.T, p *Provisioner, pool string, live bool) {
 		must(p.store.UpdateInstance(ctx, vm))
 		vm, err = p.Stop(ctx, name)
 		must(err)
-		must(os.WriteFile("/disk/"+name+".sha256", digest(vm, pool), 0600))
+		must(os.WriteFile("/disk/"+name+".sha256", digest(vm), 0600))
 	}
 	if *phase == "managed" {
 		var running model.Instance
@@ -153,7 +153,7 @@ func testManagedCapture(t *testing.T, p *Provisioner, pool string, live bool) {
 		if live {
 			checkLiveSource(t, p, running)
 		}
-		return // Keep the stopped and running sources for the first host snapshot.
+		return
 	}
 	suffix, copyName := ".sha256", "copy-"+pool
 	if live {
@@ -161,34 +161,6 @@ func testManagedCapture(t *testing.T, p *Provisioner, pool string, live bool) {
 	}
 	want, err := os.ReadFile("/backup/" + name + suffix)
 	must(err)
-	verify := func(vm model.Instance, target string) {
-		t.Helper()
-		must(p.ApplyVolumeTargets(ctx, vm.Name, map[string]string{"db": "thin", "log": "fast"}))
-		if got := digest(vm, target); !live && !bytes.Equal(got, want) {
-			t.Fatal("restored disks differ from stopped source", vm.Name)
-		}
-		addTap(vm.Name)
-		p.cfg.ExtraKernelArgs = "quiet verify"
-		if live {
-			p.cfg.ExtraKernelArgs += " livecheck"
-		}
-		running, err := p.Start(ctx, vm.Name)
-		must(err)
-		if running.State != model.StateReady || running.FirecrackerPID <= 1 {
-			t.Fatal("restored guest not ready", vm.Name)
-		}
-		if live {
-			text, err := serialTail(running.SerialLogPath)
-			must(err)
-			for _, dir := range []string{"/", "/db", "/log"} {
-				if len(want) == 0 || !strings.Contains(text, "capture "+running.StartRequestID+" "+dir+" "+string(want)) {
-					t.Fatalf("%s: missing live generation on %s: %s", vm.Name, dir, text)
-				}
-			}
-		}
-		_, err = p.Stop(ctx, vm.Name)
-		must(err)
-	}
 	vault, err := offsite.Open(offsite.Config{Directory: "/backup/chunk-store"})
 	must(err)
 	backups, err := vault.List(ctx, name)
@@ -204,18 +176,29 @@ func testManagedCapture(t *testing.T, p *Provisioner, pool string, live bool) {
 		vm, err = p.RestoreOffsite(ctx, actor, copyName, pool, meta, load)
 		return err
 	}))
-	verify(vm, pool)
-	archive, err := os.Open("/disk/" + name + ".zst")
-	must(err)
-	defer archive.Close()
-	other := "thin"
-	if pool == "thin" {
-		other = "fast"
+	must(p.ApplyVolumeTargets(ctx, vm.Name, map[string]string{"db": "thin", "log": "fast"}))
+	if got := digest(vm); !live && !bytes.Equal(got, want) {
+		t.Fatal("restored disks differ from stopped source", vm.Name)
 	}
-	vm, info, err := p.ImportInstanceWithOptions(ctx, actor, archive, ImportOptions{RestoreVM: name, Storage: other})
-	must(err)
-	if !info.ManagedRoot {
-		t.Fatal("external restore lost managed root marker")
+	addTap(vm.Name)
+	p.cfg.ExtraKernelArgs = "quiet verify"
+	if live {
+		p.cfg.ExtraKernelArgs += " livecheck"
 	}
-	verify(vm, other)
+	running, err := p.Start(ctx, vm.Name)
+	must(err)
+	if running.State != model.StateReady || running.FirecrackerPID <= 1 {
+		t.Fatal("restored guest not ready", vm.Name)
+	}
+	if live {
+		text, err := serialTail(running.SerialLogPath)
+		must(err)
+		for _, dir := range []string{"/", "/db", "/log"} {
+			if len(want) == 0 || !strings.Contains(text, "capture "+running.StartRequestID+" "+dir+" "+string(want)) {
+				t.Fatalf("%s: missing live generation on %s: %s", vm.Name, dir, text)
+			}
+		}
+	}
+	_, err = p.Stop(ctx, vm.Name)
+	must(err)
 }

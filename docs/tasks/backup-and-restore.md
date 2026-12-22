@@ -3,8 +3,7 @@
 srv provides in-place backup and restore for VMs. This is useful for checkpointing VMs before risky changes and rolling them back when something goes wrong.
 
 For individual VMs over SSH, in an S3 bucket or in a directory, see [VM backups with `--store`](offsite-backups.md).
-For scheduled replication of all VMs and volumes to a separate host, see
-[incremental host backups and restore tests](external-backups.md).
+Orbs are ephemeral. They do not support local or offsite VM backups.
 
 ## Create a backup
 

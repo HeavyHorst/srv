@@ -93,9 +93,6 @@ func TestRootMoveLostReplies(t *testing.T) {
 		if _, err := move("other"); !errors.Is(err, errRootMove) {
 			t.Fatalf("wrong target: %v", err)
 		}
-		if _, err := p.SnapshotInstances(ctx); !errors.Is(err, errRootMove) {
-			t.Fatal(err)
-		}
 	}
 	r.lose = ""
 	for range 2 {

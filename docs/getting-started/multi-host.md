@@ -113,7 +113,7 @@ unauthorized hosts remain visible with an error rather than disappearing. Use
 `node list` and `status` require backend admin access. With `--json`, aggregate responses contain
 a `hosts` array with `host`, `data`, and optional `error`. Partial failures retain
 successful results, print errors, and exit nonzero. Host-local operations such
-as pools, integrations, snapshots, and raw imports require `--host`.
+as pools, integrations, and raw imports require `--host`.
 
 For [offsite backups](../tasks/offsite-backups.md), `backup create NAME --store STORE`
 runs on the VM's host. Use `--host` for `backup status` and `backup watch` on the
@@ -200,7 +200,7 @@ both runners and the direct SSH route from source to destination. The source
 uses the destination address and host key pinned by the coordinator.
 If the route check fails, correct DNS, tailnet access or the host key and retry.
 
-For an LVM root, use `ssh srv migrate a/demo --to b --cold --storage fast` with a destination pool alias, or `--storage btrfs` for an image. An explicit storage target selects a full portable transfer after shutdown, including when moving a Btrfs root to LVM. Pre-copy requires a Btrfs root on both hosts.
+For an LVM root, use `ssh srv migrate a/demo --to b --cold --storage fast` with a destination pool alias, or `--storage btrfs` for an image. Without a live migration option, an explicit storage target selects a full portable transfer after shutdown, including when moving a Btrfs root to LVM.
 
 For Btrfs migration without `--storage`, the source runner takes a readonly disk snapshot after preparation. The source
 sends the Btrfs streams and VM metadata directly to the destination. The coordinator
@@ -238,10 +238,11 @@ delay boot or use up the start grant. An already stopped VM stays
 stopped. `migrate` reports text and progress, and rejects `--json` before doing
 any work. Downtime includes hashing, transfer and startup.
 
-### Opt in to one Btrfs pre-copy pass
+### Copy disks while the VM runs
 
 ```bash
 ssh srv migrate a/demo --to b --pre-copy
+ssh srv-a migrate database --to b --pre-copy --storage fast
 ```
 
 Upgrade both backends, both runners and any coordinating frontend together.
@@ -250,18 +251,24 @@ Use pre-copy on a ready VM.
 Ordinary `migrate` and explicit `--cold` use cold migration.
 With `--pre-copy` alone, shutdown follows the first successful pass.
 
-While the guest runs, the source sends a read-only rootfs snapshot. The
-destination verifies it but cannot boot it. A first-pass transfer failure
+For an LVM root, choose the destination pool or `--storage btrfs` explicitly as an admin on both hosts. `--storage` selects the root only. Additional volumes arrive as images, including attached and detached volumes and their local backup slots. Use `--cold` for RAW devices. The runner cannot snapshot them safely while the VM runs.
+
+For a Btrfs root without volumes migrating to Btrfs, the source sends the usual read-only rootfs snapshot. For a mixed VM, the runner stages all disks in a single private Btrfs image on each host. Budget space for the confirmed image and its successor. Unchanged blocks share space between generations. The first transfer does not reuse a cached base image. Thin pools can use `thin_delta` with temporary migration snapshots independent of the backup setting. Thick snapshots and file images need a full comparison. The guest continues to use its original devices.
+
+For `--max-downtime` with an LVM destination, configure disk read and write limits on the target. The estimate includes reading the staged root, writing the LV and reading it back. Missing rates or a change in limits stop the operation before shutdown. Without a budget you can migrate to an uncapped pool. Finish or abort outstanding jobs and verify cleanup before downgrading either runner. Older runners cannot preserve the migration snapshots in the block registry.
+
+The destination verifies each generation but cannot boot it. A first-pass transfer failure
 does not request shutdown. The source checks the VM ID and start request
 again before fencing. It then stops the guest and sends a final Btrfs delta
 against that snapshot. Only the stopped generation can be imported.
 
-The source checks for 1 GiB free before each new live snapshot. This check
+For Thin deltas the runner compares two inactive snapshots, then activates the new one to read changed ranges. For Thick it takes a COW snapshot during each live round. After shutdown it opens the original LV exclusively for a full comparison. If another process holds an exclusive claim, the migration stops.
+
+The source checks for a 1 GiB floor in addition to staging space before each live snapshot. Before stopping a mixed VM it checks the final image size, thin pool pressure and thick snapshot space again. This check
 does not reserve space for guest writes or Btrfs metadata. Even a one-shot
 transfer records its job in SQLite and blocks conflicting lifecycle changes.
 If a live pass fails, use `migrate status`, then `sync` and `commit` or
-`abort` with the original coordinator and login. Volumes and their local backup copies still move
-in full after shutdown. Both passes hash the rootfs, so a small delta does
+`abort` with the original coordinator and login. With a legacy Btrfs-only peer, volumes and backup copies still move in full after shutdown. Both passes hash the complete snapshot, so a small delta does
 not guarantee less downtime. Progress timings measure command phases, not
 application readiness. A failed cutover requires the same recovery checks
 as cold migration. A coordinator crash can leave private pre-copy snapshots;
@@ -278,7 +285,7 @@ ssh srv migrate sync a/demo
 ssh srv migrate commit a/demo
 ```
 
-Specify any target RAM policy on `--prepare`. The source saves it in SQLite
+Specify the destination root storage and any target RAM policy on `--prepare`. The source saves them in SQLite
 with the destination host key, VM and start IDs, and generation tokens.
 The target checks import permissions against the VM's original owner. Admin
 rights on the source do not grant admin rights on the target. Before copying
@@ -286,7 +293,7 @@ and again before shutdown, the target checks space for the rootfs, volume
 images, volume backup slots and 256 MiB per existing log, just as import does.
 The downtime estimate uses actual log lengths up to that limit. The check
 does not reserve space.
-`--prepare` sends the first rootfs snapshot and leaves the guest running.
+`--prepare` sends the first generation and leaves the guest running.
 Run `sync` as often as needed. Each round sends changes since the last
 confirmed snapshot. Both hosts retain that snapshot until the source records
 the new confirmation. Jobs do not expire automatically.
@@ -300,6 +307,67 @@ generation is due. The next sync retries cleanup before taking a snapshot.
 pending transfer. It sends a fresh live delta and checks the original VM
 start and any saved budget before stopping the guest for the final delta.
 After shutdown begins, use [migration recovery](#interrupted-migrations) on failure.
+
+### Migrate a sparsely allocated disk set
+
+New packed jobs on compatible hosts show `sparse-live=true`. Live rounds
+check the writes they make. A 100 GiB Thin volume can fit in a smaller
+staging area, but scattered writes, metadata and Btrfs zero writes all cost
+space. `full-cutover` reports a point-in-time space check on each host.
+It does not reserve space. A plain `commit` still requires room for a full
+final pack. A standalone Btrfs root keeps its native snapshot path.
+
+If a local reboot is acceptable, choose `ssh srv-a migrate commit demo --sparse`
+or `ssh srv migrate commit a/demo --sparse` through the original coordinator.
+This uses the last live delta to estimate the final write budget. The VM
+runs until shutdown. No RAM snapshot or Firecracker pause is involved.
+If shutdown writes exceed the budget, the source can boot again from its
+original disks, including those writes. The target cannot import the private
+pack before the source releases it.
+
+After a disconnect, run `ssh srv-a migration status demo` on the source:
+
+- For `stopping`, `sealed` or `returning`, use `ssh srv-a migration return demo TOKEN` as a source admin. If the stop or boot is uncertain, leave the fence in place. If the return boot failed, `migration return demo TOKEN --repair` requires the runner to confirm the attempt is absent and the VM idle. Repair leaves the source stopped for a manual start.
+- For `released`, **do not start the source**. Check the destination receipt and follow [migration recovery](#interrupted-migrations), even if the release command timed out.
+- For `aborted`, check the source with `inspect` and retry any cleanup listed by `migrate status`. Start a fresh job for the next attempt.
+
+Keep both services and runners on compatible versions until cleanup finishes.
+
+### Verify packed disks during pre-copy
+
+Set `block_verify` in `volumes.json` on each runner. The default, `full`,
+reads the whole disk set on every round. Use `shadow` first to compare the
+incremental result with a full scan. Choose `incremental` on both hosts to
+read only affected 4 MiB blocks after the first full check. The receiver
+uses its own local Btrfs send stream to find those blocks. It needs Btrfs
+checksums, CoW and `btrfs send --proto 2 --no-data`. Upgrade senders and
+receivers before migrating: new transfers use protocol 2 with payloads,
+while only the local comparison omits data. Use Linux 6.0 or newer and
+btrfs-progs with protocol 2 support. Leave the private snapshots
+under srv's exclusive control. Unchanged blocks can go unread until the
+next full check. Keep `full` if you need every block read before boot.
+
+New jobs use `full` if either host lacks support or requests `full`.
+Otherwise `shadow` takes precedence over `incremental`. The job keeps its
+original mode. Cold migration and single-root native Btrfs transfers keep
+their existing checks. For a thin LV, automatic indexed migration runs a
+live delta before shutdown even without a downtime budget.
+
+Each runner schedules a full check independently of periodic sync and
+`srv-front`. Set `max_full_verify_age` to a positive duration (default
+`168h`), optionally under `pool_options.<pool>` to override it. The shortest
+applicable local limit wins. Syncs inherit the last full check time.
+Run `ssh srv-a migrate status demo` to see both deadlines, or
+`ssh srv-a migrate verify demo` to check the confirmed generation now.
+Use the original coordinator and login. An expired check blocks cutover.
+After a successful `verify`, srv discards any unfinished round. Run `sync`
+to take a new snapshot from the confirmed parent. If the first snapshot
+expired before confirmation, abort the job and start a new one.
+If a hash differs, keep the source and investigate before rebuilding the job.
+
+The source reserves an extra minute for publication. The target starts its
+own one-minute timer when it finishes receiving the final disk. A retry
+cannot extend this window. If it expires, follow migration recovery.
 
 ### Schedule syncs or set a downtime budget
 
@@ -332,15 +400,15 @@ and remote snapshots for the original peer. It cannot override a cutover.
 
 `--max-downtime` allows up to five live deltas per cutover attempt. The
 source uses the last stream size and measured transfer and verification
-times. It estimates the minimum time between snapshots from the previous
-confirmation to the next request. A delayed first capture therefore cannot
+times. It counts the gap from the previous confirmation to the next request
+plus the previous transfer through receiver verification. If the timing is
+missing or inconsistent, only the gap counts. A delayed first capture cannot
 make a busy guest appear quiet. Retries cannot refresh the throughput
 estimate. For at least 1 MiB of remaining files it requires a
 confirmed stream of at least 1 MiB within the past minute. Small writes can
 fit in SSH buffers, so the estimate prices extra bytes using the full time
-to acknowledgement. It includes full copies of attached and detached
-volumes, their backup slots and logs, adds 50% to transfer time and reserves
-15s for shutdown, import and boot. The target reads the entire rootfs again
+to acknowledgement. It counts snapshot setup separately when the timings allow it. It includes comparison time, logs and any remaining offline copies, adds 50% to transfer time and reserves
+15s for shutdown, import and boot. An LVM destination also needs a local root copy and readback. The target reads the entire disk set again
 before publishing it. The estimate charges one additional measured round for
 that read. **The budget gates
 shutdown; it cannot guarantee when the application will be ready.**
@@ -388,7 +456,7 @@ Streams can spend a quota for at most 100 ms after issue, even if a higher-prior
 
 `SRV_TRANSFER_CONCURRENCY` counts jobs receiving byte grants, so more SSH connections can stay open. The runner reclaims idle slots after 100 ms. A cutover can take a lower-priority slot immediately. Next come restores, manual transfers, scheduled syncs and automatic backups. Waiting requests gain one priority level per second and can reclaim a busy slot after five seconds. Priority never overrides a rate cap or an exclusive storage lock. Allow for slower transfers when setting the downtime budget and cold-storage timeout.
 
-Before stopping the source, the coordinator blocks host snapshots on both machines and reserves the destination through the target start attempt. Another cutover, an import, a restore, a local block backup or a cold hydration can prevent the reservation. Retry when the operation finishes. The destination admits only the matching migration through the reservation. If a control connection drops before the coordinator verifies the import receipt, the transfer stops. After verification the coordinator still attempts completion and start, even if it loses snapshot protection on one host.
+Before stopping the source, the coordinator reserves the destination through the target start attempt. Another cutover, an import, a restore, a local block backup or a cold hydration can prevent the reservation. Retry when the operation finishes. The destination admits only the matching migration through the reservation. If a control connection drops before the coordinator verifies the import receipt, the transfer stops. After verification the coordinator still attempts completion and start.
 
 The destination runner cancels competing live Btrfs receives so they can release their storage locks. The source VM of each interrupted pre-copy keeps running. Run `migrate sync` through the original coordinator to retry the pending generation. The retry sends that generation from the beginning.
 
@@ -524,14 +592,23 @@ target failed to boot, fix the target and start it there.
 | No migration record | No transfer started | Inspect both hosts before issuing a fresh migration. |
 | `preparing` | Stop not yet confirmed | Keep source fenced. Resolve its stop failure, then repeat `migration prepare NAME TARGET TOKEN` directly with the same token and memory-policy flags. Do not export yet. |
 | `prepared` | Missing or `importing` receipt | Keep source fenced. Inspect partial destination disks and the native store. Use a deliberate portable export/import recovery with the selected memory policy, or follow the abort procedure below. Do not issue another frontend migration over an uncertain transfer. |
-| `prepared` | `imported`, with matching token and source instance ID | Complete the source with `migration complete NAME TOKEN`; then start the destination if wanted. |
-| `completed` | Matching committed import | Never abort or restart the source. Retry destination start if necessary; delete the source only after verification. |
+| `prepared` | `imported`, with matching token and source instance ID | Complete the source with `migration complete NAME TOKEN`. Confirm any pending backup series before starting the destination. |
+| `completed` | Matching committed import | Never abort or restart the source. Retry `migrate confirm-series NAME` on the original source coordinator if confirmation is pending. Delete the source only after verification. |
 | Any active phase | Unreachable host or mismatched receipt | Stop recovery actions until the outcome is established. Neither a timeout nor a same-name VM is proof of this transfer. |
 
 Recovery mutations go directly to the backends; `srv-front` intentionally has no
 automatic recovery loop. `migration status` records the selected memory policy.
 When manually resuming a transfer, pass that same policy to `import`. After abort,
 any fresh migration needs a new token.
+
+To abandon a never-started import with an unconfirmed backup series, stop the
+coordinator and verify directly that the source has **not** completed. Match
+the token and destination instance UUID against the target receipt. As an admin
+on the destination, `migration discard-target NAME TOKEN UUID --confirm-source-not-completed`
+destroys that import and its volumes. Verify deletion and follow the remaining
+abort checks below. If you cannot establish the source outcome, keep the fence.
+If the source was permanently lost, recover an isolated new VM from offsite
+instead of granting ownership to an unconfirmed import.
 
 If abandoning an incomplete migration, an administrator must first establish
 that **all destination copies of the guest identity are destroyed**, including

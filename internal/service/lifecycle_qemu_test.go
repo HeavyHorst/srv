@@ -20,14 +20,12 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"srv/internal/model"
 	"srv/internal/provision"
-	"srv/internal/storage"
 	"srv/internal/store"
 	"srv/internal/vmrunner"
 )
@@ -357,115 +355,4 @@ func TestOrbColdRetention(t *testing.T) {
 		}
 	}
 	fmt.Println("COLD-EVICTED")
-}
-
-// The next host boots exclusively from writable snapshots of this bundle.
-func TestLifecycleSnapshot(t *testing.T) {
-	cmdline, err := os.ReadFile("/proc/cmdline")
-	mixed := strings.Contains(string(cmdline), "srv.mode=life-volumes")
-	if err != nil || !mixed && !strings.Contains(string(cmdline), "srv.mode=life-a") {
-		t.Skip("requires the disposable QEMU source host")
-	}
-	digest := func(path string) string {
-		f, err := os.Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f.Close()
-		h := sha256.New()
-		if _, err := io.Copy(h, f); err != nil {
-			t.Fatal(err)
-		}
-		return string(h.Sum(nil))
-	}
-	var rawDigest string
-	if mixed {
-		rawDigest = digest("/dev/vdb")
-		if err := syscall.Setgroups(nil); err != nil {
-			t.Fatal(err)
-		}
-		if err := syscall.Setgid(101); err != nil {
-			t.Fatal(err)
-		}
-		if err := syscall.Setuid(102); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Open("/dev/vdb"); !os.IsPermission(err) {
-			t.Fatalf("srv should not have direct RAW access: %v", err)
-		}
-	}
-	cfg := loadServiceTestConfig(t, map[string]string{"SRV_DATA_DIR": "/disk/data"})
-	db, err := store.Open(cfg.DatabasePath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	p, err := provision.New(cfg, slog.Default(), db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	app := App{cfg: cfg, store: db, provisioner: p}
-	if mixed {
-		before, err := os.ReadDir(cfg.SnapshotsDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		stopped, err := db.GetInstance(t.Context(), "demo")
-		if err != nil {
-			t.Fatal(err)
-		}
-		running := stopped
-		running.State, running.FirecrackerPID = model.StateReady, os.Getpid()
-		if err := db.UpdateInstance(t.Context(), running); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := app.createDataSnapshot(t.Context()); err == nil || !strings.Contains(err.Error(), `stop VM "demo"`) {
-			t.Fatalf("expected running block VM rejection: %v", err)
-		}
-		if entries, err := os.ReadDir(cfg.SnapshotsDir()); err != nil || len(entries) != len(before) {
-			t.Fatalf("rejected snapshot left entries: %v, %v", entries, err)
-		}
-		if err := db.UpdateInstance(t.Context(), stopped); err != nil {
-			t.Fatal(err)
-		}
-	}
-	snap, err := app.createDataSnapshot(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !mixed {
-		return
-	}
-	root := filepath.Join(snap.Path, "root")
-	if err := storage.RequireReadonly(t.Context(), root); err != nil {
-		t.Fatal(err)
-	}
-	source, err := snapshotUUID(t.Context(), cfg.DataDirAbs())
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, err := storage.InspectSubvolume(t.Context(), root)
-	if err != nil || id.ParentUUID != source {
-		t.Fatalf("root parent must be live data UUID %s: %+v, %v", source, id, err)
-	}
-	volumes := filepath.Join(root, "instances", "demo", "volumes")
-	if vols, err := provision.ReadVolumes(volumes); err != nil || len(vols) != 5 || vols[0].ID != "db" || vols[1].ID != "log" || vols[2].ID != "raw" || vols[3].ID != "raw-source" || vols[4].ID != "thin" {
-		t.Fatalf("wrong captured inventory (scratch must be excluded): %+v: %v", vols, err)
-	}
-	for _, id := range []string{"db", "thin", "raw-source"} {
-		var st syscall.Stat_t
-		if err := syscall.Stat(filepath.Join(volumes, id, "data.img"), &st); err != nil || st.Gid != 101 || st.Mode&0777 != 0660 {
-			t.Fatalf("%s: jailer requires group 101 and mode 0660: %+v %v", id, st, err)
-		}
-	}
-	image := filepath.Join(volumes, "raw-source", "data.img")
-	for path, uid := range map[string]uint32{cfg.DataDirAbs(): 0, root: 0, cfg.SnapshotsDir(): 102, image: 102} {
-		var st syscall.Stat_t
-		if err := syscall.Lstat(path, &st); err != nil || st.Uid != uid {
-			t.Fatalf("%s: want uid %d, got %d, %v", path, uid, st.Uid, err)
-		}
-	}
-	if digest(image) != rawDigest {
-		t.Fatal("snapshot differs from RAW disk")
-	}
 }

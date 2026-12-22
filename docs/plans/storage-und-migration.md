@@ -1,6 +1,6 @@
 # Storage, Pre-Copy und HA für srv
 
-**Planungsstand: 18. Dezember 2026.** Zuerst verkürzen wir die Ausfallzeit bestehender Btrfs-VMs bei Wartungen. Danach bekommen VMs optional ein LVM-Rootfs mit demselben Funktionsumfang. DRBD für die Übernahme ganzer VMs folgt als eigenständige Ausbaustufe.
+**Planungsstand: 21. Dezember 2026.** Phase 5.8 sichert VMs über Hostwechsel hinweg. Phase 5.9 soll die Offsite-Sicherung aller virtuellen Disks vereinheitlichen. Vor Phase 6 (DRBD) muss der Restore einer umgezogenen VM ohne ihren bisherigen Host auch mit gemischten Sicherungsformaten funktionieren.
 
 Dieses Dokument beschreibt den Zielzustand. Die Befehle, Konfigurationsschlüssel und Zahlenbeispiele sind Entwürfe. Für den heutigen Betrieb gelten [Cold Migration](../getting-started/multi-host.md), [Volumes](../tasks/volumes.md) und [Backup und Restore](../tasks/backup-and-restore.md).
 
@@ -108,7 +108,7 @@ Der Runner vergibt über [transfer](../../internal/transfer) gemeinsame Byte-Kon
 
 Für LVM bleiben die Zuständigkeiten getrennt. Der Runner prüft die Gerätezuordnung und bestimmt den Pool aus dem Claim. Die [Zielkopie](../../internal/vmrunner/volume_target.go) zählt das Schreiben und das erneute Lesen zur Verifikation beim Zielpool. Der Quellpfad zählt das Lesen beim Quellpool. Der lokale RPC verbraucht kein Netzwerkbudget. Das gilt später auch für Drive 0. `incremental_backup` wird bisher nur auf widersprüchliche Angaben geprüft, die Delta-Ermittlung folgt in Phase 4.
 
-[PayloadAdmission](../../internal/storage/payload.go) prüft in beiden Prozessen vor dem Warten auf den Dateilock, ob ein Auftrag zum reservierten Cutover gehört. Die Reservierung bindet VM-Name, Quell-ID, Token und Peer. Sie ersetzt weder den an Kindprozesse vererbten Lock noch die Prüfung der Geräteidentität. Der Dienst schützt zusätzlich auf beiden Hosts die Lücken zwischen den RPCs vor Host-Snapshots.
+[PayloadAdmission](../../internal/storage/payload.go) prüft in beiden Prozessen vor dem Warten auf den Dateilock, ob ein Auftrag zum reservierten Cutover gehört. Die Reservierung bindet VM-Name, Quell-ID, Token und Peer. Sie ersetzt weder den an Kindprozesse vererbten Lock noch die Prüfung der Geräteidentität.
 
 Stream-Bytes messen keine physischen Disk-Zugriffe. Für externe Helfer, Btrfs-CoW und gepufferte Schreibvorgänge in einer separaten Transfer-cgroup `io.max` und `io.stat` auf den tatsächlichen Geräten prüfen. Nie die Gast-cgroup oder den ganzen Runner begrenzen. Vor Freigabe dokumentieren, welche Grenzen logisch und welche physisch wirken. Produktive DRBD-Schreibzugriffe bleiben außen vor.
 
@@ -155,7 +155,7 @@ Der Backup-Stand ist unabhängig von den Parents für Migration und Offsite. Ein
 
 | Funktion | Abnahme je Storage-Typ |
 | --- | --- |
-| Lokales Backup, Host-Snapshot, External und Offsite | Laufende und gestoppte VM sichern. Vollständigkeit, Ausschlüsse, abgehängte Volumes und unabhängige Volume-Backups prüfen. Aus jedem Format auf einem frischen Host booten. |
+| Lokales VM-Backup und Offsite | Laufende und gestoppte VM sichern. Vollständigkeit, Ausschlüsse, abgehängte Volumes und unabhängige Volume-Backups prüfen. Lokales Backup auf der ursprünglichen VM wiederherstellen, Offsite-Backup auf einem frischen Host booten. |
 | Restore | Bestehenden Zielpool standardmäßig erhalten. Bei fehlender Zuordnung explizites Ziel verlangen. Neues LV vor dem Wechsel prüfen. [Restore-Journal](../../internal/provision/restore_journal.go) auch für gemischte Datei- und Gerätewechsel erweitern. Keine stillschweigende Umstellung auf Btrfs. |
 | Export, Import und Cold Migration | Alle neun Kombinationen aus Quell- und Zieltyp mit ungleichen Disk-Größen prüfen. Portable Inhalte statt lokaler Tokens übertragen. Neue Empfänger lesen alte Archive. |
 | Templates, Clone, Kernel-Upgrade und Rollback | Vorlage aus gestoppter VM erzeugen, Gastidentität wie bisher bereinigen und unabhängigen Clone booten. Rollback darf Daten-Volumes nicht zurücksetzen. |
@@ -181,13 +181,381 @@ Die Phasen ergeben sich aus den vorhandenen Journalen. Ein Neustart braucht kein
 
 ## 5. Pre-Copy auf LVM und gemischte VMs erweitern
 
-Die Übergabe aus Phase 1 bleibt für die gesamte VM gemeinsam. Die Quelle wählt das Verfahren pro Disk. Für Thin eigene Runden-Snapshots mit `thin_delta` verwenden. Bei abgeschalteter dauerhafter Backup-Referenz nur während der Migration temporäre Parents halten. Für Thick zunächst Snapshots vollständig vergleichen. Auch lokale Lesezeit für den finalen Vergleich zählt zur Ausfallzeit. Ein späterer Wechsel zu `dm-era` darf die Semantik nicht ändern.
+Eine VM hat einen Auftrag, eine bestätigte Generation und einen gemeinsamen Besitzerwechsel. Jede Disk kann ein anderes Kopierverfahren nutzen. Vorabstände dienen ausschließlich als Kopierbasis. Erst nach dem Stopp der Quelle entsteht der gemeinsame, bootfähige Endstand. RAM und laufende Prozesse bleiben außerhalb der Migration.
 
-Bei unterschiedlichem Zieltyp die Deltas in ein isoliertes Ziel-Image oder ein neu reserviertes LV einspielen. Ein Loch im Quellimage muss auch auf einem bereits beschriebenen Ziel Nullen ergeben. RAW ohne sicheren Online-Snapshot vorab kenntlich machen und keine ungesicherte Live-Kopie verwenden. Ist kein sicherer Weg innerhalb des Budgets möglich, die VM weiterlaufen lassen und `--cold` anbieten.
+Der Runner legt gemischte Sätze in einem privaten Btrfs-Subvolume ab. Jede Disk beginnt an einer 64-KiB-Grenze. Das Ziel klont die Bereiche und entfernt die Füllbytes. So verschiebt etwa ein Archiv mit 16 MiB + 512 Bytes die nächste Disk nicht aus dem Klonraster. Das Manifest v9 bindet Reihenfolge, Größen, Zielpool und Vorgänger an einen Empfangsbeleg. Die Original-LVs bleiben im laufenden Gast direkte Blockgeräte.
 
-**Abnahme:** Btrfs-Rootfs mit Thin-Daten und Thick-WAL sowie umgekehrte Verteilung unter Schreiblast migrieren. Eine fehlgeschlagene Disk blockiert die gesamte Veröffentlichung. Beim Retry dürfen Generationen nicht vermischt werden. Pro Disk Verfahren, Transfermenge und Verifikationszeit ausweisen. Alle neun Storage-Kombinationen auch mit Pre-Copy prüfen.
+Der gemeinsame Stream spart separate Empfangsjournale. Dafür nutzt die erste Runde eines gemischten Satzes kein bereits vorhandenes Basisimage. Jede Folgerunde vergleicht Datei-Images und Thick-LVs vollständig. `thin_delta` reduziert die Lesezugriffe auf Thin-LVs, die Inhaltsprüfung liest weiterhin den ganzen Satz. Der Fortschritt weist die Kopierzeit und lokalen Bytes pro Disk aus. Netzwerkbytes und Prüfzeit beziehen sich auf den gesamten Stream. `--storage` bestimmt das Rootfs. Zusatzdisks kommen wie bei Cold Migration als Images an.
 
-## 6. DRBD erst nach gesicherter lokaler Wiederherstellung
+### 5.1. Disk-Satz und Fähigkeiten vor der ersten Runde prüfen
+
+Den [Provisioner](../../internal/provision/precopy.go) aus demselben Inventar wie bei der Cold Migration einen geordneten Kopierplan bilden lassen. Rootfs, angehängte und abgehängte Volumes sowie lokale Backup-Slots getrennt erfassen. Pro Eintrag Rolle, stabile Disk-ID, logische Größe, Quellidentität, Zielzuordnung und Verfahren festhalten. Logs bleiben im finalen Paket. Jeden Inhalt genau einmal übertragen und im Budget ansetzen.
+
+Die bestehenden [Runner-Fähigkeiten](../../internal/vmrunner/migration_disk.go) um eine Version für Disk-Sätze ergänzen. Beide Hosts prüfen Verfahren, Zielpools, Platz für zwei Generationen und Snapshot-Reserven vorab. Der bisherige Btrfs-Pfad bleibt für kompatible Aufträge erhalten. Kann ein Host den Plan nicht ausführen, vor dem Stopp mit konkretem Grund abbrechen und `--cold` anbieten. Der Host prüft die Regeln auch ohne `srv-front`.
+
+### 5.2. Unveränderliche Quellen und getrennte Parents
+
+| Quelle | Erste Runde | Folgerunden und Kosten |
+| --- | --- | --- |
+| Btrfs-Rootfs auf Btrfs | Bestehenden Send/Receive-Pfad beibehalten. | `btrfs send -p` gegen den bestätigten Parent. |
+| Datei-Image oder Btrfs auf LV | Aus schreibgeschütztem Snapshot oder Reflink lesen. | Unveränderliche Stände blockweise vergleichen. Bis zum Nachweis eines günstigeren Verfahrens beide Lesedurchläufe berechnen. |
+| Thin-LV | Eigenen Migrations-Snapshot vollständig übertragen. | Die [Vergleichslogik des Runners](../../internal/vmrunner/block_snapshot_backup.go) für `thin_delta` wiederverwenden. Auch ohne dauerhafte Backup-Referenz temporäre Migrations-Parents halten. |
+| Thick-LV | Vollständigen Stand aus einem überwachten COW-Snapshot lesen. | Den letzten bestätigten Stand mit dem neuen COW-Snapshot vollständig vergleichen. Bei ungültigem Snapshot die Runde verwerfen. Nach dem Stopp das Original-LV exklusiv zum Lesen öffnen und vollständig vergleichen. |
+| RAW ohne sicheren Snapshot | Keine Live-Kopie. | Nur bei sicherem Offline-Kopierweg und ausreichendem Budget vollständig im Stillstand übertragen. Sonst Pre-Copy vorab ablehnen. |
+
+Migration und Backup dürfen die Referenzen des jeweils anderen weder bestätigen noch löschen. VM-Inkarnation, Start-ID, Job, Generation, Vorgänger und Disk-Satz an die Empfangsbelege binden. Lokale Claims bleiben beim jeweiligen Host. Bei geänderter Zuordnung oder fremder Identität stoppen. Fehlt nur die Vergleichsbasis, eine neue Vollrunde bei laufender Quelle planen und das Budget neu bestimmen.
+
+### 5.3. Eine Runde gemeinsam bestätigen
+
+1. Die vorhandene `Pending`-Generation vor der ersten Reservierung speichern. Die Runner ordnen ihr alle Snapshots und privaten Zielobjekte zu. Keine eigene Zustandsmaschine pro Disk einführen.
+2. Zunächst seriell unter den I/O- und Netzwerklimits aus Phase 2 übertragen. Auf dem Ziel ein privates Image oder LV aus dem bestätigten Stand ableiten. Wo kein günstiger Klon möglich ist, die lokale Kopie vor dem Stopp vorbereiten und deren Kosten messen. Niemals den bestätigten Stand überschreiben.
+3. Offset, Länge, Reihenfolge und Grenzen jedes Bereichs prüfen. Löcher auf einem zuvor beschriebenen Ziel müssen als Nullen lesbar sein. Ohne garantierte Nullsemantik explizit Nullen schreiben. Die vollständige Inhaltsprüfung aus Phase 1 beibehalten und getrennt messen.
+4. Erst wenn alle Zielobjekte dauerhaft geschrieben und geprüft sind, den vollständigen Disk-Satz quittieren. Die Quelle bestätigt die Generation einmal über [AdvancePreCopy](../../internal/provision/precopy.go). Erst danach den Vorgänger auf beiden Hosts freigeben.
+5. Bei verlorener Antwort den gebundenen Beleg erneut abfragen. Fehlt ein Teil, bleibt der letzte bestätigte Satz gültig. Nur eindeutig zugeordnete temporäre Objekte bereinigen. Ein verspäteter Abbruch darf keinen Folgeauftrag treffen.
+
+### 5.4. Den Stopp vom gemessenen Aufwand abhängig machen
+
+Die bestehende Schätzung um lokale Vergleichszeit, Zielaufbau, Transfer und vollständige Prüfung pro Disk ergänzen. Serielle Zeiten addieren. Shutdown, Import, Boot und verbleibende Offline-Daten einmal pro VM ansetzen. Kleine Deltas liefern keine verlässliche Rate für Vollkopien. Bei fehlenden Messwerten, geändertem Disk-Satz oder überschrittenem Budget läuft die Quelle weiter. Der Status nennt die begrenzende Disk und den Grund.
+
+`migrate commit` fordert wie bisher eine frische Runde an. Direkt vor dem Stopp Plan, Belege und Reserven erneut prüfen. Nach dem Stopp alle finalen Deltas gegen dieselbe bestätigte Generation bilden. Erst nach vollständiger Prüfung den bestehenden Besitzerwechsel ausführen. Bei unklarer Antwort bleiben die Startsperren erhalten, bis das Migrationsjournal den Besitzer eindeutig ausweist.
+
+### 5.5. Abnahme und Freigabe
+
+| Reihenfolge | Nachweis |
+| --- | --- |
+| 1. Modell vor Implementierung | `TestMigrationStateMachine` und `TestVolumeStateMachine` um gemischte Disk-Sätze erweitern. Fehler nach jeder Disk, verlorene Bestätigung, falschen Parent und doppeltes Cleanup einspeisen. Recovery zweimal ausführen. Nie zwei Startberechtigungen oder gemischte Generationen zulassen. |
+| 2. Erster durchgängiger Fall | Im `cluster`-Test Btrfs-Root mit Thin-Daten unter Schreiblast migrieren. Nach der ersten Disk abbrechen, erneut übertragen und vor dem Boot alle finalen Inhalte unabhängig mit der gestoppten Quelle vergleichen. Backup-Parent vorher und nachher prüfen. |
+| 3. Storage-Matrix | Alle neun Kombinationen aus Btrfs, Thin und Thick für Root und Daten prüfen. Btrfs-Root mit Thin-Daten und Thick-WAL sowie LV-Root mit Datei- und LV-Daten ergänzen. Discard, letzte Teilblöcke, volle Pools, COW-Überlauf, RAW, alte Runner und Neustarts abdecken. |
+| 4. Leistung und Rollout | Cold und Pre-Copy mit identischer Last und Limits vergleichen. Pro Disk gelesene, geschriebene und übertragene Bytes sowie Vergleichs- und Prüfzeit ausweisen. Geschätzte Downtime der extern gemessenen Dienstunterbrechung gegenüberstellen. Budgetablehnung mit weiter erreichbarer Quelle belegen. Erst nach der gesamten Matrix freigeben. |
+
+### 5.6. Alle Folgerunden inkrementell prüfen (Variante B mit Prüfalter C)
+
+**Entscheidung:** Beide Hosts prüfen die erste Generation vollständig. Danach prüfen sie bei jedem manuellen und periodischen Sync, bei der frischen Live-Runde von `migrate commit` und beim finalen Cutover nur die betroffenen 4-MiB-Blöcke. Eine unabhängige Hintergrundprüfung begrenzt das Alter der letzten Vollprüfung. Der bisherige Vollmodus bleibt bis zur Freigabe Standard.
+
+Im Firecracker-Vergleich mit dünn belegtem 8-GiB-Thin-Volume las der finale Vergleich im Median nur 2,75 MiB vom LV. Der gesamte finale Stream einschließlich 80-MiB-Rootfs umfasste 5,51 MiB, der HTTP-Dienst war dennoch 40,02 s unterbrochen. [Quelle](../../internal/vmrunner/cold_disk.go), [Empfang](../../internal/coldstore/disk.go) und [Import](../../internal/coldstore/local.go) lesen jeweils den gesamten Satz. Das sind zusammen 24 GiB plus 240 MiB logische Lesezugriffe. Die Phasenzeiten enthalten auch andere Arbeit. Vor der Optimierung die drei Prüfungen einzeln messen.
+
+Zuerst nur gepackte Disk-Sätze aus Phase 5. `btrfs send -p`, Transferlimits, Eigentümerwechsel und der direkte LV-Zugriff von Firecracker bleiben erhalten. Der native Btrfs-Einzelroot, Cold Migration, Orbs und die Verifikation neu beschriebener Ziel-LVs bleiben zunächst unverändert. Bei Thick und Datei-Volumes entfällt damit noch kein Vollvergleich der Quelle.
+
+#### Ein vollständiger Index pro Generation genügt
+
+Eine kleine gemeinsame Go-Komponente `internal/diskhash` verarbeitet unveränderliche `ReaderAt`-Bereiche, logische Größen und Änderungsintervalle. Sie kennt weder LVM noch SSH, SQLite oder Backup-Retention. Die Aufrufer liefern die Grenzen, die Identitäten und den über `transfer` abgerechneten Leser. Keine zweite Kopierschleife für die Ermittlung geänderter Bytes.
+
+- Je Disk ab Offset 0 in 4 MiB teilen. Den letzten Block genau bis zum logischen Ende lesen. Löcher und Discards zählen als Nullbytes. Füllbereiche des 64-KiB-Packformats müssen separat nachweislich null sein. Überlappende Intervalle vereinigen, auf ganze betroffene Blöcke erweitern und nie über eine Disk-Grenze lesen. Überlauf, Lücken im Index, falsche Längen und kurze Reads sind Fehler.
+- Pro Block SHA-256 über die logischen Bytes speichern. Ein zweiter SHA-256 über den kanonischen Index bindet Formatkennung, Blockgröße, Disk-Rolle und ID, Größe sowie die geordnete Folge aus Blocknummer, Länge und Hash. Für den Satz die Disk-Indizes in Layout-Reihenfolge binden. Feste Zahlenbreiten, Big Endian und längenpräfixierte IDs mit Testvektoren festlegen. Kein Merkle-Baum. Eine Änderung kostet das Lesen der betroffenen Blöcke und einen linearen Durchlauf über die Hashliste.
+- Nur die 32-Byte-Hashes als binäre Liste speichern. Position und Länge folgen aus der Geometrie. 8 GiB benötigen 64 KiB, 1 TiB benötigt 8 MiB reine Hashdaten. Die Liste liegt neben dem Objekt, außerhalb des gesendeten Subvolumes. Anzahl und Dateigröße vor dem Lesen aus dem validierten Layout ableiten, seitenweise verarbeiten und Platz für zwei Generationen reservieren. Kein großes JSON oder SSH-Argument.
+- Beide Hosts bauen ihre Liste selbst. Über den authentifizierten Kontrollweg gehen nur Verfahren, Gesamtwert und Bindung an VM-Inkarnation, Start-ID, Job, Generation, Vorgänger samt Indexwert, Layout, Zielpool und Quell-UUID. Der lokale Beleg ergänzt Peer, lokale UUID und empfangene UUID. Der Hash allein authentifiziert keinen Absender. Den Gesamtwert nie als bisherigen `Object.SHA256` ausgeben.
+
+#### Die Quelle und das Ziel ermitteln Änderungen getrennt
+
+1. **Aushandeln.** Beide Runner und der koordinierende Dienst müssen die neue Version unterstützen, auch ohne `srv-front`. Eigenes Merkmal für Blockprüfung und neue Manifestversion nach v9. Den Modus beim Anlegen im vorhandenen Auftrag fixieren. Alte Peers und laufende v9-Aufträge bleiben bei Voll-SHA-256. Alte Leser müssen das neue Format ablehnen. Die [Coldstore-Validierung](../../internal/coldstore/protocol.go) für normale Objekte bleibt strikt. Nur für ausgehandelte Migrationsobjekte eine explizite Alternative zulassen, nie beide oder keine Prüfsumme.
+2. **Basis prüfen.** Bei der Erstaufnahme lesen Quelle und Ziel den ganzen Satz und berechnen dabei den Index. Jede Folgerunde verwendet ausschließlich die letzte bestätigte Generation mit ihrem vollständigen Index. Beide Hosts prüfen vor jeder Runde und erneut unmittelbar vor dem Stopp Belege, Read-only-Status, Identität, Indexinhalt und Prüfalter. Die frische Live-Runde bleibt Pflicht, löst aber keinen Vollscan aus. Kapazität, aktuelle Messwerte und Downtime-Budget bleiben separate Voraussetzungen.
+3. **Quelle.** [updateMigrationRange](../../internal/vmrunner/migration_set.go) merkt sich nur tatsächlich geschriebene oder gelochte Zielbereiche. `thin_delta` liefert Kandidaten, nicht die Prüfsumme. Änderungen am Pack einschließlich Größenänderungen müssen vollständig durch diesen Schreiber laufen. Nach Sync und Read-only-Umschaltung die betroffenen Blöcke aus dem fertigen Pack lesen, übrige Hashes aus dem geprüften Parent übernehmen. Erst danach den erwarteten Gesamtwert festschreiben. Keine Hashes aus einem laufenden Gast ableiten.
+4. **Ziel.** Erstes Experiment: Auf dem Ziel nach `receive` lokal einen inkrementellen `btrfs send -p` vom geprüften lokalen Parent zum neuen Read-only-Subvolume erzeugen. Den lokalen Stream verwerfen, nachdem ein begrenzter Decoder alle potenziell geänderten Zielbereiche erfasst hat. Kein zweiter Netztransfer. Die tatsächlichen Bytes aus dem empfangenen Image lesen. Keine vom Sender gemeldete Bitmap als Beweis übernehmen. Den selbst berechneten Gesamtwert mit dem vorab gebundenen Sollwert vergleichen.
+5. **Nachweis für den lokalen Vergleich.** Zunächst nur eine festgelegte Stream-Version für genau eine reguläre Datei unterstützen. Header, Prüfsummen, Pfade, Parent, Befehlsgrenzen, Ende und Prozesserfolg prüfen. Bei Writes und Klonen den Zielbereich markieren, bei Löchern und Kürzen auch entfernte Bereiche berücksichtigen. Ersetzung der Datei, unklare Historie, unbekannte Befehle oder zu viele Intervalle erlauben keine Übernahme unveränderter Hashes. Keine Auswertung von menschenlesbarem `receive --dump`, keine Annahme, dass `--no-data` alle Änderungen meldet. Ob der lokale Vergleich vollständig und schnell genug ist, entscheidet der Prototyp. Bis dahin keine Freigabe.
+6. **Veröffentlichen.** Unter dem bestehenden Namespace-Lock den exakten Empfangsbeleg, die lokale Subvolume-Identität, Unveränderlichkeit und den Index erneut prüfen. Nur daraus direkt einen privaten beschreibbaren Snapshot erzeugen. Die Optimierung gilt ausschließlich für diesen unmittelbaren Import. Ein allgemeines `Clone` oder ein späterer Restore darf die Prüfung nicht überspringen. Vor dem Start bleiben Layout-, Größen- und Ziel-LV-Readback-Prüfungen Pflicht.
+
+#### Variante C: Das Prüfalter läuft unabhängig vom Sync-Intervall
+
+`max_full_verify_age` ist eine positive Dauer in der Host-Konfiguration mit optionaler Überschreibung unter `pool_options.<pool>` in `volumes.json`. Vorschlag für den Standard im inkrementellen Modus: `168h`. Btrfs ohne Pool verwendet den Hostwert. Bei mehreren beteiligten Pools gilt lokal die kürzeste anwendbare Frist. Jeder Host prüft seine eigene Frist mit seiner eigenen Uhr. Für eine Migration müssen beide zustimmen. Ein fehlender Poolwert erbt den Standard, ein ungültiger Wert oder `0` wird abgelehnt. `incremental_backup` steuert weiterhin nur die Ermittlung geänderter LV-Bereiche.
+
+Jeder Host speichert im lokalen Prüfbeleg, **wann er zuletzt den gesamten Satz erfolgreich gegen den erwarteten Index geprüft hat**. Der Beleg bindet Generation, lokale UUID und Indexwert. Eine bestätigte Folgegeneration erbt diesen Zeitpunkt dauerhaft vom geprüften Parent, bevor dieser gelöscht werden darf. Sync, Retry, Neustart, Scrub und ein unveränderter Index setzen die Uhr nicht zurück. Fehlende, zukünftige oder unplausible Zeitangaben gelten als abgelaufen. Beispiel: Vollprüfung Montag 08:00 Uhr, Frist `168h`. Auch nach 100 Syncs ist die nächste Prüfung spätestens am folgenden Montag um 08:00 Uhr fällig.
+
+1. **Früh starten.** Der lokale Dienst plant die Prüfung ohne `srv-front` anhand der verbleibenden Frist, Datenmenge und gemessenen Leserate mit Reserve. Die [Transfersteuerung](../../internal/transfer/scheduler.go) rechnet die tatsächlichen Lesezugriffe der jeweiligen I/O-Gruppe mit der niedrigen Priorität `Backup` an. Ein manueller Prüflauf verwendet denselben Weg. Kurzlebige Aufträge brauchen keinen zusätzlichen Lauf, wenn die Erstprüfung noch frisch ist.
+2. **Genau einen Stand prüfen.** Den bestätigten Read-only-Stand für die Dauer des Lesens gegen Löschen sichern. Für dieselbe Migration die Prüfung zwischen zwei Runden mit der Bestätigung und dem Aufräumen koordinieren. Bei Bedarf einen periodischen Sync verschieben, statt jeden Scan durch den nächsten Sync zu verdrängen. Keine globale Sperre über den Lesedurchlauf halten. Vor dem atomaren Aktualisieren des Prüfbelegs Generation, UUID und Sollwert erneut abgleichen. Ein verspätetes Ergebnis darf keinen Nachfolger verjüngen.
+3. **Frist durchsetzen.** Ab Erreichen der Frist weder eine neue inkrementelle Runde bestätigen noch den Gast stoppen. Die Quelle bleibt online, bis die ausstehende Vollprüfung erfolgreich ist. Vor dem Stopp muss die Restfrist auch die geschätzte Übergabe abdecken. Läuft sie dennoch im Stillstand ab, nicht ungeprüft veröffentlichen. Die Recovery-Regeln unten gelten. Ein abgebrochener Scan hinterlässt keinen Erfolg und startet nach Wiederanlauf von vorn.
+4. **Fehler sichtbar machen.** Status und Ereignisse nennen letzte Vollprüfung, Fälligkeit, laufende Prüfung und Blockierungsgrund. Bei Abweichung den betroffenen Stand und davon abhängige ungeprüfte Nachfolger sperren. Keine automatische Neuberechnung des Sollwerts. Erst nach Klärung aus einer vertrauenswürdigen Quelle neu aufbauen.
+
+#### Sicherheitsgrenze und Wiederanlauf
+
+Die Annahme bleibt: Nur srv verwaltet die Disks, beide Hosts und ihre Kernel sind vertrauenswürdig. Btrfs-Datenprüfsummen und CoW müssen für die beteiligten Images aktiv sein. Keine Freigabe bei `NODATASUM`, `NOCOW` oder unklarer Herkunft. Nur der Runner darf die privaten Generationen schreiben. Eine UUID und ein momentan gesetztes Read-only-Flag allein beweisen keine durchgehende Unveränderlichkeit.
+
+**Restrisiko:** Ein nach der letzten Vollprüfung unbemerkt beschädigter, unverändert übernommener Block wird beim Cutover nicht nochmals gelesen. Btrfs prüft ihn beim Lesen. Die Frist begrenzt das Alter des Nachweises, garantiert aber keine Entdeckung vor dem Boot. Wer diese Prüfung vor jedem Boot der migrierten VM braucht, behält den Vollmodus. Ein kompromittierter Host und eine falsche, aber konsistent gehashte Quellaufnahme liegen außerhalb dieser Garantie.
+
+| Situation | Verhalten |
+| --- | --- |
+| Fehlende Fähigkeit oder unbrauchbare Basis vor dem Stopp | Bei der Aushandlung Vollmodus wählen. Im laufenden Job frische Vollrunde anfordern oder mit laufender Quelle abbrechen. Kein stiller Moduswechsel. |
+| Vollständigkeit der Änderungsmenge nicht belegbar, Identität aber sicher | Im selben Indexformat vollständig prüfen, sofern die Kosten vorab zugelassen wurden. Bei knappem Budget vor dem Stopp ablehnen. Nach dem Stopp andernfalls im vorhandenen Recovery-Zustand bleiben. |
+| Hashabweichung, falscher Parent, fremde UUID, Lesefehler oder beschädigter Beleg | Keine Bestätigung und kein Boot. Kandidat isolieren, letzten guten Stand behalten. Ein Vollscan darf keinen widersprüchlichen Sollwert durch einen neuen ersetzen. |
+| Prozessabbruch, verlorene Antwort oder Neustart | Nur einen vollständig publizierten, exakt gebundenen Beleg idempotent zurückgeben. Bei verlorener Unveränderlichkeitsgarantie vor Import vollständig gegen den erwarteten Index prüfen. Startsperren bis zur eindeutigen Klärung erhalten. |
+
+Index und Manifest vor Veröffentlichung in einem privaten Verzeichnis schreiben, Dateien und Verzeichnis synchronisieren, atomar umbenennen und Elternverzeichnis synchronisieren. Erst danach quittieren. `Pending`, `Confirmed`, `Retired` und die vorhandenen Empfangsbelege bleiben die einzigen Zustandsquellen. Kein separates Indexjournal. Beim Aufräumen Index und Objekt gemeinsam behandeln. Den Parent bis zur dauerhaften Bestätigung und zum Ende aller Leser halten.
+
+#### Lokale Backups verwenden denselben Index, aber eigene Parents
+
+[captureLocalLVs und applyLVRange](../../internal/provision/lv_backup.go) liefern die Änderungen einschließlich gelochter Bereiche. Für einen nachweislich identischen Reflink-Parent nur betroffene Blöcke aus dem versiegelten Backup-Image neu lesen. Ohne sichere Bereichsliste, bei neuen Datei-Images oder nach Resize einen vollständigen Index erzeugen. Die Entscheidung über Thin-Tracking pro Pool bleibt erhalten.
+
+Jedes neue Backup enthält für jede gesicherte Disk eine **vollständige eigene Hashliste** und den zugehörigen Gesamtwert im versionierten [Backup-Manifest](../../internal/provision/backup.go). Backup-ID, VM, Generation, Disk, Größe und UUID des versiegelten Baums binden. Die Liste vor dem bestehenden atomaren Rename mitschreiben, erst danach `ConfirmBackup`. Löschen sämtlicher Vorgänger muss erlaubt bleiben. Ein defekter Index eines neuen Backups darf nicht als altes Format durchgehen. Alte Backups bleiben über ihren bisherigen Leser wiederherstellbar.
+
+Auch lokale Backup-Generationen erben das Prüfalter bei Übernahme unveränderter Blöcke. Jede aufbewahrte Sicherung hat einen eigenen Prüfbeleg. Eine Prüfung des neuesten Backups verlängert keine ältere Sicherung. Ist die Basis überfällig, vor der Wiederverwendung prüfen oder ein unabhängiges Vollbackup aus der gültigen Quelle erstellen. Bei Restore und expliziter Backup-Prüfung unabhängig vom Alter alle Blöcke gegen den Index prüfen, möglichst während ohnehin notwendiger Kopien. Ein Reflink allein verifiziert keine Nutzdaten.
+
+Migration, lokale Backups und Offsite teilen weder Referenzen noch Bestätigungen. [Offsite](../../internal/offsite/chunks.go) und [portable Blockstreams](../../internal/provision/migration_block.go) verwenden bereits 1-MiB-desync-Chunks. Deren IDs, Deduplizierung und Drahtformate bleiben unverändert. Hier nur Bereichsprüfung und Testfälle wiederverwenden, keine stillschweigende Konvertierung.
+
+#### Implementierungsreihenfolge und Freigabekriterien
+
+| Schritt | Umsetzung und Abnahme |
+| --- | --- |
+| 1. Messung und Machbarkeit | Den großen Clusterlauf reproduzierbar machen, mit eigenem SSH-Zeitlimit nur im Benchmark. Lokalen Btrfs-Vergleich auf den unterstützten Kerneln und `btrfs-progs` testen. Lokale Streambytes, CPU, I/O und Vergleichszeit erfassen. Bei unvollständiger Abdeckung oder Vollkopie als Regelfall bleibt der schnelle Pfad aus. |
+| 2. Index und Referenztests | Vollständige Neuberechnung unabhängig mit dem inkrementellen Ergebnis vergleichen. Fuzzfälle für `4 MiB ± 1`, Disk-Grenzen, 512-Byte-Enden, Löcher, Nullschreiben, Clone, Truncate mit erneutem Wachstum, vertauschte Blöcke, Überlauf, Padding und beschädigte Listen. Speicher und Laufzeit auch für 1-TiB-Indizes messen. |
+| 3. Parallel zur Vollprüfung | Auf beiden Hosts Index und lokale Änderungsmenge zusätzlich zur bisherigen Prüfung erzeugen. Jede Generation gegen einen frisch berechneten Index prüfen. Absichtlich eine Änderung am Sender auslassen und am Ziel außerhalb gemeldeter Bereiche schreiben. Beide Fehler müssen vor Veröffentlichung auffallen. Decoder mit abgeschnittenen, unbekannten und übergroßen Befehlen testen. |
+| 4. Folgerunden und Recovery | Manuelle und periodische Syncs, Commit-Runde und Cutover mit demselben inkrementellen Verfahren testen. `TestMigrationStateMachine`, Mutation Audit und `cluster` um Prozessende vor und nach Sync, Rename, Bestätigung, Clone und Cleanup erweitern. Zweimal wiederanlaufen lassen. Alte Peers, falsche Belege, Druck im Thin-Pool und fehlendes Budget prüfen. Niemals zwei Startberechtigungen. |
+| 5. Backup und Restore | `TestVolumeStateMachine`, `lifecycle` und `backup` erweitern. Nach paralleler Migration alle älteren Backups löschen und den neuesten Stand unabhängig wiederherstellen. Beschädigung in einem übernommenen Block muss die Vollprüfung stoppen. Bestehende Offsite- und Altformat-Restores mitprüfen. |
+| 6. Hintergrundprüfung | Mit kontrollierter Uhr unmittelbar vor, genau bei und nach Ablauf prüfen. Unterschiedliche Poolfristen, nur auf dem Ziel abgelaufene Basis, Uhrsprung, Neustart, konkurrierenden Sync, verspäteten Prüfer, Löschung und I/O-Drosselung testen. Abbruch und Hashfehler dürfen das Prüfalter nie zurücksetzen. |
+| 7. Langzeittest und Freigabe | Mindestens 100 aufeinanderfolgende inkrementelle Generationen mit zufälligen Writes, Discards, Löchern, Abbrüchen und Neustarts erzeugen. Nach jeder Bestätigung unabhängig vollständig vergleichen, ohne dem System einen frischen Prüfbeleg zu geben. Nachweisen, dass im Normalpfad kein versteckter Vollscan läuft. Go-Tests, Race Detector, Mutation Audit und die Storage-Matrix aus 5.5 ausführen. Rückweg: neue Jobs im Vollmodus anlegen, laufende Jobs abschließen oder kontrolliert abbrechen. Vor Downgrade Lesbarkeit neuer Backups sicherstellen. |
+
+**Leistungsziel im Firecracker-Test erreicht:** Bei 8 GiB dünn belegtem Thin-LV sank die mediane HTTP-Unterbrechung von 40,663 s auf 5,669 s (Ziel: unter 8 s). Der [Clustertest](../reference/testing.md) wechselte fünfmal zwischen Vollprüfung und inkrementeller Prüfung. Beide Varianten nutzten ein 80-MiB-Btrfs-Rootfs, keinen Backup-Slot, 250 ms Schreibpause, zwei Live-Runden, 8 MiB/s und ein Btrfs-Ziel.
+
+| Modus | HTTP-Unterbrechung, alle fünf Läufe in Sekunden | Gesamtdauer, Median |
+| --- | --- | ---: |
+| `full` | 39,028 · 42,450 · 40,348 · 40,663 · 42,291 | 130,581 s |
+| `incremental` | 5,904 · 5,669 · 5,422 · 5,655 · 5,812 | 93,568 s |
+
+Das Ziel las für die Indexprüfung der zweiten Live-Runde 44 bis 52 MiB statt 8272 MiB. Der lokale Vergleich dauerte 34 bis 53 ms. Die erste Vollprüfung bleibt Teil der Gesamtdauer. Die Messung gilt für kleine Änderungen, nicht für dicht belegte Volumes, hohe Änderungsraten oder LV-Ziele. Für P95 mindestens 20 Läufe einplanen. Der separate Korrektheitslauf vergleicht die Daten vor dem Boot.
+
+Die [Downtime-Schätzung](../../internal/provision/precopy.go) darf erst nach einer erfolgreichen Messung des schnellen Pfads dessen Kosten ansetzen. Dazu vor dem Stopp den lokalen Vergleich und die Blockprüfung in einer Live-Runde zusätzlich zeitlich erfassen. Anzahl betroffener Blöcke, Indexlauf, lokaler Sendestream, Netzwerk, Import und Ziel-Readback getrennt ausweisen. Keine Durchsatzprognose allein aus wenigen übertragenen Bytes. Bei unbekannten Kosten konservativ kalkulieren oder den Stopp verweigern. Den festen Sicherheitsaufschlag nicht absenken, um das Leistungsziel zu erreichen.
+
+### 5.7. Sparse-Packs nach Schreibbedarf zulassen (geplant)
+
+**Ziel:** Eine dünn belegte VM soll Live-Runden auch dann starten können, wenn der Migrationsspeicher keine zwei vollen Kopien aufnehmen kann. Standardmäßig bleibt die VM ohne belastbare Obergrenze für die letzte Runde an (A). Variante C erlaubt nach ausdrücklicher Wahl einen Versuch mit kleinerem Budget und lokalem Rückweg bis zur Importfreigabe.
+
+Heute prüft [packSpace](../../internal/vmrunner/migration_index.go) auf der Quelle zunächst zweimal die logische Satzgröße, danach einmal. Der [Empfänger](../../internal/vmrunner/migration_disk.go) prüft für ein neues Objekt einmal dessen Größe. Hinzu kommen ggf. zwei Indizes und die [Laufzeitreserve](../../internal/storage/disk_space.go) von 1 GiB. Diese Prüfungen belegen keinen Platz. Das Pack selbst belegt beim ersten Schreiben nur die von null verschiedenen Vergleichsbereiche. Folgerunden teilen unveränderte Extents mit dem Parent.
+
+Beispiel: 620 GiB logisch, 84 GiB zusammenhängende Daten, 400 GiB frei auf jedem Host. Heute scheitert bereits die erste Prüfung an 1.240 GiB auf der Quelle. Mit 5.7 sollen zwei kleine Live-Runden passen. **Der Commit kann trotzdem scheitern**, wenn für den letzten Schreibvorgang weiterhin 620 GiB anzusetzen sind. Schon bei `prepare` getrennt ausweisen, ob Live-Sync und Cutover mit dem aktuellen Platz möglich wären. Die 84 GiB sind ein Rechenbeispiel, kein Messwert.
+
+#### Bedarf pro Runde und Dateisystem bestimmen
+
+| Quelle | Erste Runde | Folgerunden |
+| --- | --- | --- |
+| LVM Thin | Gemappte logische Bereiche des fixierten Snapshots zählen. Keine Pool-Prozentwerte als Belegung einer Disk verwenden. | Kandidaten aus `thin_delta` samt verworfenen Bereichen gegen den bestätigten Parent zählen. Die bestehende Auswertung nur einmal ausführen. |
+| Btrfs-Datei | Am stabilen Reflink mit `SEEK_DATA`/`SEEK_HOLE` Datenbereiche ermitteln. | Beim bestehenden Vergleich die tatsächlich geänderten Bereiche zählen. Die Belegung der neuen Datei allein übersieht gelöschte Daten. |
+| LVM Thick | Ohne Belegungskarte mit der logischen Größe planen, im Live-Pfad fensterweise prüfen. | Den vollständigen Vergleich beibehalten und nur abweichende Bereiche berechnen. |
+
+Die Schätzung dient der Voranzeige. Kein zusätzlicher Vollscan, keine Liste pro 4-KiB-Block. Bereiche je Disk auf die tatsächlichen Schreibgrenzen des [Pack-Schreibers](../../internal/vmrunner/migration_set.go) erweitern (derzeit bis 128 KiB), am Disk-Ende abschneiden und Überschneidungen nur einmal zählen. Ein verteilter 4-KiB-Workload kann fast das ganze Pack betreffen. Weder `df` im Gast noch `st_blocks`, Kompression oder erwartete Freigaben liefern eine Obergrenze. Bei unbekannter Belegung konservativ rechnen. Bei falscher Snapshot-Identität, ungültigen Grenzen oder Überlauf abbrechen.
+
+Quelle und Ziel rechnen lokal. Pro Dateisystem die gleichzeitig noch ausstehenden Schreibvorgänge addieren: Kandidat, Index und temporäre Indexdatei, Metadatenreserve, ggf. Importkopie und weitere Offline-Daten. Unterschiedliche Pfade auf demselben Btrfs teilen ein Budget. Einen vorhandenen Parent berücksichtigt der gemessene freie Platz bereits. Seine Löschung erst nach tatsächlich gemessener Freigabe anrechnen. VG-Extents, Thin-Daten und Thin-Metadaten sowie die [Snapshot-Prüfungen](../../internal/vmrunner/migration_lv.go) bleiben eigene Bedingungen. Ein sparsames Pack reduziert keine Reserve für das spätere Ziel-LV.
+
+#### Schreiben und Empfang begrenzen
+
+1. **Quelle.** Das Fensterverfahren aus [lv_backup.go](../../internal/provision/lv_backup.go) in `internal/storage` gemeinsam nutzen. Unter der bestehenden Schreibsperre vor jedem begrenzten Fenster freien Platz für Reserve, offene Nebenkosten und das nächste Fenster prüfen. Bei knappem Platz bis auf einen Schreibbereich verkleinern. Ausstehende gepufferte Writes weiter anrechnen, bis sie synchronisiert sind. Vor Indexaufbau und Veröffentlichung erneut prüfen. Keine Sperre über SSH hinweg zwischen Hosts verschachteln.
+2. **Nullbereiche.** Nur vollständig genullte, zuvor belegte Bereiche im privaten Kandidaten mit `PUNCH_HOLE|KEEP_SIZE` lochen. Nur ausgerichtete Innenbereiche lochen, Randbytes explizit nullen. Bei fehlender Unterstützung budgetiert Nullen schreiben, bei I/O- oder Platzfehler abbrechen. Änderungen in beiden Fällen für 5.6 erfassen. Keine Disk-Grenze überschreiten, keine bereits bestätigte Generation ändern.
+3. **Ziel.** `btrfs receive` schreibt selbst. Ein Timer oder ein Limit für SSH-Bytes begrenzt seine Allokationen nicht. Den [Stream-Decoder](../../internal/coldstore/delta.go) für den tatsächlich ausgehandelten Sendemodus vor dem Empfang wiederverwenden. Vollständige Kommandos prüfen und nur budgetierte Operationen an den privaten Receiver weiterreichen. Geschriebene Nullbytes mitrechnen: Protokoll 1 kann Löcher als Writes übertragen. Klone nur bei nachgewiesenem Sharing günstiger ansetzen. Auch bereits weitergereichte, noch nicht verbuchte Arbeit zählt. Ohne verlässliche Rückmeldung des Receivers das kumulierte Budget bis zum erfolgreichen Abschluss nicht zurücksetzen. Bei unbekanntem Format vor Beginn die volle Prüfung wählen, bei unerwartetem Kommando im begrenzten Modus abbrechen. Keine temporäre Streamdatei.
+4. **Grenzen.** Senderangaben dürfen die lokale Prüfung nie lockern. Die unabhängige Prüfung des fertigen Ziel-Packs aus 5.6 bleibt Pflicht. Die 1 GiB bleiben unangetastet im Rechenmodell. Btrfs-Metadaten, Quoten und fremde Schreiber können trotzdem `ENOSPC` oder `EDQUOT` auslösen. Metadatenpuffer unter Fragmentierung und parallelen Backups messen und vor Freigabe festlegen. Bei unbekanntem verfügbarem Platz keine Freigabe.
+
+#### Standardpfad A und gemeinsame Sicherheitsregeln
+
+- Nach der frischen Commit-Runde auf beiden Hosts unter den jeweiligen lokalen Sperren neu prüfen. Für jede noch beschreibbare Disk die volle logische Größe als mögliche Änderung ansetzen, sofern keine technisch erzwungene kleinere Grenze besteht. Letzte Delta-Größe, aktuelle Thin-Belegung und durchschnittliche Schreibrate reichen nicht. Konkurrierende srv-Aufträge dürfen zugesagte Restbudgets nicht doppelt nutzen. Bei fehlender Koordination den bisherigen konservativen Pfad beibehalten. Downtime-Budget, Prüfalter und Besitzerwechsel bleiben unverändert.
+- Bei Platzmangel vor dem Stopp die Runde abbrechen, Receiver beenden und abwarten. Nur eindeutig zugeordnete Kandidaten über `Pending` bereinigen. Bestätigten Parent, Prüfbelege und benötigte Thin-Referenzen erhalten. Nach Neustart erst Belege abgleichen, dann neu messen. Keine alte Platzzusage übernehmen. Bei A gelten nach dem Stopp die Startsperren aus 5.3 ohne automatischen Rückstart.
+- Status pro Host und Runde: logische Größe, Schätzwert und Herkunft, gezählte Writes und gelochte Bytes, niedrigster gemessener Freiraum, Reserve und konkreter Ablehnungsgrund. Keine Gleichsetzung von Schreibbytes mit physischer Belegung. Alte Peers und bestehende Jobs behalten die volle Platzprüfung. Der reine Btrfs-Snapshot-Pfad ohne Pack bleibt unverändert. Keine Änderung am Backupformat oder Abhängigkeit von `srv-front`.
+
+#### Variante C: direkt von der Live-Runde zum sauberen Shutdown
+
+**Der Gast läuft bis zum regulären Shutdown weiter.** Die frische Commit-Runde aus 5.4 liefert die Messwerte für die Platz- und Zeitprüfung. Eine zusätzliche Firecracker-Pause entfällt, weil der Gast beim Herunterfahren noch Daten schreiben kann. Der Betreiber wählt C beim manuellen Commit und akzeptiert damit einen möglichen lokalen Neustart. Kein automatischer Wechsel von A zu C, keine periodische Wiederholung und keine stille Cold Migration.
+
+Vor dem Stopp prüfen beide Hosts die bestätigte Generation, Prüfalter, Zielzuordnung, Start-ID und Downtime-Budget. C erfordert eine laufende VM mit Pack und zwei Runner, die den Empfang begrenzen und den Import bis zur Freigabe sperren können, auch ohne `srv-front`. Jeder Host zieht vom freien Platz Reserven, konkurrierende Zusagen, Index, Import und lokalen Wiederanlauf ab. Fehlen aktuelle Messwerte oder passt der erwartete Schreibbedarf der letzten Runde nicht ins verbleibende lokale Budget, läuft die VM weiter.
+
+Das Budget begrenzt die Pack-Schreiber, nicht den Gast. **Erst nach dem Shutdown steht das finale Delta fest.** Die Quelle erfasst alle Disks erneut gegen den bestätigten Parent, einschließlich neuer Mappings und Löcher. Bei Platzmangel, Prüffehler oder fehlendem Zielbeleg vor der Freigabe bleibt der lokale Rückweg offen. Niemals einen älteren Snapshot zurückspielen: Das würde bestätigte Schreibvorgänge aus dem Shutdown verlieren.
+
+| Zustand im Quelljournal | Aktion und nächster Schritt |
+| --- | --- |
+| `stopping` | Unter Instanzsperre Startsperre und Stoppabsicht atomar speichern, dann sauber herunterfahren. Erst nach bestätigtem Prozessende zu `sealed` wechseln. Bei unklarem Ausgang den Stopp klären, keinen zweiten Gast starten. |
+| `sealed` | Finalen Satz erstellen, am Ziel privat empfangen, synchronisieren und nach 5.6 prüfen. Erst nach bestätigter Identität, Vollständigkeit und Importkapazität zu `released` wechseln. Bei Abbruch oder Fehler stattdessen `returning` wählen. |
+| `returning` | Import für diesen Versuch dauerhaft ausschließen. Aus den lokalen Originaldisks neu starten, sobald die unten genannten Bedingungen erfüllt sind. |
+| `released` | Den lokalen Rückweg vor dem ersten Versand der Importfreigabe dauerhaft sperren. Das Ziel darf jetzt importieren und erst nach bestätigtem Besitzerwechsel starten. |
+
+#### Der Rückweg braucht eine eindeutige Importgrenze
+
+Die heutigen Schritte `preparing` und `prepared` in [prepareMigration](../../internal/provision/migration.go) reichen dafür allein nicht aus. Für C die Übergänge im [Migrationsjournal](../../internal/store/migration.go) mit bedingten Updates abbilden. `sealed` darf insbesondere nicht als `prepared` über die bisherigen [Export- und Importbefehle](../../internal/service/migration.go) erreichbar sein. Runner-Belege dokumentieren die lokalen Aktionen, das Quelljournal entscheidet zwischen Freigabe und Rückweg.
+
+- Jeden Versuch an neue Versuchs-ID, Quell- und Zielhost, VM-Inkarnation, Start-ID, Auftrag, bestätigten Parent und Layout binden. Die Freigabe zusätzlich an die geprüfte finale Generation und ihren Digest binden. Nur der authentisierte Quellhost kann sie ausstellen. Das Ziel hält bis dahin ausschließlich private, nicht importierbare Objekte. Kein Start, kein regulärer Import über einen alternativen Aufruf, keine Freigabe durch Timeout oder einen Empfangsbeleg. Alte Protokollpfade dürfen die Sperre nicht umgehen.
+- `released` und `returning` schließen sich durch einen atomaren Zustandswechsel aus. Nur der Gewinner darf die jeweilige Aktion auslösen. Vor dem Quellneustart `returning` dauerhaft setzen, weitere Freigaben für diesen Versuch ausschließen und laufende lokale Schreibvorgänge beenden. Bei nicht nachweisbarer Journalposition gesperrt bleiben. Ein abgebrochener Versuch bleibt gegen verspätete RPCs gesperrt, auch nach Cleanup und einem neuen Versuch mit demselben Parent.
+- Nach bestätigtem Stopp nur bei zuvor laufender VM, unverändertem Startwunsch, eindeutig lokalen intakten Originaldisks und erfolgreicher Ressourcenprüfung neu booten. Die Sperre erlaubt ausschließlich diesen gebundenen Wiederanlauf. Dessen Start-ID vor dem Start vermerken und bei Wiederholung abgleichen. Bei fehlgeschlagenem Boot lokal gesperrt und reparierbar bleiben. Nach erfolgreichem Neustart alte Pre-Copy-Bindung nicht weiterverwenden. Der Betreiber sieht ausdrücklich **ohne Stopp abgebrochen**, **lokal neu gestartet** oder **gesperrt, Klärung nötig**.
+- Ab `released` gilt ausschließlich der bisherige Wiederanlauf mit Importbeleg und gegebenenfalls `--confirm-destination-destroyed`. Ein nicht erreichbares Ziel ist kein Nachweis für einen fehlenden Import. Downgrade mit offener C-Phase verhindern. Beim Abschalten von C nur neue Versuche sperren und laufende nach ihrem Journal abschließen.
+
+#### Umsetzung und Freigabe
+
+1. Zuerst die neuen Werte neben der alten Entscheidung protokollieren. Dann Hole-Punching und Schreibfenster auf der Quelle testen, anschließend den begrenzten Empfang. Erst nach erfolgreichem Vergleich auf beiden Hosts die kleinere Live-Prüfung für neue kompatible Aufträge zulassen. Rückweg: volle Prüfung für neue Aufträge, bestehende Generationen bleiben lesbar.
+2. Go-Tests und Mutation Audit: ein Byte unter, genau auf und über der Grenze, Überlauf, fehlende Extent-Auskunft, letzte Teilblöcke, überlappende Bereiche, Discard, nicht unterstütztes Lochen, Nullwrites im Stream, verzögerte Allokation und zwei Jobs auf demselben Dateisystem. Fehler bei Write, Sync, Receive und Indexveröffentlichung erzwingen. `TestMigrationStateMachine` um doppelte Recovery vor und nach der Bestätigung erweitern.
+3. Im Firecracker-Cluster 100 GiB Thin mit wenig Daten und weniger als 100 GiB freiem Staging je Host testen. Zwei erfolgreiche Live-Runden und einen abgelehnten Commit bei weiter erreichbarer Quelle nachweisen. Danach mit genügend Platz vollständig migrieren. Dichte Kontrolle, verstreute 4-KiB-Writes, große Discards, gemischte Disks, konkurrierendes Backup, knappe Metadaten und Abbruch auf jeder Seite einschließen. Nach jeder Runde unabhängig vollständig vergleichen. Kein falscher Beleg, kein verlorener Parent, nie zwei Startberechtigungen.
+4. C zuerst mit gesperrtem Import und konkurrierenden Übergängen `returning`/`released` testen, dann den lokalen Neustart freischalten. In `TestMigrationStateMachine` Prozessende vor und nach jeder Journaländerung und jedem externen Effekt erzwingen. Verlorene Stopp- und Freigabeantworten, verspätete Freigabe, alte Peers, direkte Befehle, doppelten Commit, konkurrierenden Abbruch und zweimalige Recovery prüfen. Keine Folge darf für denselben Versuch lokalen Neustart und Import zulassen.
+5. Dasselbe knappe 100-GiB-Setup mit C wiederholen. Bis zum Shutdown darf kein Pause-RPC erfolgen. Bei abgelehnter Vorprüfung müssen Gast-Boot-ID und laufender Testprozess erhalten bleiben. Bei Erfolg muss ein erst im Shutdown synchron geschriebener Marker am Ziel lesbar sein. Beim Überschreiten des Budgets durch Shutdown-Writes muss der Marker nach lokalem Neustart mit neuer Boot-ID erhalten sein. Nach verlorener Freigabeantwort muss die Quelle aus bleiben. Mit und ohne `srv-front` testen. HTTP-Unterbrechung bei erfolgreicher Migration und bei lokalem Wiederanlauf getrennt messen.
+6. Die Matrix aus 5.5, 100 Btrfs-Generationen, Backup/Restore, Go-Tests, Race Detector und Mutation Audit ausführen. Vorher/nachher pro Host die Spitzenbelegung auf isoliertem Dateisystem, Streambytes, I/O, Gesamtzeit und HTTP-Unterbrechung messen. Den 8-GiB-Lauf aus 5.6 wiederholen. Keine Freigabe bei zusätzlichem Vollscan in Thin-Folgerunden, geschwächtem Standardpfad oder ungeklärter Startberechtigung.
+
+### 5.8. Offsite-Backups folgen der VM
+
+[Aktivierung und Rückweg](../tasks/offsite-backups.md#schedule-backups-and-retention): Die Automatik und das Schreiben von v2-Generationen sind getrennt und standardmäßig aus. Der Store erhält seine Kennung erst durch `backup init`. Bestehende Sicherungen bleiben unverändert.
+
+**Ziel:** Eine Datenbank-VM zieht von A nach B um. B setzt ihren Sicherungsplan fort. Fällt B aus, kann C eine beliebige aufbewahrte Generation von A oder B ohne deren lokale Daten wiederherstellen. C braucht dafür einen vorbereiteten srv-Host, passende Boot-Images, die Store-Konfiguration und separat gesicherte Schlüssel. Orbs sind kurzlebig und bleiben ausgeschlossen. Es gibt weder ein Hostarchiv noch eine Sicherung von RAM oder der gesamten srv-Datenbank.
+
+Der [alte Timer](../../contrib/backup/srv-offsite.sh) arbeitet eine feste VM-Liste ab, testet jede Sicherung und wendet dieselbe Frist auf den Store an. Der [Planer](../../internal/service/backup_schedule.go) nutzt die vorhandenen [Offsite-Jobs](../../internal/service/offsite.go) direkt am Backend, ohne `srv-front`. Er gruppiert die Wartung je Store und wertet die Fristen je Sicherungsreihe aus. So bleibt die Historie zusammen, obwohl der [Import](../../internal/provision/backup.go) bei einer Migration eine neue lokale ID vergibt.
+
+#### 5.8.1. Sicherungsreihe und lokale Instanz trennen
+
+- Eine dauerhafte Backup-ID für die **Reihe** von der ID jeder Generation und der lokalen Instanz-ID unterscheiden. Für bestehende VMs die bisherige Instanz-UUID als erste Reihen-ID verwenden. Alte Manifeste ohne Reihen-ID behalten ihre bisherige Zuordnung. Historische Umzüge niemals anhand des Namens zusammenführen.
+- Nur eine bestätigte, authentisierte Migration übernimmt Reihe und Richtlinienzuordnung. Die lokale Instanz behält ihre eigene neue UUID für Startsperren, Geräte und Löschbelege. Klon, gewöhnlicher Import, Neuaufbau unter gleichem Namen und Restore als neue VM beginnen eigene Reihen. Ein künftiger HA-Wechsel braucht denselben eindeutigen Eigentumsnachweis wie eine Migration.
+- Startet A eine Sicherung vor dem Wechsel, muss sie vor der Übergabe fertig sein oder abbrechen. Bei ungeklärter Zuständigkeit plant keiner der Hosts neue Läufe. Bei lokalem Rückstart vor Freigabe bleibt A zuständig. B prüft nach Übernahme die letzte veröffentlichte Generation im gemeinsamen Store. Ohne lokale Thin-Referenz liest B einmal vollständig, auch wenn alle Chunks bereits im Store liegen.
+- Store-Alias und Richtlinienname dürfen mitwandern, Zugangsdaten und lokale Gerätebindungen nie. Ziel und Quelle müssen denselben Store und dieselbe Richtlinie nachweisen. Eine unbekannte Zuordnung blockiert die automatische Übernahme und meldet die Lücke vor dem Cutover. Kein stiller Wechsel auf einen anderen Store oder eine kürzere Frist.
+
+#### 5.8.2. Zeitplan und Aufbewahrung pro VM
+
+Der Administrator aktiviert die Automatik je Backend. Eine Standardrichtlinie erfasst alle normalen VMs, Abweichungen können eine andere Richtlinie wählen oder die VM explizit ausschließen. Beispiel: täglich sichern, 30 Tage aufbewahren, wöchentlich wiederherstellen. Der Planer ermittelt die VMs aus dem Bestand und nutzt den vorhandenen Jobpfad, die Transferlimits und die Priorität für automatische Backups. Kein zweiter Zeitgeber neben dem bisherigen Shell-Timer: vor der Aktivierung umstellen.
+
+| Situation | Verhalten |
+| --- | --- |
+| Dienstneustart, verpasster Termin oder verlorene Antwort | Pro Reihe und Termin höchstens eine Generation veröffentlichen. Unter der Store-Sperre nachsehen, bevor ein Job wiederholt wird. Nur den letzten fälligen Termin nachholen. |
+| Abgehängte Disk, RAW, `offline`, `exclude`, Freeze oder Dump | Bestehende [Volume-Regeln](../tasks/volumes.md) beachten. Kein automatischer Stopp, kein stiller Ausschluss, kein unbemerkter Verzicht auf Freeze oder Dump. Einen blockierten Lauf mit Grund melden. |
+| Cold Root, gespeicherter RAM oder laufender Eigentümerwechsel | Keine automatische Hydrierung, kein Verwerfen von RAM. Bei fehlender sicherer Aufnahme zurückstellen und das Alter der letzten Sicherung sichtbar machen. |
+| Aufbewahrungsfrist erreicht | Frist je Reihe auswerten. Fehlende oder widersprüchliche Regeln bedeuten behalten. Der alte pauschale Timer darf keine individuellen Fristen verkürzen. `purge` bleibt eine getrennte, explizite Admin-Aktion. |
+
+Beim Aufräumen unter derselben Store-Sperre alle Reihen inventarisieren. Erst nach vollständiger Prüfung des Ersatzes ältere Generationen entfernen. Die letzte brauchbare Generation bleibt erhalten. Bei überfälligem oder fehlgeschlagenem Restore-Test keine automatische Löschung für diese Reihe. Gemeinsam genutzte Objekte erst löschen, wenn kein verbleibendes Manifest darauf verweist. Eine unvollständige Inventur stoppt die gesamte Bereinigung. Vorschau und tatsächliche Löschung verwenden dieselbe Entscheidung.
+
+#### 5.8.3. Thin-Deltas ohne Abhängigkeit von älteren Backups
+
+1. Beim ersten Lauf alle eingeschlossenen Disks aus der [bestehenden Aufnahme](../../internal/provision/offsite.go) lesen. Pro Thin-Disk und Store eine eigene schreibgeschützte Referenz an lokale LV-Identität, Pool, Größe, Reihe und veröffentlichte Generation binden. Lokale Backups und Migration behalten eigene Referenzen und Bestätigungen. Pool-Druck und deaktiviertes Tracking erlauben den Verzicht auf die Referenz.
+2. Bei Folgeläufen `thin_delta` auf dem bestätigten und dem neuen fixierten Stand ausführen. Änderungen und Discards mit der Bereichslogik aus [Phase 5.6](../../internal/diskhash/diskhash.go) auf 4-MiB-Prüfblöcke erweitern, Überlappungen zusammenfassen und den letzten Block begrenzen. Die betroffenen Blöcke einmal lesen, daraus die [1-MiB-desync-Chunks](../../internal/offsite/chunks.go) bilden. Löcher als Nullinhalt abbilden. Unveränderte Einträge ausschließlich aus geprüften Indizes übernehmen. Kein lokales Vollimage und kein zusätzlicher Vollscan im normalen Folgelauf.
+3. Jede Generation enthält einen vollständigen eigenen Chunk-Index und Prüfindex. Nur fehlende Objekte hochladen. Vor Veröffentlichung referenzierte Objekte auf Vorhandensein prüfen. Das bisherige SHA-256 über alle Diskbytes lässt sich aus einzelnen Blockhashes nicht fortschreiben. Deshalb für den inkrementellen Pfad ein versioniertes Manifest mit gebundenem Index-Digest vorsehen. Alte Generationen weiterhin nach ihrem bisherigen Verfahren prüfen. Einen beschädigten neuen Index nie als altes Format interpretieren.
+4. Manifest zuletzt veröffentlichen, zurücklesen und erst dann die neue lokale Referenz bestätigen. Nach einem Abbruch erst den Store abgleichen. Ohne gültigen Beleg die alte Referenz behalten oder vollständig neu lesen. Bei geänderter Geometrie, fehlendem Parent, abgelaufenem Prüfalter oder unbrauchbarem Delta aus sicherer Quelle vollständig sichern. Bei unklarer Geräteidentität abbrechen. Btrfs, Thick und RAW behalten ihre bisherigen Aufnahmewege.
+5. Das Prüfalter unveränderter Bereiche erben. Jeder Restore und jede explizite Vollprüfung liest und prüft alle Nutzdaten. Den [Restore-Test](../../internal/offsite/store.go) separat terminieren: Er schreibt jede Disk temporär und liest sie zurück. Diese Kosten sowie die Vollprüfung vor dem Löschen getrennt vom inkrementellen Upload messen. Ein erfolgreicher Upload ersetzt keinen Restore-Test.
+
+#### 5.8.4. Abnahme vor DRBD
+
+- Zuerst Leser und Bereinigung für beide Manifestversionen ausrollen. Alte Writer und alte Bereinigungsjobs vom betroffenen Store ausschließen, bevor die neuen Regeln aktiv werden. Den Formatwechsel vor Umsetzung separat freigeben. Rückweg: Planung und Delta-Schreiben abschalten, vollständige VM-Backups zulassen, kompatible Leser für bestehende Generationen behalten. Keine automatische Umschreibung bestehender Stores.
+- [Hegel](../../internal/offsite/gc_hegel_test.go) und Mutationstests um zwei Hosts, Namenswiederverwendung, verschiedene Fristen, gemeinsam genutzte Chunks, konkurrierendes Vacuum, fehlende Objekte und Abbruch vor und nach Veröffentlichung erweitern. Recovery zweimal ausführen. Kein doppelter Termin, keine gelöschte letzte Sicherung und keine fremde Reihe im Restore.
+- `backup`, `lifecycle` und `cluster` mit SSH, S3 und Verzeichnis prüfen. A sichern, nach B migrieren, dort sichern, auf leerem C aus beiden Generationen wiederherstellen. Danach alle erlaubten Vorgänger entfernen und die neueste Sicherung erneut booten. Root- und Volume-Marker sowie Datenbank-Dump separat prüfen. Für den Boot-Test ein isoliertes Netz verwenden. Der normale `restore-test` startet keinen Gast.
+- 100 GiB Thin mit unverändertem Inhalt, verstreuten 4-KiB-Schreibvorgängen und Discards gegen einen unabhängigen vollständigen Vergleich messen. Quell-Lesebytes, neue Upload-Bytes, temporären Platz, Prüfaufwand und Laufzeit getrennt ausweisen. Im gültigen Folgelauf dürfen die Nutzdaten-Lesebytes nur mit betroffenen Prüfblöcken wachsen. Vollrückfälle mit Ursache sowie letzte erfolgreiche Sicherung, Restore-Test und nächsten Termin pro VM anzeigen.
+
+Der [Clustertest](../../test/qemu/cluster.py) verwendet zwei echte Stundenfenster, indem er die Gastuhren vorstellt. B übernimmt den Termin von A ohne zweite Veröffentlichung. Im nächsten Fenster liest B zunächst beide Thin-Disks vollständig (80 MiB Root und 16 MiB Daten). Danach liest die unveränderte Aufnahme ohne Dump 0 B, mit Test-Dump nur dessen 9 B. Als Recovery-Host dient A mit leerem VM-Bestand, frischer SQLite-Datenbank je Versuch und gesperrter Gastweiterleitung. Der Test vergleicht die Disk-Hashes, prüft den Dump und bootet die wiederhergestellte VM auch nach dem Entfernen der Generation von A.
+
+#### 5.8.5. Messung mit 100 GiB Thin
+
+Der [Lifecycle-Test](../../internal/provision/offsite_lifecycle_qemu_test.go) sicherte eine gestoppte VM mit 32 MiB Root und einem fast leeren 100-GiB-Thin-Volume in ein lokales Verzeichnis. Jede Zeile ist ein einzelner Lauf. Die beiden rechten Spalten messen separate Prüfungen außerhalb der Aufnahme. Der Test las beide LVs direkt und verglich ihre SHA-256-Werte mit den vollständig rekonstruierten Daten.
+
+| Aufnahme | Quelldaten gelesen | Neue Chunkdaten | Dauer | Vollvergleich Quelle | Restore in Prüfstream |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Erste Generation | 100 GiB + 32 MiB | 2.868.787 B | 522,356 s | 123,892 s | 183,315 s |
+| Unverändert | 0 B | 0 B | 3,504 s | 127,214 s | 168,055 s |
+| 4 × 4 KiB in drei Prüfblöcken | 12 MiB | 499 B | 3,083 s | 136,591 s | 148,269 s |
+| Zwei Discards | 8 MiB | 0 B | 3,543 s | 130,959 s | 156,392 s |
+
+Alle vier Vergleiche stimmten überein. Die Btrfs-Stichproben zeigten bei der Aufnahme keinen temporären Mehrverbrauch über Anfangs- und Endstand hinaus. Sie erfassen keine kurzen Spitzen oder zurückgehaltenen Thin-Blöcke. Die Testmuster sind stark komprimierbar. Die Chunkzahlen enthalten weder Indizes noch Protokollkosten und sagen wenig über Datenbanktraffic aus. Der reguläre Restore-Test braucht zusätzlich Platz für die größte Disk und liest die temporäre Datei zurück.
+
+### 5.9. Ein Offsite-Schreibpfad für alle VM-Disks
+
+**Umsetzung im Arbeitsbaum.** Der Store verarbeitet Disk-ID, Größe und geordnete Bytebereiche. Die Quelle entscheidet, welche Bereiche sie sicher auslassen darf. Ohne Nachweis liefert sie die ganze Disk. Mit `store_id` nutzt srv standardmäßig Btrfs- und Thin-Deltas, ohne ID vollständige desync-Indizes. Zeitplan und Retention bleiben explizit. [Betrieb und Rückweg](../tasks/offsite-backups.md#choose-how-to-back-up-btrfs-images).
+
+| Quelle | Aufnahme | Ermittlung der zu lesenden Bereiche | Neue Sicherung |
+| --- | --- | --- | --- |
+| Btrfs-Root und Daten-Images | Reflink, für Deltas als unveränderlicher Stand | Erst vollständig, danach lokales `btrfs send --proto 2 --no-data -p` | desync |
+| LVM Thin | Bestehender Runner-Snapshot | `thin_delta` mit bestätigter Referenz, sonst vollständig | desync |
+| LVM Thick | Bestehende Aufnahme im Runner | Vollständig | desync |
+| RAW | Nur gemäß bestehender Volume-Regel | Vollständig | desync |
+| Datenbank-Dump | Ausgabe des konfigurierten Hooks | Ganzer Stream, Länge vorher unbekannt | Bestehende Parts bis 16 MiB |
+
+Lokale Backups bleiben unverändert. Cold Storage und Migration senden Btrfs-Protokoll 2 mit Daten. Der begrenzte Empfänger versteht auch v1. Keine neue Dirty-Block-Schicht für Thick oder RAW, keine zweite Zeitplanung und kein neuer Dienst. Die Orbs bleiben ausgeschlossen.
+
+#### 5.9.1. Zuerst den gemeinsamen Schreibpfad herstellen
+
+1. **Bestehendes Verhalten festhalten.** Mit demselben Diskinhalt als Image und LV prüfen, welche Chunk-IDs, Indizes und wiederhergestellten Bytes entstehen. Alte Testgenerationen für Parts, klassische `.caibx`-Indizes und v2-Prüfindizes vor dem Umbau festhalten. Ein gemischtes Manifest mit Dump muss lesbar bleiben.
+2. **Nur einmal in Chunks zerlegen.** Die doppelte Arbeit in [upload](../../internal/offsite/chunks.go) und [DeltaWriter](../../internal/offsite/delta.go) zusammenführen. `Begin` wählt Voll- oder Bereichsaufnahme, `Write` verarbeitet die Daten und `finish` prüft die Abdeckung und schreibt den Index. Ein Vollscan liefert lückenlos `[0, Größe)`. Fehlende Bereiche sind nur mit geprüftem Parent zulässig. Bestehende Upload-Bündelung, Kompression, Verschlüsselung, Abbruch und Transferlimits beibehalten. Pro Aufnahme höchstens einen Disk-Index gleichzeitig bearbeiten.
+3. **Format vom Lesemodus trennen.** Klassische Vollaufnahmen behalten den SHA-256 über alle Bytes und den desync-Index. Im aktivierten v2-Pfad auch bei einem Vollrückfall den 4-MiB-Prüfindex aus denselben 1-MiB-Chunks bilden. Keinen zweiten Lesedurchlauf einführen. Nur die Erzeugung des Prüfnachweises unterscheidet sich. Vorher die Grenzen für Indexgröße, Manifest und RAM prüfen. Bisher sicherbare Images außerhalb der Indexgrenze weiter als Parts sichern und den Grund ausweisen.
+4. **Die Aufrufer vereinfachen.** In [captureOffsite](../../internal/provision/offsite.go) die Entscheidung `native` aus den regulären Disk-Aufrufen entfernen. Den Dump direkt an [saveStream](../../internal/offsite/stream.go) geben. Den bisherigen Image-Writer nur für Kompatibilität und Rückweg nutzen. In [CreateSeries](../../internal/offsite/store.go) genau einmal Größe, gelesene Bytes, Upload und Veröffentlichung verbuchen. Keine parallele Btrfs-Implementierung für Upload, Restore, Prüfung oder Bereinigung.
+
+Den gemeinsamen Writer zunächst gegen die bisherigen Formate testen. Erst danach Btrfs-Images in einem Test-Store vollständig über desync sichern. Diese Zwischenstufe spart noch keinen Quellscan. Sie trennt Fehler im Formatwechsel von Fehlern bei der Bereichsermittlung.
+
+#### 5.9.2. Btrfs-Deltas mit einer eigenen, kleinen Referenz
+
+Der [lokale Decoder](../../internal/coldstore/delta.go) erwartet zwei schreibgeschützte Subvolumes namens `disk` mit genau einer `rootfs.img`. Heute legt Offsite temporäre Reflink-Dateien an und entfernt sie nach der Aufnahme. Zwei solche Dateien reichen für `btrfs send -p` nicht aus.
+
+- **Machbarkeit zuerst:** Je Disk einen privaten, gleich aufgebauten Stand auf demselben Btrfs-Dateisystem testen. Aus dem bestätigten Parent einen beschreibbaren Snapshot vorbereiten und das neue Image per Reflink in die bestehende Datei übernehmen. Inode erhalten, nicht per Rename ersetzen. Danach den Stand schreibschützen und prüfen. Nur die ausgewählte Disk aufnehmen, kein ganzes VM-Verzeichnis, kein zusätzliches Pack. Prüfen, ob der Kernel bei diesem Vorgehen tatsächlich kleine Deltas erzeugt. Ein vollständiger Reflink kann große Teile der Extent-Metadaten ändern.
+- **Konsistenz:** Die Vorbereitungen vor dem Freeze erledigen. Im bestehenden Aufnahmefenster alle Image-Dateien und LV-Stände fixieren. Den Gast auch im Fehlerfall wie bisher auftauen. Erst danach vergleichen, hashen und hochladen. Ohne Freeze bleibt die bisherige Konsistenzgarantie bestehen. Kein zusätzlicher Firecracker-Stopp. Ein unbestätigtes Thaw bleibt ein Fehler.
+- **Wiederverwendung:** [LocalDelta](../../internal/coldstore/delta.go) prüft den lokalen Metadatenstrom. Nur identische Parent-Klone am selben Offset und ganze, beidseitig leere Prüfblöcke darf der Vergleich überspringen. Die übrigen Bereiche liest der Runner auf 4 MiB gerundet aus dem fixierten Kind. Insbesondere bleibt ein im Parent belegtes Loch im Kind eine Änderung. Es entsteht keine Streamdatei. Der private Prüfbeleg bindet Dateisystem, Subvolume, Größe, Inode, Generation und Sequence.
+- **Referenz:** Den vorhandenen Schlüssel aus Store-ID und Sicherungsreihe sowie Disk-ID verwenden. Zusätzlich lokale Instanz, Dateisystem, Subvolume-UUID, unveränderlichen Zustand, Geometrie und veröffentlichte Generation prüfen. Keine Referenz von Migration oder lokalem Backup übernehmen. Pro Disk und Ziel höchstens einen bestätigten Stand plus laufenden Kandidaten halten. Vor der Aufnahme Platz und durch CoW gebundene Altblöcke berücksichtigen.
+
+Wenn der Vergleich bei kleinen Änderungen regelmäßig die ganze Disk verarbeitet, bleibt Btrfs beim gemeinsamen Vollscan. Die vereinheitlichte Speicherung ist davon unabhängig. Keinen zweiten, weniger strengen Decoder als Ausweichlösung bauen.
+
+#### 5.9.3. Veröffentlichung, Fehler und Rückweg
+
+Die Bestätigung aus [Phase 5.8](../../internal/vmrunner/block_snapshot_backup.go) auch für reine Image-VMs ausführen. Heute hängt sie an einer nicht leeren Gruppe von Blockgeräten. Für gemischte VMs gibt es weiterhin genau ein Manifest, einen Termin und eine Entscheidung über die Veröffentlichung.
+
+| Ereignis | Verhalten |
+| --- | --- |
+| Erste Aufnahme, Hostwechsel, alte Parts, Größenwechsel, fehlende Referenz oder 168 Stunden seit vollständiger Prüfung | Betroffene Disk vollständig lesen. Andere Disks dürfen ihre gültige Referenz nutzen. Das Prüfalter unveränderter Bereiche nie durch einen Delta-Lauf zurücksetzen. |
+| Unbekannter Streambefehl, übergroße Bereichsliste oder unbrauchbarer Parent vor `Begin` | Vergleich verwerfen, vollständige Aufnahme aus dem sicheren Kind mit sichtbarem Grund. Bei unklarer Quellidentität, Abbruch oder Lesefehler abbrechen. |
+| Widerspruch nach Beginn der Bereichsaufnahme | Generation verwerfen. Keine Lücken mit Nullen auffüllen und nicht mitten im Index auf einen anderen Modus wechseln. |
+| Veröffentlichung | Alle referenzierten Objekte prüfen, Manifest zuletzt veröffentlichen und zurücklesen. Erst danach Kandidaten bestätigen und alte lokale Referenzen freigeben. Bei fehlender Bestätigung bleibt das veröffentlichte Backup unabhängig lesbar. |
+| Absturz oder verlorene Antwort | Unter Store-Sperre Termin und Generation abgleichen. Nur eindeutig passende Kandidaten bestätigen. Sonst neu vollständig lesen. Aufräumen zweimal ausführbar machen und aktive Referenzen schützen. Auch VM-Löschung, Policy-Wechsel und entfernte Stores berücksichtigen. |
+
+**Einführung:** Zuerst kompatible Leser, Runner und Store-Helfer installieren. Alte Parts nicht umschreiben. Für die erste desync-Generation Platz neben den alten Parts einplanen, da beide Objektarten keinen Speicher teilen. Das Indexlimit bleibt 256 MiB je Disk. Über rund 5,33 TiB fällt srv auf den klassischen Vollindex zurück, über rund 6,4 TiB auf Parts. Der optionale Anwendungsexport nutzt ebenfalls Parts.
+
+**Rückweg:** Laufende Jobs beenden lassen und `image_mode: full` setzen. `incremental: false` schaltet Thin unabhängig davon auf Vollscans um. Den alten Parts-Modus für reguläre Images gibt es nicht mehr. Kompatible Leser und GC behalten. Alte Generationen nur durch reguläre Retention entfernen. Ein Restore benötigt weder den lokalen Parent noch ein älteres Manifest.
+
+#### Messwerte des Machbarkeitstests
+
+QEMU/KVM, Linux 6.12.122, btrfs-progs 6.14, 100 GiB Sparse-Image. Fünf Folgeläufe je Fall und Ziel aus derselben Startgeneration. Zeiten in ms inklusive lokalem Vergleich, Median (Minimum bis Maximum). SSH über Loopback und S3 über VersityGW im Gast messen keine WAN-Latenz.
+
+| Fall | Lokaler v2-Stream | Image gelesen | Verzeichnis | SSH | S3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Unverändert | 197 B | 0 | 606 (339–702) | 459 (434–713) | 300 (226–376) |
+| Verstreute Writes | 707 B | 12 MiB | 430 (366–607) | 528 (423–553) | 371 (326–405) |
+| Zwei Discards | 521 B | 8 MiB | 390 (333–445) | 426 (297–470) | 266 (258–408) |
+| 32 MiB geändert | 245 B | 32 MiB | 801 (663–842) | 760 (712–805) | 607 (490–622) |
+| Reflink | 515 B | 4 MiB | 390 (295–594) | 400 (277–468) | 324 (273–346) |
+| Verkleinern und wieder vergrößern | 253 B | 8 MiB | 395 (317–436) | 418 (370–483) | 310 (281–390) |
+
+Beim Discard erzeugte v1 dagegen 53.699.299.433 Streambytes. Für Discard und Truncate stimmten die vollständigen SHA-256-Vergleiche von Quelle, Btrfs-Empfang und Offsite-Restore überein. Bei verstreuten Writes lud der klassische Vollindex wie das Delta rund 3 MiB hoch, Parts rund 32 MiB. Lokal dauerte ein einzelner 100-GiB-Vollscan dafür 505 s mit desync und 276 s mit Parts. Diese Einzelmessungen unter konkurrierender Last sind keine stabilen Durchsatzwerte. Die vollständige Paarmessung aller drei Formate nutzte 128-MiB-Images, keine dicht belegten 100 GiB. Physische I/O, CPU, RAM und Freeze-Zeiten sind in dieser Tabelle nicht erfasst.
+
+#### 5.9.4. Abnahme und Codebilanz vor DRBD
+
+| Prüfung | Nachweis |
+| --- | --- |
+| Gemeinsamer Writer | Gleiche Diskbytes aus Btrfs, Thin, Thick und RAW ergeben im gleichen Store dieselben Chunk-IDs. Zweite identische Disk lädt keine neuen Nutzdaten hoch. Geometrie, verkürztes Ende, Lücken, doppelte Bereiche und fehlerhafte Indizes prüfen. |
+| Btrfs-Vergleich | Mindestens 100 Folgestände mit unveränderten Daten, verstreuten 4-KiB-Writes, Clone, Hole-Punch, Nullschreiben, Truncate und Wachstum. Jeden rekonstruierten Stand gegen einen unabhängigen Vollscan vergleichen. Fehler dürfen nie einen unvollständigen Index veröffentlichen. |
+| Recovery und GC | Hegel und Mutation Audit um Abbruch vor und nach Veröffentlichung, teilweise bestätigte gemischte Disks, falsche UUID, entfernte Policy und gemeinsam genutzte Chunks erweitern. Alte Parts, neue Indizes und Dumps zusammen wiederherstellen. Nach Entfernen aller zulässigen Vorgänger erneut prüfen. |
+| Firecracker | `backup`, `lifecycle` und `cluster` mit Verzeichnis, SSH und S3. Reine Image-VM und gemischte VM, Freeze-Fehler, A nach B, erster Vollscan auf B, Folgedelta, isolierter Boot auf leerem Recovery-Host. Beide Rückwegstufen prüfen. Vollständige Go-Suite und Race Detector ausführen. |
+| Kosten | Für dasselbe 100-GiB-Image bisherige Parts, desync-Vollscan und Btrfs-Delta vergleichen. Sparse und schlecht komprimierbare Daten, unverändert, kleine Änderungen, Discards und hohe Änderungsrate. Je Ziel mindestens fünf Messpaare. Median und Spannweite für Laufzeit, Freeze, CPU, RAM, physische I/O, lokale Send-Bytes, gelesene Image-Bytes, Upload, Objektanfragen und temporären Platz ausweisen. Restore-Test und GC separat messen. |
+
+**Kriterium für die Vereinfachung:** Vorher und nachher Produktionscode, Tests und Kompatibilitätscode getrennt zählen. Nach dem Writer-Umbau muss die gemeinsame Chunk-Erzeugung kleiner sein als die bisherigen zwei Wege zusammen. Den alten `native`-Schalter und doppelte Schleifen entfernen. Keine neuen backendabhängigen Verzweigungen in Restore, Retention oder GC. Den Aufwand für Btrfs-Referenzen separat ausweisen. Bleibt der Nutzen gegenüber dem Vollscan aus oder steigen die SSH-/S3-Kosten unverhältnismäßig, die betreffende Optimierung nicht zum Standard machen.
+
+### Phase 5.9.1. Ressourcenbedarf und gemeinsame Bestätigung
+
+Der Provisioner entscheidet einmal pro Manifest, ob die Generation veröffentlicht wurde. Btrfs und Thin erhalten dieselbe Entscheidung, auch wenn eine Bestätigung fehlschlägt. Der Runner prüft die Antwort jeder Operation auf die erwartete ID. Nach einer verlorenen Thin-Antwort darf er nur den noch offenen Kandidaten freigeben. Bei Btrfs räumt ein wiederholter Aufruf verwaiste Verzeichnisse auf, ohne den unveränderten Zustand neu zu schreiben.
+
+Die lokale Speicherung bleibt getrennt: Btrfs tauscht eine Gruppe schreibgeschützter Images aus. Thin prüft die LV-Identitäten und den Pool, schreibt die Claims zusammen und entfernt danach die alten LVs. Ein gemeinsamer Snapshot-Treiber würde diese Unterschiede verdecken. Eine weitere Blockquelle kann den vorhandenen Bereichsstrom und Writer nutzen, sobald sie den unveränderlichen Ausgangsstand belegen kann.
+
+#### S3: Wiederholungen sparen Anfragen, unterschiedliche Chunks bleiben teuer
+
+Der Store merkt sich während einer Präsenzprüfung höchstens 4.096 verschiedene Chunk-IDs. Nach dem Leeren des Fensters prüft er eine wiederkehrende ID erneut. Kein Eintrag gilt für die nächste Veröffentlichung. Die Prüfung liest den Index und fragt nach der Existenz der Objekte. Die inhaltliche Kontrolle bleibt Aufgabe von `verify` und `restore-test`.
+
+| Logische Größe und Muster | HEAD vorher → nachher, inkl. Index | Median vorher → nachher |
+| --- | ---: | ---: |
+| 100 GiB, alle verschieden | 102.401 → 102.401 | 7,28 s → 7,68 s |
+| 100 GiB, 512 IDs im Wechsel | 102.401 → 513 | 8,40 s → 0,080 s |
+| 2 GiB, alle verschieden, 20 ms je Anfrage | 2.049 → 2.049 | 5,52 s → 5,50 s |
+| 2 GiB, 512 IDs im Wechsel, 20 ms je Anfrage | 2.049 → 513 | 5,48 s → 1,40 s |
+
+Je drei Läufe auf Linux/amd64 mit zwei Go-Prozessoren, produktivem S3-Client und lokalem HTTP-Testserver. Synthetische Indexeinträge ersetzen die Nutzdaten. Die Verzögerung simuliert Latenz. Bei unterschiedlichen IDs zeigt der Test keinen verlässlichen Geschwindigkeitsgewinn. Für eine dicht belegte TiB-Disk mit unterschiedlichen Chunks muss man weiterhin mit über einer Million HEAD-Anfragen rechnen.
+
+#### RAM: 256 MiB Index sind keine Obergrenze für den Prozess
+
+Der Writer schreibt das caibx-Format direkt in den Objektpuffer. Ein Test vergleicht die Bytes mit `desync.Index.WriteTo`, jeweils mit und ohne Prüfsummenanhang. Der Leser reserviert bei großen Objekten mit passender Größenangabe den Platz vorab und prüft weiterhin das tatsächliche Ende.
+
+| Logische Größe | Spitzen-RSS beim Schreiben vorher → nachher | Spitzen-RSS bei unverändertem Folgelauf vorher → nachher |
+| --- | ---: | ---: |
+| 1 TiB | 306 → 120 MiB | 416 → 307 MiB |
+| 5.592.403 Chunks, 256 MiB Index | 1.353 → 571 MiB | 1.409 → 1.410 MiB |
+
+Je ein eigener Prozess mit `GOMEMLIMIT=1400MiB`, Ausgangsmessung und Median aus drei neuen Läufen. Der Folgelauf umfasst die Vorprüfung, erneutes Einlesen und Schreiben des unveränderten Index. Er endet mit `capture.finish`, bevor der Store die Präsenz der Chunks prüft und das Manifest veröffentlicht. Die Erstellung des Ausgangsindex zählt zum Prozessmaximum. Die kumulierten Allokationen pro Folgelauf an der Grenze sanken von 6,65 auf 4,82 GB. Das Spitzen-RSS blieb dort praktisch gleich. Diese Messung enthält weder Nutzdaten noch parallele Sicherungen und liefert keine garantierte RAM-Grenze.
+
+#### Btrfs: Zeitversetzte Stores halten unterschiedliche Stände fest
+
+Im isolierten QEMU-Gast hat srv zwölf Generationen einer gestoppten 32-MiB-Disk gesichert und jede per Restore und SHA-256 verglichen. Vor jeder Aufnahme wurde die Disk vollständig überschrieben. Die ersten sechs Sicherungen gingen an A, danach abwechselnd an B und A. Beide Stores lagen außerhalb des gemessenen Btrfs.
+
+| Belegte Btrfs-Daten inklusive aktueller Disk, abzüglich Ausgangswert | Nach Überschreiben | Nach Bestätigung und Bereinigung |
+| --- | ---: | ---: |
+| Ein Store im eingeschwungenen Zustand | 64 MiB | 32 MiB |
+| Zwei zeitversetzte Stores | 96 MiB | 64 MiB |
+
+Nach der VM-Löschung blieben null Referenzen und 8 KiB zusätzliche Daten. Gemessen wurde `allocation/data/bytes_used` nach Synchronisation und Subvolume-Bereinigung. Metadaten und kurzzeitige Spitzen während der Aufnahme fehlen. Für die Platzplanung zählt, wie viele unterschiedliche alte Extents die Stores gleichzeitig festhalten. Bei vollständigem Überschreiben kann jeder zeitversetzte Store eine weitere belegte Diskgröße kosten. [Messungen wiederholen](../reference/testing.md#offsite-resource-benchmarks).
+
+## 6. DRBD erst nach gesicherter lokaler und externer Wiederherstellung
 
 Das [bestehende Runbook](../tasks/drbd-failover.md) repliziert den ganzen Datenbestand mit zwei Hosts und `quorum off`. Es gilt **nicht** für die geplante VM-HA. Der bisherige [Firecracker-Test](../../test/qemu/drbd-vm.md) belegt keine Übernahme einer Multi-Volume-Ressource mit Witness.
 
@@ -211,5 +579,3 @@ Für echte Btrfs-, LVM- und Firecracker-Abläufe die bestehenden QEMU-Szenarien 
 [Prometheus](../tasks/prometheus.md) erhält aggregierte Zähler für wartende und aktive Transfers, Drosselzeit, gelesene, geschriebene und übertragene Bytes, Full-Scan-Gründe und Snapshot-Alter. Runde, letzter bestätigter Stand, nächste Ausführung, geschätzte und gemessene Downtime gehören in Status und Ereignisse. Keine Tokens oder beliebigen VM-Namen als neue Metriklabels.
 
 Neue Runner- und Transferfähigkeiten explizit aushandeln. Erst Runner und empfangende Dienste aktualisieren, dann Quellen und Frontend. Gemischte Versionen vor Quellstopp testen. Bestehende Datenbanken und laufende Cold-Migrationen müssen nach dem Upgrade lesbar bleiben. Vor Downgrade neue Aufträge beenden, Referenzen bereinigen und inkompatible Disk-Zuordnungen zurückführen. Keine alten Binärdateien auf unbekannte Zustände loslassen.
-
-**Erster Umsetzungsschritt:** Im `cluster`-Test für eine laufende Btrfs-VM die heutige Ausfallzeit in Shutdown, Hashing, Transfer, Import und Gaststart aufteilen. Anschließend eine bestätigte Vorabgeneration und ein finales Delta mit unveränderter Vollprüfung ergänzen. Erst mit diesen Messwerten über die zusätzliche Komplexität inkrementeller Integritätsprüfung entscheiden.

@@ -21,7 +21,7 @@ import (
 // authoritative for the generation, target pin and whether sync is allowed.
 type syncSchedules struct {
 	hostname string
-	admit    func(string) (func(), error)
+	admit    func(string) error
 	lookup   func(context.Context, string) (model.PreCopy, error)
 	db       *sql.DB
 }
@@ -179,11 +179,7 @@ func (r *Router) runScheduled(ctx context.Context, t syncTask) error {
 		err = errors.New("source host key changed")
 	}
 	if err == nil {
-		var release func()
-		release, err = s.admit(t.Login)
-		if err == nil {
-			defer release()
-		}
+		err = s.admit(t.Login)
 	}
 	if err == nil {
 		actor := model.Actor{UserLogin: t.Login, NodeName: r.LocalHost}
@@ -215,7 +211,7 @@ func (c Config) allowed(login string) bool {
 
 // StartSchedules must run before accepting commands. One background stream
 // per source bounds load; interactive migrations of other VMs remain free.
-func (r *Router) StartSchedules(ctx context.Context, dir string, admit func(string) (func(), error), lookup func(context.Context, string) (model.PreCopy, error)) (func(), error) {
+func (r *Router) StartSchedules(ctx context.Context, dir string, admit func(string) error, lookup func(context.Context, string) (model.PreCopy, error)) (func(), error) {
 	s, err := openSchedules(dir)
 	if err != nil {
 		return nil, err

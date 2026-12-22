@@ -82,6 +82,10 @@ func (p *Provisioner) coldDiskFence(ctx context.Context, inst model.Instance, an
 }
 
 func (p *Provisioner) runColdDisk(ctx context.Context, inst model.Instance, action string) (vmrunner.ColdStatus, error) {
+	return p.coldRequest(ctx, inst, action, nil)
+}
+
+func (p *Provisioner) coldRequest(ctx context.Context, inst model.Instance, action string, cutover *storage.Cutover) (vmrunner.ColdStatus, error) {
 	runner, ok := p.vmRunner.(interface {
 		ColdDisk(context.Context, vmrunner.ColdRequest) (vmrunner.ColdStatus, error)
 	})
@@ -98,7 +102,7 @@ func (p *Provisioner) runColdDisk(ctx context.Context, inst model.Instance, acti
 		}
 		return vmrunner.ColdStatus{}, errors.New("cold disk runner unavailable")
 	}
-	q := vmrunner.ColdRequest{Name: inst.Name, InstanceID: inst.ID, Action: action}
+	q := vmrunner.ColdRequest{Name: inst.Name, InstanceID: inst.ID, Action: action, Cutover: cutover}
 	if inst.RootFSBinding.Managed() {
 		if inst.KindName() != model.KindVM || !inst.RootFSBinding.Valid() {
 			return vmrunner.ColdStatus{}, errors.New("invalid managed VM root binding")
@@ -154,6 +158,10 @@ func coldDiskRootFSPresent(inst model.Instance) error {
 }
 
 func (p *Provisioner) hydrateColdDisk(ctx context.Context, inst model.Instance) error {
+	return p.hydrateForCutover(ctx, inst, nil)
+}
+
+func (p *Provisioner) hydrateForCutover(ctx context.Context, inst model.Instance, cutover *storage.Cutover) error {
 	if inst.RootFSMove != "" {
 		return rootPending(inst)
 	}
@@ -169,7 +177,7 @@ func (p *Provisioner) hydrateColdDisk(ctx context.Context, inst model.Instance) 
 	if status.Phase == "hot" && (m == nil || m.Phase == "hot") {
 		return coldDiskRootFSPresent(inst)
 	}
-	status, err = p.runColdDisk(ctx, inst, "hydrate")
+	status, err = p.coldRequest(ctx, inst, "hydrate", cutover)
 	if err != nil {
 		return fmt.Errorf("hydrate cold disk: %w", err)
 	}

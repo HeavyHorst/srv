@@ -147,23 +147,12 @@ sudo ./contrib/systemd/install.sh --enable-now
 
 ## Backup & Restore
 
-Stop every VM and Orb first. Follow the [operations runbook](reference/operations.md#backup)
-for metadata and runner receipts: tar does not preserve subvolume boundaries or
-readonly properties, which must be restored before starting services. Prefer
-[host snapshot bundles](tasks/host-snapshots.md) for btrfs backup and restore.
+Use [local VM backups](tasks/backup-and-restore.md) for in-place rollback.
+Admins can use [offsite VM backups](tasks/offsite-backups.md) to restore a new stopped VM:
 
 ```bash
-# Backup
-sudo systemctl stop srv srv-net-helper srv-vm-runner
-sudo tar -czf backup.tar.gz /etc/srv /var/lib/srv
-
-# Restore
-make firecracker
-sudo ./contrib/systemd/install.sh
-# restore /etc/srv/srv.env and /var/lib/srv
-sudo systemctl daemon-reload
-sudo systemctl enable --now srv-vm-runner srv-net-helper srv
-sudo ./contrib/smoke/host-smoke.sh
+ssh srv backup create demo --store remote --wait
+ssh srv backup restore <backup-id> demo-recovery --store remote --wait
 ```
 
 ## Debug Commands
@@ -191,7 +180,7 @@ cat /sys/fs/cgroup/firecracker-vms/<name>/memory.max
 - VM backups live at: `SRV_DATA_DIR/backups/<name>/<backup-id>/`
 - Resize requires a stopped VM; CPU and RAM can go up or down within limits, but rootfs shrink is rejected
 - Resize and fsck only work on stopped VMs
-- Backup and restore only work on stopped VMs and only restore onto the original VM record, not a newly recreated VM with the same name
+- Stop the VM for consistency across disks. Orbs do not support backup or restore.
 - Creators manage their own VMs; admins manage all VMs
 - Integration commands are admin-only, and integration secrets are referenced by host env name rather than passed as raw SSH arguments
 - Warm start/restart reuses tailscaled state

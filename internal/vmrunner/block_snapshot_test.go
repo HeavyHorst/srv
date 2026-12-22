@@ -144,7 +144,7 @@ esac`,
 			t.Setenv("TOKEN", old.SnapshotToken)
 			attr := ":sri-I-s---:100.00"
 			if target == "vg/pool" {
-				attr = "pool:Vri---tz-k:"
+				attr = "pool:Vri---tz-k::p:7:4096"
 			}
 			t.Setenv("STATUS", "a:c:b:srv-source:srv."+old.SnapshotToken+":"+attr)
 			claims := blockClaims{"source": old, "other": {Name: "other"}}

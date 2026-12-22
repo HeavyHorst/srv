@@ -931,6 +931,7 @@ func (p *Provisioner) Stop(ctx context.Context, name string) (model.Instance, er
 type StopOptions struct {
 	SaveState, CacheState bool
 	reconciling           bool
+	migrationToken        string
 	// CacheStopID binds the stop to this exact managed start attempt.
 	CacheStopID string
 }
@@ -945,6 +946,15 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	}
 	if inst.State == model.StateDeleted {
 		return inst, fmt.Errorf("instance %q is already deleted", name)
+	}
+	// Neither a sweep nor a repeated stop may submit another shutdown while
+	// migration recovery is resolving the original runner receipt.
+	m, err := p.store.GetMigration(ctx, inst.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return inst, err
+	}
+	if m.Phase == "returning" || m.Phase == "stopping" && (inst.State != model.StateReady || opts.migrationToken == "" || opts.migrationToken != m.Token) {
+		return inst, fmt.Errorf("instance %q is fenced by migration (%s)", name, m.Phase)
 	}
 	if opts.CacheStopID == "" {
 		pending, err := p.store.HasExecutingOrbCacheStop(ctx, inst.Name, inst.StartRequestID, inst.StartBootID)
@@ -1219,13 +1229,17 @@ func (p *Provisioner) Start(ctx context.Context, name string) (inst model.Instan
 type StartOptions struct{ DiscardState bool }
 
 func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts StartOptions) (inst model.Instance, err error) {
+	return p.startWithOptions(ctx, name, opts, nil)
+}
+
+func (p *Provisioner) startWithOptions(ctx context.Context, name string, opts StartOptions, returning *model.PreCopy) (inst model.Instance, err error) {
 	// A live copy never owns the guest. A new start invalidates its start
 	// binding, while the stopped migration fence still forbids resurrection.
 	inst, err = p.store.GetInstance(ctx, name)
 	if err != nil {
 		return inst, err
 	}
-	if err := p.liveMigrationFence(ctx, inst); err != nil {
+	if err := p.startMigrationFence(ctx, inst, returning); err != nil {
 		return inst, err
 	}
 	// Fence before reconciliation, hydration or recording a start attempt.
@@ -1265,8 +1279,10 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 		return inst, fmt.Errorf("instance %q is already running", name)
 	}
 
-	if err := p.hydrateColdDisk(ctx, inst); err != nil {
-		return inst, err
+	if returning == nil {
+		if err := p.hydrateColdDisk(ctx, inst); err != nil {
+			return inst, err
+		}
 	}
 	var pool model.MemoryPool
 	var firstBoot bool
@@ -1278,7 +1294,7 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 		if err != nil {
 			return err
 		}
-		if err := p.liveMigrationFence(ctx, current); err != nil {
+		if err := p.startMigrationFence(ctx, current, returning); err != nil {
 			return err
 		}
 		if _, err := p.reconcileRuntime(ctx, current); err != nil {
@@ -1414,7 +1430,11 @@ func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts St
 	if inst.GuestNetwork == model.GuestNetworkTailnet {
 		bootstrap.TailscaleControlURL, bootstrap.TailscaleTags = p.cfg.GuestTailscaleControlURL, p.cfg.GuestAuthTags
 	}
-	pid, err := p.startFirecracker(ctx, &inst, pool, bootstrap, opts.DiscardState)
+	requestID := uuid.NewString()
+	if returning != nil {
+		requestID = migrationReturnID(*returning)
+	}
+	pid, err := p.startFirecrackerWithID(ctx, &inst, pool, bootstrap, opts.DiscardState, requestID)
 	if err != nil {
 		inst.LastError = err.Error()
 		return inst, err
@@ -2304,6 +2324,10 @@ func (p *Provisioner) writeMetadataFile(inst model.Instance, bootstrap guestBoot
 }
 
 func (p *Provisioner) startFirecracker(ctx context.Context, inst *model.Instance, pool model.MemoryPool, bootstrap guestBootstrap, discardState bool) (int, error) {
+	return p.startFirecrackerWithID(ctx, inst, pool, bootstrap, discardState, uuid.NewString())
+}
+
+func (p *Provisioner) startFirecrackerWithID(ctx context.Context, inst *model.Instance, pool model.MemoryPool, bootstrap guestBootstrap, discardState bool, requestID string) (int, error) {
 	if p.vmRunner == nil {
 		return 0, errors.New("vm runner client is unavailable")
 	}
@@ -2319,7 +2343,7 @@ func (p *Provisioner) startFirecracker(ctx context.Context, inst *model.Instance
 	if err != nil {
 		return 0, err
 	}
-	inst.StartRequestID, inst.StartBootID = uuid.NewString(), strings.TrimSpace(string(bootID))
+	inst.StartRequestID, inst.StartBootID = requestID, strings.TrimSpace(string(bootID))
 	inst.UpdatedAt = time.Now().UTC()
 	if err := p.store.UpdateInstance(ctx, *inst); err != nil {
 		return 0, err

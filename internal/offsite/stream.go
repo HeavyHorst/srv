@@ -51,8 +51,8 @@ func (r producerReader) Read(buf []byte) (int, error) {
 }
 
 // A short final block is data. Only a clean EOF returns a nil block.
-func readBlock(r *io.PipeReader, buf []byte) ([]byte, error) {
-	n, err := io.ReadFull(producerReader{r}, buf)
+func readBlock(r io.Reader, buf []byte) ([]byte, error) {
+	n, err := io.ReadFull(r, buf)
 	switch err {
 	case nil, io.ErrUnexpectedEOF:
 		return buf[:n], nil
@@ -104,7 +104,7 @@ func (s *Store) saveStream(ctx context.Context, size int64, maxParts int, stream
 	}
 	buf := make([]byte, capacity)
 	for {
-		b, err := readBlock(r, buf)
+		b, err := readBlock(producerReader{r}, buf)
 		if err != nil {
 			return disk{}, 0, errors.Join(ctx.Err(), err)
 		}

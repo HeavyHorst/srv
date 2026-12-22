@@ -92,14 +92,15 @@ func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO instances (
-			id, name, state, created_at, updated_at, created_by_user, created_by_node,
+			id, backup_series_id, name, state, created_at, updated_at, created_by_user, created_by_node,
 			vcpu_count, memory_mib, memory_mode, memory_pool_id, rootfs_size_bytes,
 			rootfs_path, kernel_path, initrd_path, socket_path, log_path, serial_log_path,
 			tap_device, guest_mac, network_cidr, host_addr, guest_addr, gateway_addr,
 			firecracker_pid, tailscale_name, tailscale_ip, last_error, deleted_at, start_request_id, start_boot_id, tailnet_node_id, image, kind, guest_network, stop_save_state
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		inst.ID,
+		inst.BackupSeriesID,
 		inst.Name,
 		inst.State,
 		timeString(inst.CreatedAt),
@@ -283,7 +284,7 @@ func (s *Store) UpdateInstanceRuntime(ctx context.Context, observed, updated mod
 	return nil
 }
 
-const instanceColumns = `id, name, state, created_at, updated_at, created_by_user, created_by_node,
+const instanceColumns = `id, backup_series_id, name, state, created_at, updated_at, created_by_user, created_by_node,
 			vcpu_count, memory_mib, memory_mode, memory_pool_id, rootfs_size_bytes, rootfs_pool, rootfs_token, rootfs_move,
 			rootfs_path, kernel_path, initrd_path, socket_path, log_path, serial_log_path,
 			tap_device, guest_mac, network_cidr, host_addr, guest_addr, gateway_addr,
@@ -894,7 +895,12 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("run migration %q: %w", stmt, err)
 		}
 	}
-	for name, decl := range map[string]string{"memory_pool_name": "TEXT NOT NULL DEFAULT ''", "fixed_memory": "INTEGER NOT NULL DEFAULT 0", "snapshot_token": "TEXT NOT NULL DEFAULT ''"} {
+	for _, name := range []string{"backup_series_id", "migration_peer", "offsite_binding"} {
+		if err := s.ensureColumn(ctx, "import_receipts", name, "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	for name, decl := range map[string]string{"offsite_binding": "TEXT NOT NULL DEFAULT ''", "storage": "TEXT NOT NULL DEFAULT ''", "memory_pool_name": "TEXT NOT NULL DEFAULT ''", "fixed_memory": "INTEGER NOT NULL DEFAULT 0", "snapshot_token": "TEXT NOT NULL DEFAULT ''", "return_outcome": "TEXT NOT NULL DEFAULT ''"} {
 		if err := s.ensureColumn(ctx, "migrations", name, decl); err != nil {
 			return err
 		}
@@ -904,6 +910,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		decl string
 	}{
 		{name: "vcpu_count", decl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "backup_series_id", decl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "memory_mib", decl: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "memory_mode", decl: "TEXT NOT NULL DEFAULT 'fixed'"},
 		{name: "memory_pool_id", decl: "TEXT NOT NULL DEFAULT ''"},
@@ -1031,6 +1038,7 @@ func scanInstance(scan func(dest ...any) error) (model.Instance, error) {
 	var deletedAt sql.NullString
 	if err := scan(
 		&inst.ID,
+		&inst.BackupSeriesID,
 		&inst.Name,
 		&inst.State,
 		&createdAt,

@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"srv/internal/model"
+	"srv/internal/offsite"
 	"srv/internal/storage"
 	"srv/internal/vmrunner"
 )
@@ -38,6 +40,9 @@ func (p *Provisioner) migrationDiskRPC(ctx context.Context, q vmrunner.Migration
 // The service binds the disk under its instance lock before releasing live
 // transfers. The final generation requires the durable fence and its token.
 func (p *Provisioner) TransferMigrationDisk(ctx context.Context, q vmrunner.MigrationDiskRequest, in io.Reader, out io.Writer) (vmrunner.MigrationDiskResult, error) {
+	// Only the local inventory can authorize the runner to open a claim.
+	q.Plan = nil
+	q.PackedCleanup = q.Action == "cleanup" && q.Job != nil && q.Job.Inventory != ""
 	switch q.Action {
 	case "prepare", "send-base", "send-disk", "cleanup":
 		var inst model.Instance
@@ -72,6 +77,12 @@ func (p *Provisioner) TransferMigrationDisk(ctx context.Context, q vmrunner.Migr
 			}
 		} else {
 			phase := "prepared"
+			if q.SparseCutover {
+				if q.Previous == "" || q.Action != "prepare" && q.Action != "send-disk" {
+					return vmrunner.MigrationDiskResult{}, errors.New("invalid sparse final transfer")
+				}
+				phase = "sealed"
+			}
 			if q.Action == "cleanup" {
 				// The source may already be a tombstone after the target boot.
 				// Only the completed transfer owns this private snapshot.
@@ -91,13 +102,36 @@ func (p *Provisioner) TransferMigrationDisk(ctx context.Context, q vmrunner.Migr
 				return vmrunner.MigrationDiskResult{}, fmt.Errorf("native transfer requires the matching %s migration", phase)
 			}
 		}
-	case "reserve-cutover":
+		if q.Action == "prepare" && (q.PreCopy || q.Previous != "") {
+			j, err := p.store.PreCopy(ctx, inst.ID)
+			if err != nil || j.ID == "" || j.Confirmed != q.Previous || (!q.PreCopy && j.ID != q.Token) || (q.PreCopy && j != *q.Job) {
+				return vmrunner.MigrationDiskResult{}, errors.New("pre-copy parent changed")
+			}
+			q.Plan, err = p.migrationPlan(inst, j)
+			if err != nil {
+				return vmrunner.MigrationDiskResult{}, err
+			}
+			if q.Plan != nil && q.Plan.Identity() != j.Inventory {
+				return vmrunner.MigrationDiskResult{}, errors.New("unbound pre-copy inventory")
+			}
+			if q.Plan != nil {
+				q.Plan.Sparse = j.Sparse && (q.PreCopy || q.SparseCutover)
+			}
+		}
+	case "reserve-cutover", "reserve-source":
 		release, err := p.payloadAdmission.Reserve(q.Cutover())
 		if err != nil {
 			return vmrunner.MigrationDiskResult{}, err
 		}
 		defer release()
-	case "check", "base-present", "receive-base", "receive-disk", "drop-precopy":
+	case "index-status", "index-refresh", "index-check", "index-confirmed":
+		if !q.TargetIndex {
+			j, err := p.store.PreCopy(ctx, q.InstanceID)
+			if err != nil || j.Aborting || j.Name != q.Name || j.BlockVerify == "" || j.Inventory != q.Binding || (j.Confirmed != q.Token && !(q.Action == "index-check" && j.Pending == q.Token)) {
+				return vmrunner.MigrationDiskResult{}, errors.New("pre-copy verification journal changed")
+			}
+		}
+	case "check", "base-present", "receive-base", "receive-disk", "drop-precopy", "stage-ready":
 	default:
 		return vmrunner.MigrationDiskResult{}, errors.New("unsupported native transfer action")
 	}
@@ -142,6 +176,37 @@ func (p *Provisioner) liveMigrationFence(ctx context.Context, inst model.Instanc
 	return p.stoppedMigrationFence(ctx, inst)
 }
 
+// CheckOffsiteOwner runs under the instance lock. Live pre-copy alone does
+// not transfer ownership, but a stopped cutover or unconfirmed import does.
+func (p *Provisioner) CheckOffsiteOwner(ctx context.Context, inst model.Instance) error {
+	current, err := p.requireBackupVM(ctx, inst.Name)
+	if err != nil {
+		return err
+	}
+	if current.ID != inst.ID || current.BackupSeries() != inst.BackupSeries() {
+		return errors.New("offsite instance or backup series changed")
+	}
+	if err := p.CheckSeriesOwner(ctx, current); err != nil {
+		return err
+	}
+	if current.RootFSMove != "" || current.StopRetryIntent() == model.StopStrictSave || current.State != model.StateReady && current.State != model.StateStopped {
+		return errors.New("offsite backup requires a ready or stopped VM without pending disk or RAM changes")
+	}
+	if err := p.ramStateFence(current.Name); err != nil {
+		return err
+	}
+	return p.coldDiskFence(ctx, current, false)
+}
+
+// CheckSeriesOwner allows a drill of a stored generation even when the
+// current disk cannot be captured. The caller holds the instance lock.
+func (p *Provisioner) CheckSeriesOwner(ctx context.Context, inst model.Instance) error {
+	if inst.KindName() != model.KindVM || inst.State == model.StateDeleted || inst.State == model.StateDeleting {
+		return errors.New("no active VM for backup series")
+	}
+	return p.liveMigrationFence(ctx, inst)
+}
+
 func (p *Provisioner) stoppedMigrationFence(ctx context.Context, inst model.Instance) error {
 	name := inst.Name
 	if err := p.store.CheckCleanupFence(ctx, inst.ID); err != nil {
@@ -153,6 +218,9 @@ func (p *Provisioner) stoppedMigrationFence(ctx context.Context, inst model.Inst
 	}
 	if err == nil && r.Phase != "imported" {
 		return fmt.Errorf("instance %q is fenced by incomplete import", name)
+	}
+	if err == nil && r.MigrationPeer != "" && (r.BackupSeriesID == "" || inst.BackupSeriesID != r.BackupSeriesID) {
+		return fmt.Errorf("instance %q is fenced by unconfirmed migration ownership", name)
 	}
 	m, err := p.MigrationStatus(ctx, name)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -171,6 +239,13 @@ func (p *Provisioner) stoppedMigrationFence(ctx context.Context, inst model.Inst
 // Returning the current phase is a replay, except preparing resumes the work.
 func migrationTransition(phase, command string) (string, error) {
 	switch phase {
+	case "released":
+		switch command {
+		case "complete":
+			return "completed", nil
+		case "recover":
+			return "aborted", nil
+		}
 	case "preparing", "prepared":
 		switch command {
 		case "prepare":
@@ -220,6 +295,18 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 	if len(options) > 0 {
 		opts = options[0]
 	}
+	if opts.SparseCutover && generation == "" {
+		return model.Migration{}, errors.New("sparse cutover requires pre-copy")
+	}
+	// Store verification can wait on remote I/O. Hold the instance lock,
+	// not host-wide runtime admission, while checking the target assignment.
+	binding, err := offsite.BindingFor(ctx, name)
+	if err != nil {
+		return model.Migration{}, err
+	}
+	if binding != opts.OffsiteBinding {
+		return model.Migration{}, errors.New("offsite store or policy mismatch; source not prepared")
+	}
 	p.admissionMu.Lock()
 	defer p.admissionMu.Unlock()
 	inst, err := p.store.GetInstance(ctx, name)
@@ -232,11 +319,11 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 	if inst.RootFSMove != "" {
 		return model.Migration{}, rootPending(inst)
 	}
-	if opts.Storage != "" && (generation != "" || inst.KindName() != model.KindVM) {
-		return model.Migration{}, errors.New("--storage requires cold VM migration")
+	if opts.Storage != "" && inst.KindName() != model.KindVM {
+		return model.Migration{}, errors.New("--storage requires VM migration")
 	}
 	if inst.RootFSBinding.Managed() && opts.Storage == "" {
-		return model.Migration{}, errors.New("managed root requires cold migration with --storage POOL or --storage btrfs")
+		return model.Migration{}, errors.New("managed root requires migration with --storage POOL or --storage btrfs")
 	}
 	if err := opts.Validate(inst.UsesMemoryPool()); err != nil {
 		return model.Migration{}, err
@@ -247,6 +334,9 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 	}
 	newAttempt := errors.Is(err, sql.ErrNoRows)
 	if !newAttempt {
+		if opts.SparseCutover && m.Phase != "aborted" {
+			return m, errors.New("sparse cutover already started; inspect migration status")
+		}
 		next, err := migrationTransition(m.Phase, "prepare")
 		if err != nil {
 			return m, err
@@ -256,7 +346,7 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 			if m.Token == token {
 				return m, errors.New("recovered migration requires a fresh token")
 			}
-		} else if m.Token != token || m.Target != target || m.MemoryPoolName != opts.MemoryPoolName || m.FixedMemory != opts.FixedMemory {
+		} else if m.Token != token || m.Target != target || m.MemoryPoolName != opts.MemoryPoolName || m.FixedMemory != opts.FixedMemory || m.Storage != opts.Storage || m.OffsiteBinding != binding {
 			return m, errors.New("migration already exists with different token, target or recovery outcome")
 		} else if next != "preparing" {
 			return m, nil
@@ -273,14 +363,40 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 	if newAttempt {
 		if generation != "" {
 			j, err := p.store.PreCopy(ctx, inst.ID)
-			if err != nil || j.ID != token || j.Target != target || j.Confirmed != generation || !j.Phase().CanCutover() || j.StartID != inst.StartRequestID || inst.State != model.StateReady || j.Pool != opts.MemoryPoolName || j.Fixed != opts.FixedMemory {
+			if err != nil || j.ID != token || j.Target != target || j.Confirmed != generation || !j.Phase().CanCutover() || j.StartID != inst.StartRequestID || inst.State != model.StateReady || j.Pool != opts.MemoryPoolName || j.Fixed != opts.FixedMemory || j.Storage != opts.Storage {
 				return m, errors.New("pre-copy changed before cutover")
-			}
-			if err := p.checkDowntime(inst, j); err != nil {
-				return m, err
 			}
 			if err := p.liveMigrationFence(ctx, inst); err != nil {
 				return m, err
+			}
+			plan, err := p.migrationPlan(inst, j)
+			if err != nil {
+				return m, err
+			}
+			if opts.SparseCutover {
+				if plan == nil || !j.Sparse || j.Generation < 2 || j.Interval != 0 || !freshConfirmation(j.ConfirmedAt, time.Now()) || !validAcknowledgement(j.Sample) || j.Sample.PackWrites < 0 {
+					return m, errors.New("sparse cutover needs a fresh confirmed pack delta")
+				}
+			}
+			if plan != nil {
+				if j.Inventory == "" {
+					return m, errors.New("pre-copy disk set changed before cutover")
+				}
+				q := vmrunner.MigrationDiskRequest{Action: "check", DirectBtrfs: true, BoundReceipts: true, Name: name, InstanceID: inst.ID, Token: token, Previous: generation, Plan: plan}
+				q.SparseCutover = opts.SparseCutover
+				q.EstimatedBytes = min(plan.Size, max(j.Sample.PackWrites, j.Sample.Bytes))
+				if _, err := p.migrationDiskRPC(ctx, q, nil, nil); err != nil {
+					return m, fmt.Errorf("source cutover capacity: %w", err)
+				}
+			}
+			if err := p.checkDowntime(inst, &j); err != nil {
+				return m, err
+			}
+			if j.Inventory != "" && j.BlockVerify != "" {
+				check := vmrunner.MigrationDiskRequest{Action: "index-check", PreCopy: true, Name: name, InstanceID: inst.ID, Token: generation, Binding: j.Inventory, VerifyReserve: j.VerifyWindow()}
+				if _, err := p.migrationDiskRPC(ctx, check, nil, nil); err != nil {
+					return m, fmt.Errorf("source cutover verification: %w", err)
+				}
 			}
 		} else if err := p.migrationFence(ctx, name); err != nil {
 			return m, err
@@ -302,6 +418,11 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 		}
 		m = model.Migration{InstanceID: inst.ID, Token: token, Target: target, WasRunning: inst.State == model.StateReady || inst.State == model.StateAwaitingTailnet || instanceHasActiveRuntime(inst), Phase: "preparing"}
 		m.MemoryPoolName, m.FixedMemory = opts.MemoryPoolName, opts.FixedMemory
+		m.Storage = opts.Storage
+		m.OffsiteBinding = binding
+		if opts.SparseCutover {
+			m.Phase = "stopping"
+		}
 		if err := p.store.PutMigration(ctx, m); err != nil {
 			return m, err
 		}
@@ -310,7 +431,18 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 		return m, err
 	}
 	if inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
-		inst, err = p.Stop(ctx, name)
+		if !newAttempt {
+			// A replay cannot renew the other host's admission, even if the
+			// caller omits the generation from the retried request.
+			j, err := p.store.PreCopy(ctx, inst.ID)
+			if err != nil {
+				return m, err
+			}
+			if j.Inventory != "" {
+				return m, errors.New("interrupted packed cutover; recover and repeat admission before stopping")
+			}
+		}
+		inst, err = p.StopWithOptions(ctx, name, StopOptions{migrationToken: token})
 		if err != nil {
 			return m, err
 		}
@@ -323,13 +455,41 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 	// Import/delete acquire payload before admission, so release admission while
 	// the runner waits for payload and downloads the disk.
 	p.admissionMu.Unlock()
-	hydrateErr := p.hydrateColdDisk(ctx, inst)
+	cutover := vmrunner.SourceCutover(inst.Name, inst.ID, token, opts.MigrationPeer)
+	hydrateErr := p.hydrateForCutover(ctx, inst, &cutover)
 	p.admissionMu.Lock()
 	if hydrateErr != nil {
 		return m, hydrateErr
 	}
+	if opts.SparseCutover {
+		m.Phase = "sealed"
+		return m, p.store.TransitionMigration(ctx, inst.ID, token, "stopping", m.Phase)
+	}
 	m.Phase = "prepared"
 	return m, p.store.PutMigration(ctx, m)
+}
+
+// ReleaseSparseMigration runs under the instance lock after the coordinator
+// checked the private target receipt. The key never leaves here on failure.
+func (p *Provisioner) ReleaseSparseMigration(ctx context.Context, q vmrunner.MigrationDiskRequest) error {
+	m, err := p.MigrationStatus(ctx, q.Name)
+	if err != nil {
+		return err
+	}
+	j, err := p.store.PreCopy(ctx, m.InstanceID)
+	d := q.Transfer
+	if err != nil || !j.Sparse || m.Token != j.ID || m.Token != q.Token || m.Phase != "sealed" || m.InstanceID != q.InstanceID || m.Target != j.Target || d.SetID != j.Inventory || d.Previous != j.Confirmed || d.Disk.ID != m.Token || d.ReleaseHash == "" {
+		return errors.New("sparse final generation or source fence changed")
+	}
+	check := vmrunner.MigrationDiskRequest{Action: "release-key", Name: q.Name, InstanceID: m.InstanceID, Token: m.Token, Transfer: d}
+	result, err := p.migrationDiskRPC(ctx, check, nil, nil)
+	if err != nil {
+		return err
+	}
+	if !d.AllowsRelease(result.ReleaseKey) {
+		return errors.New("invalid sparse release binding")
+	}
+	return p.store.TransitionMigration(ctx, m.InstanceID, m.Token, "sealed", "released")
 }
 
 // FinishMigration never starts a runtime. Recovery confirmation is checked by

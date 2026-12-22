@@ -36,7 +36,7 @@ func TestPreCopyAllowsOffsiteCaptureNotRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	var image bytes.Buffer
-	metadata, err := p.CaptureOffsite(ctx, vm.Name, nil, func(_ string, _ int64, _ bool, stream func(context.Context, io.Writer) error) error {
+	metadata, err := p.CaptureOffsite(ctx, vm.Name, nil, func(_ string, _ int64, stream func(context.Context, io.Writer) error) error {
 		return stream(ctx, &image)
 	})
 	if err != nil || image.String() != strings.Repeat("R", 512) {

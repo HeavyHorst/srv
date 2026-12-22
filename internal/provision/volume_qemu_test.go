@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"srv/internal/model"
@@ -211,9 +212,15 @@ func testMixedVolumes(t *testing.T, p *Provisioner, name string, boot func(strin
 	_, err = p.Stop(ctx, name)
 	must(err)
 	previous := make(map[string][sha256.Size]byte)
+	var verified time.Time
 	for i, b := range []BackupInfo{first[0], second} {
 		m, _, err := p.readBackupManifest(name, b.ID)
 		must(err)
+		at := m.lastFullVerification(b.Path)
+		if at.IsZero() || i == 1 && !verified.Equal(at) {
+			t.Fatalf("mixed LV backup did not inherit verification time: %s -> %s", verified, at)
+		}
+		verified = at
 		if m.Instance.FirecrackerPID <= 1 || len(m.Volumes) != 3 || m.Volumes[0].ID != "db" || m.Volumes[1].ID != "log" || m.Volumes[2].ID != "thin" {
 			t.Fatalf("unexpected live capture %s: %+v", b.ID, m.Volumes)
 		}
@@ -340,6 +347,7 @@ func testMixedVolumes(t *testing.T, p *Provisioner, name string, boot func(strin
 	// No guest writes between restoring the live group and checking its LVs.
 	_, err = p.DeleteBackup(ctx, name, first[0].ID)
 	must(err)
+	must(p.VerifyBackup(ctx, name, second.ID))
 	_, _, err = p.RestoreBackupWithTargets(ctx, name, second.ID, map[string]string{"db": "fast", "thin": "thin"})
 	must(err)
 	for _, id := range []string{"db", "thin"} {
@@ -424,10 +432,6 @@ func testMixedVolumes(t *testing.T, p *Provisioner, name string, boot func(strin
 		_, err := p.DeleteBackup(ctx, name, b.ID)
 		must(err)
 	}
-	must(p.ChangeVolume(ctx, name, "create", "scratch", 16<<20, VolumeOptions{BackupPolicy: "exclude"}))
-	// TestLifecycleSnapshot materializes this binding alongside both live LVs.
-	must(p.ChangeVolume(ctx, name, "attach", "raw-source", 0, raw))
-	must(p.ChangeVolume(ctx, name, "detach", "raw-source", 0))
 	if rawDigest(t) != mutated {
 		t.Fatal("VM restore or reclaim overwrote RAW")
 	}

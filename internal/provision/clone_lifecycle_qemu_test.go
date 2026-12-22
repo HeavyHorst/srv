@@ -128,7 +128,7 @@ func checkLiveSource(t *testing.T, p *Provisioner, before model.Instance) {
 	}
 }
 
-// Called between the live and stopped service snapshots.
+// Confirm both live sources survived offsite capture before stopping them.
 func TestStopLiveSources(t *testing.T) {
 	cmdline, err := os.ReadFile("/proc/cmdline")
 	if err != nil || !strings.Contains(string(cmdline), "srv.mode=life-volumes") {

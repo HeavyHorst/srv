@@ -126,6 +126,9 @@ func testRootFSLifecycle(t *testing.T, p *Provisioner, pool string) {
 		must(err)
 		m, _, err := p.readBackupManifest(name, b.ID)
 		must(err)
+		if m.Index == nil || m.lastFullVerification(b.Path).IsZero() {
+			t.Fatalf("%s: missing indexed root backup receipt", stage)
+		}
 		if (m.Instance.FirecrackerPID > 0) != (stage == "live") {
 			t.Fatalf("%s: wrong capture state", stage)
 		}
@@ -238,6 +241,7 @@ func testRootFSLifecycle(t *testing.T, p *Provisioner, pool string) {
 	for i := len(backups) - 1; i >= 2; i-- {
 		b := backups[i]
 		previous := vm.RootFSBinding
+		must(p.VerifyBackup(ctx, name, b.ID))
 		vm, _, err = p.RestoreBackup(ctx, name, b.ID)
 		must(err)
 		if vm.RootFSBinding == previous || vm.RootFSBinding.Pool != pool {

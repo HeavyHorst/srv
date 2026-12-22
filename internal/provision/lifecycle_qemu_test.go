@@ -133,6 +133,26 @@ func TestQEMULifecycle(t *testing.T) {
 		}
 	}
 	switch *phase {
+	case "offsite", "offsite-large", "cow":
+		if !strings.Contains(string(cmdline), "srv.mode=life-"+*phase) {
+			t.Fatal("requires disposable offsite host")
+		}
+		// This standalone host runs no gateway service.
+		p.SetCleanup("offsite", func(context.Context, model.Instance) error { return nil })
+		image := createVM("images", "74d90f96-e503-4495-b9d6-023659fa289e")
+		if *phase == "cow" {
+			testImageCoW(t, p, image)
+			return
+		}
+		testImageOffsite(t, p, image)
+		size := int64(64 << 20)
+		if *phase == "offsite-large" {
+			size = 100 << 30
+		}
+		createVM("offsite", id)
+		vm, err := p.MoveRootFS(ctx, "offsite", "thin")
+		must(err)
+		testThinOffsite(t, p, vm, size)
 	case "shared":
 		// Keep all clones on disk, but boot in sequence so a small nested
 		// KVM host can run the same test as a production-sized machine.
@@ -262,9 +282,6 @@ func TestQEMULifecycle(t *testing.T) {
 		fmt.Println("RAM-CACHED")
 	case "interrupt-db", "interrupt-thin":
 		interruptSnapshot(t, p, name, strings.TrimPrefix(*phase, "interrupt-"))
-	case "recovered":
-		start("mixed verify")
-		stop()
 	case "import":
 		archive, err := os.Open("/disk/mixed.zst")
 		must(err)
@@ -291,9 +308,11 @@ func TestQEMULifecycle(t *testing.T) {
 		must(err)
 		backups, err := vault.List(ctx, name)
 		must(err)
-		if len(backups) != 1 {
+		if len(backups) != 2 || backups[0].SourceBytes >= backups[1].SourceBytes {
 			t.Fatal("unexpected frozen generations", backups)
 		}
+		nonce, err := os.ReadFile("/disk/frozen.nonce")
+		must(err)
 		want := map[string]string{}
 		must(vault.Restore(ctx, backups[0].ID, func(meta json.RawMessage, load func(string, int64, io.Writer) error) error {
 			_, err := p.RestoreOffsite(ctx, model.Actor{}, "copy", "", meta, func(id string, size int64, dst io.Writer) error {
@@ -310,6 +329,13 @@ func TestQEMULifecycle(t *testing.T) {
 			if got != want[id] {
 				t.Fatal("offsite restore mismatch", id)
 			}
+			if id != "volume-db" { // The guest wrote its nonce to the three ext4 disks before the second freeze.
+				marker, err := exec.Command("debugfs", "-R", "cat /offsite-delta", filepath.Join(cfg.InstancesDir(), "copy", path)).Output()
+				must(err)
+				if strings.TrimSpace(string(marker)) != string(nonce) {
+					t.Fatal("missing live delta marker", id)
+				}
+			}
 		}
 		t.Log("verified direct restore of frozen generation", backups[0].ID)
 	case "first", "volumes":
@@ -324,17 +350,38 @@ func TestQEMULifecycle(t *testing.T) {
 					if after := reconcile(); after.State != model.StateReady || after.FirecrackerPID != vm.FirecrackerPID {
 						t.Fatal("rejected RAM save interrupted the guest")
 					}
-					store, err := offsite.Open(offsite.Config{Directory: "/disk/chunk-store"})
+					store, cfg := initializedOffsite(t, "/disk/chunk-store")
+					// Lose only the thaw reply and retry on the same running VM.
+					opts := cfg.CaptureOptions()
+					lost := []string{"/bin/sh", "-c", `nc 10.0.0.2 7000 | { read -r frozen; echo "$frozen"; cat >/tmp/thaw; }`}
+					_, err := p.CreateOffsite(ctx, vm, lost, store, cfg.StoreID, opts)
+					if !errors.Is(err, ErrThawUnconfirmed) {
+						t.Fatal("expected unconfirmed thaw", err)
+					}
+					reply, err := os.ReadFile("/tmp/thaw")
 					must(err)
-					generation, err := store.Create(ctx, name, func(save offsite.SaveDisk) (json.RawMessage, error) {
-						return p.CaptureOffsite(ctx, name, []string{"/bin/nc", "10.0.0.2", "7001"}, save)
-					})
+					published, err := store.List(ctx, name)
 					must(err)
-					if generation.SizeBytes != (32+384+16+32)<<20 {
+					if string(reply) != "THAWED\n" || len(published) != 0 {
+						t.Fatalf("lost thaw: reply=%q published=%v", reply, published)
+					}
+					generation, err := p.CreateOffsite(ctx, vm, []string{"/bin/nc", "10.0.0.2", "7001"}, store, cfg.StoreID, opts)
+					must(err)
+					if generation.SizeBytes != (32+384+16+32)<<20 || generation.SourceBytes != generation.SizeBytes {
 						t.Fatal("incorrect frozen inventory", generation)
 					}
 					must(store.Verify(ctx, generation.ID, ValidateOffsite))
-					t.Log("verified frozen XFS, thin LV and image disks", generation.ID)
+					// Port 7002 writes a marker on the image root, image log and
+					// Thin LV. Only the thick XFS disk needs another full scan.
+					next, err := p.CreateOffsite(ctx, vm, []string{"/bin/nc", "10.0.0.2", "7002"}, store, cfg.StoreID, opts)
+					must(err)
+					if next.ID == generation.ID || next.SizeBytes != generation.SizeBytes || next.SourceBytes >= next.SizeBytes ||
+						next.SourceBytes <= 384<<20 || next.Fallback != "volume-db: local delta unavailable" {
+						t.Fatal("expected mixed live delta with full XFS read", next)
+					}
+					must(store.Verify(ctx, next.ID, ValidateOffsite))
+					must(os.WriteFile("/disk/frozen.nonce", []byte(vm.StartRequestID), 0600))
+					t.Log("verified frozen XFS, thin LV and image disks", generation.ID, next.ID)
 					must(p.ChangeVolume(ctx, name, "backup", "thin", 0))
 					live, err := p.CreateBackup(ctx, name)
 					must(err)
@@ -512,7 +559,7 @@ func TestQEMULifecycle(t *testing.T) {
 		if running.State != model.StateReady || previous.StartBootID == running.StartBootID {
 			t.Fatal("failed host reboot")
 		}
-		t.Log("VM ready after host reboot and snapshot recovery")
+		t.Log("VM ready after host reboot")
 		backup, err := p.CreateBackup(ctx, name)
 		must(err)
 		stop()

@@ -96,7 +96,7 @@ or the system SSH server.
 }
 ```
 
-Install `drbd-utils` and load DRBD 9 (at least 9.0.18) on each node. Use runner block pool aliases
+Install `drbd-utils` and load DRBD 9 (at least 9.2.21) on each node. Use runner block pool aliases
 on the data hosts. `address` is the tailnet SSH endpoint. `replication_ip` is
 the address on the protected storage network. Planning counts available ports
 and minors within the inclusive ranges on each host. These counts reflect
@@ -122,6 +122,15 @@ ID mismatch. Read the assigned ID from the tailnet administrator console,
 update all three files and restart with the same `state/tsnet` directory.
 Only the two configured data nodes may query the witness. See the
 [HA commands](ssh-commands.md#drbd-inventory-and-planning).
+
+To enable [takeover preparation](ssh-commands.md#prepare-an-emergency-takeover),
+set `management_node_id` to the stable tailnet ID of an independent management
+machine and add a distinct immutable `asset` to each entry in `data`. Use the
+exact chassis IDs known to the power controller. Leave all three fields out to
+disable this feature. They are part of the topology digest: configure them
+before `ha enable`. Do not edit the topology of an existing binding in place.
+Only the management machine needs the power hooks. Restrict access to that
+machine: srv trusts its node identity to attest power and restart inhibition.
 
 ## Optional cold storage
 

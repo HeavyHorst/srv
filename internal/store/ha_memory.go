@@ -2,12 +2,13 @@ package store
 
 import "context"
 
-// HASwitchMemoryMiB includes incoming switches even before a local instance
-// exists. An interrupted operation cannot resume a start on its own.
+// HASwitchMemoryMiB includes incoming switches and pending takeovers even
+// before a local instance exists.
 func (s *Store) HASwitchMemoryMiB(ctx context.Context) (map[string]int64, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT b.name, json_extract(o.payload,'$.config.memory_mib')
 		FROM ha_bindings b JOIN ha_operations o ON o.id=b.operation_id
-		WHERE o.action='switch' AND o.phase='running' AND o.step IN ('prepared','acquiring','starting')`)
+		WHERE (o.action='switch' AND o.phase='running' AND o.step IN ('prepared','acquiring','starting'))
+		OR (o.action='takeover' AND o.phase IN ('awaiting_proof','running','recovery_required'))`)
 	if err != nil {
 		return nil, err
 	}

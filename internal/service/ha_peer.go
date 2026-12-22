@@ -73,7 +73,7 @@ func (a *App) handleHAApply(s gssh.Session, args []string) {
 		var b haBinding
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
-		if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || haSender(b.Request) != source || b.Request.Set.Topology != h.Digest() {
+		if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || b.Request.Set.Source < 0 || b.Request.Set.Source > 1 || haSender(b.Request) != source || b.Request.Set.Topology != h.Digest() {
 			return
 		}
 		res, err := a.applyPeerHA(ctx, b)
@@ -90,7 +90,7 @@ func (a *App) handleHAApply(s gssh.Session, args []string) {
 
 func haSender(q vmrunner.HARequest) int {
 	switch q.Action {
-	case "switch-standby", "acquire", "confirm-owner":
+	case "switch-standby", "acquire", "confirm-owner", "takeover-check":
 		return 1 - q.Set.Source
 	}
 	return q.Set.Source
@@ -102,9 +102,13 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	source := h.Data[q.Set.Source]
 	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
 	switch q.Action {
+	case "takeover-check":
+		if !a.cfg.IsWitness() || h.ManagementNodeID == "" {
+			return res, errors.New("takeover requires a configured witness")
+		}
 	case "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge":
 	case "switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby":
-	case "acquire", "confirm-owner", "confirm-release", "confirm-standby", "switch-preflight":
+	case "acquire", "confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "recover-reserve":
 		if a.cfg.IsWitness() {
 			return res, errors.New("data host required")
 		}
@@ -129,7 +133,12 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	if q.Action == "confirm-release" || q.Action == "confirm-owner" {
 		return a.switchReceipt(ctx, b)
 	}
-	unlock := a.acquireInstance(q.Name, false)
+	// A concurrent takeover may hold the VM lock while checking the witness.
+	// Serialize reservations and their continuations instead of treating that
+	// brief contention as an ambiguous remote write. Preflights never wait.
+	wait := isHAReservation(q.Action) || q.Action == "acquire" || q.Action == "down" || q.Action == "retire" ||
+		q.Action == "recover-up" || q.Action == "recover-check" || q.Action == "recover-standby"
+	unlock := a.acquireInstance(q.Name, wait)
 	if unlock == nil {
 		return res, errors.New("instance_busy")
 	}
@@ -137,7 +146,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	actor := "node:" + source.NodeID
 	var op store.HAOperation
 	switch q.Action {
-	case "confirm-standby", "switch-preflight", "switch-check", "acquire", "recover-up", "recover-check", "recover-standby":
+	case "standby-preflight", "switch-preflight", "switch-check", "disable-reserve", "recover-reserve", "acquire", "recover-up", "recover-check", "recover-standby":
 		return a.peerTransition(ctx, b, "node:"+h.Data[haSender(q)].NodeID)
 	case "reserve", "allocate", "configure", "ready", "synced", "standby":
 		if q.Generation != 1 || q.Set.RequestID != q.OperationID {
@@ -168,21 +177,21 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 			q.Disks = local.Request.Disks
 		}
 		b.Request = q
-	case "down", "purge":
-		action := "disable"
-		if q.Action == "purge" {
-			action = "purge"
+	case "down":
+		op, err = a.store.HAForName(ctx, q.Name)
+		var local haBinding
+		if err != nil || op.Source != source.Name || op.Target != a.cfg.Hostname || json.Unmarshal([]byte(op.Payload), &local) != nil || !matchesHAReservation(op, b, local, actor, "disable") {
+			return res, errors.New("missing HA disable reservation")
 		}
-		var previous store.HAOperation
-		if action == "disable" {
-			previous, err = a.store.HAForName(ctx, q.Name)
-		} else {
-			previous, err = a.store.HARetired(ctx, q.Set.ResourceID)
-		}
+	case "purge":
+		previous, err := a.store.HARetired(ctx, q.Set.ResourceID)
 		if err != nil || previous.Source != source.Name || previous.Target != a.cfg.Hostname || previous.Generation != q.Generation || previous.ResourceID != q.Set.ResourceID || previous.InstanceID != q.InstanceID || previous.Name != q.Name || previous.Topology != q.Set.Topology {
 			return res, errors.New("wrong standby binding")
 		}
-		op, _, err = a.store.BeginHAFollowup(ctx, q.Set.ResourceID, q.Generation, q.OperationID, actor, action)
+		op, _, err = a.store.BeginHAFollowup(ctx, q.Set.ResourceID, q.Generation, q.OperationID, actor, "purge")
+		if err != nil {
+			return res, err
+		}
 	default:
 		op, err = a.store.HAOperation(ctx, q.OperationID)
 	}

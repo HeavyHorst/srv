@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,7 +35,7 @@ func haOperationResult(req commandRequest, op store.HAOperation) (commandResult,
 		return jsonResult(op)
 	}
 	from, to := op.Source, op.Target
-	if op.Action == "switch" {
+	if op.Action == "switch" || op.Action == "takeover" && (op.Step == "promoting" || op.Step == "owned") {
 		from, to = to, from
 	}
 	return commandResult{stdout: fmt.Sprintf("%s: %s %s %s -> %s, resource %s generation %d: %s (%s)\n", op.ID, op.Action, op.Name, from, to, op.ResourceID, op.Generation, op.Phase, op.Step)}, nil
@@ -101,14 +103,9 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 	if !errors.Is(err, sql.ErrNoRows) {
 		return op, err
 	}
-	if action == "recover" {
-		inst, err = a.provisioner.ReconcileInstanceRuntime(ctx, name)
-		if err != nil {
-			return op, err
-		}
-	}
 	running := action == "switch" && inst.State == model.StateReady && inst.FirecrackerPID > 1
-	if inst.KindName() != model.KindVM || !running && (inst.State != model.StateStopped || inst.FirecrackerPID != 0) {
+	stopped := inst.State == model.StateStopped && inst.FirecrackerPID == 0
+	if inst.KindName() != model.KindVM || !running && !stopped && !(action == "recover" && previousBootRuntime(inst)) {
 		return op, errors.New("stopped VM required")
 	}
 	var b haBinding
@@ -119,6 +116,9 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 		}
 	}
 	if action != "enable" {
+		if previous.Action == "takeover" && previous.Step == "owned" {
+			return op, errors.New("HA rejoin pending; keep the former owner fenced")
+		}
 		if previous.Source != a.cfg.Hostname || previous.InstanceID != inst.ID || previous.Generation != gen || previous.Topology != h.Digest() || previous.Phase != "completed" || json.Unmarshal([]byte(previous.Payload), &b) != nil || b.Request.Set.ResourceID != previous.ResourceID || b.Request.Set.Source != source || b.Digest == "" {
 			return op, errors.New("HA binding unavailable or changed")
 		}
@@ -128,7 +128,7 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 	}
 	if action == "disable" {
 		b.Previous = previous.ID
-		if _, err := a.haReceipt(ctx, 1-source, b, "confirm-standby", "standby"); err != nil {
+		if _, err := a.haReceipt(ctx, 1-source, b, "standby-preflight", "standby"); err != nil {
 			return op, err
 		}
 	}
@@ -163,7 +163,14 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 		return op, err
 	}
 	b.Request.OperationID = id
-	if action != "disable" {
+	if action == "disable" {
+		if err = a.reserveHAPeer(ctx, &op, previous, b); err != nil {
+			if op.Phase != "failed" {
+				err = a.recoveryHA(op, err)
+			}
+			return op, err
+		}
+	} else {
 		backup, err := a.provisioner.CreateHABackup(ctx, op)
 		if err != nil {
 			return op, a.stopHA(op, "failed", err)
@@ -177,6 +184,18 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 		}
 	}
 	return a.coordinateHA(ctx, op, b)
+}
+
+// A reboot can leave a stale runtime in SQLite. Never reserve both peers
+// for a potentially live guest or ask the runner to clean it up in preflight.
+func previousBootRuntime(inst model.Instance) bool {
+	switch inst.State {
+	case model.StateProvisioning, model.StateAwaitingGuest, model.StateAwaitingTailnet, model.StateReady:
+	default:
+		return false
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return err == nil && inst.StartRequestID != "" && inst.StartBootID != "" && inst.StartBootID != strings.TrimSpace(string(boot))
 }
 
 // Inventory order is root first, then all data disks sorted by ID, including detached disks.

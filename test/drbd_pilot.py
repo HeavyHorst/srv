@@ -176,7 +176,8 @@ class Pilot:
 
     def fence_hook(self, action, blocked=False):
         asset = self.c['a_asset']
-        cfg = dict(asset=asset, fence_probe=self.c['fence_probe'], fence_command=self.c.get('fence_command', ''))
+        cfg = dict(asset=asset, fence_probe=self.c['fence_probe'], fence_command=self.c.get('fence_command', ''),
+                   state_dir=self.c.get('state_dir', ''))
         args = ['srv-fence', *(['-blocked'] if blocked else []), action, asset]
         proof = json.loads(self.run(args, timeout=150, payload=json.dumps(cfg)))
         need(proof['asset'] == asset and proof['power'] == action.split('-')[1], 'unexpected fence proof')

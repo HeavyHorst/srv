@@ -60,6 +60,12 @@ func TestHAStateMachine(t *testing.T) {
 				action = "recover"
 				writes = []write{{owner, "begin"}, {owner, "recovering"}, {peer, "begin"}, {peer, "recovering"}, {peer, "standby"}, {owner, "owned"}}
 			}
+			// Cut before runner confirmation: the old owner's journal is
+			// unchanged and neither a crash nor materialization grants B ownership.
+			if round == rounds && hegel.Draw(t, hegel.Booleans()) {
+				action = "takeover"
+				writes = []write{{peer, "reserve"}, {peer, "promote"}, {peer, "materialize"}}
+			}
 			cut := len(writes) - 1
 			if round == rounds {
 				cut = hegel.Draw(t, hegel.Integers(0, cut))
@@ -69,6 +75,16 @@ func TestHAStateMachine(t *testing.T) {
 				switch w.step {
 				case "begin":
 					ops[i] = transitionTestHA(t, hosts[i], ops[i], id, action)
+				case "reserve":
+					ops[i], err = hosts[i].BeginHATakeover(ctx, ops[i], id, "ops")
+					if err != nil {
+						t.Fatal(err)
+					}
+				case "promote":
+					ops[i], err = hosts[i].PromoteHATakeover(ctx, ops[i], `{"proof":"checked"}`)
+					if err != nil || ops[i].Generation != ops[owner].Generation+1 || ops[i].Source != ops[owner].Target {
+						t.Fatal("wrong takeover intent", ops[i], err)
+					}
 				case "materialize":
 					if err := hosts[i].MaterializeHA(ctx, ops[i], inst, VMPolicy{}); err != nil {
 						t.Fatal(err)
@@ -96,7 +112,7 @@ func TestHAStateMachine(t *testing.T) {
 						t.Fatal(err)
 					}
 					want := ops[i]
-					if want.Phase != "completed" {
+					if want.Phase != "completed" && want.Phase != "awaiting_proof" {
 						want.Phase = "recovery_required"
 					}
 					got, err := s.HAForName(ctx, inst.Name)

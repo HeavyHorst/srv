@@ -604,7 +604,7 @@ Für die kleine Witness-VM ist eine eingeschränkte srv-Rolle vorgesehen. Sie nu
 
 Seit 6.3a stehen [ha plan und ha status](../reference/ssh-commands.md#drbd-inventory-and-planning) direkt auf den Datenhosts bereit. `ha status` liest das Inventar aller drei Knoten. `ha status pg` zeigt ohne lokale Bindung `unbound`. Port- und Minor-Zahlen berücksichtigen aktive Belegungen. Vor der Reservierung muss srv zusätzlich inaktive Konfigurationen prüfen.
 
-6.3b verbindet `ha enable`, `ha operation`, `ha disable` und `ha purge` mit dem [Auftragsjournal](../../internal/store/ha.go) und den [Runner-Belegen](../../internal/vmrunner/ha_apply.go). 6.3c ergänzt [Wechsel und Boot-Recovery](../reference/ssh-commands.md#switch-owners-or-recover-after-a-reboot). `switch` erhöht die Generation um eins. `recover` bestätigt den letzten Besitzer nach einem Neustart ohne Generationswechsel. Bei unklarem Ergebnis bleiben die Sperren bestehen. `takeover` und `rejoin` sind erst für 6.3d geplant.
+6.3b verbindet `ha enable`, `ha operation`, `ha disable` und `ha purge` mit dem [Auftragsjournal](../../internal/store/ha.go) und den [Runner-Belegen](../../internal/vmrunner/ha_apply.go). 6.3c ergänzt [Wechsel und Boot-Recovery](../reference/ssh-commands.md#switch-owners-or-recover-after-a-reboot). `switch` erhöht die Generation um eins. `recover` bestätigt den letzten Besitzer nach einem Neustart ohne Generationswechsel. Bei unklarem Ergebnis bleiben die Sperren bestehen. 6.3d.2 prüft die Abschaltung, 6.3d.3 ermöglicht die [Notübernahme](../reference/ssh-commands.md#promote-a-fenced-standby). `rejoin` steht noch aus.
 
 ```text
 ssh srv-a ha plan pg --to b
@@ -661,11 +661,87 @@ Nach Host-Reboot gilt für HA-VMs zunächst Startsperre, auch bei einem alten SQ
 
 **A ist aus** und **B hat alle bestätigten Daten** sind getrennte Aussagen. Fällt B aus, schreibt A allein weiter und fällt danach ebenfalls aus, kann B trotz abgeschaltetem A veraltet sein. In diesem Fall wartet der Betreiber auf A oder stellt ein Backup separat wieder her.
 
-1. `ha takeover ... --prepare` auf B prüft zuerst den Datenstand und nennt alle bekannten Auswirkungen einer Abschaltung von A. Es gibt eine kurzlebige, einmalige Challenge für Auftrag, VM, alte und neue Generation, Asset, Zielhost und Konfigurations-Hash aus. Prepare schaltet keinen Host ab. Bei unbekanntem Inventar den gesamten Host als betroffen kennzeichnen.
-2. Der Betreiber schaltet A manuell ab oder genehmigt auf dem Management-Rechner einmalig `srv-fence power-off ASSET`. Der Hook betrifft **alle VMs auf A**. Die unabhängige Probe bestätigt die Identität, ausgeschalteten Zustand und dauerhafte Wiederanlaufsperre. Ein neuer Versuch nach Timeout beginnt mit `check-off`, nie mit einem zweiten Abschaltbefehl.
-3. Vorschlag für den Belegtransport: `srv-fence` auf dem zugelassenen Management-Knoten um die Übergabe an `ssh srv-b ha takeover pg --confirm ID` über stdin erweitern. B akzeptiert nur die dedizierte, per `WhoIs` geprüfte Knotenidentität zum offenen Admin-Auftrag. Die Probe unmittelbar vor Bestätigung neu ausführen. Challenge nach spätestens 30 Sekunden verwerfen, bei Ablauf neu ausstellen und erneut prüfen. Verbrauch und Wechselabsicht atomar speichern. Kein frei übergebenes `--fenced`, kein Beleg in argv oder Logs. Die Sperre muss bis zur kontrollierten Rückkehr bestehen bleiben.
-4. Unabhängig davon braucht B eine lückenlose Replikationshistorie je Volume bis zur Abschaltung. Den externen Ereignismitschnitt des Piloten um Boot-IDs, Reihenfolge, Erkennung von Lücken und die Zuordnung zum Abschaltzeitpunkt ergänzen. **Offener Machbarkeitsnachweis:** Kann die Beobachtung einen harten Ausfall von einer vorherigen Trennung mit Solo-Writes unterscheiden? Ein letzter grüner Messpunkt reicht nicht. Solange der Nachweis fehlt, bleibt die Notübernahme gesperrt, auch mit gültiger Probe. Keine neue srv-Abstimmung über laufende I/O.
-5. B prüft unmittelbar vor normaler Promotion erneut lokale Secondary-Rolle, Witness, Quorum, `UpToDate` aller erwarteten Volumes, fehlende Konflikte und gültige Belege. Bei Ablauf oder Prozessabbruch vor Promotion neue Prüfung verlangen. Nach unklarem Ausgang nur beobachten. A bleibt gesperrt. `ha rejoin` verlangt isolierten Boot, deaktivierte Startpfade und geprüfte Resync-Richtung. Zurückwechseln nur mit neuem `ha switch`.
+#### 6.3d.1: Kann B den letzten bestätigten Schreibzugriff nachweisen?
+
+**Ergebnis: Nach einer Beobachtungslücke lässt sich die letzte Bestätigung aus den verbliebenen Statusdaten nicht rekonstruieren.** Die ersten fünf Fälle des [Firecracker-Tests](../../test/qemu/drbd-vm.md#can-the-standby-identify-a-missing-write) liefen je fünfmal mit einem neuen Dreiknotenverbund und DRBD 9.2.16. Alle 25 Vollvergleiche bestätigten die folgenden Ergebnisse. Der Testtreiber erfasst die zufällige Kennung, die der Gast nach `fsync` bestätigt. Er beendet A hart, prüft die Abschaltung mit `srv-fence` und vergleicht nach dem Test beide Replikate über die gesamte Nutzgröße. In dieser ersten Messreihe blieb B Secondary.
+
+| Ablauf vor dem Ausfall von A | Beide Disks auf B | Quorum auf B | Was auf B tatsächlich fehlt |
+| --- | --- | --- | --- |
+| Schreibzugriff bei synchroner Replikation | `UpToDate` | ja | nichts |
+| Datenlink unterbrochen, beide Hosts erreichen den Witness | `Outdated` | ja | Kennung auf der Zusatzdisk |
+| Erst B isoliert, dann A vom Witness getrennt, kein weiterer Schreibzugriff | `UpToDate` | nein | nichts |
+| Gleiche Isolation, A schreibt auf die Root-Disk | `UpToDate` | nein | Kennung auf der Root-Disk |
+| Gleiche Isolation, A schreibt auf die Zusatzdisk | `UpToDate` | nein | Kennung auf der Zusatzdisk |
+
+In den letzten drei Fällen stimmen die abschließenden `events2 --now`-Ausgaben je Knoten auf B und Witness nach Sortierung überein. Der letzte Schreibzugriff fand statt, als A keinen der beiden mehr erreichen konnte. Selbst ein vollständiger Mitschnitt auf B kann diesen Zugriff nicht beobachten. Nach gemeinsamem Neustart von B und Witness liefern auch der synchrone Fall und die veraltete Root-Kopie dieselben Statusdaten. Beide melden dann `UpToDate` ohne Quorum. Die Boot-IDs wechseln. Ein alter Freigabestand darf den Neustart nicht überdauern.
+
+Das entspricht der [Tiebreaker-Regel von LINBIT](https://linbit.com/drbd-user-guide/drbd-guide-9_0-en/#s-configuring-quorum-tiebreaker): Ein diskless Witness kann helfen, Quorum zu behalten. Er kann verlorenes Quorum allein nicht wiederherstellen. Im Quellcode von DRBD 9.2.16 setzt der Tiebreaker in `drbd_state.c:calc_quorum` bereits bestehendes Quorum voraus. Die normale Promotion prüft Quorum und Datenzugriff erneut. Kein Versuch zeigte eine veraltete Kopie mit **gleichzeitig** `UpToDate` und Quorum. Daraus folgt keine allgemeine Garantie für beliebige Ausfallfolgen.
+
+##### Variante A: Was der Kernel bei einer Promotion prüft
+
+Die Prüfung gilt für zwei Datenhosts, einen dauerhaft diskless Secondary, Protokoll C, `quorum majority`, `suspend-io`, einen Primary und unveränderte Mitgliedschaft. Nur srv verwaltet die Geräte. Der Witness speichert keine Gastdaten.
+
+1. Im Normalbetrieb wartet Protokoll C auf den Schreibbeleg des Peers. [Bei Verbindungsverlust](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_req.c#L1315-L1353) kann DRBD die ausstehende Antwort aus der Rechnung nehmen. Bleibt I/O erlaubt, kann [der lokale Erfolg genügen](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_req.c#L541-L575). Bei suspendiertem I/O hält DRBD die ausstehende Bestätigung zurück. Ein erfolgreiches Gast-`fsync` beweist daher nicht, dass B die Daten hat.
+2. [Nach Peer-Verlust](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_state.c#L6987-L7017) kann B über den Witness erfahren, dass der Primary noch erreichbar ist. Dann markiert DRBD die lokalen Disks als veraltet. Ein ausstehender Abgleich kann B bei `Consistent` halten. Der [Tiebreaker](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_state.c#L2056-L2122) setzt bisheriges Quorum voraus. Davon getrennt kann der Treiber [gespeichertes Quorum wiederherstellen](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_nl.c#L3480-L3510), wenn der frühere Verbund außer dem lokalen Knoten nur absichtlich disklose Mitglieder enthielt. Ein Neustart ist deshalb immer eine neue Prüfgrenze für srv.
+3. Der [Rollenwechsel](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_state.c#L2180-L2349) prüft konkurrierende bekannte Primaries, Datenzugriff und Quorum pro Volume. [Datenzugriff](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_state.c#L7566-L7588) kann auch über einen aktuellen Peer bestehen. Außerdem kann `drbd_set_role` [bei `Consistent` eine erneute Prüfung mit `CS_FP_LOCAL_UP_TO_DATE` auslösen](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_nl.c#L1117-L1149). Bei [Fencing-Policy `dont-care`](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_nl.c#L817-L824) setzt dieser Pfad keine externe Abschaltung voraus. Deshalb muss srv bei der Notübernahme selbst alle lokalen Disks vor und nach der Promotion prüfen und einen unabhängigen Abschaltbeleg verlangen.
+
+**Versionsgrenze:** Die [Änderungen bis 9.2.21](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/ChangeLog#L6-L185) betreffen unter anderem die Freigabe vor Abschluss des Abgleichs nach Primary-Verlust (9.2.19), widersprüchliche `UpToDate`-Kopien nach Wiederverbindung (9.2.20) und Schreibzugriffe unmittelbar vor Peer-Verlust (9.2.21). Einige Korrekturen betreffen andere Topologien, etwa disklose Primaries. Die [Versionsprüfung](../../internal/vmrunner/ha_inventory.go) verlangt für HA jetzt mindestens 9.2.21.
+
+##### Wie der Kernel nach der Abschaltung von A entscheidet
+
+Im erweiterten Test fordert B nach der Abschaltprüfung tatsächlich `drbdadm primary pilot` ohne `--force` an. Der Test macht das auch bei erkennbar veralteten Daten, um die Entscheidung des Kernels zu messen. Nur der Testtreiber kann nachträglich beide Kopien vollständig vergleichen. Die folgenden Ergebnisse gelten für DRBD 9.2.16 und 9.2.21, jeweils mit demselben [Pilotaufbau](../../test/qemu/drbd-ha.conf).
+
+| Fälle je Version | Daten auf B | Status beider Volumes auf B | Normale Promotion |
+| --- | --- | --- | --- |
+| `synced`, `owner-cut` | bytegleich | `UpToDate`, Quorum | 2 erlaubt |
+| `split`, `reverse`, `inflight` | bestätigter Schreibzugriff fehlt | `Outdated`, Quorum | 3 abgelehnt, keine aktuellen Daten (−2) |
+| `root`, `data`, `swing`, `paused` | bestätigter Schreibzugriff fehlt | `UpToDate`, kein Quorum | 4 abgelehnt (−25) |
+| `idle`, `witness-first` | bytegleich | `UpToDate`, kein Quorum | 2 abgelehnt (−25) |
+| Neustart von B und Witness nach `synced` bzw. `root` | zuvor bytegleich bzw. veraltet | `UpToDate`, kein Quorum | 2 abgelehnt (−25) |
+
+Beide Versionen lehnten alle sieben veralteten Kopien ab. Die beiden Ablehnungen trotz bytegleicher Daten zeigen den Preis: Auch mit erreichbarem Witness kann ein Ausfall eine manuelle Wiederherstellung erfordern. Ein asynchrones Ereignisjournal auf B schließt die Beobachtungslücke nicht.
+
+**Abnahme auf DRBD 9.2.21:** `drbd`, `drbd-runner`, `drbd-vm` und `ha-cluster` bestanden mit dem neuen Modul. Die identischen Ergebnisse widerlegen die im Changelog beschriebenen Fehler älterer Versionen nicht. Bei unklarer Historie, geänderter Mitgliedschaft oder widersprüchlicher Generation bleibt die VM gesperrt. Für die spätere Promotion muss srv zusätzlich zum Abschaltbeleg die erwarteten Geräte, den Witness und für jedes lokale Volume `UpToDate` mit Quorum verlangen. Nur regulär promoten und vor dem Start auch `Primary` und `suspended:no` prüfen. Kein Rückgriff auf `--force` oder einen alten Statusbeleg.
+
+#### 6.3d.2: Eine Abschaltung gilt für den Host, eine Übernahme für eine VM
+
+`ssh srv-b ha takeover pg --prepare --generation 7 --request-id ID` prüft als Admin-Auftrag die lokale Standby-Bindung, verfügbare Datenbelege und die Zielvoraussetzungen aus 6.3c. B reserviert die VM und zeigt Asset, betroffene Gäste und fehlende Inventardaten an. Bei unvollständigem Inventar gilt der gesamte Host als betroffen. `--prepare` schaltet nichts ab, promotet keine Disk und verleiht kein Startrecht.
+
+Der Betreiber schaltet A manuell ab oder autorisiert auf dem Management-Rechner einmalig `srv-fence power-off ASSET`. Vor dem Hook die Autorisierung dauerhaft verbrauchen. Pro Host nur einen offenen Abschaltversuch zulassen, auch bei parallelen VM-Aufträgen. Nach Timeout oder verlorener Antwort ausschließlich `check-off` ausführen. Eine weitere VM braucht einen eigenen Daten- und Besitznachweis, aber keine zweite Abschaltung.
+
+Erst nach der Abschaltung fordert der zugelassene Management-Client bei B eine einmalige Challenge an. Sie bindet Auftrag, Ressource, VM-Inkarnation, beide Hosts, Asset, Boot von B, Generation 7 und 8 sowie Konfigurations-Hash. Der Client prüft den gepinnten SSH-Hostschlüssel, führt die unabhängige Probe erneut aus und übergibt die Antwort per stdin an `ssh srv-b ha takeover pg --confirm ID`. B prüft die dedizierte `WhoIs`-Identität, Asset, frischen Messzeitpunkt, Strom aus und dauerhafte Wiederanlaufsperre. Kein `--fenced`, keine Belege in argv oder Logs. Nach 30 Sekunden oder Neustart von B verfallen offene Challenges. Nur Challenge und Probe erneuern, niemals den Hook wiederholen.
+
+Der [Auftrag](../../internal/store/ha_takeover.go) bleibt nach erfolgreicher Prüfung in `awaiting_proof`. Der Schritt `proof_checked` dokumentiert nur das Ergebnis. Er erlaubt weder eine spätere Promotion noch den VM-Start. `ssh srv-b ha takeover pg --cancel ID` stellt die vorherige Standby-Bindung wieder her. Die Abschaltsperre auf dem Management-Rechner bleibt bestehen.
+
+#### 6.3d.3: B übernimmt den vollständigen Disk-Satz
+
+`srv-fence takeover rack-a pg ID` fordert eine eigene Challenge für die [Notübernahme](../../internal/service/ha_promotion.go) an. `confirm` kann diese Challenge weder ausstellen noch einlösen. Die [Startvorbereitung](../../internal/provision/ha_switch.go) übernimmt die VM wie beim geplanten Wechsel. Die [Geräteprüfung](../../internal/vmrunner/ha_drbd_check.go) akzeptiert den fehlenden früheren Besitzer nur mit eigenem Übernahmebeleg. `switch`, `recover` und `disable` reservieren den Standby vor der ersten lokalen Änderung.
+
+| Schritt auf B | Voraussetzung und Folge bei Abbruch |
+| --- | --- |
+| `awaiting_proof` | Konflikte mit Wechsel, Rückbau, Wartung und weiteren Übernahmen ausschließen. Ein offener Besitzerwechsel oder eine unklare Generation sperrt die Übernahme. Vor Verbrauch darf B nur seine eigenen Reservierungen lösen. Die externe Hostsperre bleibt bestehen. |
+| `promoting` | Unter VM-Sperre Datenstand bis zur Abschaltung, Probe, Witness, Quorum, Secondary, `UpToDate` und Identität aller Volumes erneut prüfen. Challenge-Verbrauch und Absicht für B, Generation 8, atomar speichern. Vor normaler Promotion im Runner nochmals prüfen. Keine Force-Option. |
+| `owned(B,8)` | Erst nach bestätigter Primary-Rolle des gesamten Satzes Besitzer und bootgebundenes Startrecht dauerhaft speichern. B übernimmt die Backup-Reihe. Die VM bleibt zunächst gestoppt. Ein explizites `start` benötigt den geprüften Übernahmebeleg für genau diesen Boot und Disk-Satz, solange A fehlt. |
+| `recovery_required` | Bei unklarem Ausgang Journal, Runner-Belege, Geräte und Prozesse abgleichen. Keine erneute Promotion auf Verdacht. Vor noch ausstehender Promotion frische Nachweise verlangen. Nach Neustart kein automatischer Gaststart. Bei ungeklärtem Besitz bleiben beide Startpfade gesperrt. |
+
+`ha operation ID` zeigt den letzten belegten Schritt. `ha takeover pg --reconcile ID` bestätigt eine bereits erfolgte Promotion auf demselben Boot, ohne sie zu wiederholen. Bei nachweislich unverändertem Secondary kann der Manager mit einer neuen Probe denselben Auftrag fortsetzen. `ha status pg` unterscheidet fehlende Historie, veraltete Disk, fehlende Abschaltprobe und ausstehenden Rejoin. Ein fehlgeschlagener Gaststart gibt A kein Recht zurück. Nach dem Start entscheidet weiterhin ausschließlich DRBD über laufende Schreibzugriffe.
+
+#### 6.3d.4: A kehrt isoliert als Standby zurück
+
+1. Vor dem Einschalten alle Ressourcen des abgeschalteten Hosts abgleichen, auch VMs mit Besitzer B und noch ungeklärte Übernahmen. Der Management-Client prüft mit `srv-fence -blocked check-off ASSET` die gesperrten Replikationswege. Nur einen isolierten Wartungsboot ohne Autostart, Gastnetz oder automatische DRBD-Verbindung zulassen. Danach `-blocked check-on` und den tatsächlichen Wartungszustand prüfen. Ohne garantierte Isolation bleibt A aus.
+2. `ssh srv-b ha rejoin pg --generation 8 --request-id ID` gleicht beide Journale und die Geräteidentitäten ab. A entzieht alte Startrechte dauerhaft, auch gegenüber einer zurückgespielten SQLite-Datenbank, und bestätigt Generation 8 als Secondary. B bleibt Besitzer. Hostweite Sperren erst lockern, wenn alle betroffenen Ressourcen gesichert sind. Wo möglich nur die geprüfte Ressource verbinden.
+3. Vor dem ersten möglichen Überschreiben die Richtung B nach A nachweisen. Bei unklarer Abstammung, divergierenden Daten oder falscher Richtung beide Kopien getrennt erhalten. Kein automatisches Verwerfen. Erst nach vollständigem Resync und Prüfung aller Volumes auf beiden Hosts den Normalbetrieb freigeben. Ein Rückwechsel erfordert einen neuen `ha switch`.
+
+#### 6.3d.5: Abnahme im bestehenden Cluster
+
+Den [HA-Cluster](../../test/qemu/ha_cluster.py) ohne `srv-front` in beiden Richtungen testen. Neben 6.9 gelten folgende Kontrollen:
+
+| Fehlerfall | Erwartung |
+| --- | --- |
+| Solo-Write, verlorenes letztes Ereignis, Witness-Neustart, eine veraltete Disk trotz Quorum | Ohne positiven Aktualitätsnachweis keine Promotion, auch bei gültiger Abschaltprobe. |
+| Falscher Management-Knoten oder Asset, alte Challenge, Replay, fehlende Wiederanlaufsperre | Kein Startrecht. Zwei parallele Aufträge und eine verlorene Hook-Antwort lösen höchstens eine Abschaltung aus. |
+| Absturz vor und nach Belegverbrauch, Promotion, Besitzspeicherung und Gaststart | Recovery zweimal ausführen. Höchstens ein startberechtigter Host, keine doppelte Außenwirkung, alle bestätigten Transaktionen auf dem freigegebenen Ziel vorhanden. |
+| Alte Datenbank auf A, zweite VM mit Gegenrichtung, abgebrochener Resync, divergierende Kopien | Kein Autostart auf A, keine vorzeitige Netzfreigabe, keine überschriebene abweichende Kopie. Nach erfolgreichem Rejoin geplanten Rückwechsel und Backup-Reihe prüfen. |
 
 ### 6.8. Backups bleiben unabhängig von der Replikation
 

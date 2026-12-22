@@ -76,24 +76,35 @@ func TestLoadHA(t *testing.T) {
 
 func TestHAValidation(t *testing.T) {
 	h := testHA(t)
+	h.ManagementNodeID = "id-manager"
+	h.Data[0].Asset, h.Data[1].Asset = "rack:1", "rack:2"
+	if err := h.validate("a"); err != nil {
+		t.Fatal(err)
+	}
 	if h.validate("other") == nil {
 		t.Fatal("accepted unconfigured hostname")
 	}
 	for name, change := range map[string]func(*HA){
-		"name":          func(h *HA) { h.Witness.Name = "a" },
-		"node":          func(h *HA) { h.Witness.NodeID = "id-b" },
-		"wildcard":      func(h *HA) { h.Witness.NodeID = "*" },
-		"address":       func(h *HA) { h.Witness.Address = "A.:022" },
-		"port":          func(h *HA) { h.Data[1].Address = "host:65536" },
-		"host key":      func(h *HA) { h.Witness.HostKey = h.Data[1].HostKey + " comment" },
-		"multiple keys": func(h *HA) { h.Witness.HostKey += "\n" + h.Data[1].HostKey },
-		"replication":   func(h *HA) { h.Data[0].ReplicationIP = h.Witness.ReplicationIP },
-		"loopback":      func(h *HA) { h.Data[0].ReplicationIP = "127.0.0.1" },
-		"pool":          func(h *HA) { h.Data[0].Pool = "btrfs" },
-		"path":          func(h *HA) { h.Data[0].Pool = "/dev/path" },
-		"diskless":      func(h *HA) { h.Witness.Pool = "thin" },
-		"ports":         func(h *HA) { h.PortMax = h.PortMin - 1 },
-		"minors":        func(h *HA) { h.MinorMin = -1 },
+		"manager":         func(h *HA) { h.ManagementNodeID = "" },
+		"data manager":    func(h *HA) { h.ManagementNodeID = h.Data[1].NodeID },
+		"witness manager": func(h *HA) { h.ManagementNodeID = h.Witness.NodeID },
+		"witness asset":   func(h *HA) { h.Witness.Asset = "other" },
+		"duplicate asset": func(h *HA) { h.Data[1].Asset = h.Data[0].Asset },
+		"missing asset":   func(h *HA) { h.Data[0].Asset = "" },
+		"name":            func(h *HA) { h.Witness.Name = "a" },
+		"node":            func(h *HA) { h.Witness.NodeID = "id-b" },
+		"wildcard":        func(h *HA) { h.Witness.NodeID = "*" },
+		"address":         func(h *HA) { h.Witness.Address = "A.:022" },
+		"port":            func(h *HA) { h.Data[1].Address = "host:65536" },
+		"host key":        func(h *HA) { h.Witness.HostKey = h.Data[1].HostKey + " comment" },
+		"multiple keys":   func(h *HA) { h.Witness.HostKey += "\n" + h.Data[1].HostKey },
+		"replication":     func(h *HA) { h.Data[0].ReplicationIP = h.Witness.ReplicationIP },
+		"loopback":        func(h *HA) { h.Data[0].ReplicationIP = "127.0.0.1" },
+		"pool":            func(h *HA) { h.Data[0].Pool = "btrfs" },
+		"path":            func(h *HA) { h.Data[0].Pool = "/dev/path" },
+		"diskless":        func(h *HA) { h.Witness.Pool = "thin" },
+		"ports":           func(h *HA) { h.PortMax = h.PortMin - 1 },
+		"minors":          func(h *HA) { h.MinorMin = -1 },
 	} {
 		bad := h
 		change(&bad)

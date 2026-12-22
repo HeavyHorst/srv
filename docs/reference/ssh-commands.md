@@ -468,6 +468,78 @@ in the same backup series across switches. Restore under a different name.
 The new VM stays stopped and uses `external-only` networking. Check credentials
 on the copied guest disks before starting it. The restore does not scrub them.
 
+### Prepare an emergency takeover
+
+**Keep the former owner powered off.** Automated rejoin is not available.
+Use a disposable cluster to rehearse it. Configure [both assets and the management
+node](configuration.md#optional-drbd-inventory) before binding the VM. Connect
+directly to the standby as an administrator. Use the current generation and a
+fresh UUID. Repeating the same preparation keeps the original reservation.
+
+```sh
+id=$(uuidgen)
+ssh b -- --json ha takeover pg --prepare --generation 7 --request-id "$id"
+ssh b ha operation "$id"
+```
+
+Preparation reserves memory and blocks competing transitions. It checks the
+local disks, boot configuration, backup policy and the witness without calling
+the owner. The inventory lists only guests known to the standby. **Powering off
+the owner affects every guest on that machine.** Preparation never calls a
+power hook. Follow the [independent fencing procedure](../tasks/drbd-pilot-test.md)
+only with explicit authorization for the entire host.
+
+On the independent manager, add the standby's `address` (host:port) and pinned
+SSH `host_key` to the probe configuration. Keep clocks synchronized and return
+fractional Unix seconds from the probe. Once the owner is off and restart is
+inhibited, use the same operation UUID:
+
+```sh
+srv-fence confirm rack-a pg "$id" < fence.json
+ssh b ha operation "$id"
+```
+
+Both runners must see the owner disconnected. The manager requests a single-use
+challenge, probes the asset again and submits the observation over SSH stdin.
+The challenge expires after 30 seconds or on daemon restart. If the reply is
+lost, check the operation. A fresh `confirm` only repeats the read-only probe.
+Never retry the power hook. `proof_checked` records a past observation, not a
+start grant. The phase remains `awaiting_proof` and the generation stays at 7.
+`ssh b ha takeover pg --cancel "$id"` restores the previous standby reservation.
+It cannot clear the external fence, rearm the hook or power on the owner.
+
+### Promote a fenced standby
+
+`confirm` is optional. To transfer ownership, run `takeover` on the independent
+manager. This requests a separate challenge and probes the power state again.
+It never runs the power hook. The 30-second window starts when B issues the
+challenge, after SSH setup and preflight.
+
+```sh
+srv-fence takeover rack-a pg "$id" < fence.json
+ssh b ha operation "$id"
+ssh b ha status pg
+```
+
+B records generation 8 before asking DRBD for a normal promotion. B and the
+witness must both see A disconnected. Every local volume must have quorum
+and be `UpToDate`. A successful `owned` result leaves the guest stopped.
+Run `ssh b start pg` explicitly. The runner checks the same boot, Primary
+role and complete disk set again. The guest keeps its backup series.
+
+If the reply is lost, inspect the operation first. For `recovery_required`
+run `ssh b ha takeover pg --reconcile "$id"`. This checks an existing Primary
+without issuing another promotion. If the runner still holds the original
+Secondary and the witness agrees, a fresh `srv-fence takeover` with the same
+ID can finish the attempt without incrementing the generation again. Never
+force promotion. If the boot changed or the evidence conflicts, stop and
+preserve both replicas.
+
+`ha status pg` reports `takeover_status` when relevant: `history_missing`,
+`stale_disk`, `fresh_proof_required`, `promotion_unconfirmed` or `rejoin_pending`.
+These local observations are diagnostic only. Until rejoin, keep A fenced.
+Do not attempt a normal handoff, reboot recovery or conversion to local disks.
+
 ## Admin and host commands
 
 | Command | Description |

@@ -2,8 +2,11 @@ package provision
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,15 +15,28 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 	"srv/internal/config"
 	"srv/internal/format"
 	"srv/internal/host"
 	"srv/internal/model"
+	"srv/internal/storage"
 	"srv/internal/store"
 	"srv/internal/vmrunner"
 )
 
 func TestHASwitchMaterializeAndReturn(t *testing.T) {
+	testHAMaterialize(t, "")
+}
+
+func TestHATakeoverMaterialize(t *testing.T) {
+	for _, stage := range []string{"normal", "before-root", "after-images", "before-commit", "after-commit"} {
+		t.Run(stage, func(t *testing.T) { testHAMaterialize(t, stage) })
+	}
+}
+
+func testHAMaterialize(t *testing.T, stage string) {
+	takeover := stage != ""
 	ctx := t.Context()
 	cfg := loadProvisionTestConfig(t, nil)
 	cfg.Hostname, cfg.HA, cfg.OutboundInterface = "b", &config.HA{}, "fixture0"
@@ -91,7 +107,9 @@ func TestHASwitchMaterializeAndReturn(t *testing.T) {
 		t.Fatal("accepted a peer claim")
 	}
 	disks[1].Block.Token = ""
-	begin()
+	if !takeover {
+		begin()
+	}
 	dir := filepath.Dir(guest.SerialLogPath)
 	if p.MaterializeHA(ctx, op, data, disks) == nil || absentPath(dir) != nil {
 		t.Fatal("created images before preparation")
@@ -128,7 +146,29 @@ func TestHASwitchMaterializeAndReturn(t *testing.T) {
 		}
 		checkReserved(limit)
 	}
-	prepare()
+	if takeover {
+		op, err = p.store.BeginHATakeover(ctx, op, uuid.NewString(), "ops")
+		if err != nil || p.MaterializeHA(ctx, op, data, disks) == nil {
+			t.Fatal("expected fenced standby", err)
+		}
+		checkReserved(limit)
+		q := vmrunner.HARequest{Name: c.Name, InstanceID: c.ID, Generation: op.Generation + 1, OperationID: op.ID, Disks: disks, TakeoverBoot: uuid.NewString(),
+			Set: vmrunner.HASet{ResourceID: op.ResourceID, Topology: op.Topology, Source: 1, ConfigHash: fmt.Sprintf("%x", sha256.Sum256(data))}}
+		for _, disk := range disks {
+			q.Set.Sizes = append(q.Set.Sizes, disk.Block.SizeBytes)
+		}
+		payload, err = json.Marshal(haEnvelope{Config: data, Request: q})
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, err = p.store.PromoteHATakeover(ctx, op, string(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkReserved(limit)
+	} else {
+		prepare()
+	}
 	if err := os.WriteFile(dir, []byte("foreign"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +180,9 @@ func TestHASwitchMaterializeAndReturn(t *testing.T) {
 	}
 	if err := os.Remove(dir); err != nil {
 		t.Fatal(err)
+	}
+	if takeover && stage != "normal" {
+		testHAInterruptedMaterialization(t, stage, p, op, dir, data, disks)
 	}
 	if err := p.MaterializeHA(ctx, op, data, disks); err != nil {
 		t.Fatal(err)
@@ -163,6 +206,29 @@ func TestHASwitchMaterializeAndReturn(t *testing.T) {
 	}
 	if _, err := p.Start(ctx, c.Name); !errors.Is(err, ErrStartRejected) {
 		t.Fatal("started before ownership", err)
+	}
+	if takeover {
+		if p.StartHASwitch(ctx, op) == nil {
+			t.Fatal("takeover used switch start")
+		}
+		p.vmRunner = &haStreamRunner{}
+		if _, err := p.haOffsite(ctx, inst, nil); err == nil {
+			t.Fatal("backup before ownership")
+		}
+		advance("owned", "completed")
+		checkReserved(0)
+		h, err := p.haOffsite(ctx, inst, nil)
+		if err != nil || h == nil || h.inst.BackupSeries() != c.BackupSeries || h.q.Generation != op.Generation || h.q.TakeoverBoot == "" {
+			t.Fatal("lost takeover backup binding", err)
+		}
+		p.vmRunner = runner
+		if err := p.RestoreInstance(ctx, c.Name); err != nil || len(runner.starts) != 0 {
+			t.Fatal("automatic start after takeover", err)
+		}
+		if _, err := p.Start(ctx, c.Name); err != nil || len(runner.starts) != 1 || runner.starts[0].HAGeneration != op.Generation {
+			t.Fatal("explicit takeover start", err)
+		}
+		return
 	}
 	advance("acquiring", "running")
 	checkReserved(limit)
@@ -216,4 +282,121 @@ func TestHASwitchMaterializeAndReturn(t *testing.T) {
 	checkReserved(limit)
 	advance("owned", "completed")
 	checkReserved(limit)
+}
+
+func testHAInterruptedMaterialization(t *testing.T, stage string, p *Provisioner, op store.HAOperation, dir string, data []byte, disks []vmrunner.HADisk) {
+	ctx := t.Context()
+	if p.CheckHATakeover(ctx, op, data, disks) == nil {
+		t.Fatal("recovery preflight accepted running operation")
+	}
+	switch stage {
+	case "before-root", "after-images":
+		create, inspect := storage.CreateSubvolume, storage.InspectSubvolume
+		var scratch string
+		storage.CreateSubvolume = func(ctx context.Context, path string) error {
+			scratch = filepath.Dir(path)
+			if stage == "before-root" {
+				return context.Canceled
+			}
+			return create(ctx, path)
+		}
+		storage.InspectSubvolume = func(context.Context, string) (storage.SubvolumeIdentity, error) {
+			return storage.SubvolumeIdentity{}, context.Canceled
+		}
+		err := p.MaterializeHA(ctx, op, data, disks)
+		storage.CreateSubvolume, storage.InspectSubvolume = create, inspect
+		if !errors.Is(err, context.Canceled) || scratch == "" || absentPath(dir) != nil {
+			t.Fatal("partial tree published", scratch, err)
+		}
+		if stage == "after-images" {
+			if _, err := os.Stat(filepath.Join(scratch, "volumes/db/data.img")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Even a directory left behind by this operation is not a receipt.
+		foreign := filepath.Join(scratch, "foreign")
+		if err := os.WriteFile(foreign, []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if got, err := os.ReadFile(foreign); err != nil || string(got) != "keep" {
+				t.Error("retry changed abandoned staging tree", err)
+			}
+		})
+	case "before-commit":
+		if err := publishHATakeover(ctx, dir, op, disks); err != nil {
+			t.Fatal(err)
+		}
+	case "after-commit":
+		if err := p.MaterializeHA(ctx, op, data, disks); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.store.InterruptHA(ctx); err != nil {
+		t.Fatal(err)
+	}
+	interrupted, err := p.store.HAForName(ctx, op.Name)
+	if err != nil || interrupted.Phase != "recovery_required" || interrupted.Step != "promoting" {
+		t.Fatal(interrupted, err)
+	}
+	if stage == "before-commit" {
+		if p.CheckHASwitch(ctx, data, disks) == nil {
+			t.Fatal("ordinary preflight adopted a published takeover")
+		}
+		other := op
+		other.ID = uuid.NewString()
+		if _, err := publishedHATakeover(ctx, dir, other); err == nil {
+			t.Fatal("another operation adopted a published takeover")
+		}
+		if err := os.Rename(dir, dir+".owned"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := createHAReturnImages(ctx, dir, disks); err != nil {
+			t.Fatal(err)
+		}
+		if p.CheckHATakeover(ctx, interrupted, data, disks) == nil {
+			t.Fatal("accepted identical layout without publication receipt")
+		}
+		var seal [sha256.Size]byte
+		if _, err := unix.Lgetxattr(dir+".owned", haTakeoverAttribute, seal[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Lsetxattr(dir, haTakeoverAttribute, seal[:], unix.XATTR_CREATE); err != nil {
+			t.Fatal(err)
+		}
+		if p.CheckHATakeover(ctx, interrupted, data, disks) == nil {
+			t.Fatal("accepted copied receipt on foreign tree")
+		}
+		if err := os.Rename(dir, dir+".foreign"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(dir+".owned", dir); err != nil {
+			t.Fatal(err)
+		}
+		image := filepath.Join(dir, "volumes/db/data.img")
+		if err := os.Rename(image, image+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(image+".saved", image); err != nil {
+			t.Fatal(err)
+		}
+		if p.CheckHATakeover(ctx, interrupted, data, disks) == nil {
+			t.Fatal("accepted substituted image")
+		}
+		if err := os.Rename(image+".saved", image); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.CheckHATakeover(ctx, interrupted, data, disks); err != nil {
+		t.Fatal(err)
+	}
+	if p.MaterializeHA(ctx, interrupted, data, disks) == nil {
+		t.Fatal("materialized without resumed operation")
+	}
+	if resumed, err := p.store.ResumeHATakeover(ctx, interrupted); err != nil || resumed != op {
+		t.Fatal("resume changed operation", resumed, err)
+	}
 }

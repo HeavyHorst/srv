@@ -109,6 +109,7 @@ func (d haDRBD) checkShow(out string) error {
 }
 
 var errAlreadyPrimary = errors.New("DRBD owner already primary")
+var errOwnerAbsent = errors.New("DRBD owner disconnected")
 
 func (d haDRBD) checkEvents(out, phase string) error {
 	inv, err := parseDRBDEvents(out)
@@ -121,8 +122,28 @@ func (d haDRBD) checkEvents(out, phase string) error {
 	r := inv.Resources[0]
 	attaching := phase == "recover-up" || phase == "attached"
 	strict := phase != "down" && !attaching
+	// The preflight still names the old owner. Promotion and its receipt
+	// name the new owner and require the old owner to remain disconnected.
+	absent := -1
+	switch phase {
+	case "takeover-check":
+		if d.node == d.set.Source {
+			return errors.New("cannot check takeover on DRBD owner")
+		}
+		if r.Connections[d.set.Source] == "Connecting" {
+			absent = d.set.Source
+		}
+	case "takeover-secondary", "takeover-primary", "takeover-pinned":
+		if d.node == 2 || d.node != d.set.Source || r.Connections[1-d.node] != "Connecting" {
+			return errors.New("DRBD takeover requires a disconnected former owner")
+		}
+		absent = 1 - d.node
+	}
 	roleOK := func(id int, role string) bool {
-		if id != d.set.Source || phase == "initial" || phase == "down" || phase == "secondary" || phase == "attached" && id == d.node {
+		if id == absent {
+			return role == "Unknown"
+		}
+		if id != d.set.Source || phase == "initial" || phase == "down" || phase == "secondary" || phase == "takeover-secondary" || phase == "attached" && id == d.node {
 			return role == "Secondary"
 		}
 		return role == "Primary" || role == "Secondary" && (attaching || phase == "recover" || phase == "recover-owner")
@@ -140,7 +161,7 @@ func (d haDRBD) checkEvents(out, phase string) error {
 		return errors.New("unexpected DRBD role, suspension or topology")
 	}
 	for peer, state := range r.Connections {
-		if peer > 2 || peer == d.node || len(r.Paths[peer]) != 1 || strict && state != "Connected" {
+		if peer > 2 || peer == d.node || len(r.Paths[peer]) != 1 || strict && peer != absent && state != "Connected" {
 			return fmt.Errorf("unexpected DRBD peer %d state", peer)
 		}
 	}
@@ -149,7 +170,11 @@ func (d haDRBD) checkEvents(out, phase string) error {
 			return fmt.Errorf("unexpected DRBD volume %d state", i)
 		}
 		for peer, p := range v.Peers {
-			if strict && (p.Replication != "Established" || p.Disk != disk(peer)) {
+			replication, state := "Established", disk(peer)
+			if peer == absent {
+				replication, state = "Off", "DUnknown"
+			}
+			if strict && (p.Replication != replication || p.Disk != state) {
 				return fmt.Errorf("unexpected DRBD volume %d peer %d state", i, peer)
 			}
 		}
@@ -170,7 +195,11 @@ func (d haDRBD) checkEvents(out, phase string) error {
 				return fmt.Errorf("unexpected DRBD peer %d role", peer)
 			}
 		case "path":
-			if strict && fields["established"] != "yes" || fields["local"] != strings.Replace(d.endpoint(d.node), " ", ":", 1) || fields["peer"] != strings.Replace(d.endpoint(peer), " ", ":", 1) {
+			established := "yes"
+			if peer == absent {
+				established = "no"
+			}
+			if strict && fields["established"] != established || fields["local"] != strings.Replace(d.endpoint(d.node), " ", ":", 1) || fields["peer"] != strings.Replace(d.endpoint(peer), " ", ":", 1) {
 				return errors.New("unexpected DRBD path")
 			}
 		case "resource":
@@ -189,6 +218,9 @@ func (d haDRBD) checkEvents(out, phase string) error {
 	}
 	if phase == "recover-owner" && r.Role == "Primary" {
 		return errAlreadyPrimary
+	}
+	if absent >= 0 && phase == "takeover-check" {
+		return errOwnerAbsent
 	}
 	return nil
 }
@@ -284,7 +316,7 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 			}
 		}
 	}
-	if phase != "synced" {
+	if phase != "synced" && phase != "takeover-pinned" {
 		if err := checkBlockOpeners(devices, -1, 0); err != nil {
 			return err
 		}

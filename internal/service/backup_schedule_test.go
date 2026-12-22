@@ -204,4 +204,15 @@ func TestBackupScheduleInventory(t *testing.T) {
 	if all, err := s.List(ctx, vm.Name); err != nil || len(all) != 3 {
 		t.Fatal(all, err)
 	}
+	// A wall-clock jump can start a new slot before the monotonic retry
+	// deadline of the previous slot. The current backup is already published.
+	cached.slot -= int64(p.EveryHours) * 3600
+	cached.problem = "previous maintenance failed"
+	a.backupSchedule.set(vm.ID, cached)
+	if err := a.backupTick(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.backupSchedule.get(vm.ID); got.job == cached.job {
+		t.Fatal("previous maintenance retry blocked the next backup slot", got)
+	}
 }

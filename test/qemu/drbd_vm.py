@@ -30,7 +30,12 @@ def prepare(args, base, root, libraries):
     subprocess.run(['mkfs.ext4', '-q', '-F', '-d', inner, root / 'root.img', '64M'], check=True)
     subprocess.run(['mkfs.ext4', '-q', '-F', root / 'data.img', '32M'], check=True)
     for node in ('a', 'b'):
-        for layout, paths in [('image', ['/disk/root.img']), ('direct', ['/dev/drbd0', '/dev/drbd1'])]:
+        layouts = {'image': ['/disk/root.img'], 'direct': ['/dev/drbd0', '/dev/drbd1']}
+        if node == 'a':
+            # Mounting a replicated root can change ext4 metadata before the probe.
+            layouts.update({'probe-root': ['/runner.img', '/dev/drbd0'],
+                            'probe-data': ['/runner.img', '/dev/drbd1']})
+        for layout, paths in layouts.items():
             config = {
                 'boot-source': {'kernel_image_path': '/vmlinux', 'boot_args':
                                 f'console=ttyS0 reboot=k panic=1 quiet root=/dev/vda rw init=/init drbd.node={node} drbd.layout={layout}'},
@@ -75,6 +80,156 @@ printf '{"asset":"%s","power":"%s","restart_inhibited":true,"observed_unix":%s}'
                    text=True, check=True, timeout=50, stdout=subprocess.PIPE)
 
 
+def crash(a):
+    a.proc.kill()
+    if a.proc.wait(timeout=10) != -signal.SIGKILL:
+        raise RuntimeError('primary was not fenced by SIGKILL')
+    print('FENCED host a: confirmed SIGKILL', flush=True)
+
+
+# A synchronized write can survive on a node which lost quorum meanwhile.
+CURRENT = {'synced', 'owner-cut', 'witness-first', 'idle'}
+PROMOTABLE = {'synced', 'owner-cut'}
+
+
+def history(base, a, b, witness, case):
+    reboot = case.startswith('preboot-')
+    case = case.removeprefix('preboot-')
+    a.until('SRV-IMAGES ready')
+    check_fence(base, a.proc.pid, 'on')
+    b.advance('history')
+    witness.advance('history-gap' if case in ('idle', 'root', 'data') else 'history')
+    sizes = [int(n) * 512 for n in b.until('SRV-SECTORS ').split()[1:]]
+    b.until('SRV-HOLD b')
+    witness.until('SRV-HOLD witness')
+    if case in ('idle', 'root', 'data', 'swing'):
+        b.advance('isolate')
+        b.until('SRV-OFFLINE b')
+    if case in ('idle', 'root', 'data'):
+        a.advance('partition')
+        a.until('SRV-ISOLATED a')
+    elif case in ('split', 'reverse', 'swing', 'paused'):
+        if case == 'reverse':
+            b.advance('reverse')
+            b.until('SRV-REVERSE b')
+        if case == 'paused':
+            b.proc.send_signal(signal.SIGSTOP)
+        a.advance('split' if case == 'split' else 'degraded')
+        a.until('SRV-SPLIT a')
+    elif case in ('owner-cut', 'witness-first'):
+        if case == 'witness-first':
+            witness.advance('isolate')
+            witness.until('SRV-OFFLINE witness')
+        a.advance('owner-cut' if case == 'owner-cut' else 'pair')
+        a.until('SRV-PAIR a')
+    token = None
+    if case != 'idle':
+        if case == 'inflight':
+            a.advance('inflight')
+            a.until('SRV-PENDING data', timeout=30)
+        else:
+            a.advance('probe-root' if case == 'root' else 'probe-data')
+        token = a.until('VM-PROBE ').split()[1].encode()
+    crash(a)
+    check_fence(base, a.proc.pid, 'off')
+    if case == 'paused':
+        b.proc.send_signal(signal.SIGCONT)
+    if case == 'witness-first':
+        b.advance('wait-loss')
+        b.until('SRV-LOST quorum')
+    for host in (b, witness):
+        host.advance('report')
+    return sizes, token, finish_history(b, witness, promote=not reboot)
+
+
+def finish_history(b, witness, *, promote=True):
+    b.until('SRV-PASS history b')
+    witness.until('SRV-PASS history witness')
+    result = None
+    if promote:
+        b.advance('promote')
+        result = b.until('SRV-PROMOTION ')
+    for host in (b, witness):
+        host.advance('finish')
+    return result
+
+
+def snapshot(log, node):
+    state = log.split(f'SRV-FINAL {node}\n')[1].split('exists -')[0].splitlines()
+    if len([line for line in state if line.startswith('exists device ')]) != 2:
+        raise RuntimeError(f'incomplete final state on {node}')
+    return sorted(state)
+
+
+def reboot_history(base, guest, args, archive, case):
+    disks = [base / f'history-preboot-{case}-b-{volume}' for volume in ('root', 'data')]
+
+    def boot(node, disks=()):
+        return guest(args, archive, base / f'reboot-{case}-{node}.log', 'quorum-' + node,
+                     extra_disks=disks, link=base, cut='history-reboot')
+
+    with boot('witness') as witness:
+        witness.until('SRV-LINK witness')
+        with boot('b', disks) as b:
+            if finish_history(b, witness) != 'SRV-PROMOTION refused':
+                raise RuntimeError(f'unexpected promotion after reboot: {case}')
+    for node in ('b', 'witness'):
+        before = (base / f'history-preboot-{case}-quorum-{node}.log').read_text()
+        after = (base / f'reboot-{case}-{node}.log').read_text()
+        boot_id = re.search(rf'^SRV-BOOT {node} (\S+)$', after, re.M)
+        if not boot_id or boot_id[0] in before or f'SRV-BOOT {node} ' not in before:
+            raise RuntimeError(f'cannot establish boot boundary on {node}')
+        if case == 'root':
+            control = (base / f'reboot-synced-{node}.log').read_text()
+            if snapshot(after, node) != snapshot(control, node):
+                raise RuntimeError(f'{node} distinguishes synced and stale replicas after reboot')
+
+
+def compare_history(base, label, sizes, token, result):
+    # Offline test oracle only. Internal DRBD metadata differs by node.
+    case = label.removeprefix('preboot-')
+    offset = 80 << 20
+    written = 'root' if case == 'root' else 'data'
+    for volume, size in zip(('root', 'data'), sizes, strict=True):
+        if not offset + 4096 <= size < 96 << 20:
+            raise RuntimeError(f'invalid {volume} payload size {size}')
+        paths = [base / f'history-{label}-{node}-{volume}' for node in ('a', 'b')]
+        with paths[0].open('rb') as a, paths[1].open('rb') as b:
+            for start in range(0, size, 1 << 20):
+                length = min(1 << 20, size - start)
+                left, right = a.read(length), b.read(length)
+                if len(left) != length or len(right) != length:
+                    raise RuntimeError('short replica read')
+                if start == offset and written == volume and token is not None:
+                    if not left.startswith(token):
+                        raise RuntimeError('acknowledged token missing on A')
+                    if case not in CURRENT:
+                        left = bytes(len(token)) + left[len(token):]
+                if left != right:
+                    raise RuntimeError(f'unexpected {case} replica difference: {volume} at {start}')
+    for node in ('b', 'witness'):
+        log = (base / f'history-{label}-quorum-{node}.log').read_text()
+        state = snapshot(log, node)
+        if label != case and ('SRV-PROMOTION ' in log or not any(
+                line.startswith('exists resource ') and ' role:Secondary ' in line for line in state)):
+            raise RuntimeError(f'{node} did not remain standby before reboot: {label}')
+        if case in ('root', 'data'):
+            idle = (base / f'history-idle-quorum-{node}.log').read_text()
+            if state != snapshot(idle, node):
+                raise RuntimeError(f'{node} sees different final states with and without a solo write: {state}')
+        if node == 'b':
+            disks = [line for line in state if line.startswith('exists device ')]
+            print(label, *disks, sep='\n')
+            eligible = all(' disk:UpToDate ' in d and ' quorum:yes' in d for d in disks)
+            expected = 'SRV-PROMOTION accepted' if case in PROMOTABLE else 'SRV-PROMOTION refused'
+            if label != case:
+                expected = None
+            if eligible != (case in PROMOTABLE) or result != expected:
+                raise RuntimeError(f'unexpected takeover decision: {label}: {result}: {state}')
+    print(f'PASS history {label}: full payload comparison, missing on B: '
+          f'{written if case not in CURRENT else "none"}', flush=True)
+
+
 def takeover(a, b, log, multi):
     b.advance('observe')
     b.until('SRV-ARMED b')
@@ -84,10 +239,7 @@ def takeover(a, b, log, multi):
         marker = a.until('VM-ROOT ')
     for _ in range(16):
         a.until('VM-ACK ')
-    a.proc.kill()
-    if a.proc.wait(timeout=10) != -signal.SIGKILL:
-        raise RuntimeError('primary was not fenced by SIGKILL')
-    print('FENCED host a: confirmed SIGKILL', flush=True)
+    crash(a)
 
     # Include complete ACKs already buffered on the serial pipe at the cut.
     a.worker.join()

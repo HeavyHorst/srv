@@ -979,12 +979,14 @@ func (s *Store) migrate(ctx context.Context) error {
 		);`,
 		// Only MaterializeHA can consume the standby claim before inserting
 		// the row. Other writers see either the claim or the instance.
-		`CREATE TRIGGER IF NOT EXISTS ha_reserved_instance BEFORE INSERT ON instances
+		`CREATE TRIGGER IF NOT EXISTS ha_reserved_instance_v2 BEFORE INSERT ON instances
 		WHEN EXISTS (SELECT 1 FROM ha_bindings b WHERE (b.name=NEW.name OR b.instance_id=NEW.id)
 			AND NOT (b.name=NEW.name AND b.instance_id=NEW.id AND NEW.state='stopped' AND NEW.kind='vm'
-			AND EXISTS (SELECT 1 FROM ha_operations WHERE id=b.operation_id AND action='switch' AND phase='running' AND step='prepared')
+			AND EXISTS (SELECT 1 FROM ha_operations WHERE id=b.operation_id AND phase='running'
+				AND ((action='switch' AND step='prepared') OR (action='takeover' AND step='promoting')))
 			AND NOT EXISTS (SELECT 1 FROM ha_standbys WHERE resource_id=b.resource_id)))
 		BEGIN SELECT RAISE(ABORT, 'HA reservation excludes instance creation'); END;`,
+		`DROP TRIGGER IF EXISTS ha_reserved_instance;`,
 		`DROP TRIGGER IF EXISTS ha_reserved_name;`,
 		`CREATE TRIGGER IF NOT EXISTS ha_retired_standby BEFORE UPDATE OF state ON instances
 		WHEN OLD.state='deleted' AND NEW.state<>'deleted' AND EXISTS (

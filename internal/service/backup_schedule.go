@@ -162,7 +162,8 @@ func (a *App) backupTick(ctx context.Context, path string) error {
 		live[inst.ID] = true
 		prev := a.backupSchedule.get(inst.ID)
 		now := time.Now()
-		if err == nil && prev.hash == p.Hash && now.Before(prev.next) {
+		sameSlot := err == nil && prev.hash == p.Hash && prev.slot == p.Slot(now)
+		if sameSlot && now.Before(prev.next) {
 			if prev.problem != "" || ha {
 				continue
 			}
@@ -183,7 +184,7 @@ func (a *App) backupTick(ctx context.Context, path string) error {
 			}
 		}
 		run := scheduledRun{hash: p.Hash, store: p.Config.StoreID}
-		if err == nil && prev.hash == p.Hash && prev.slot == p.Slot(now) {
+		if sameSlot {
 			run = prev
 		} else if err == nil {
 			err = a.runScheduled(ctx, path, inst, p, now, &run)

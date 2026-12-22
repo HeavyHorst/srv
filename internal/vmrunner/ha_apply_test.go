@@ -53,6 +53,7 @@ func TestHAWitnessChecksNeverAssumeSuccess(t *testing.T) {
 	}
 	for _, tc := range []struct{ step, previous, action string }{
 		{"standby", "standby", "switch-check"},
+		{"standby", "standby", "takeover-check"},
 		{"standby", "switch-standby", "switch-standby"},
 		{"recover-up", "recover-up", "recover-check"},
 		{"recover-check", "recover-check", "recover-check"},
@@ -73,6 +74,118 @@ func TestHAWitnessChecksNeverAssumeSuccess(t *testing.T) {
 		}
 		if got, err := readHARecord(dir); err != nil || !reflect.DeepEqual(got, r) {
 			t.Fatalf("journal changed after failed %s: %v", tc.action, err)
+		}
+	}
+}
+
+func TestHATakeoverBinding(t *testing.T) {
+	set := testDRBD(t, 0).set
+	q := HARequest{Set: set, Generation: 7, OperationID: uuid.NewString(), Action: "takeover-check"}
+	r := haRecord{Request: q, Step: "standby"}
+	for _, action := range []string{"standby", "switch-standby", "recover-standby"} {
+		r.Request.Action = action
+		for _, node := range []int{1, 2} {
+			if step, err := r.next(q, node); err != nil || step != "standby" {
+				t.Fatalf("%s node %d: %s %v", action, node, step, err)
+			}
+		}
+	}
+	if _, err := r.next(q, 0); err == nil {
+		t.Fatal("accepted owner")
+	}
+	for _, change := range []func(*haRecord){
+		func(r *haRecord) { r.Request.OperationID = uuid.NewString() },
+		func(r *haRecord) { r.Request.Generation++ },
+		func(r *haRecord) { r.Request.Set.Source = 1 },
+		func(r *haRecord) { r.Request.Action = "release" },
+		func(r *haRecord) { r.Step = "recover-check" },
+		func(r *haRecord) { r.Pending = "acquire" },
+	} {
+		bad := r
+		change(&bad)
+		if _, err := bad.next(q, 2); err == nil {
+			t.Fatalf("accepted conflicting record %+v", bad)
+		}
+	}
+}
+
+func TestHATakeoverJournal(t *testing.T) {
+	for node := range 2 {
+		d := testDRBD(t, node)
+		d.h.PortMin, d.h.PortMax, d.h.MinorMax = 7789, 7791, 5
+		d.h.ManagementNodeID = "manager"
+		old := haCopyFixture()
+		d.set.Sizes = old.Set.Sizes
+		old.Set, old.Action, old.OperationID, old.Generation = d.set, "recover-standby", uuid.NewString(), 7
+		old.Set.Source, old.Set.Topology, old.Set.ConfigHash = 1-node, d.h.Digest(), strings.Repeat("ab", 32)
+		r := haRecord{Request: old, Step: "standby", BootID: uuid.NewString()}
+		q := old
+		q.Action, q.OperationID, q.TakeoverBoot = "takeover", uuid.NewString(), r.BootID
+		q.Set.Source, q.Generation = node, old.Generation+1
+		status, check := q, old
+		status.Action, check.Action = "takeover-status", "takeover-check"
+		for _, req := range []HARequest{q, status} {
+			if err := req.validate(d.h, node); err != nil {
+				t.Fatal(err)
+			}
+			if req.validate(d.h, 1-node) == nil || req.validate(d.h, 2) == nil {
+				t.Fatal("accepted takeover on wrong host")
+			}
+		}
+		assert := func(req HARequest, want string) {
+			t.Helper()
+			if step, err := r.next(req, node); step != want || (err == nil) != (want != "") {
+				t.Fatalf("%s/%s -> %s: got %s %v, want %s", r.Step, r.Pending, req.Action, step, err, want)
+			}
+		}
+		assert(status, "")
+		assert(q, "owned")
+		bad := q
+		bad.OperationID = old.OperationID
+		assert(bad, "")
+		bad.OperationID = old.Set.RequestID
+		assert(bad, "")
+		mutations := []func(*HARequest){
+			func(b *HARequest) { b.Generation++ },
+			func(b *HARequest) { b.Set.Source = 1 - node },
+			func(b *HARequest) { b.TakeoverBoot = uuid.NewString() },
+			func(b *HARequest) { b.Disks = slices.Clone(b.Disks); b.Disks[1].Block.Token = uuid.NewString() },
+		}
+		for _, mutate := range mutations {
+			bad = q
+			mutate(&bad)
+			assert(bad, "")
+		}
+		r.Request, r.StandbyOperation, r.Pending = q, old.OperationID, "takeover"
+		assert(q, "")
+		assert(check, "standby")
+		bad = check
+		bad.OperationID = uuid.NewString()
+		assert(bad, "")
+		r.TakeoverRechecked = true
+		assert(q, "owned")
+		bad = q
+		bad.OperationID = uuid.NewString()
+		assert(bad, "")
+		for _, step := range []string{"standby", "owned"} {
+			if step == "owned" {
+				r.Step, r.Pending = step, ""
+				assert(check, "")
+			}
+			r.TakeoverRechecked = false
+			assert(q, "")
+			assert(status, "owned")
+			bad = status
+			bad.OperationID = uuid.NewString()
+			assert(bad, "")
+			for _, mutate := range mutations {
+				bad = status
+				mutate(&bad)
+				assert(bad, "")
+			}
+			r.BootID = uuid.NewString()
+			assert(status, "")
+			r.BootID = q.TakeoverBoot
 		}
 	}
 }

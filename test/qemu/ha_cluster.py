@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import hashlib
 import json
+import os
 import re
 import subprocess
 import time
@@ -12,6 +13,9 @@ from cluster import require
 
 
 def run(base, guest, args, archive):
+    # Separate terminal cases: never boot the old owner after a promotion.
+    takeover = os.environ.get('SRV_HA_TAKEOVER', '')
+    require(takeover in ('', 'a-b', 'b-a'), 'SRV_HA_TAKEOVER must be a-b or b-a')
     with ExitStack() as stack:
         nodes = {}
         hosts = ('a', 'b', 'witness')
@@ -105,6 +109,9 @@ def run(base, guest, args, archive):
             require(identities.setdefault(name, identity) == identity, vm)
             return vm
 
+        def ledger_digest(name):
+            return hashlib.sha256(''.join(x + '\n' for x in ledgers[name]).encode()).hexdigest()
+
         def proof(host, name):
             inspect(host, name, 'ready')
             logs = ssh(host, f'logs {name} serial')
@@ -114,10 +121,9 @@ def run(base, guest, args, archive):
             ledger = ledgers.setdefault(name, [])
             require(boot_id not in ledger and macs.setdefault(name, mac) == mac, acks)
             ledger.append(boot_id)
-            digest = hashlib.sha256(''.join(x + '\n' for x in ledger).encode()).hexdigest()
+            digest = ledger_digest(name)
             require(root == db == digest, (host, name, ledger, acks))
             print('HA-LEDGER', host, name, ledger, digest, flush=True)
-            return digest
 
         def change(host, name, cmd, generation, race=False):
             request = str(uuid4())
@@ -147,7 +153,8 @@ def run(base, guest, args, archive):
         def owned(owner, name, generation):
             status = query(owner, 'ha status ' + name)
             require(status['phase'] == 'owned' and status['generation'] == generation and
-                    status['resource_id'] == resources[name], status)
+                    status['owner'] == owner and status['resource_id'] == resources[name], status)
+            return status
 
         def placement(owners):
             report = query('a', 'ha status')
@@ -170,10 +177,128 @@ def run(base, guest, args, archive):
         def backup(host):
             return backup_id(ssh(host, 'backup create alpha --store shared --wait'))
 
+        def check_restore(host):
+            saved = ledger_digest('alpha')
+            second = backup(host)
+            rows = query(host, 'backup list alpha --store shared')['backups']
+            require(first != second and len(rows) == 2 and {row['id'] for row in rows} == {first, second} and
+                    all(row['series_id'] == identities['alpha'][0] and row['source_bytes'] == 96 << 20
+                        for row in rows), rows)
+            ssh(host, f'backup restore {second} recovered --storage btrfs --store shared --wait')
+            restored = inspect(host, 'recovered', 'stopped')
+            require(restored['guest_network'] == 'external-only' and restored['id'] != identities['alpha'][0] and
+                    restored['guest_ip'] != identities['alpha'][2], restored)
+            nodes[host].advance('ha-restore')
+            for _ in range(2):
+                require(nodes[host].until('HA-RESTORED ').split()[1] == saved, 'restored ledger differs')
+            nodes[host].until('DONE ha-restore')
+
         def fenced(host, name):
             error = ssh(host, 'start ' + name, fail=True)
             require('HA' in error, error)
             inspect(host, name, 'stopped')
+
+        def lose_owner(source, target, name, generation):
+            request = str(uuid4())
+            cmd = 'ha takeover ' + name
+            asset = 'rack-' + source
+            prepared = query(target, f'{cmd} --prepare --generation {generation} --request-id {request}')
+            require(prepared['asset'] == asset and prepared['phase'] == 'awaiting_proof' and
+                    prepared['step'] == 'prepared' and prepared['generation'] == generation and
+                    not prepared['inventory_complete'] and name in prepared['known_guests'], prepared)
+            ssh(source, f'ha switch {name} --to {target} --generation {generation} --request-id {uuid4()}', fail=True)
+            owned(source, name, generation)
+            if takeover:
+                inspect(source, name, 'ready')
+            nodes[source].proc.kill()
+            require(nodes[source].proc.wait(timeout=10) == -9, 'owner still running')
+
+            # An admin rejection while DRBD still sees the owner proves nothing.
+            # Wait for a successful management challenge on this same request.
+            binding = f'{asset} {name} {request}'
+            for attempt in range(60):
+                send(target, f'ready-off {binding} {generation}')
+                _, tag, payload = client.until('RESULT ').split(' ', 2)
+                error, text = json.loads(payload)
+                require(tag == 'admin', tag)
+                if error == '<nil>':
+                    break
+                require(error == 'challenge: Process exited with status 1' and attempt < 59, error)
+                time.sleep(1)
+            ssh(target, f'{cmd} --challenge {request}', fail=True)
+            checked = {'step': 'proof_checked'}
+            result = json.loads(ssh(target, 'fence confirm ' + binding))
+            require(result == checked, result)
+            receipt = query(target, 'ha operation ' + request)
+            require(receipt['step'] == 'proof_checked' and receipt['phase'] == 'awaiting_proof' and
+                    receipt['generation'] == generation, receipt)
+            result = json.loads(ssh(target, f'replay-off {binding} {generation}'))
+            require(result == checked and query(target, 'ha operation ' + request) == receipt, result)
+            status = query(target, 'ha status ' + name)
+            require(status['phase'] == 'awaiting_proof' and status['takeover_status'] == 'fresh_proof_required' and
+                    status['generation'] == generation and status['operation_id'] == request, status)
+            if generation == 1:
+                # A fresh standby has no materialized instance yet.
+                require(status['state'] == 'not_materialized', status)
+                ssh(target, 'start ' + name, fail=True)
+                error = ssh(target, 'inspect ' + name, fail=True)
+                require('does not exist' in error, error)
+            else:
+                fenced(target, name)
+            if not takeover:
+                cancelled = query(target, f'{cmd} --cancel {request}')
+                require(cancelled['phase'] == 'failed' and cancelled['generation'] == generation, cancelled)
+                standby = query(target, 'ha status ' + name)
+                require(standby['phase'] == 'standby' and standby['owner'] == source and
+                        standby['generation'] == generation, standby)
+                return
+
+            ssh(target, f'{cmd} --takeover-challenge {request}', fail=True)
+            promote = 'fence takeover ' + binding
+            reconcile = f'{cmd} --reconcile {request}'
+            if takeover == 'a-b':
+                action(target, 'ha-cut-after ' + resources[name])
+                send(target, promote, 'abandon')
+                action(target, 'ha-check-cut ' + request)
+                action(target, 'kill-source')
+                action(target, 'restart-source')
+                interrupted = after_restart(target, 'ha operation ' + request)
+            else:
+                action(target, 'ha-cut-before ' + resources[name])
+                send(target, promote)
+                _, tag, payload = client.until('RESULT ', timeout=200).split(' ', 2)
+                error, text = json.loads(payload)
+                require(tag == 'admin' and error == 'exit status 1' and 'proof not acknowledged' in text, payload)
+                action(target, 'ha-check-cut ' + request)
+                interrupted = query(target, 'ha operation ' + request)
+            require(interrupted['phase'] == 'recovery_required' and interrupted['step'] == 'promoting' and
+                    interrupted['operation_id'] == request and interrupted['generation'] == generation + 1 and
+                    interrupted['resource_id'] == resources[name], interrupted)
+            fenced(target, name)
+            if takeover == 'a-b':
+                completed = query(target, reconcile)
+                require(query(target, reconcile) == completed, completed)
+                action(target, 'ha-no-repromotion')
+            else:
+                ssh(target, reconcile, fail=True)
+                require(query(target, 'ha operation ' + request) == interrupted, interrupted)
+                fenced(target, name)
+                result = json.loads(ssh(target, promote))
+                require(result == {'step': 'owned'}, result)
+                completed = query(target, reconcile)
+            receipt = query(target, 'ha operation ' + request)
+            require(receipt == completed and receipt['operation_id'] == request and receipt['action'] == 'takeover' and
+                    receipt['instance_id'] == identities[name][0] and receipt['resource_id'] == resources[name] and
+                    receipt['phase'] == 'completed' and receipt['step'] == 'owned' and
+                    receipt['generation'] == generation + 1, receipt)
+            status = owned(target, name, generation + 1)
+            require(status['takeover_status'] == 'rejoin_pending' and status['operation_id'] == request, status)
+            inspect(target, name, 'stopped')
+            ssh(target, f'{cmd} --cancel {request}', fail=True)
+            check_restore(target)
+            ssh(target, 'start ' + name)
+            proof(target, name)
+            print('PASS ha-cluster takeover', takeover, flush=True)
 
         # Enable A first so B's allocator must respect A's reserved /30.
         pairs = [('alpha', 'a', 'b'), ('beta', 'b', 'a')]
@@ -195,6 +320,8 @@ def run(base, guest, args, archive):
         first = backup('a')
         ssh('a', 'start alpha')
         proof('a', 'alpha')
+        if takeover == 'a-b':
+            return lose_owner('a', 'b', 'alpha', 1)
         # A conflicting path on B must reject a live handoff before A
         # stops or binds a new generation. Then retry with a fresh ID.
         pid = inspect('a', 'alpha', 'ready')['firecracker_pid']
@@ -216,6 +343,8 @@ def run(base, guest, args, archive):
                 ssh(peer, 'start ' + name)
             proof(peer, name)
         placement({'alpha': 'b', 'beta': 'a'})
+        if takeover == 'b-a':
+            return lose_owner('b', 'a', 'alpha', 2)
         for name, host, peer in pairs:
             ssh(peer, 'stop ' + name)
             fenced(host, name)
@@ -228,8 +357,12 @@ def run(base, guest, args, archive):
             # kernels and runners while preserving only each node's own disks.
             for host in hosts:
                 action(host, 'ha-sync')
+            if epoch == 2:
+                lose_owner('a', 'b', 'beta', 2)
+                action('b', 'ha-sync')
             for host in hosts:
-                nodes[host].proc.kill()
+                if nodes[host].proc.poll() is None:
+                    nodes[host].proc.kill()
             for host in hosts:
                 require(nodes[host].proc.wait(timeout=10) == -9, host)
             require(start_nodes(epoch) == ids, 'tsnet identity changed across reboot')
@@ -243,25 +376,10 @@ def run(base, guest, args, archive):
             change(peer, name, f'recover {name} --generation 2', 2)
             owned(peer, name, 2)
             ssh(peer, 'start ' + name)
-            digest = proof(peer, name)
+            proof(peer, name)
             ssh(peer, 'stop ' + name)
-            if name == 'alpha':
-                saved = digest
         placement({'alpha': 'b', 'beta': 'a'})
-
-        second = backup('b')
-        rows = query('b', 'backup list alpha --store shared')['backups']
-        require(first != second and {row['id'] for row in rows} == {first, second} and
-                all(row['series_id'] == identities['alpha'][0] and row['source_bytes'] == 96 << 20
-                    for row in rows), rows)
-        ssh('b', f'backup restore {second} recovered --storage btrfs --store shared --wait')
-        restored = inspect('b', 'recovered', 'stopped')
-        require(restored['guest_network'] == 'external-only' and restored['id'] != identities['alpha'][0] and
-                restored['guest_ip'] != identities['alpha'][2], restored)
-        nodes['b'].advance('ha-restore')
-        for _ in range(2):
-            require(nodes['b'].until('HA-RESTORED ').split()[1] == saved, 'restored ledger differs')
-        nodes['b'].until('DONE ha-restore')
+        check_restore('b')
 
         def lost_acquire(source, target, generation, cold=False):
             # Prevent the releasing daemon from consuming the acquisition

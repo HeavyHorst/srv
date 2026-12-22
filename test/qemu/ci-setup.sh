@@ -38,12 +38,15 @@ case "$1" in
         kernel=$(readlink -e /vmlinuz)
         release=${kernel##*/vmlinuz-}
         cd /tmp
-        curl -fsSL -o drbd.tar.gz https://pkg.linbit.com/downloads/drbd/9/drbd-9.2.16.tar.gz
-        echo 'd9f7fd5ed4a5527246e72eaaad16064e042265d127cf2c0a68a47de88b45f19c  drbd.tar.gz' | sha256sum -c -
+        drbd=drbd-9.2.21
+        curl -fsSL -o drbd.tar.gz "https://pkg.linbit.com/downloads/drbd/9/$drbd.tar.gz"
+        echo 'f72e34707be935e23fb310fff6fc233cb2d067e0f51a4da7d56d0644023a8cb5  drbd.tar.gz' | sha256sum -c -
         tar xzf drbd.tar.gz
-        make -C drbd-9.2.16 -j2 module SPAAS=false KDIR="/lib/modules/$release/build"
-        build=drbd-9.2.16/drbd/build-$release
-        install -D -t "/lib/modules/$release/updates" "$build/drbd.ko" "$build/drbd_transport_tcp.ko" "$build/drbd-kernel-compat/handshake/handshake.ko"
+        make -C "$drbd" -j2 module SPAAS=false KDIR="/lib/modules/$release/build"
+        build=$drbd/drbd/build-$release
+        install -D -t "/lib/modules/$release/updates" "$build/drbd.ko" "$build/drbd_transport_tcp.ko"
+        handshake=$build/drbd-kernel-compat/handshake/handshake.ko
+        if [[ -f $handshake ]]; then install -t "/lib/modules/$release/updates" "$handshake"; fi
         depmod "$release"
         ;;
 esac

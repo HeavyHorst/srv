@@ -21,6 +21,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTANTS = [
     {
+        "name": "ha-accept-old-promotion-boot",
+        "file": "internal/service/ha_promotion.go",
+        "old": " || r.BootID != b.Request.TakeoverBoot",
+        "new": "",
+        "package": "./internal/service",
+        "test": "TestHATakeoverLostPromotionReply",
+        "assertion": "accepted stale promotion receipt",
+    },
+    {
+        "name": "ha-ignore-restart-inhibition",
+        "file": "internal/service/ha_takeover.go",
+        "old": "&& o.Inhibited &&",
+        "new": "&&",
+        "package": "./internal/service",
+        "test": "TestHAFenceProof",
+        "assertion": "accepted restart allowed",
+    },
+    {
         "name": "ha-restore-stale-owner",
         "file": "internal/store/ha_reject.go",
         "old": "prior != previous",

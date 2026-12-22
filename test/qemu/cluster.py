@@ -26,7 +26,8 @@ def prepare_cluster(base, root, bench, large, *, ha=False):
         def node(name, ip, **options):
             return dict(name=name, node_id=f'ID_{name}', address=f'{name}.srv.test:22',
                         replication_ip=f'192.0.2.{ip}', host_key=(root / f'{name}.pub').read_text().strip(), **options)
-        topology = dict(data=[node('a', 4, pool='thick'), node('b', 5, pool='thick')],
+        topology = dict(data=[node('a', 4, pool='thick', asset='rack-a'), node('b', 5, pool='thick', asset='rack-b')],
+                        management_node_id='ID_manager',
                         witness=node('witness', 3), port_min=7700, port_max=7710, minor_min=0, minor_max=15)
         (root / 'ha.template').write_text(json.dumps(topology))
     else:

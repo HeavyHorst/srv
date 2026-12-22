@@ -53,7 +53,7 @@ func (s *Server) pinHABootLocked(ctx context.Context, req StartRequest) (ramDriv
 	if _, err := os.Lstat(s.ramStateDir(req.Name)); !errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("HA boot requires absent RAM state")
 	}
-	q, err := s.haOwned(ctx, req)
+	q, err := s.haOwned(ctx, req, false)
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +69,7 @@ func (s *Server) pinHABootLocked(ctx context.Context, req StartRequest) (ramDriv
 	}
 	// Close the observation/open race: the pinned minors must still belong
 	// to the same synchronized resource and original placement.
-	current, err := s.haOwned(ctx, req)
+	current, err := s.haOwned(ctx, req, true)
 	if err == nil && !reflect.DeepEqual(current, q) {
 		err = errors.New("HA ownership changed while pinning drives")
 	}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
@@ -39,6 +40,12 @@ func haAdminOnly(args []string) bool { return len(args) != 3 || args[1] != "stat
 
 func (a *App) cmdHA(ctx context.Context, actor model.Actor, req commandRequest) (commandResult, error) {
 	args := req.args
+	if len(args) > 1 && args[1] == "takeover" {
+		if !a.isAdmin(actor) || req.via != "" {
+			return commandFailure(1, errors.New("HA takeover requires direct administrator access"))
+		}
+		return a.cmdHATakeover(ctx, actor.UserLogin, req)
+	}
 	if len(args) > 1 && (args[1] == "enable" || args[1] == "disable" || args[1] == "purge" || args[1] == "switch" || args[1] == "recover") {
 		if !a.isAdmin(actor) {
 			return commandFailure(1, errors.New("HA changes require admin access"))
@@ -70,6 +77,12 @@ func (a *App) cmdHA(ctx context.Context, actor model.Actor, req commandRequest) 
 	h := a.cfg.HA
 	if !plan && len(args) == 3 {
 		inst, err := a.lookupVisibleInstance(ctx, actor, args[2])
+		if errors.Is(err, sql.ErrNoRows) && a.isAdmin(actor) {
+			// A new standby has a binding before its first local VM record.
+			if op, lookupErr := a.store.HAForName(ctx, args[2]); lookupErr == nil {
+				return a.haBindingStatus(ctx, req, op, "not_materialized")
+			}
+		}
 		if err != nil {
 			return commandFailure(1, err)
 		}
@@ -86,18 +99,7 @@ func (a *App) cmdHA(ctx context.Context, actor model.Actor, req commandRequest) 
 			if err != nil {
 				return commandFailure(1, err)
 			}
-			phase = op.Step
-			if op.Phase != "completed" {
-				phase = op.Phase
-			}
-			owner := "unknown"
-			if op.Phase == "completed" && (op.Step == "owned" || op.Step == "standby") {
-				owner = op.Source
-			}
-			if req.format == outputFormatJSON {
-				return jsonResult(map[string]any{"name": inst.Name, "configured": h != nil, "phase": phase, "operation_id": id, "resource_id": op.ResourceID, "generation": op.Generation, "step": op.Step, "owner": owner, "state": inst.State})
-			}
-			return commandResult{stdout: fmt.Sprintf("%s: %s (%s), owner %s, generation %d, guest %s, operation %s\n", inst.Name, phase, op.Step, owner, op.Generation, inst.State, id)}, nil
+			return a.haBindingStatus(ctx, req, op, string(inst.State))
 		}
 		if req.format == outputFormatJSON {
 			return jsonResult(map[string]any{"name": inst.Name, "configured": h != nil, "phase": phase})

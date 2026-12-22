@@ -55,6 +55,10 @@ func (s *Server) handleHAApply(w http.ResponseWriter, r *http.Request) {
 		respondError(w, 400, errors.New("invalid HA request"))
 		return
 	}
+	if _, err := loadedHAVersion(); err != nil {
+		respondError(w, 409, err)
+		return
+	}
 	result, err := s.applyHA(r.Context(), q)
 	if err != nil {
 		respondError(w, 409, err)
@@ -69,6 +73,8 @@ type haRecord struct {
 	Step, Pending, BootID, Digest string
 	LVs                           []haLV
 	RetainedLocal                 bool
+	StandbyOperation              string `json:",omitempty"`
+	TakeoverRechecked             bool   `json:",omitempty"`
 }
 
 func (r haRecord) result() HAResult {
@@ -88,6 +94,13 @@ func (s *Server) haNode() (int, error) {
 
 func (q HARequest) validate(h *config.HA, node int) error {
 	set := q.Set
+	if q.Action == "takeover" || q.Action == "takeover-status" {
+		if node != set.Source || node == 2 || h.ManagementNodeID == "" || !canonicalColdUUID(q.TakeoverBoot) || q.Generation < 2 || q.OperationID == set.RequestID {
+			return errors.New("invalid local HA takeover")
+		}
+	} else if q.TakeoverBoot != "" {
+		return errors.New("unexpected HA takeover boot")
+	}
 	if q.Generation <= 0 || q.Action == "reserve" && q.Generation != 1 {
 		return errors.New("invalid HA generation")
 	}
@@ -253,13 +266,16 @@ func (s *Server) matchHAFence(q HARequest) error {
 	return nil
 }
 
-func (s *Server) haOwned(ctx context.Context, req StartRequest) (HARequest, error) {
+func (s *Server) haOwned(ctx context.Context, req StartRequest, pinned bool) (HARequest, error) {
 	node, err := s.haNode()
 	if err != nil {
 		return HARequest{}, err
 	}
 	if !canonicalColdUUID(req.HAResource) || node == 2 {
 		return HARequest{}, errors.New("invalid HA start")
+	}
+	if _, err := loadedHAVersion(); err != nil {
+		return HARequest{}, err
 	}
 	dir := filepath.Join(s.haRoot(), req.HAResource)
 	r, err := readHARecord(dir)
@@ -278,7 +294,21 @@ func (s *Server) haOwned(ctx context.Context, req StartRequest) (HARequest, erro
 	if err := r.verifyLVs(ctx, d); err != nil {
 		return HARequest{}, err
 	}
-	if err := d.synced(ctx); err != nil {
+	phase := "synced"
+	switch q.Action {
+	case "owned", "acquire", "recover-owner":
+	case "takeover":
+		if !r.takeoverReceipt(node) {
+			return HARequest{}, errors.New("invalid HA takeover receipt")
+		}
+		phase = "takeover-primary"
+		if pinned { // haCheckDRBD checks openers against each held descriptor.
+			phase = "takeover-pinned"
+		}
+	default:
+		return HARequest{}, errors.New("unexpected HA owner action")
+	}
+	if err := d.inspect(ctx, phase); err != nil {
 		return HARequest{}, err
 	}
 	return q, nil
@@ -302,10 +332,41 @@ func (r haRecord) verifyLVs(ctx context.Context, d haDRBD) error {
 	return nil
 }
 
+func (r haRecord) takeoverReceipt(node int) bool {
+	q := r.Request
+	return q.Action == "takeover" && node != 2 && node == q.Set.Source && q.Generation > 1 &&
+		canonicalColdUUID(q.TakeoverBoot) && q.TakeoverBoot == r.BootID && canonicalColdUUID(r.StandbyOperation) &&
+		canonicalColdUUID(q.OperationID) && q.OperationID != q.Set.RequestID &&
+		r.StandbyOperation != q.OperationID && (r.Step == "standby" && r.Pending == "takeover" ||
+		r.Step == "owned" && r.Pending == "" && !r.TakeoverRechecked)
+}
+
 // A new operation ID is mandatory at each destructive operation boundary.
 // The allocation's request ID and local disk descriptors never change.
 func (r haRecord) next(q HARequest, node int) (string, error) {
 	old := r.Request
+	if r.takeoverReceipt(node) {
+		switch q.Action {
+		case "takeover-status":
+			old.Action = q.Action
+			if reflect.DeepEqual(old, q) {
+				return "owned", nil
+			}
+		case "takeover-check":
+			// Only the original standby binding may request a fresh proof.
+			old.Action, old.OperationID, old.TakeoverBoot = q.Action, r.StandbyOperation, ""
+			old.Generation--
+			old.Set.Source = 1 - node
+			if r.Pending == "takeover" && reflect.DeepEqual(old, q) {
+				return "standby", nil
+			}
+		case "takeover":
+			if r.Pending == "takeover" && r.TakeoverRechecked && reflect.DeepEqual(old, q) {
+				return "owned", nil
+			}
+		}
+		return "", errors.New("HA takeover requires exact reconciliation")
+	}
 	if r.Pending != "" {
 		return "", errors.New("unfinished HA action requires recovery")
 	}
@@ -333,8 +394,14 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 	source := node == q.Set.Source
 	boundary := q.Action == "restore" || q.Action == "down" && !source || q.Action == "purge" ||
 		q.Action == "switch-check" || q.Action == "release" || q.Action == "recover-up" ||
-		q.Action == "acquire" || q.Action == "switch-standby" && node == 2
-	if q.Action == "acquire" || q.Action == "switch-standby" {
+		q.Action == "acquire" || q.Action == "takeover" || q.Action == "switch-standby" && node == 2
+	if q.Action == "takeover" {
+		if !source || node == 2 || r.BootID == "" || old.TakeoverBoot != "" || r.StandbyOperation != "" || r.TakeoverRechecked {
+			return "", errors.New("invalid HA standby for takeover")
+		}
+		old.TakeoverBoot = r.BootID
+	}
+	if q.Action == "acquire" || q.Action == "switch-standby" || q.Action == "takeover" {
 		if old.Generation <= 0 || q.Generation <= old.Generation {
 			return "", errors.New("invalid HA generation change")
 		}
@@ -382,7 +449,7 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 		if source && r.Digest != "" {
 			return "owned", nil
 		}
-	case "standby/switch-check":
+	case "standby/switch-check", "standby/takeover-check":
 		if !source {
 			return "standby", nil
 		}
@@ -398,7 +465,7 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 		if node == 2 {
 			return "standby", nil
 		}
-	case "standby/acquire":
+	case "standby/acquire", "standby/takeover":
 		if source {
 			return "owned", nil
 		}
@@ -525,6 +592,35 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 		}
 		return r.result(), syncDirectory(dir)
 	}
+	if q.Action == "takeover-check" {
+		result := r.result()
+		err := d.inspect(ctx, q.Action)
+		if err == errOwnerAbsent {
+			if r.Pending == "takeover" {
+				result.Set = q.Set
+				r.TakeoverRechecked = true
+				if err := r.write(dir); err != nil {
+					return HAResult{}, err
+				}
+			}
+			result.OwnerAbsent = true
+			return result, nil
+		}
+		if r.Pending != "" && err == nil {
+			return HAResult{}, errors.New("previous HA owner reconnected")
+		}
+		return result, err
+	}
+	if q.Action == "takeover-status" {
+		if err := d.inspect(ctx, "takeover-primary"); err != nil {
+			return HAResult{}, err
+		}
+		if r.Pending == "" {
+			return r.result(), syncDirectory(dir)
+		}
+		r.Pending, r.Step, r.TakeoverRechecked = "", next, false
+		return r.result(), r.write(dir)
+	}
 	if q.Action == "switch-check" || q.Action == "recover-check" {
 		if err := d.checkConfig(); err != nil {
 			return HAResult{}, err
@@ -539,6 +635,17 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 		}
 		r.Request, r.Step = q, next
 		return r.result(), r.write(dir)
+	}
+	if q.Action == "takeover" {
+		// Never turn a pre-existing Primary into a reconcilable promotion
+		// intent. Check again after the durable write, before drbdadm.
+		if err := d.inspect(ctx, "takeover-secondary"); err != nil {
+			return HAResult{}, err
+		}
+		if r.Pending == "" {
+			r.StandbyOperation = r.Request.OperationID
+		}
+		r.TakeoverRechecked = false
 	}
 	r.Request, r.Pending, r.BootID = q, q.Action, boot
 	if err := r.write(dir); err != nil {
@@ -599,6 +706,14 @@ func (s *Server) executeHA(ctx context.Context, r *haRecord, d haDRBD) error {
 		return d.inspect(ctx, "secondary")
 	case "acquire", "recover-owner":
 		return d.promote(ctx, q.Action == "recover-owner")
+	case "takeover":
+		if err := d.inspect(ctx, "takeover-secondary"); err != nil {
+			return err
+		}
+		if err := d.adm(ctx, "primary"); err != nil {
+			return err
+		}
+		return d.inspect(ctx, "takeover-primary")
 	case "recover-up":
 		return d.recoverUp(ctx)
 	case "demote":

@@ -263,7 +263,18 @@ needs neither root nor KVM. QEMU has no external NIC.
   replies, restarts the hosts and restores a backup under a different name.
   It also checks target rejection, a reboot before receipt confirmation,
   an old database after purge and scheduled backups across re-enablement
-  and a second handoff.
+  and a second handoff. Before the first reboot the driver reserves a standby,
+  rejects a competing switch, kills the owner and waits for its process to exit.
+  A separate management node runs `srv-fence` with a simulated power probe
+  over pinned SSH. The standby must reject the admin node, replay and guest
+  start even after accepting a check-only proof. The default run cancels it.
+  CI repeats the suite with `SRV_HA_TAKEOVER=a-b` on a fresh standby and
+  `SRV_HA_TAKEOVER=b-a` after a handoff. A → B loses the reply after the
+  runner records Primary. Two reconciliations must not repeat promotion.
+  B → A interrupts promotion while still Secondary. Only a fresh probe can
+  resume the same operation. Both cases leave the old owner off, check the
+  new generation and backup series, and compare both disks with the ledger
+  on an isolated restore and again after explicitly starting the VM.
   Use the same kernel, DRBD modules and Firecracker arguments as `drbd-vm`,
   plus the OpenSSH tools from `cluster`.
 
@@ -519,6 +530,11 @@ SQLite commits on both the original Btrfs image and a separate replicated
 data volume. The second run includes a diskless witness and compares the
 root disk marker across the restart. In both cases the harness confirms
 that the primary QEMU process has exited before authorizing promotion.
+The same suite runs [eleven history controls](../../test/qemu/drbd-vm.md#can-the-standby-identify-a-missing-write).
+After fencing A it requests normal promotion on B, checks the kernel decision
+and compares both replicas byte for byte. Cases include an outstanding write,
+one-way network loss and a paused standby. Two cases repeat the promotion
+request after rebooting B and the witness.
 
 ### Orb cold storage across host restarts
 

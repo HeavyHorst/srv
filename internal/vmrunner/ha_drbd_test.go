@@ -175,6 +175,76 @@ func TestHADRBDShow(t *testing.T) {
 	}
 }
 
+func TestHATakeoverEvents(t *testing.T) {
+	for _, node := range []int{0, 2} {
+		d := testDRBD(t, node)
+		d.set.Source = 1
+		absent := strings.NewReplacer("pilot", d.name(), "suspended:quorum", "suspended:no",
+			"minor:5", "minor:1", "Inconsistent", "UpToDate", "quorum:no", "quorum:yes",
+			".3:7790", ".3:7791", "ipv6:[::1]:7791", "ipv4:192.0.2.1:7789", "ipv6:[::2]:7792", "ipv4:192.0.2.2:7790").Replace(haEvents)
+		if node == 2 {
+			absent = strings.NewReplacer("peer-node-id:2", "peer-node-id:0", "conn-name:witness", "conn-name:a",
+				"minor:0", "minor:4", "minor:1", "minor:5", "disk:UpToDate client:no", "disk:Diskless client:yes",
+				"peer-disk:Diskless peer-client:yes", "peer-disk:UpToDate peer-client:no",
+				".1:7789", ".3:7791", ".3:7791", ".1:7789").Replace(absent)
+		}
+		connected := strings.NewReplacer("Connecting role:Unknown", "Connected role:Primary", "established:no", "established:yes",
+			"replication:Off peer-disk:DUnknown", "replication:Established peer-disk:UpToDate").Replace(absent)
+		if err := d.checkEvents(connected, "takeover-check"); err != nil {
+			t.Fatalf("node %d connected: %v", node, err)
+		}
+		if err := d.checkEvents(absent, "takeover-check"); err != errOwnerAbsent {
+			t.Fatalf("node %d absent: %v", node, err)
+		}
+		for _, phase := range []string{"synced", "secondary", "recover"} {
+			if d.checkEvents(absent, phase) == nil {
+				t.Fatalf("node %d accepted absent owner in %s", node, phase)
+			}
+		}
+		for from, to := range map[string]string{
+			"Connecting": "StandAlone", "Unknown": "Primary", "established:no": "established:yes",
+			"DUnknown": "UpToDate", "Off": "Established", "quorum:yes": "quorum:no", "UpToDate": "Outdated",
+			"Connected": "Connecting", "Connected role:Secondary": "Connected role:Primary", "role:Secondary": "role:Primary",
+			"suspended:no": "suspended:quorum", "Established": "SyncSource", "7790": "7792",
+		} {
+			err := d.checkEvents(strings.Replace(absent, from, to, 1), "takeover-check")
+			if err == nil || err == errOwnerAbsent {
+				t.Errorf("node %d accepted change to %s", node, from)
+			}
+		}
+		if node == 2 {
+			continue
+		}
+		d.set.Source = node
+		primary := strings.Replace(absent, "role:Secondary", "role:Primary", 1)
+		if d.checkEvents(primary, "synced") == nil {
+			t.Fatal("ordinary owner accepted absent peer")
+		}
+		for _, phase := range []string{"takeover-secondary", "takeover-primary", "takeover-pinned"} {
+			want, wrong := primary, absent
+			if phase == "takeover-secondary" {
+				want, wrong = absent, primary
+			}
+			if err := d.checkEvents(want, phase); err != nil {
+				t.Fatal(phase, err)
+			}
+			if d.checkEvents(wrong, phase) == nil {
+				t.Fatal(phase, "accepted wrong role")
+			}
+			for from, to := range map[string]string{
+				"Connecting": "Connected", "Unknown": "Secondary", "established:no": "established:yes",
+				"DUnknown": "UpToDate", "Off": "Established", "quorum:yes": "quorum:no", "UpToDate": "Outdated",
+				"Connected": "Connecting", "Connected role:Secondary": "Connected role:Primary", "Diskless": "UpToDate",
+				"suspended:no": "suspended:quorum", "Established": "SyncSource", "minor:1": "minor:3",
+			} {
+				if d.checkEvents(strings.Replace(want, from, to, 1), phase) == nil {
+					t.Errorf("%s accepted change to %s", phase, from)
+				}
+			}
+		}
+	}
+}
+
 func TestHADRBDStates(t *testing.T) {
 	d := testDRBD(t, 0)
 	initial := strings.NewReplacer("pilot", d.name(), "suspended:quorum", "suspended:no", "Connecting role:Unknown", "Connected role:Secondary", "minor:5", "minor:1", "UpToDate", "Inconsistent", "quorum:no", "quorum:yes", "replication:Off", "replication:Established", "DUnknown", "Inconsistent", ".3:7790", ".3:7791", "ipv6:[::1]:7791", "ipv4:192.0.2.1:7789", "ipv6:[::2]:7792", "ipv4:192.0.2.2:7790", "established:no", "established:yes").Replace(haEvents)

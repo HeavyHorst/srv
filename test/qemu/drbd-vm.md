@@ -6,10 +6,11 @@ cases include a diskless witness. The hosts communicate over
 private virtio-net links backed by Unix sockets.
 Only the disposable hosts load DRBD and format block devices.
 
-See [ci-setup.sh](ci-setup.sh) for the Debian 12 packages and DRBD 9.2.16
+See [ci-setup.sh](ci-setup.sh) for the Debian 12 packages and DRBD 9.2.21
 module build. Run that script only inside a disposable container.
 The outer kernel needs `kvm_amd` or `kvm_intel`. With extracted packages,
-place the three built modules in `$root/lib/modules/$release/updates/`, run
+place `drbd.ko`, `drbd_transport_tcp.ko` and, if built, `handshake.ko` in
+`$root/lib/modules/$release/updates/`, run
 `depmod -b "$root" "$release"` and put the extracted tools on `PATH`.
 Do not load the modules on the runner. Supply the patched static Firecracker
 binary with its matching `jailer` alongside it and an uncompressed guest
@@ -73,3 +74,54 @@ The second case also compares the root marker before and after the crash.
 failure. This tests a single
 host crash and cold boot, not simultaneous power loss, production fencing,
 automatic failover or recovery of VM memory.
+
+## Can the standby identify a missing write?
+
+`drbd-vm` also starts eleven fresh three-node clusters. Each starts with
+the same synchronized root and data images. A
+probe guest boots a separate scratch root so that mounting ext4 cannot change
+the replicas. It writes a random UUID at 80 MiB on one DRBD volume, beyond
+the test filesystem, and acknowledges it over serial only after `fsync`.
+Only the driver sees this acknowledgement. It kills A, verifies the fence,
+then lets the readers on B and the witness report their observations.
+After both snapshots, B requests `drbdadm primary pilot` without force.
+The test checks the resulting role. A refusal must report missing quorum or
+missing current data. A successful promotion must leave both devices current
+with quorum and the resource unsuspended. No guest writes on B in these cases.
+
+| Case | Fault before the crash | Expected difference on B |
+| --- | --- | --- |
+| `synced` | None | None, including the acknowledged UUID |
+| `split` | A drops traffic to B but retains its witness link | Data UUID missing |
+| `idle` | Disconnect B, then isolate A from the witness. No probe write. | None |
+| `root` | Same sequence as `idle`, then write on A | Root UUID missing |
+| `data` | Same sequence as `idle`, then write on A | Data UUID missing |
+| `reverse` | B drops traffic to A instead of A dropping traffic to B | Data UUID missing |
+| `inflight` | A drops traffic to B and submits a write while DRBD still reports `Established`. Require a pending request on the data volume before the guest ACK. | Data UUID missing |
+| `swing` | Isolate B, let A write with the witness, then reconnect B after A dies | Data UUID missing |
+| `paused` | Suspend B's entire QEMU process until after A writes and dies | Data UUID missing |
+| `owner-cut` | Only A loses its witness link. A and B stay synchronized. | None |
+| `witness-first` | Disconnect the witness, write on the pair, kill A and wait for B to lose quorum before returning the witness | None |
+
+After QEMU exits, the driver compares every byte of both exposed volumes,
+excluding internal DRBD metadata. It checks the UUID on A and requires the
+original zero bytes on B for each missing write. Only `synced` and `owner-cut`
+should have both `UpToDate` and quorum on both devices and allow promotion.
+This checks the observed DRBD
+behavior, not a sufficient condition for production takeover.
+
+`history-CASE-quorum-*.log` preserves the boot IDs of both readers, the
+initial state and the final `events2 --now` snapshots. The reader on B
+pauses during the fault. The witness reader exits before `idle`, `root` and
+`data` and pauses in the other cases. Numbered lines show local delivery
+order, not a cluster sequence number. A missing suffix need not produce a
+`skipped` event. The test compares the final snapshots of `idle`, `root`
+and `data` on each surviving node.
+
+Two additional fresh clusters repeat `synced` and `root` without a promotion
+attempt before reboot. The driver checks the full payloads again and verifies
+that B and the witness stayed Secondary in `history-preboot-*.log`. It then
+reboots B with those disks and a fresh diskless witness. `reboot-*.log` must
+show new boot IDs, matching final snapshots and a refusal to promote in
+both cases. These reboot results apply to this membership history, not
+every boot: DRBD can restore previously held quorum from metadata.

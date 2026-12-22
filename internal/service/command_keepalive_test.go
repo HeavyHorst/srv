@@ -40,6 +40,7 @@ func TestCommandKeepAliveOverSSH(t *testing.T) {
 		{"ha enable vm --to peer --request-id id", false, true},
 		{"ha switch vm --to peer --generation 1 --request-id id", false, true},
 		{"ha recover vm --generation 2 --request-id id", false, true},
+		{"ha takeover vm --prepare --generation 2 --request-id id", false, true},
 		{"ha disable vm --pool local --generation 1 --request-id id", false, true},
 		{"ha purge resource --generation 1 --request-id id", false, true},
 		{"ha status vm", false, false},

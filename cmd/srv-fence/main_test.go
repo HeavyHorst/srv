@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -68,7 +69,7 @@ func TestPowerOffOnce(t *testing.T) {
 			calls := filepath.Join(t.TempDir(), "calls")
 			t.Setenv("CALLS", calls)
 			t.Setenv("OUTCOME", outcome)
-			c := config{Asset: "chassis-A", Probe: script(t, "probe", `
+			c := config{Asset: "chassis-A", StateDir: stateDir(t), Probe: script(t, "probe", `
 power=on
 stamp=$(date +%s)
 if [ -s "$CALLS" ] && [ "$OUTCOME" != still-on ]; then
@@ -87,6 +88,9 @@ echo 'not a proof'
 			if err := invoke(t, c, "power-off", false); (err == nil) != (outcome == "off") {
 				t.Fatal("unexpected command result", err)
 			}
+			if invoke(t, c, "power-off", false) == nil {
+				t.Fatal("second power-off accepted")
+			}
 			if invoke(t, c, "check-off", true) == nil {
 				t.Fatal("missing isolation evidence accepted")
 			}
@@ -94,6 +98,67 @@ echo 'not a proof'
 				t.Fatal("expected one command", string(data), err)
 			}
 		})
+	}
+}
+
+func stateDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestPowerOffProcesses(t *testing.T) {
+	if os.Getenv("SRV_FENCE_TEST_CHILD") == "1" {
+		if _, err := run(t.Context(), os.Stdin, "power-off", "chassis-A", false); err == nil {
+			t.Fatal("ambiguous power-off accepted")
+		}
+		return
+	}
+	dir := stateDir(t)
+	calls := filepath.Join(dir, "calls")
+	t.Setenv("CALLS", calls)
+	t.Setenv("STATE_DIR", dir)
+	c := config{Asset: "chassis-A", StateDir: dir, Probe: script(t, "probe", `
+echo '{"asset":"chassis-A","power":"on","observed_unix":'$(date +%s)'}'
+`), Command: script(t, "command", `
+echo "$1" >>"$CALLS"
+[ -f "$STATE_DIR/$1.power-off" ] && echo consumed >>"$CALLS"
+exit 1
+`)}
+	for _, invalid := range []string{"", "relative", dir + "/missing"} {
+		bad := c
+		bad.StateDir = invalid
+		if invoke(t, bad, "power-off", false) == nil {
+			t.Fatal("invalid state directory accepted")
+		}
+	}
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two independent VM operators race, then a third tries after both exit.
+	for _, count := range []int{2, 1} {
+		var children []*exec.Cmd
+		for range count {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPowerOffProcesses$")
+			cmd.Env = append(os.Environ(), "SRV_FENCE_TEST_CHILD=1")
+			cmd.Stdin = bytes.NewReader(data)
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			children = append(children, cmd)
+		}
+		for _, cmd := range children {
+			if err := cmd.Wait(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if got, err := os.ReadFile(calls); err != nil || string(got) != "chassis-A\nconsumed\n" {
+		t.Fatalf("expected a single pre-authorized hook, got %q: %v", got, err)
 	}
 }
 

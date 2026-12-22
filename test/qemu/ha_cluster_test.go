@@ -8,12 +8,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
+	"srv/internal/fence"
 	"tailscale.com/tsnet"
 )
 
@@ -36,7 +40,17 @@ func TestHAEnroll(t *testing.T) {
 // forwarded actor, migration grant or trusted frontend in this cluster.
 func TestHAClient(t *testing.T) {
 	control, client, login := testTailnet(t, "cluster-store")
-	fmt.Println("CONTROL", control.HTTPTestServer.URL, login)
+	status, err := client.Up(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &tsnet.Server{Hostname: "manager", Dir: t.TempDir(), ControlURL: control.HTTPTestServer.URL, AuthKey: "test-key"}
+	defer manager.Close()
+	mgmt, err := manager.Up(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("CONTROL", control.HTTPTestServer.URL, login, status.Self.ID, mgmt.Self.ID)
 	run := func(host, command string) ([]byte, error) {
 		pub, err := os.ReadFile("/" + host + ".pub")
 		if err != nil {
@@ -49,14 +63,28 @@ func TestHAClient(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 		addr := host + ".srv.test:22"
-		raw, err := client.Dial(ctx, "tcp", addr)
+		node, user := client, "admin"
+		args := strings.Fields(command)
+		switch args[0] {
+		case "fence":
+			return runFence(ctx, manager, addr, string(pub), args[1:])
+		case "ready-off", "replay-off":
+			node, user = manager, "srv-fence"
+		case "ha":
+			// Test the node ID, not a different SSH username. Never print
+			// an accidentally accepted admin challenge on the console.
+			if len(args) == 5 && args[1] == "takeover" && (args[3] == "--challenge" || args[3] == "--takeover-challenge") {
+				user = "srv-fence"
+			}
+		}
+		raw, err := node.Dial(ctx, "tcp", addr)
 		if err != nil {
 			return nil, err
 		}
 		defer raw.Close()
 		deadline, _ := ctx.Deadline()
 		raw.SetDeadline(deadline)
-		conn, channels, requests, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{User: "admin", HostKeyCallback: ssh.FixedHostKey(key)})
+		conn, channels, requests, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{User: user, HostKeyCallback: ssh.FixedHostKey(key)})
 		if err != nil {
 			return nil, err
 		}
@@ -67,6 +95,52 @@ func TestHAClient(t *testing.T) {
 			return nil, err
 		}
 		defer s.Close()
+		// The driver sends this only after it has reaped the owner. Keep
+		// the management exchange off the serial console, including failures.
+		if node == manager {
+			asset, name, id, generation := args[1], args[2], args[3], args[4]
+			data, err := s.Output("ha takeover " + name + " --challenge " + id)
+			if err != nil {
+				return nil, fmt.Errorf("challenge: %w", err)
+			}
+			received := time.Now()
+			var ch fence.Challenge
+			if json.Unmarshal(data, &ch) != nil || ch.Asset != asset || ch.Name != name || ch.OperationID != id || ch.Target != host ||
+				"rack-"+ch.Source != asset || fmt.Sprint(ch.Generation) != generation || ch.NextGeneration != ch.Generation+1 {
+				return nil, fmt.Errorf("unexpected challenge binding")
+			}
+			if args[0] == "ready-off" {
+				// No NTP: keep the client 1–2 seconds ahead for the next
+				// challenge. The probe waits before returning its timestamp.
+				return nil, unix.Settimeofday(&unix.Timeval{Sec: int64(ch.IssuedUnix) + 2})
+			}
+			// A fresh successful exchange lets us replay identical bytes
+			// without intercepting the real client's pinned SSH session.
+			obs := fence.Observation{Asset: asset, Power: "off", Inhibited: true, Observed: ch.IssuedUnix + time.Since(received).Seconds()}
+			proof, err := json.Marshal(fence.Proof{Challenge: ch, Observation: obs})
+			if err != nil {
+				return nil, err
+			}
+			confirm := func() ([]byte, error) {
+				session, err := c.NewSession()
+				if err != nil {
+					return nil, err
+				}
+				defer session.Close()
+				session.Stdin = strings.NewReader(string(proof))
+				return session.Output("ha takeover " + name + " --confirm " + id)
+			}
+			out, err := confirm()
+			if err == nil {
+				if _, replay := confirm(); replay == nil || replay.Error() != "Process exited with status 1" {
+					return nil, fmt.Errorf("unexpected replay result: %v", replay)
+				}
+			}
+			return out, err
+		}
+		if user == "srv-fence" {
+			return nil, s.Run(command)
+		}
 		if cmd, lose := strings.CutPrefix(command, "lose "); lose {
 			// A JSON reply begins only after commit. Cut the connection at
 			// the first byte, before the admin gets a usable receipt.
@@ -105,4 +179,50 @@ func TestHAClient(t *testing.T) {
 		}()
 	}
 	t.Fatal(scanner.Err())
+}
+
+// Forward one opaque TCP stream. Only srv-fence handles SSH and the probe.
+func runFence(ctx context.Context, manager *tsnet.Server, addr, pin string, args []string) ([]byte, error) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	defer listener.Close()
+	go func() {
+		local, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer local.Close()
+		remote, err := manager.Dial(ctx, "tcp", addr)
+		if err != nil {
+			return
+		}
+		defer remote.Close()
+		go func() {
+			io.Copy(remote, local)
+			remote.Close()
+		}()
+		io.Copy(local, remote)
+	}()
+	config, err := json.Marshal(map[string]string{"asset": args[1], "fence_probe": "/run/probe", "host_key": pin, "address": listener.Addr().String()})
+	if err != nil {
+		return nil, err
+	}
+	// Each invocation must obtain its own observation, including a retry
+	// of the same operation after an interrupted promotion.
+	dir, err := os.MkdirTemp("", "fence-probe-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	cmd := exec.CommandContext(ctx, "/srv-fence", args...)
+	cmd.Env = append(os.Environ(), "OFF_ASSET="+args[1], "PROBE_LOG="+dir+"/observed")
+	cmd.Stdin = strings.NewReader(string(config))
+	out, err := cmd.CombinedOutput()
+	observed, readErr := os.ReadFile(dir + "/observed")
+	if readErr != nil || string(observed) != args[1]+"\n" {
+		return out, fmt.Errorf("expected one fresh probe for %s", args[1])
+	}
+	return out, err
 }

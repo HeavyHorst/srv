@@ -55,6 +55,7 @@ type App struct {
 	provisioner        *provision.Provisioner
 	tailscale          *tsnet.Server
 	migrationTickets   sync.Map // one-shot direct streams, owned by trusted frontend commands
+	haChallenges       sync.Map // operation ID to a single short-lived management challenge
 	migrationMetrics   migrationMetrics
 	transfers          transfer.Budget
 	migrationDial      func(context.Context, string, string) (net.Conn, error)
@@ -889,6 +890,13 @@ func (a *App) handleSession(sess gssh.Session) {
 		a.handleHAInventory(sess, rawArgs)
 		return
 	}
+	if len(rawArgs) == 5 && command == "ha" && rawArgs[1] == "takeover" {
+		switch rawArgs[3] {
+		case "--challenge", "--confirm", "--takeover-challenge", "--takeover-confirm":
+			a.handleHAFence(sess, rawArgs)
+			return
+		}
+	}
 	// Data only: the already-authorized receiving command owns the
 	// operation and supplies all metadata, never this connection.
 	if command == "migration-stream" && len(rawArgs) == 1 {
@@ -1098,7 +1106,7 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 	switch args[0] {
 	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "migrate", "project-template":
 	case "ha":
-		if len(args) < 2 || (args[1] != "enable" && args[1] != "disable" && args[1] != "purge" && args[1] != "switch" && args[1] != "recover") {
+		if len(args) < 2 || (args[1] != "enable" && args[1] != "disable" && args[1] != "purge" && args[1] != "switch" && args[1] != "recover" && args[1] != "takeover") {
 			return func() {}
 		}
 	case "orb":
@@ -3033,6 +3041,9 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"ha enable NAME --to HOST --request-id ID", "Back up a stopped VM and provision synchronized DRBD replicas."},
 				{"ha switch NAME --to HOST --generation N --request-id ID", "Release a synchronized VM to its peer, preserving its running or stopped state."},
 				{"ha recover NAME --generation N --request-id ID", "Reconcile a stopped HA owner with its standby and witness after reboot."},
+				{"ha takeover NAME --prepare --generation N --request-id ID", "Reserve a standby and report the impact of fencing its owner. No shutdown or promotion."},
+				{"ha takeover NAME --cancel ID", "Release the local preparation only. Never powers on a host or clears a fence."},
+				{"ha takeover NAME --reconcile ID", "Confirm a completed emergency promotion on this boot without retrying it or starting the VM."},
 				{"ha disable NAME --pool local --generation N --request-id ID", "Copy the stopped primary back to local storage and retire its replicas."},
 				{"ha purge RESOURCE_ID --generation N --request-id ID", "Verify a fresh local backup and remove retired replicas."},
 				{"pool create <name> --size SIZE", "Create a reserved memory pool."},

@@ -302,7 +302,9 @@ def initramfs(args, base, mode):
     if mode in ('backup', 'lifecycle'):
         if args.mode == 'cluster':
             packages = ['./cmd/srv-net-helper']
-            if not args.ha_cluster:
+            if args.ha_cluster:
+                packages.append('./cmd/srv-fence')
+            else:
                 packages.append('./cmd/srv-front')
             command('go', 'build', '-o', str(root) + '/', *packages, cwd=REPO, env=env)
         tags = ['-tags', 'srv_qemu_lifecycle'] if args.mode == 'lifecycle' else []
@@ -621,24 +623,28 @@ def drbd_runner_case(args, archive, base, case):
             hosts[node].until('SRV-PASS runner ' + node)
 
 
-def drbd_quorum(args, archive, base):
+def drbd_quorum(args, archive, base, case=None):
+    prefix = f'history-{case}-' if case else ''
     with ExitStack() as stack:
         hosts = {}
         for node in ('witness', 'b', 'a'):
             disks = []
             if node != 'witness':
                 for volume in ('root', 'data'):
-                    path = base / f'{node}-{volume}'
+                    path = base / f'{prefix}{node}-{volume}'
                     with path.open('xb') as f:
                         f.truncate(96 << 20)
                     disks.append(path)
             mode = 'quorum-' + node
-            hosts[node] = stack.enter_context(guest(args, archive, base / f'{mode}.log', mode,
+            hosts[node] = stack.enter_context(guest(args, archive, base / f'{prefix}{mode}.log', mode,
                                                     extra_disks=disks, link=base))
             hosts[node].until('SRV-LINK ' + node)
         a, b, witness = hosts['a'], hosts['b'], hosts['witness']
         a.until('SRV-SYNCED both volumes')
         witness.until('SRV-MESH witness')
+        if case:
+            from drbd_vm import history
+            return history(base, a, b, witness, case)
         if args.mode == 'drbd-vm':
             from drbd_vm import takeover
             takeover(a, b, base / 'quorum-a.log', multi=True)
@@ -872,6 +878,16 @@ def main():
                 run(base, guest, args, archive)
                 if args.mode == 'drbd-vm':
                     drbd_quorum(args, archive, base)
+                    from drbd_vm import compare_history, reboot_history
+                    for case in ('synced', 'split', 'idle', 'root', 'data', 'reverse', 'inflight',
+                                 'swing', 'paused', 'owner-cut', 'witness-first',
+                                 'preboot-synced', 'preboot-root'):
+                        result = drbd_quorum(args, archive, base, case)
+                        compare_history(base, case, *result)
+                        if case.startswith('preboot-'):
+                            reboot_history(base, guest, args, archive, case.removeprefix('preboot-'))
+                        for disk in base.glob(f'history-{case}-[ab]-*'):
+                            disk.unlink()
                 return
             if args.mode == 'drbd-runner':
                 drbd_runner(args, initramfs(args, base, 'drbd'), base)

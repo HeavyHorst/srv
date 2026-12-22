@@ -17,7 +17,7 @@ func TestInstanceKindPersistenceAndLegacyMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Reproduce a pre-kind database with an existing row, then migrate it.
-	if _, err := s.db.ExecContext(ctx, "DROP TRIGGER ha_reserved_instance; ALTER TABLE instances DROP COLUMN kind"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "DROP TRIGGER ha_reserved_instance_v2; ALTER TABLE instances DROP COLUMN kind"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.migrate(ctx); err != nil {

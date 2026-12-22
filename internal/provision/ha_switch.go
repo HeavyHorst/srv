@@ -19,11 +19,23 @@ import (
 
 func (p *Provisioner) CheckHASwitch(ctx context.Context, data []byte, disks []vmrunner.HADisk) error {
 	var c haTarget
-	if err := p.checkHASwitch(ctx, data, disks, &c); err != nil {
+	if err := p.checkHASwitch(ctx, data, disks, &c, nil); err != nil {
 		return err
 	}
 	// Verify the remote archive before admission. Never hold admissionMu
 	// across remote I/O or depend on the archive after the owner releases.
+	return verifyHABackupPolicy(ctx, c.Name, c.Boot.BackupPolicy)
+}
+
+// CheckHATakeover is the read-only preflight for a fresh proof after interruption.
+func (p *Provisioner) CheckHATakeover(ctx context.Context, op store.HAOperation, data []byte, disks []vmrunner.HADisk) error {
+	if op.Action != "takeover" || op.Phase != "recovery_required" || op.Step != "promoting" {
+		return errors.New("no interrupted HA takeover")
+	}
+	var c haTarget
+	if err := p.checkHAMaterialization(ctx, op, data, disks, &c); err != nil {
+		return err
+	}
 	return verifyHABackupPolicy(ctx, c.Name, c.Boot.BackupPolicy)
 }
 
@@ -32,13 +44,13 @@ func (p *Provisioner) CheckHASwitch(ctx context.Context, data []byte, disks []vm
 func (p *Provisioner) PrepareHASwitch(ctx context.Context, data []byte, disks []vmrunner.HADisk, commit func() error) error {
 	p.admissionMu.Lock()
 	defer p.admissionMu.Unlock()
-	if err := p.checkHASwitch(ctx, data, disks, &haTarget{}); err != nil {
+	if err := p.checkHASwitch(ctx, data, disks, &haTarget{}, nil); err != nil {
 		return err
 	}
 	return commit()
 }
 
-func (p *Provisioner) checkHASwitch(ctx context.Context, data []byte, disks []vmrunner.HADisk, c *haTarget) error {
+func (p *Provisioner) checkHASwitch(ctx context.Context, data []byte, disks []vmrunner.HADisk, c *haTarget, op *store.HAOperation) error {
 	if err := p.checkHATarget(ctx, data, false, c); err != nil {
 		return err
 	}
@@ -75,16 +87,27 @@ func (p *Provisioner) checkHASwitch(ctx context.Context, data []byte, disks []vm
 	if err != nil {
 		return err
 	}
+	if op != nil && op.Action == "takeover" {
+		_, err := publishedHATakeover(ctx, dir, *op)
+		return err
+	}
 	return absentPath(dir)
 }
 
 func (p *Provisioner) requireHASwitch(ctx context.Context, op store.HAOperation, step, host string) error {
+	if op.Action != "switch" || op.Step != step || op.Phase != "running" {
+		return errors.New("no matching active HA switch")
+	}
+	return p.requireHAReceipt(ctx, op, host)
+}
+
+func (p *Provisioner) requireHAReceipt(ctx context.Context, op store.HAOperation, host string) error {
 	current, err := p.store.HAForName(ctx, op.Name)
 	if err != nil {
 		return err
 	}
-	if current != op || op.Action != "switch" || op.Step != step || op.Phase != "running" || host != p.cfg.Hostname || p.cfg.HA == nil || op.Topology != p.cfg.HA.Digest() {
-		return errors.New("no matching active HA switch")
+	if current != op || host != p.cfg.Hostname || p.cfg.HA == nil || op.Topology != p.cfg.HA.Digest() {
+		return errors.New("no matching active HA operation")
 	}
 	return nil
 }
@@ -111,24 +134,34 @@ func (p *Provisioner) StartHASwitch(ctx context.Context, op store.HAOperation) e
 	return err
 }
 
-// MaterializeHA runs under the caller's instance lock. The persistent switch
-// fence stays in place through filesystem publication and the SQLite commit.
-func (p *Provisioner) MaterializeHA(ctx context.Context, op store.HAOperation, data []byte, disks []vmrunner.HADisk) error {
-	p.admissionMu.Lock()
-	defer p.admissionMu.Unlock()
-	if err := p.requireHASwitch(ctx, op, "prepared", op.Source); err != nil {
+func (p *Provisioner) checkHAMaterialization(ctx context.Context, op store.HAOperation, data []byte, disks []vmrunner.HADisk, c *haTarget) error {
+	if err := p.requireHAReceipt(ctx, op, op.Source); err != nil {
 		return err
 	}
 	var envelope haEnvelope
 	if json.Unmarshal([]byte(op.Payload), &envelope) != nil || !bytes.Equal(envelope.Config, data) || !slices.Equal(envelope.Request.Disks, disks) {
 		return errors.New("HA switch payload changed")
 	}
-	var c haTarget
-	if err := p.checkHASwitch(ctx, data, disks, &c); err != nil {
+	if err := p.checkHASwitch(ctx, data, disks, c, &op); err != nil {
 		return err
 	}
 	if c.ID != op.InstanceID || c.Name != op.Name {
 		return errors.New("HA switch identity mismatch")
+	}
+	return nil
+}
+
+// MaterializeHA runs under the caller's instance lock. The persistent HA
+// fence stays in place through filesystem publication and the SQLite commit.
+func (p *Provisioner) MaterializeHA(ctx context.Context, op store.HAOperation, data []byte, disks []vmrunner.HADisk) error {
+	p.admissionMu.Lock()
+	defer p.admissionMu.Unlock()
+	if !op.CanMaterializeHA() {
+		return errors.New("HA operation does not permit materialization")
+	}
+	var c haTarget
+	if err := p.checkHAMaterialization(ctx, op, data, disks, &c); err != nil {
+		return err
 	}
 	if c.local != nil {
 		return nil
@@ -149,23 +182,26 @@ func (p *Provisioner) MaterializeHA(ctx context.Context, op store.HAOperation, d
 		NetworkCIDR: c.CIDR, HostAddr: c.Host, GuestAddr: c.Guest, GatewayAddr: c.Gateway,
 		TailnetNodeID: c.TailnetNode, TailscaleName: c.TailscaleName, TailscaleIP: c.TailscaleIP,
 	}
-	if err := createHAReturnImages(ctx, dir, disks); err != nil {
+	if op.Action == "takeover" {
+		err = publishHATakeover(ctx, dir, op, disks)
+	} else if err = os.Mkdir(dir, 0770); err == nil {
+		err = createHAReturnImages(ctx, dir, disks)
+	}
+	if err != nil {
 		return err
 	}
 	return p.store.MaterializeHA(ctx, op, inst, c.Policy)
 }
 
 // These are empty destinations for disable, never boot media while HA is
-// active. Leave interrupted creation fenced; never adopt or erase a tree.
+// active. The caller exclusively created dir.
 func createHAReturnImages(ctx context.Context, dir string, disks []vmrunner.HADisk) error {
 	volumes := filepath.Join(dir, "volumes")
-	for _, path := range []string{dir, volumes} {
-		if err := os.Mkdir(path, 0770); err != nil {
-			return err
-		}
-		if err := os.Chmod(path, 0770); err != nil {
-			return err
-		}
+	if err := os.Mkdir(volumes, 0770); err != nil {
+		return err
+	}
+	if err := os.Chmod(volumes, 0770); err != nil {
+		return err
 	}
 	for i, d := range disks {
 		if err := ctx.Err(); err != nil {
@@ -201,6 +237,9 @@ func createHAReturnImages(ctx context.Context, dir string, disks []vmrunner.HADi
 		if err := errors.Join(f.Truncate(d.Block.SizeBytes), f.Chmod(0660), f.Sync(), f.Close(), storage.SyncPath(parent)); err != nil {
 			return err
 		}
+	}
+	if err := os.Chmod(dir, 0770); err != nil {
+		return err
 	}
 	return errors.Join(storage.SyncPath(volumes), storage.SyncPath(dir), storage.SyncPath(filepath.Dir(dir)))
 }

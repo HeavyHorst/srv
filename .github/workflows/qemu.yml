@@ -80,6 +80,13 @@ jobs:
           python3 test/qemu/run.py ${{ matrix.suite }} --kernel "$kernel" \
             --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs \
             --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141 "${extra[@]}"
+          if [[ '${{ matrix.suite }}' == ha-cluster ]]; then
+            for direction in a-b b-a; do
+              SRV_HA_TAKEOVER="$direction" python3 test/qemu/run.py ha-cluster --kernel "$kernel" \
+                --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs "logs/$direction" \
+                --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141
+            done
+          fi
 
       - uses: actions/upload-artifact@v4
         if: failure()

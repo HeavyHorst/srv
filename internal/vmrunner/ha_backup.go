@@ -90,8 +90,8 @@ func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() i
 	if _, err := os.Lstat(s.ramStateDir(q.Name)); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("HA backup requires absent RAM state")
 	}
-	verify := func() error {
-		current, err := s.haOwned(ctx, StartRequest{Name: q.Name, InstanceID: q.InstanceID, HAResource: q.Set.ResourceID, HAGeneration: q.Generation})
+	verify := func(pinned bool) error {
+		current, err := s.haOwned(ctx, StartRequest{Name: q.Name, InstanceID: q.InstanceID, HAResource: q.Set.ResourceID, HAGeneration: q.Generation}, pinned)
 		if err != nil {
 			return err
 		}
@@ -105,7 +105,7 @@ func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() i
 		}
 		return nil
 	}
-	if err := verify(); err != nil || b.Probe {
+	if err := verify(false); err != nil || b.Probe {
 		return err
 	}
 	minors := q.Set.Nodes[q.Set.Source].Minors
@@ -127,7 +127,7 @@ func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() i
 		}
 	}
 	// Re-observe the effective placement with every minor pinned together.
-	if err := verify(); err != nil {
+	if err := verify(true); err != nil {
 		return err
 	}
 	w := begin()
@@ -142,5 +142,5 @@ func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() i
 			return err
 		}
 	}
-	return verify()
+	return verify(true)
 }

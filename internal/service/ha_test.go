@@ -51,7 +51,7 @@ func TestHAPermissions(t *testing.T) {
 	}
 	res, err := a.cmdHelp(owner, []string{"ha"}, outputFormatJSON)
 	var help struct{ Commands []commandHelp }
-	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 9 {
+	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 12 {
 		t.Fatal(res, err)
 	}
 	for _, entry := range help.Commands {
@@ -76,6 +76,25 @@ func testHAPeer(t *testing.T, n *config.HANode, handler gssh.Handler) {
 	done := make(chan struct{})
 	go func() { defer close(done); _ = s.Serve(l) }()
 	t.Cleanup(func() { s.Close(); l.Close(); <-done })
+}
+
+func TestHAFenceRejectsOtherAdminNode(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(apitype.WhoIsResponse{Node: &tailcfg.Node{StableID: "other"}, UserProfile: &tailcfg.UserProfile{LoginName: "ops"}})
+	}))
+	t.Cleanup(api.Close)
+	cfg := loadServiceTestConfig(t, nil)
+	cfg.HA, cfg.AdminUsers = &config.HA{ManagementNodeID: "manager"}, []string{"ops"}
+	a := &App{cfg: cfg, localAPI: &local.Client{Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", api.Listener.Addr().String())
+	}}}
+	for _, action := range []string{"--challenge", "--confirm", "--takeover-challenge", "--takeover-confirm"} {
+		s := newServiceTestSession(t.Context(), "{}", false, []string{"ha", "takeover", "db", action, uuid.NewString()})
+		a.handleSession(s)
+		if s.exitCode != 1 || s.stdout.Len() != 0 || s.stdin.(*strings.Reader).Len() != 2 {
+			t.Fatalf("%s: expected rejection before reading proof", action)
+		}
+	}
 }
 
 func TestHAPlanOverSSH(t *testing.T) {
@@ -105,7 +124,7 @@ func TestHAPlanOverSSH(t *testing.T) {
 			if json.NewDecoder(r.Body).Decode(&q) != nil || q.Pool != "thin" && q.Pool != "thick" {
 				t.Error("unexpected pool", q)
 			}
-			_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.16", AllocationUnit: 4 << 20, UsedMinors: []int{9, 10}, UsedPorts: []int{7789, 7789, 8000}, FreeBytes: 6 << 30, Resources: []vmrunner.HAResource{}})
+			_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", AllocationUnit: 4 << 20, UsedMinors: []int{9, 10}, UsedPorts: []int{7789, 7789, 8000}, FreeBytes: 6 << 30, Resources: []vmrunner.HAResource{}})
 		case "/vm/ha-source-v1":
 			if busy.Load() {
 				http.Error(w, "active runtime", http.StatusConflict)
@@ -138,9 +157,9 @@ func TestHAPlanOverSSH(t *testing.T) {
 		if !slices.Equal(s.Command(), []string{"ha-inventory-v1", haTopology(h)}) {
 			t.Error("witness received VM information", s.Command())
 		}
-		version := "9.2.16"
+		version := "9.2.21"
 		if oldWitness.Load() {
-			version = "9.0.17"
+			version = "9.2.20"
 		}
 		_ = json.NewEncoder(s).Encode(haObservation{Host: "w", ObservedAt: time.Now(), Version: version, FreeMinors: 2, FreePorts: 1, Resources: []vmrunner.HAResource{}})
 		_ = s.Exit(0)
@@ -173,7 +192,7 @@ func TestHAPlanOverSSH(t *testing.T) {
 	a.localAPI = b.localAPI
 	status := newServiceTestSession(ctx, "", false, strings.Fields("ha status"))
 	a.handleSession(status)
-	if text := status.stdout.String(); status.exitCode != 0 || !strings.Contains(text, "Witness: w") || strings.Count(text, "DRBD 9.2.16") != 3 || strings.Contains(text, "Blockers:") {
+	if text := status.stdout.String(); status.exitCode != 0 || !strings.Contains(text, "Witness: w") || strings.Count(text, "DRBD 9.2.21") != 3 || strings.Contains(text, "Blockers:") {
 		t.Fatal(text, status.stderr.String())
 	}
 	oldRunner.Store(true)

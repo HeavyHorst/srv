@@ -43,11 +43,15 @@ func (i HAStandbyIdentity) check(ctx context.Context, tx *sql.Tx, operation stri
 		operation, i.CIDR, i.MAC, i.TailnetNode, i.BackupSeries).Scan(&ok)
 }
 
+func (op HAOperation) CanMaterializeHA() bool {
+	return op.Phase == "running" && (op.Action == "switch" && op.Step == "prepared" || op.Action == "takeover" && op.Step == "promoting")
+}
+
 // MaterializeHA converts the peer reservation to a stopped local VM without
 // releasing ha_bindings. Paths must be local. A replay or return switch must
 // never replace an existing VM's local storage or runtime configuration.
 func (s *Store) MaterializeHA(ctx context.Context, op HAOperation, inst model.Instance, policy VMPolicy) error {
-	if op.Action != "switch" || op.Phase != "running" || op.Step != "prepared" ||
+	if !op.CanMaterializeHA() ||
 		inst.ID != op.InstanceID || inst.Name != op.Name || inst.KindName() != model.KindVM ||
 		inst.State != model.StateStopped || inst.FirecrackerPID != 0 || inst.DeletedAt != nil ||
 		inst.StartRequestID != "" || inst.StartBootID != "" || inst.StopSaveState {

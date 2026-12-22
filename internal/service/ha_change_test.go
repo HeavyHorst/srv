@@ -46,13 +46,21 @@ func TestHACoordination(t *testing.T) {
 		t.Run("failure-"+fail, func(t *testing.T) {
 			ctx := t.Context()
 			h := &config.HA{Data: [2]config.HANode{{Name: "a", NodeID: "id-a"}, {Name: "b", NodeID: "id-b"}}, Witness: config.HANode{Name: "w"}}
+			h.ManagementNodeID, h.Data[0].Asset, h.Data[1].Asset = "manager", "rack-a", "rack-b"
+			var fromStandby atomic.Bool
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_ = json.NewEncoder(w).Encode(apitype.WhoIsResponse{Node: &tailcfg.Node{StableID: "id-b"}})
+				id := tailcfg.StableNodeID("id-b")
+				if fromStandby.Load() {
+					id = "id-a"
+				}
+				_ = json.NewEncoder(w).Encode(apitype.WhoIsResponse{Node: &tailcfg.Node{StableID: id}})
 			}))
 			defer api.Close()
 			kernel := filepath.Join(t.TempDir(), "kernel")
 			writeSparseServiceTestFile(t, kernel, 4096)
 			var boots, plans, checks atomic.Int32
+			var effects atomic.Int32
+			var reconciles atomic.Int32
 			firstPlan, resume := make(chan struct{}), make(chan struct{})
 			var apps [3]*App
 			for node, n := range []*config.HANode{&h.Data[0], &h.Data[1], &h.Witness} {
@@ -63,6 +71,19 @@ func TestHACoordination(t *testing.T) {
 				cfg.VMNetworkCIDR = "172.28.0.0/16"
 				cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
+					case "/vm/start-result":
+						// Purge's local backup also resolves the old start after retirement.
+						if reconciles.Add(1) == 1 {
+							reserved, err := apps[0].store.HAForName(r.Context(), "db")
+							if err != nil || reserved.Action != "recover" || reserved.Phase != "pending" {
+								t.Error("runtime reconciliation before standby reservation", reserved.Action, reserved.Phase, err)
+							}
+						}
+						_ = json.NewEncoder(w).Encode(vmrunner.StartResponse{Outcome: vmrunner.StartAbsent})
+						return
+					case "/network/cleanup-v2":
+						w.WriteHeader(http.StatusNoContent)
+						return
 					case "/vm/cold-disk-v1":
 						_ = json.NewEncoder(w).Encode(vmrunner.ColdStatus{Phase: "hot"})
 						return
@@ -93,8 +114,21 @@ func TestHACoordination(t *testing.T) {
 					if q.Action == "bootstrap" {
 						boots.Add(1)
 					}
-					if q.Action == "switch-check" {
-						if node == 0 && checks.Add(1) == 2 {
+					if node == 1 && q.Action == "release" {
+						t.Error("released despite rejected switch")
+					}
+					if node == 1 && (q.Action == "restore" || q.Action == "recover-up") {
+						effects.Add(1)
+						reserved, err := apps[0].store.HAForName(r.Context(), q.Name)
+						if err != nil || reserved.ID != q.OperationID || reserved.Phase != "pending" {
+							t.Error("owner acted before peer reservation", q.Action, reserved, err)
+						}
+						if _, err := apps[0].cmdHATakeover(r.Context(), "ops", commandRequest{args: strings.Fields("ha takeover db --prepare --generation 1 --request-id " + uuid.NewString())}); err == nil || !strings.Contains(err.Error(), "conflicting HA operation") {
+							t.Error("reservation did not exclude takeover", err)
+						}
+					}
+					if q.Action == "switch-check" || q.Action == "takeover-check" {
+						if q.Action == "switch-check" && node == 0 && checks.Add(1) == 2 {
 							http.Error(w, "standby no longer ready", 409)
 							return
 						}
@@ -109,8 +143,11 @@ func TestHACoordination(t *testing.T) {
 						q.Set.Nodes[node] = vmrunner.HAPlacement{Port: 7789 + node, Minors: []int{node}}
 					}
 					steps := map[string]string{"reserve": "reserved", "allocate": "allocated", "configure": "configured", "ready": "ready", "bootstrap": "initialized", "synced": "synced", "copy": "copied", "standby": "standby", "owned": "owned", "restore": "restored", "demote": "demoted", "down": "down", "retire": "retired", "purge": "purged"}
+					steps["recover-up"], steps["recover-check"] = "recover-up", "recover-check"
+					steps["recover-owner"], steps["recover-standby"] = "owned", "standby"
 					_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: steps[q.Action], BootID: "boot", Digest: "verified"})
 				})
+				cfg.NetHelperSocketPath = cfg.VMRunnerSocketPath
 				a := &App{cfg: cfg, store: newServiceTestStore(t), log: slog.Default(), migrationDial: (&net.Dialer{}).DialContext, localAPI: &local.Client{Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					return (&net.Dialer{}).DialContext(ctx, "tcp", api.Listener.Addr().String())
 				}}}
@@ -192,7 +229,7 @@ func TestHACoordination(t *testing.T) {
 				t.Fatal(err)
 			}
 			stale.Previous, stale.Request.OperationID = uuid.NewString(), uuid.NewString()
-			for _, action := range []string{"confirm-standby", "switch-preflight", "switch-check", "recover-up"} {
+			for _, action := range []string{"standby-preflight", "switch-preflight", "switch-check", "recover-reserve", "disable-reserve", "recover-up", "down"} {
 				stale.Request.Action = action
 				if _, err := a.callHA(ctx, 0, stale); err == nil {
 					t.Fatal("accepted stale predecessor", action)
@@ -212,6 +249,83 @@ func TestHACoordination(t *testing.T) {
 			}
 			if current, err := a.store.HAForName(ctx, inst.Name); err != nil || current != replay {
 				t.Fatal("rejection changed owner", current, err)
+			}
+			for _, change := range []string{"switch db --to a", "disable db --pool local", "recover db"} {
+				if change == "recover db" {
+					boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+					if err != nil {
+						t.Fatal(err)
+					}
+					inst.State, inst.FirecrackerPID = model.StateReady, os.Getpid()
+					inst.StartRequestID, inst.StartBootID = uuid.NewString(), strings.TrimSpace(string(boot))
+					if err := a.store.UpdateInstance(ctx, inst); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := a.changeHA(ctx, "ops", strings.Fields("ha recover db --generation 1 --request-id "+uuid.NewString())); err == nil || reconciles.Load() != 0 {
+						t.Fatal("recovery touched a potentially live VM", err)
+					}
+					// A host reboot left the previous boot's runtime in the journal.
+					inst.StartBootID = uuid.NewString()
+					if err := a.store.UpdateInstance(ctx, inst); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Run("takeover-before-"+strings.Fields(change)[0], func(t *testing.T) {
+					// Hold the second data-peer RPC after preflight and local intent,
+					// but before the standby can commit the reservation.
+					dial := a.migrationDial
+					defer func() { a.migrationDial = dial }()
+					ready, resume := make(chan struct{}), make(chan struct{})
+					var calls int
+					a.migrationDial = func(ctx context.Context, network, address string) (net.Conn, error) {
+						if address == h.Data[0].Address {
+							calls++
+							if calls == 2 {
+								close(ready)
+								<-resume
+							}
+						}
+						return dial(ctx, network, address)
+					}
+					request := uuid.NewString()
+					done := make(chan error, 1)
+					go func() {
+						_, err := a.changeHA(ctx, "ops", strings.Fields("ha "+change+" --generation 1 --request-id "+request))
+						done <- err
+					}()
+					select {
+					case <-ready:
+					case err := <-done:
+						t.Fatal("never reached reservation", err)
+					}
+					takeover := uuid.NewString()
+					fromStandby.Store(true)
+					_, prepareErr := apps[0].cmdHATakeover(ctx, "ops", commandRequest{args: strings.Fields("ha takeover db --prepare --generation 1 --request-id " + takeover)})
+					fromStandby.Store(false)
+					close(resume)
+					if err := <-done; prepareErr != nil || err == nil || effects.Load() != 0 {
+						t.Fatal("expected takeover only", prepareErr, err, effects.Load())
+					}
+					if failed, err := a.store.HAOperation(ctx, request); err != nil || failed.Phase != "failed" {
+						t.Fatal("owner request not retired", failed, err)
+					}
+					if _, err := apps[0].cmdHATakeover(ctx, "ops", commandRequest{args: strings.Fields("ha takeover db --cancel " + takeover)}); err != nil {
+						t.Fatal(err)
+					}
+					if current, err := a.store.HAForName(ctx, inst.Name); err != nil || current != replay {
+						t.Fatal("owner changed", current, err)
+					}
+					if current, err := apps[0].store.HAForName(ctx, inst.Name); err != nil || current != peer {
+						t.Fatal("standby changed", current, err)
+					}
+				})
+			}
+			if current, err := a.store.GetInstance(ctx, inst.Name); err != nil || current.State != model.StateReady || current.FirecrackerPID != inst.FirecrackerPID || reconciles.Load() != 0 {
+				t.Fatal("rejected recovery changed runtime", current.State, current.FirecrackerPID, reconciles.Load(), err)
+			}
+			op, err = a.changeHA(ctx, "ops", strings.Fields("ha recover db --generation 1 --request-id "+uuid.NewString()))
+			if err != nil || op.Step != "owned" || reconciles.Load() != 1 {
+				t.Fatal(op, err, reconciles.Load())
 			}
 			op, err = a.changeHA(ctx, "ops", strings.Fields("ha disable db --pool local --generation 1 --request-id "+uuid.NewString()))
 			if err != nil || op.Step != "retired" {

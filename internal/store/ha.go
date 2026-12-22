@@ -228,13 +228,18 @@ func (s *Store) beginHAFollowup(ctx context.Context, resourceID string, generati
 	}
 	defer tx.Rollback()
 	swap := action == "switch"
+	phase := "pending"
+	var step *string
+	if action == "takeover" {
+		phase, step = "awaiting_proof", new("prepared")
+	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO ha_operations(id,actor,instance_id,name,source,target,topology,resource_id,generation,phase,step,action,payload,previous_id)
 		SELECT ?,?,instance_id,name,CASE WHEN ? THEN target ELSE source END,CASE WHEN ? THEN source ELSE target END,
-		topology,resource_id,generation+?,'pending',step,?,payload,id FROM ha_operations
+		topology,resource_id,generation+?,?,COALESCE(?,step),?,payload,id FROM ha_operations
 		WHERE resource_id=? AND generation=? AND phase='completed' AND (
 			(?<>'purge' AND id=(SELECT operation_id FROM ha_bindings WHERE resource_id=?) AND step IN ('owned','standby')) OR
 			(?='purge' AND action='disable' AND step='retired'))
-		ON CONFLICT(id) DO NOTHING`, id, actor, swap, swap, swap, action, resourceID, generation, action, resourceID, action)
+		ON CONFLICT(id) DO NOTHING`, id, actor, swap, swap, swap, phase, step, action, resourceID, generation, action, resourceID, action)
 	if err != nil {
 		return HAOperation{}, false, err
 	}
@@ -305,7 +310,13 @@ func (s *Store) advanceHA(ctx context.Context, op HAOperation, step, phase, payl
 	defer tx.Rollback()
 	var prior sql.NullString
 	var local, stopped bool
-	err = tx.QueryRowContext(ctx, `UPDATE ha_operations SET step=?,phase=?,payload=?
+	next := op
+	next.Step, next.Phase, next.Payload = step, phase, payload
+	if op.awaitingProof() && step == "promoting" {
+		next.Source, next.Target = op.Target, op.Source
+		next.Generation++
+	}
+	err = tx.QueryRowContext(ctx, `UPDATE ha_operations SET step=?,phase=?,payload=?,source=?,target=?,generation=?
 		WHERE id=? AND action=? AND actor=? AND instance_id=? AND name=? AND source=? AND target=? AND topology=?
 		AND resource_id=? AND generation=? AND step=? AND phase=? AND payload=?
 		AND (action='purge' OR EXISTS (SELECT 1 FROM ha_bindings b WHERE b.operation_id=ha_operations.id
@@ -313,6 +324,7 @@ func (s *Store) advanceHA(ctx context.Context, op HAOperation, step, phase, payl
 		RETURNING (SELECT p.step FROM ha_operations p WHERE p.id=ha_operations.previous_id),
 		EXISTS (SELECT 1 FROM instances WHERE id=? AND name=?),
 		EXISTS (SELECT 1 FROM instances WHERE id=? AND name=? AND kind='vm' AND state='stopped' AND firecracker_pid=0 AND deleted_at IS NULL)`, step, phase, payload,
+		next.Source, next.Target, next.Generation,
 		op.ID, op.Action, op.Actor, op.InstanceID, op.Name, op.Source, op.Target, op.Topology,
 		op.ResourceID, op.Generation, op.Step, op.Phase, op.Payload, op.InstanceID, op.Name, op.InstanceID, op.Name).Scan(&prior, &local, &stopped)
 	if err != nil {
@@ -328,6 +340,7 @@ func (s *Store) advanceHA(ctx context.Context, op HAOperation, step, phase, payl
 		return HAOperation{}, fmt.Errorf("invalid HA %s transition %s/%s -> %s/%s", op.Action, op.Step, op.Phase, step, phase)
 	}
 	if phase != "recovery_required" && !stopped && (step == "released" || step == "acquiring" ||
+		step == "owned" && op.Action == "takeover" ||
 		phase == "completed" && step == "standby" && (local || op.Action == "switch")) {
 		return HAOperation{}, errors.New("HA transition requires a stopped VM")
 	}
@@ -346,11 +359,14 @@ func (s *Store) advanceHA(ctx context.Context, op HAOperation, step, phase, payl
 	if err := tx.Commit(); err != nil {
 		return HAOperation{}, err
 	}
-	op.Step, op.Phase, op.Payload = step, phase, payload
-	return op, nil
+	return next, nil
 }
 
 func (op HAOperation) canAdvance(source bool, step, phase, payload string) bool {
+	if op.Action == "takeover" {
+		return !source && op.Phase == "running" && op.Step == "promoting" && payload == op.Payload &&
+			(step == op.Step && phase == "recovery_required" || step == "owned" && phase == "completed")
+	}
 	if op.Phase != "pending" && op.Phase != "running" {
 		return false
 	}

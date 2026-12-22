@@ -65,13 +65,13 @@ func (q haInventoryRequest) valid() bool {
 	return validName.MatchString(q.Pool) && q.Pool != "btrfs"
 }
 
-// ValidHAVersion accepts numeric DRBD 9 releases starting at 9.0.18.
+// ValidHAVersion accepts numeric DRBD 9 releases starting at 9.2.21.
 func ValidHAVersion(version string) bool {
 	major, rest, _ := strings.Cut(version, ".")
 	m, p, _ := strings.Cut(rest, ".")
 	minor, errMinor := strconv.ParseUint(m, 10, 32)
 	patch, errPatch := strconv.ParseUint(p, 10, 32)
-	return major == "9" && errMinor == nil && errPatch == nil && (minor > 0 || patch >= 18)
+	return major == "9" && errMinor == nil && errPatch == nil && (minor > 2 || minor == 2 && patch >= 21)
 }
 
 func (c *Client) HAInventory(ctx context.Context, pool string) (HAInventory, error) {
@@ -151,16 +151,24 @@ func haCapacity(ctx context.Context, target string) (int64, int64, error) {
 	return free * extent, extent, nil
 }
 
-// ReadHAInventory observes an already loaded DRBD module and local sockets.
-// A diskless witness needs neither a runner nor a pool; FreeBytes stays zero.
-func ReadHAInventory(ctx context.Context) (HAInventory, error) {
+func loadedHAVersion() (string, error) {
 	version, err := os.ReadFile("/sys/module/drbd/version")
 	if err != nil {
-		return HAInventory{}, err
+		return "", err
 	}
 	v := strings.TrimSpace(string(version))
 	if !ValidHAVersion(v) {
-		return HAInventory{}, errors.New("HA requires DRBD 9 starting at 9.0.18")
+		return "", errors.New("HA requires DRBD 9 starting at 9.2.21")
+	}
+	return v, nil
+}
+
+// ReadHAInventory observes an already loaded DRBD module and local sockets.
+// A diskless witness needs neither a runner nor a pool; FreeBytes stays zero.
+func ReadHAInventory(ctx context.Context) (HAInventory, error) {
+	v, err := loadedHAVersion()
+	if err != nil {
+		return HAInventory{}, err
 	}
 	out, err := exec.CommandContext(ctx, "drbdsetup", "events2", "--now").Output()
 	if err != nil {

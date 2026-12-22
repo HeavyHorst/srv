@@ -6,6 +6,12 @@ export LD_LIBRARY_PATH=/lib
 $bb mount -t proc proc /proc
 args=$($bb cat /proc/cmdline)
 case "$args" in
+    *drbd.layout=probe-*)
+        # Outside both ext4 filesystems, inside the replicated payload.
+        token=$($bb cat /proc/sys/kernel/random/uuid)
+        printf '%s' "$token" | $bb dd of=/dev/vdb bs=4096 seek=20480 conv=fsync,notrunc
+        echo "VM-PROBE $token"
+        while :; do $bb sleep 1; done;;
     *drbd.layout=runner*)
         [ ! -e /dev/vdd ]
         for arg in $args; do

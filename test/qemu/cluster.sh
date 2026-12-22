@@ -37,6 +37,19 @@ if [ "$1" = store ]; then
     if [ -f /benchmark ]; then timeout=2h; fi
     if [ -f /benchmark-sparse ]; then timeout=12h; fi
     if [ -f /ha.template ]; then
+        # The driver names the inhibited asset only after reaping its QEMU.
+        # Allow for whole-second BusyBox dates and the management clock lead.
+        cat >/run/probe <<'EOF'
+#!/bin/sh
+set -eu
+test "$1" = "$OFF_ASSET"
+sleep 1
+observed=$(date +%s)
+sleep 3
+echo "$1" >>"$PROBE_LOG"
+printf '{"asset":"%s","power":"off","restart_inhibited":true,"observed_unix":%s}' "$1" "$observed"
+EOF
+        chmod 700 /run/probe
         exec /front.test -test.v -test.run '^TestHAClient$' -test.timeout="$timeout"
     fi
     exec /front.test -test.v -test.run '^TestClusterClient$' -test.timeout="$timeout"
@@ -71,7 +84,10 @@ if [ -f /ha.template ]; then
     /front.test -test.v -test.run '^TestHAEnroll$' -test.timeout=45s
     read -r a b witness
     export SRV_HA_FILE=/run/ha.json
-    sed "s/ID_a/$a/;s/ID_b/$b/;s/ID_witness/$witness/" /ha.template >"$SRV_HA_FILE"
+    manager=${source:?}
+    test "$manager" != "$trusted"
+    sed "s/ID_a/$a/;s/ID_b/$b/;s/ID_witness/$witness/;s/ID_manager/$manager/" /ha.template >"$SRV_HA_FILE"
+    trusted=
     chmod 600 "$SRV_HA_FILE"
     if [ "$1" = witness ]; then
         /runner -client-group root &
@@ -198,6 +214,42 @@ while read -r action; do
         ha-sync) sync ;;
         ha-block-target) mkdir /disk/data/instances/alpha ;;
         ha-unblock-target) rmdir /disk/data/instances/alpha ;;
+        ha-cut-before\ *|ha-cut-after\ *)
+            # Only the runner searches /run first. Intercept exactly the
+            # non-forced promotion of the prepared resource, after intent.
+            echo "${action%% *} srv-${action#* } $daemon" >/run/ha-cut
+            cat >/run/drbdadm <<'EOF'
+#!/bin/sh
+set -eu
+read -r cut resource daemon </run/ha-cut
+if [ "$#" = 4 ] && [ "$1" = -c ] && [ "$3" = primary ] && [ "$4" = "$resource" ]; then
+    echo "$cut" >>/run/ha-attempts
+    test "$(cat /run/ha-attempts)" = "$cut"
+    if [ "$cut" = ha-cut-before ]; then exit 1; fi
+    # Let the real runner finish and persist its receipt, but prevent
+    # srv from consuming the response or committing ownership.
+    kill -STOP "$daemon"
+fi
+exec /sbin/drbdadm "$@"
+EOF
+            chmod 700 /run/drbdadm ;;
+        ha-check-cut\ *)
+            read -r cut resource pid </run/ha-cut
+            record=/disk/data/jailer/.ha-v1/${resource#srv-}/record.json
+            if [ "$cut" = ha-cut-after ]; then
+                timeout 40 sh -ec 'until grep -q "$2" "$1" && grep -q "$3" "$1"; do sleep .05; done' \
+                    sh "$record" "${action#* }" '"Step":"owned","Pending":""'
+                grep -q '^State:.*T (stopped)' "/proc/$pid/status"
+                role=Primary
+            else
+                grep -q '"Pending":"takeover"' "$record"
+                role=Secondary
+                rm /run/drbdadm
+            fi
+            test "$(cat /run/ha-attempts)" = "$cut"
+            grep -q "\"operation_id\":\"${action#* }\"" "$record"
+            drbdsetup events2 --now "$resource" | grep -q "^exists resource .* role:$role " ;;
+        ha-no-repromotion) test "$(cat /run/ha-attempts)" = ha-cut-after ;;
         ha-snapshot)
             # Atomic SQLite snapshot including the WAL, not a copy of a live DB.
             btrfs subvolume snapshot -r /disk/data /disk/pre-enable ;;
@@ -219,7 +271,12 @@ while read -r action; do
             mv /etc/srv/policies.tmp /etc/srv/backup-policies.json ;;
         ha-restore)
             for image in disk/rootfs.img volumes/db/data.img; do
-                debugfs -R 'cat /ledger' "/disk/data/instances/recovered/$image" >/run/ledger
+                # debugfs skips journal replay. A hard power cut can leave
+                # acknowledged ext4 metadata in the journal on either disk.
+                cp "/disk/data/instances/recovered/$image" /disk/restore-check.img
+                e2fsck -p -E journal_only /disk/restore-check.img || test "$?" = 1
+                debugfs -R 'cat /ledger' /disk/restore-check.img >/run/ledger
+                rm /disk/restore-check.img
                 echo HA-RESTORED "$(sha256sum /run/ledger)"
             done ;;
         ha-marker\ *)

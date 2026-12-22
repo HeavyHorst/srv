@@ -18,12 +18,13 @@ import (
 
 // HA fixes DRBD node IDs by position: data[0], data[1], then witness (2).
 type HA struct {
-	Data     [2]HANode `json:"data"`
-	Witness  HANode    `json:"witness"`
-	PortMin  int       `json:"port_min"`
-	PortMax  int       `json:"port_max"`
-	MinorMin int       `json:"minor_min"`
-	MinorMax int       `json:"minor_max"`
+	Data             [2]HANode `json:"data"`
+	Witness          HANode    `json:"witness"`
+	PortMin          int       `json:"port_min"`
+	PortMax          int       `json:"port_max"`
+	MinorMin         int       `json:"minor_min"`
+	MinorMax         int       `json:"minor_max"`
+	ManagementNodeID string    `json:"management_node_id,omitempty"`
 }
 
 type HANode struct {
@@ -33,6 +34,7 @@ type HANode struct {
 	HostKey       string `json:"host_key"`
 	ReplicationIP string `json:"replication_ip"`
 	Pool          string `json:"pool,omitempty"`
+	Asset         string `json:"asset,omitempty"`
 }
 
 func (c Config) IsWitness() bool {
@@ -74,6 +76,7 @@ func loadHA(path string) (*HA, error) {
 }
 
 var haNodeID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+var haAsset = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$`)
 
 func (h HA) validate(hostname string) error {
 	if h.PortMin < 1 || h.PortMax > 65535 || h.PortMin > h.PortMax {
@@ -84,6 +87,17 @@ func (h HA) validate(hostname string) error {
 	}
 	if h.Witness.Pool != "" {
 		return errors.New("HA witness cannot have a pool")
+	}
+	if h.Witness.Asset != "" {
+		return errors.New("HA witness cannot be a fencing target")
+	}
+	if id := h.ManagementNodeID; id != "" || h.Data[0].Asset != "" || h.Data[1].Asset != "" {
+		if !haNodeID.MatchString(id) || id == h.Witness.NodeID || id == h.Data[0].NodeID || id == h.Data[1].NodeID {
+			return errors.New("HA fencing requires an independent management_node_id")
+		}
+		if !haAsset.MatchString(h.Data[0].Asset) || !haAsset.MatchString(h.Data[1].Asset) || h.Data[0].Asset == h.Data[1].Asset {
+			return errors.New("HA fencing requires distinct data host assets")
+		}
 	}
 	for _, n := range h.Data {
 		if dnsname.ValidLabel(n.Pool) != nil || n.Pool != strings.ToLower(n.Pool) || n.Pool == "btrfs" {

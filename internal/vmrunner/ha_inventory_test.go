@@ -29,7 +29,8 @@ exists -
 
 func TestHAVersionAndClient(t *testing.T) {
 	for version, valid := range map[string]bool{
-		"9.0.17": false, "9.0.18": true, "9.0.100": true, "9.1.0": true, "9.10.0": true,
+		"9.0.100": false, "9.1.99": false, "9.2.20": false, "9.2.21": true, "9.2.22": true,
+		"9.3.0": true, "9.10.0": true, "9.2.21-rc1": false, "9.2.21 ": false,
 		"8.9.99": false, "10.0.0": false, "9.1": false, "9.1.x": false, "9.1.0-rc1": false,
 		"9.0.+18": false, "9.1.0 ": false, "9.18446744073709551616.0": false,
 	} {
@@ -42,8 +43,8 @@ func TestHAVersionAndClient(t *testing.T) {
 		unit, free int64
 		valid      bool
 	}{
-		{"9.0.17", 4096, 4096, false}, {"9.0.18", 4096, 0, true},
-		{"9.1.0", 0, 0, false}, {"9.1.0", 4096, 4095, false},
+		{"9.2.20", 4096, 4096, false}, {"9.2.21", 4096, 0, true},
+		{"9.2.21", 0, 0, false}, {"9.2.21", 4096, 4095, false},
 	} {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			fmt.Fprintf(w, `{"version":%q,"allocation_unit":%d,"free_bytes":%d,"resources":[],"used_ports":[],"used_minors":[]}`, tc.version, tc.unit, tc.free)

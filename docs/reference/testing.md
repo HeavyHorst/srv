@@ -71,7 +71,7 @@ Use `HEGEL_STATISTICS=1` and `go test -v` to see the percentage of cases that
 exercised each event. The fast profile runs 40 store cases and 20 service
 cases with up to four contenders and four duplicate retries.
 
-Four storage models check each generated step against expected data or ownership:
+Five storage models check generated operations against expected data or ownership:
 
 | Model | What must hold |
 | --- | --- |
@@ -79,6 +79,7 @@ Four storage models check each generated step against expected data or ownership
 | `TestVolumeStateMachine` | Volume changes respect the pre-copy fence across reopens, revoke migration start grants and preserve data and runner claims across release failures. |
 | `TestMigrationStateMachine` | At most one host can start the guest. Live rounds preserve the confirmed parent across lost acknowledgements and database reopens. A stale commit cannot override an abort or a failed budget check. |
 | `TestBackupGCStateMachine` | Purging one VM or expiring a generation keeps every referenced object readable. A successful sweep removes unreachable objects. |
+| `TestHAStateMachine` | Interrupt a sequence of switches and recoveries at a journal boundary. Reopen both databases twice. At most one host owns the VM, both block local starts and stale writes fail. |
 
 The models use small local files, SQLite and a simulated block runner. They
 exercise operation order. QEMU covers real device access, process death and
@@ -93,7 +94,7 @@ on failure. To repeat the inputs, use the same revision and seed:
 ```bash
 SRV_LIFECYCLE_SEED=20261211 go test -v -count=1 -timeout=55m \
   ./internal/{store,service,provision,offsite} \
-  -run '^Test((Lifecycle|Restore|Volume|Migration|BackupGC)StateMachine|ConcurrentCacheStopLifecycle)$'
+  -run '^Test((Lifecycle|Restore|Volume|Migration|BackupGC|HA)StateMachine|ConcurrentCacheStopLifecycle)$'
 ```
 
 The seed controls generated inputs, not goroutine scheduling. The workflow
@@ -171,8 +172,8 @@ across filesystems, metrics, subvolume operations as UID 1000
 and jail cleanup in isolated mount namespaces. The harness requires a PASS
 line for each test and each unsafe lock path case.
 
-The same workflow runs `backup`, `lifecycle`, `orb-cold`, `cluster` and
-`drbd-vm` one at a time on a dedicated runner, only on the default branch.
+The same workflow runs `backup`, `lifecycle`, `orb-cold`, `cluster`,
+`drbd-vm` and `ha-cluster` one at a time on a dedicated runner, only on the default branch.
 The `release-gate` job fails if either matrix fails or skips. A manual run on
 the default branch builds a Linux amd64 `srv` archive for the tested SHA only
 after the gate passes. Scheduled runs check the gate without building an
@@ -253,7 +254,18 @@ needs neither root nor KVM. QEMU has no external NIC.
   the reverse copy after one block and checks both start paths after reload.
   `drbd-vm` runs the round trip with a Firecracker guest through the HA runner
   start and stop endpoints and checks the guest write after reverse copy.
-  Neither test uses a tailnet.
+  Both tests switch to B, reboot all three kernels, recover B and switch
+  back to A. Neither test uses a tailnet.
+
+  `ha-cluster` exercises the SSH commands over a private test tailnet without
+  srv-front. Two VMs move in opposite directions. The test compares guest
+  writes against an external ledger, races a start against a handoff, drops
+  replies, restarts the hosts and restores a backup under a different name.
+  It also checks target rejection, a reboot before receipt confirmation,
+  an old database after purge and scheduled backups across re-enablement
+  and a second handoff.
+  Use the same kernel, DRBD modules and Firecracker arguments as `drbd-vm`,
+  plus the OpenSSH tools from `cluster`.
 
   The remaining cases use two QEMU guests on a private socket link with Protocol C,
   Single-Primary and `quorum off`, as in the [failover runbook](../tasks/drbd-failover.md).

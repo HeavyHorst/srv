@@ -21,6 +21,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTANTS = [
     {
+        "name": "ha-restore-stale-owner",
+        "file": "internal/store/ha_reject.go",
+        "old": "prior != previous",
+        "new": "prior.ID != previous.ID",
+        "package": "./internal/store",
+        "test": "TestHARejectSwitch",
+        "assertion": "restored stale owner",
+    },
+    {
+        "name": "ha-reuse-drbd-minor",
+        "file": "internal/vmrunner/ha_boot.go",
+        "old": "|| seen[minor] ||",
+        "new": "||",
+        "package": "./internal/vmrunner",
+        "test": "TestHABootDriveOrder",
+        "assertion": "accepted reused root minor",
+    },
+    {
         "name": "offsite-promote-failed-image",
         "file": "internal/provision/offsite.go",
         "old": "inst.ID, c.scope, generation, published)",

@@ -183,6 +183,26 @@ func TestAggregatePartialAndUnsafeResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestHAResolution(t *testing.T) {
+	for _, state := range []string{"standby", "recovery_required", "running", "pending"} {
+		r := router(func(h front.Host, args []string, _ io.Reader, out io.Writer) error {
+			if strings.Join(args, " ") == "--json list --all" {
+				role := state
+				if h.Name == "b" {
+					role = "owned"
+				}
+				fmt.Fprintf(out, `{"instances":[{"name":"pg","ha":%q}]}`, role)
+				return nil
+			}
+			_, err := io.WriteString(out, h.Name)
+			return err
+		})
+		if out, _, err := run(r, "inspect", "pg"); err != nil || out != "b" {
+			t.Fatal(state, out, err)
+		}
+	}
+}
+
 func TestRootFSStorageRouting(t *testing.T) {
 	var mutations []string
 	r := router(func(h front.Host, args []string, _ io.Reader, out io.Writer) error {

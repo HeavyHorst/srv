@@ -1,13 +1,18 @@
 #!/bin/sh
 set -eu
 for module in virtio_pci virtio_blk virtio_net btrfs; do modprobe "$module"; done
+if [ "$1" = witness ]; then
+    # Only the local journal and tsnet state persist. No PV or replica.
+    test -f /ha.template && test ! -e /dev/vdb || exit 1
+    test "$(cat /sys/block/vda/serial)" = srv-test-witness
+fi
 mount -t btrfs /dev/vda /disk
 chmod 755 /
 ip link set lo up
 ip link set eth0 up
 case "$1" in
     store) id=2 ;;
-    front) id=3 ;;
+    front|witness) id=3 ;;
     a) id=4 ;;
     b) id=5 ;;
     *) exit 1 ;;
@@ -31,6 +36,9 @@ if [ "$1" = store ]; then
     timeout=25m
     if [ -f /benchmark ]; then timeout=2h; fi
     if [ -f /benchmark-sparse ]; then timeout=12h; fi
+    if [ -f /ha.template ]; then
+        exec /front.test -test.v -test.run '^TestHAClient$' -test.timeout="$timeout"
+    fi
     exec /front.test -test.v -test.run '^TestClusterClient$' -test.timeout="$timeout"
 fi
 echo WAIT-CONTROL
@@ -47,7 +55,41 @@ if [ "$1" = front ]; then
     done
     exit 1
 fi
-if [ "$1" = a ]; then
+if [ -f /ha.template ]; then
+    hostname "$1"
+    export SRV_HOSTNAME=$1 SRV_DATA_DIR=/disk/data SRV_VM_RUNNER_SOCKET=/run/runner.sock
+    modprobe crc32c_generic
+    modprobe drbd_transport_tcp
+    grep '^9\.' /sys/module/drbd/version
+    mkdir -p /etc/drbd.d /var/lib/drbd /var/lock /var/run/drbd
+    echo 'global { usage-count no; }' >/etc/drbd.conf
+    if [ ! -d /disk/data ]; then
+        btrfs subvolume create /disk/data
+        mkdir -m 700 /disk/data/state
+        cp "/$1" /disk/data/state/host_key
+    fi
+    /front.test -test.v -test.run '^TestHAEnroll$' -test.timeout=45s
+    read -r a b witness
+    export SRV_HA_FILE=/run/ha.json
+    sed "s/ID_a/$a/;s/ID_b/$b/;s/ID_witness/$witness/" /ha.template >"$SRV_HA_FILE"
+    chmod 600 "$SRV_HA_FILE"
+    if [ "$1" = witness ]; then
+        /runner -client-group root &
+        timeout 8 sh -c 'until [ -S /run/runner.sock ]; do sleep .1; done'
+        /srv -allowed-users "$login" -admin-users "$login" &
+        while read -r action; do
+            case "$action" in
+                ha-sync) sync ;;
+                backup-clock\ *) date -u -s "@${action#backup-clock }" ;;
+                *) exit 1 ;;
+            esac
+            echo DONE "$action"
+        done
+        wait
+        exit 1
+    fi
+    export SRV_EXTERNAL_UPLINKS=eth0
+elif [ "$1" = a ]; then
     export SRV_MIGRATION_HOSTS_FILE=/migration.json
     export SRV_TRANSFER_NETWORK_SEND=48MiB/s SRV_TRANSFER_NETWORK_RECEIVE=96MiB/s
 else
@@ -80,7 +122,7 @@ if [ -b /dev/vdb ]; then
 activation { udev_sync=0 udev_rules=0 monitoring=0 }
 backup { backup=0 archive=0 }
 EOF
-    if [ ! -d /disk/data ]; then
+    if [ ! -d /disk/srv-block ]; then
         vgcreate vg /dev/vdb
         pool_size=384M
         if [ -f /benchmark-large ]; then pool_size=10G; fi
@@ -104,13 +146,13 @@ export SRV_DATA_DIR=/disk/data SRV_VM_RUNNER_SOCKET=/run/runner.sock SRV_NET_HEL
 export SRV_COLD_STORAGE_HOST=192.0.2.2 SRV_COLD_STORAGE_KEY=/client SRV_COLD_STORAGE_KNOWN_HOSTS=/known_hosts
 export SRV_MIGRATION_STORE=/disk/transfer SRV_OUTBOUND_IFACE=eth0 SRV_EXTRA_KERNEL_ARGS=quiet
 export SRV_BASE_KERNEL=/disk/data/images/new SRV_BASE_ROOTFS=/disk/data/images/new.img
-if [ ! -d /disk/data ]; then
-    btrfs subvolume create /disk/data
+if [ ! -d /disk/data/instances ]; then
+    if [ ! -d /disk/data ]; then btrfs subvolume create /disk/data; fi
     mkdir -p /disk/data/instances /disk/data/state /disk/data/images /disk/data/.host-locks /disk/transfer
     chmod 700 /disk/transfer
     touch /disk/data/.host-locks/payload.lock
     chmod 660 /disk/data/.host-locks/payload.lock
-    cp /node-"$1" /disk/data/state/host_key
+    if [ ! -f /ha.template ]; then cp /node-"$1" /disk/data/state/host_key; fi
     (cd /disk/data/images && cp /new /new.img . && sha256sum new.img new >manifest.txt)
 fi
 mkdir -p /var/lib/srv-net-helper /var/run
@@ -139,7 +181,7 @@ start_runner() {
 }
 start_runner
 start_srv() {
-    /sbin/setpriv --regid 101 --clear-groups /srv -hostname "node-$1" -admin-users "$login" -allowed-users "$login" -trusted-frontends "$trusted" &
+    /sbin/setpriv --regid 101 --clear-groups /srv -hostname "${SRV_HOSTNAME:-node-$1}" -admin-users "$login" -allowed-users "$login" -trusted-frontends "$trusted" &
     daemon=$!
 }
 start_srv "$1"
@@ -153,6 +195,39 @@ origin_lv() {
 }
 while read -r action; do
     case "$action" in
+        ha-sync) sync ;;
+        ha-block-target) mkdir /disk/data/instances/alpha ;;
+        ha-unblock-target) rmdir /disk/data/instances/alpha ;;
+        ha-snapshot)
+            # Atomic SQLite snapshot including the WAL, not a copy of a live DB.
+            btrfs subvolume snapshot -r /disk/data /disk/pre-enable ;;
+        ha-old-db|ha-current-db)
+            kill "$daemon"
+            wait "$daemon" || :
+            if [ "$action" = ha-old-db ]; then
+                mkdir /disk/current-db
+                mv /disk/data/state/app.db* /disk/current-db/
+                cp -p /disk/pre-enable/state/app.db* /disk/data/state/
+            else
+                rm /disk/data/state/app.db*
+                mv /disk/current-db/app.db* /disk/data/state/
+            fi
+            start_srv "$1" ;;
+        ha-policy)
+            echo '{"default":"hourly","overrides":{"beta":"exclude","recovered":"exclude"},"policies":{"hourly":{"store":"shared","every_hours":1,"keep_days":30,"restore_test_days":7}}}' >/etc/srv/policies.tmp
+            chmod 600 /etc/srv/policies.tmp
+            mv /etc/srv/policies.tmp /etc/srv/backup-policies.json ;;
+        ha-restore)
+            for image in disk/rootfs.img volumes/db/data.img; do
+                debugfs -R 'cat /ledger' "/disk/data/instances/recovered/$image" >/run/ledger
+                echo HA-RESTORED "$(sha256sum /run/ledger)"
+            done ;;
+        ha-marker\ *)
+            args=${action#ha-marker }
+            timeout 45 sh -ec 'until grep -q "^$2" "/disk/data/instances/$1/serial.log"; do sleep .05; done' sh "${args%% *}" "${args#* }" ;;
+        ha-freeze)
+            kill -STOP "$daemon"
+            timeout 3 sh -c 'until grep -q "^State:.*T (stopped)" "/proc/$1/status"; do sleep .01; done' sh "$daemon" ;;
         shared-store|shared-store\ *|disk-only-store\ *|full-store\ *)
             echo "$1" >/run/backup-host
             settings=

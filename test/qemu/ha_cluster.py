@@ -1,0 +1,387 @@
+"""Direct srv handoffs on two nested KVM hosts and a diskless DRBD witness."""
+
+from contextlib import ExitStack
+import hashlib
+import json
+import re
+import subprocess
+import time
+from uuid import uuid4
+
+from cluster import require
+
+
+def run(base, guest, args, archive):
+    with ExitStack() as stack:
+        nodes = {}
+        hosts = ('a', 'b', 'witness')
+
+        def boot(host, epoch):
+            disk = base / host
+            disks = [disk]
+            if host in ('a', 'b'):
+                disks.append(base / f'pv-{host}')
+            if epoch == 1:
+                for path in disks:
+                    with path.open('xb') as f:
+                        f.truncate((512 if host == 'witness' else 4096 if path == disk else 1024) << 20)
+                subprocess.run(['mkfs.btrfs', '-q', disk], check=True)
+            log = base / f'ha-{host}-{epoch}.log'
+            nodes[host] = stack.enter_context(guest(args, archive, log, 'cluster-' + host,
+                                                    extra_disks=disks, link=base))
+            return nodes[host]
+
+        client = boot('store', 1)
+        control = client.until('CONTROL ').removeprefix('CONTROL ')
+
+        def action(host, cmd):
+            nodes[host].advance(cmd)
+            nodes[host].until('DONE ' + cmd)
+
+        def send(host, cmd, tag='admin'):
+            print(host, cmd, flush=True)
+            client.advance(f'{tag} {host} {cmd}')
+
+        def ssh(host, cmd, fail=False):
+            send(host, cmd)
+            _, received, payload = client.until('RESULT ', timeout=200).split(' ', 2)
+            require(received == 'admin', (received, payload))
+            error, text = json.loads(payload)
+            # A dial failure, lost channel or timeout is not a start fence.
+            require(error == ('Process exited with status 1' if fail else '<nil>'), (error, text))
+            return text
+
+        def query(host, cmd):
+            return json.loads(ssh(host, '--json ' + cmd))
+
+        def after_restart(host, cmd):
+            for attempt in range(20):
+                try:
+                    return query(host, cmd)
+                except RuntimeError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(1)
+
+        def start_nodes(epoch):
+            for host in hosts:
+                node = boot(host, epoch)
+                node.until('WAIT-CONTROL')
+                node.advance(control)
+            ids = [nodes[h].until('ENROLLED ').split()[1] for h in hosts]
+            require(len(set(ids)) == 3, ids)
+            for host in hosts:
+                nodes[host].advance(' '.join(ids))
+            for host in ('a', 'b'):
+                nodes[host].until('NODE-UP')
+            for attempt in range(20):
+                try:
+                    for host in ('a', 'b'):
+                        report = query(host, 'ha status')
+                        require(not report['blockers'] and all(not n['resources'] for n in report['nodes']), report)
+                    return ids
+                except RuntimeError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(1)
+
+        ids = start_nodes(1)
+        ssh('witness', 'list', fail=True)
+        store_id = None
+        for host in ('a', 'b'):
+            action(host, 'shared-store')
+            initialized = ssh(host, 'backup init --store shared')
+            matches = re.findall(r'\b[0-9a-f-]{36}\b', initialized)
+            require(len(matches) == 1 and store_id in (None, matches[0]), initialized)
+            store_id = matches[0]
+            action(host, 'disk-only-store ' + store_id)
+
+        identities, resources, macs, ledgers = {}, {}, {}, {}
+
+        def inspect(host, name, state):
+            vm = query(host, 'inspect ' + name)['instance']
+            require(vm['state'] == state and (vm['firecracker_pid'] > 1) == (state == 'ready'), vm)
+            identity = tuple(vm[k] for k in ('id', 'network_cidr', 'guest_ip', 'guest_network', 'created_by_user'))
+            require(identities.setdefault(name, identity) == identity, vm)
+            return vm
+
+        def proof(host, name):
+            inspect(host, name, 'ready')
+            logs = ssh(host, f'logs {name} serial')
+            acks = re.findall(r'HA-ACK ([0-9a-f-]{36}) ([0-9a-f:]{17}) ([0-9a-f]{64}) ([0-9a-f]{64})', logs)
+            require(acks, logs)
+            boot_id, mac, root, db = acks[-1]
+            ledger = ledgers.setdefault(name, [])
+            require(boot_id not in ledger and macs.setdefault(name, mac) == mac, acks)
+            ledger.append(boot_id)
+            digest = hashlib.sha256(''.join(x + '\n' for x in ledger).encode()).hexdigest()
+            require(root == db == digest, (host, name, ledger, acks))
+            print('HA-LEDGER', host, name, ledger, digest, flush=True)
+            return digest
+
+        def change(host, name, cmd, generation, race=False):
+            request = str(uuid4())
+            command = f'--json ha {cmd} --request-id {request}'
+            if race:
+                send(host, 'lose ' + command, 'switch')
+                action(host, f'ha-marker {name} HA-STOP {ledgers[name][-1]}')
+                send(host, 'start ' + name, 'start')
+                # The competing command waits for the instance lock. Either
+                # channel may deliver its result first after the release.
+                replies = {}
+                for _ in range(2):
+                    _, tag, data = client.until('RESULT ', timeout=200).split(' ', 2)
+                    replies[tag] = json.loads(data)
+                require(replies.get('switch') == ['<nil>', 'reply lost'] and
+                        replies['start'][0] == 'Process exited with status 1' and 'HA' in replies['start'][1], replies)
+            else:
+                receipt = json.loads(ssh(host, command))
+            op = query(host, 'ha operation ' + request)
+            if race:
+                receipt = json.loads(ssh(host, command))
+            require(receipt == op and op['operation_id'] == request and op['action'] == cmd.split()[0] and
+                    op['name'] == name and op['instance_id'] == identities[name][0] and
+                    op['phase'] == 'completed' and op['generation'] == generation and
+                    resources.setdefault(name, op['resource_id']) == op['resource_id'], op)
+
+        def owned(owner, name, generation):
+            status = query(owner, 'ha status ' + name)
+            require(status['phase'] == 'owned' and status['generation'] == generation and
+                    status['resource_id'] == resources[name], status)
+
+        def placement(owners):
+            report = query('a', 'ha status')
+            require(not report['blockers'] and not report.get('warnings'), report)
+            for node in report['nodes']:
+                expected = {'srv-' + resources[vm]: 'Primary' if owner == node['host'] else 'Secondary'
+                            for vm, owner in owners.items()}
+                require({r['name']: r['role'] for r in node['resources']} == expected, node)
+                for resource in node['resources']:
+                    volumes = resource['volumes']
+                    disk = 'Diskless' if node['host'] == 'witness' else 'UpToDate'
+                    require({v['number'] for v in volumes} == {0, 1} and
+                            all(v['quorum'] == 'yes' and v['disk'] == disk for v in volumes), node)
+
+        def backup_id(output):
+            match = re.search(r'backup-id: (\S+)', output)
+            require(match, output)
+            return match[1]
+
+        def backup(host):
+            return backup_id(ssh(host, 'backup create alpha --store shared --wait'))
+
+        def fenced(host, name):
+            error = ssh(host, 'start ' + name, fail=True)
+            require('HA' in error, error)
+            inspect(host, name, 'stopped')
+
+        # Enable A first so B's allocator must respect A's reserved /30.
+        pairs = [('alpha', 'a', 'b'), ('beta', 'b', 'a')]
+        for name, host, peer in pairs:
+            ssh(host, f'new {name} --guest-network host --ram 128M --cpus 1 --rootfs-size 80M')
+            ssh(host, 'stop ' + name)
+            ssh(host, f'volume create {name} db --size 16M')
+            ssh(host, 'start ' + name)
+            proof(host, name)
+            ssh(host, 'stop ' + name)
+            plan = query(host, f'ha plan {name} --to {peer}')
+            require(not plan['blockers'] and len(plan['volumes']) == 2, plan)
+            if name == 'alpha':
+                action(host, 'ha-snapshot')
+            change(host, name, f'enable {name} --to {peer}', 1)
+            owned(host, name, 1)
+        require(resources['alpha'] != resources['beta'] and macs['alpha'] != macs['beta'], resources)
+        placement({'alpha': 'a', 'beta': 'b'})
+        first = backup('a')
+        ssh('a', 'start alpha')
+        proof('a', 'alpha')
+        # A conflicting path on B must reject a live handoff before A
+        # stops or binds a new generation. Then retry with a fresh ID.
+        pid = inspect('a', 'alpha', 'ready')['firecracker_pid']
+        action('b', 'ha-block-target')
+        ssh('a', f'ha switch alpha --to b --generation 1 --request-id {uuid4()}', fail=True)
+        action('b', 'ha-unblock-target')
+        owned('a', 'alpha', 1)
+        require(inspect('a', 'alpha', 'ready')['firecracker_pid'] == pid, pid)
+        ssh('a', 'stop alpha')
+        ssh('a', 'start alpha')
+        proof('a', 'alpha')
+        for name, host, peer in pairs:
+            live = name == 'alpha'
+            change(host, name, f'switch {name} --to {peer} --generation 1', 2, race=live)
+            owned(peer, name, 2)
+            fenced(host, name)
+            if not live:
+                inspect(peer, name, 'stopped')
+                ssh(peer, 'start ' + name)
+            proof(peer, name)
+        placement({'alpha': 'b', 'beta': 'a'})
+        for name, host, peer in pairs:
+            ssh(peer, 'stop ' + name)
+            fenced(host, name)
+            stale = ssh(peer, f'ha switch {name} --to {host} --generation 1 --request-id {uuid4()}', fail=True)
+            require('generation' in stale or 'HA binding' in stale, stale)
+            owned(peer, name, 2)
+
+        def reboot(epoch):
+            # Keep the control plane and backup store alive. Replace all three
+            # kernels and runners while preserving only each node's own disks.
+            for host in hosts:
+                action(host, 'ha-sync')
+            for host in hosts:
+                nodes[host].proc.kill()
+            for host in hosts:
+                require(nodes[host].proc.wait(timeout=10) == -9, host)
+            require(start_nodes(epoch) == ids, 'tsnet identity changed across reboot')
+            for host in ('a', 'b'):
+                action(host, 'disk-only-store ' + store_id)
+
+        reboot(2)
+        for name, host, peer in pairs:
+            fenced(host, name)
+            fenced(peer, name)
+            change(peer, name, f'recover {name} --generation 2', 2)
+            owned(peer, name, 2)
+            ssh(peer, 'start ' + name)
+            digest = proof(peer, name)
+            ssh(peer, 'stop ' + name)
+            if name == 'alpha':
+                saved = digest
+        placement({'alpha': 'b', 'beta': 'a'})
+
+        second = backup('b')
+        rows = query('b', 'backup list alpha --store shared')['backups']
+        require(first != second and {row['id'] for row in rows} == {first, second} and
+                all(row['series_id'] == identities['alpha'][0] and row['source_bytes'] == 96 << 20
+                    for row in rows), rows)
+        ssh('b', f'backup restore {second} recovered --storage btrfs --store shared --wait')
+        restored = inspect('b', 'recovered', 'stopped')
+        require(restored['guest_network'] == 'external-only' and restored['id'] != identities['alpha'][0] and
+                restored['guest_ip'] != identities['alpha'][2], restored)
+        nodes['b'].advance('ha-restore')
+        for _ in range(2):
+            require(nodes['b'].until('HA-RESTORED ').split()[1] == saved, 'restored ledger differs')
+        nodes['b'].until('DONE ha-restore')
+
+        def lost_acquire(source, target, generation, cold=False):
+            # Prevent the releasing daemon from consuming the acquisition
+            # reply, not just the admin from reading the final receipt.
+            request = str(uuid4())
+            switch = f'ha switch alpha --to {target} --generation {generation} --request-id {request}'
+            send(source, switch, 'abandon')
+            action(target, 'ha-marker alpha HA-PREV ' + ledgers['alpha'][-1])
+            action(source, 'ha-freeze')
+            for _ in range(60):
+                vm = query(target, 'inspect alpha')['instance']
+                if vm['state'] == 'ready':
+                    break
+                time.sleep(.25)
+            proof(target, 'alpha')
+            action(source, 'kill-source')
+            action(source, 'restart-source')
+            interrupted = after_restart(source, 'ha operation ' + request)
+            require(interrupted['phase'] == 'recovery_required' and interrupted['step'] == 'released', interrupted)
+            fenced(source, 'alpha')
+            generation += 1
+            owned(target, 'alpha', generation)
+            if cold:
+                # Test switch-back while DRBD is still healthy, then lose
+                # all kernel state before attempting recovery.
+                ssh(target, 'stop alpha')
+                for cmd in (f'switch alpha --to {source}', 'recover alpha'):
+                    if cmd == 'recover alpha':
+                        reboot(3)
+                        fenced(target, 'alpha')
+                    ssh(target, f'ha {cmd} --generation {generation} --request-id {uuid4()}', fail=True)
+                    owned(target, 'alpha', generation)
+                    require(query(source, 'ha operation ' + request) == interrupted, interrupted)
+            confirmed = query(source, switch)
+            require(confirmed['phase'] == 'completed' and confirmed['step'] == 'standby' and
+                    confirmed['generation'] == generation and confirmed['operation_id'] == request, confirmed)
+            owned(target, 'alpha', generation)
+            if not cold:
+                require(inspect(target, 'alpha', 'ready')['firecracker_pid'] == vm['firecracker_pid'], vm)
+
+        ssh('b', 'start alpha')
+        proof('b', 'alpha')
+        lost_acquire('b', 'a', 2)
+        ssh('a', 'stop alpha')
+        change('a', 'beta', 'switch beta --to b --generation 2', 3)
+        owned('b', 'beta', 3)
+        fenced('a', 'beta')
+        inspect('b', 'beta', 'stopped')
+        placement({'alpha': 'a', 'beta': 'b'})
+
+        def retire(host, name, generation):
+            change(host, name, f'disable {name} --pool local --generation {generation}', generation)
+            change(host, name, f'purge {resources[name]} --generation {generation}', generation)
+            ssh(host, 'start ' + name)
+            proof(host, name)
+            ssh(host, 'stop ' + name)
+
+        retire('b', 'beta', 3)
+        ssh('a', 'start alpha')
+        proof('a', 'alpha')
+        lost_acquire('a', 'b', 3, cold=True)
+        change('b', 'alpha', 'recover alpha --generation 4', 4)
+        change('b', 'alpha', 'switch alpha --to a --generation 4', 5)
+        owned('a', 'alpha', 5)
+        change('a', 'alpha', 'switch alpha --to b --generation 5', 6)
+        placement({'alpha': 'b'})
+        # B's return images were empty at materialization. Only the copied
+        # replicas can supply the complete ledger on the first local start.
+        retire('b', 'alpha', 6)
+        placement({})
+
+        # Roll back only srv's SQLite state. The old local images and the
+        # runner's durable fence on A must survive disable and purge on B.
+        action('a', 'ha-old-db')
+        stale = after_restart('a', 'ha status alpha')
+        require(stale['phase'] == 'unbound', stale)
+        inspect('a', 'alpha', 'stopped')
+        fenced('a', 'alpha')
+        action('a', 'ha-current-db')
+        after_restart('a', 'list')
+
+        # Bind the hourly policy at re-enable. Move the stopped VM within
+        # one slot, then require the new owner to publish the next slot.
+        for host in ('a', 'b'):
+            action(host, 'ha-policy')
+        old = resources.pop('alpha')
+        plan = query('b', 'ha plan alpha --to a')
+        require(not plan['blockers'] and plan['nodes'][0]['retained_instance_id'] == identities['alpha'][0], plan)
+        change('b', 'alpha', 'enable alpha --to a', 1)
+        require(resources['alpha'] != old, resources)
+        owned('b', 'alpha', 1)
+
+        def scheduled(host, slot):
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline:
+                rows = query(host, 'backup schedule')['instances']
+                row = next(r for r in rows if r['name'] == 'alpha')
+                if row.get('job_id') and 'last_restore_test' in row and 'problem' not in row:
+                    backups = query(host, 'backup list alpha --store shared')['backups']
+                    matches = [r for r in backups if r.get('slot') == slot]
+                    if matches:
+                        result = backup_id(ssh(host, 'backup watch ' + row['job_id']))
+                        require(len(matches) == 1 and matches[0]['id'] == result and
+                                matches[0]['series_id'] == identities['alpha'][0], matches)
+                        return result
+                time.sleep(2)
+            raise RuntimeError(row)
+
+        slot = (int(time.time()) // 3600 + 1) * 3600
+        for host in hosts:
+            action(host, f'backup-clock {slot + 60}')
+        published = scheduled('b', slot)
+        change('b', 'alpha', 'switch alpha --to a --generation 1', 2)
+        owned('a', 'alpha', 2)
+        standby = query('b', 'backup schedule')['instances']
+        require(all(row['name'] != 'alpha' for row in standby), standby)
+        require(scheduled('a', slot) == published, published)
+        for host in hosts:
+            action(host, f'backup-clock {slot + 3660}')
+        require(scheduled('a', slot + 3600) != published, published)
+        retire('a', 'alpha', 2)
+        placement({})
+        print('PASS ha-cluster', flush=True)

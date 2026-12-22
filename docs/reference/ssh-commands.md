@@ -397,16 +397,15 @@ The peer reserves the VM name, subnet, MAC address, tailnet node ID (if any)
 and backup series until `disable` retires the replicas. Both data hosts
 allocate fresh LVs. The witness stores no guest data.
 After the first sync the source copies and reads back every disk, including
-detached volumes. Budget for the full logical size, including holes. Only the original
-host can start the VM. `start` requires the same host boot and a synchronized
-set. No command in this release switches the owner or recovers a rebooted host.
+detached volumes. Budget for the full logical size, including holes. Only the
+current owner can start the VM. `start` requires the same host boot and a
+synchronized set.
 
 Use fixed memory and matching boot files, network settings and policies.
 Raw devices, excluded disks, local integration bindings, Wazuh enrollment and
-active scheduled backup policies block enablement. While bound, srv blocks
-local and offsite backups, storage changes, RAM snapshots, policy and
-integration changes, and automatic restarts. Replication does not protect
-against accidental deletion in the VM.
+policies that require a live freeze block enablement. While bound, srv blocks
+local backups, storage changes, RAM snapshots, policy and integration changes,
+and automatic restarts. Replication does not protect against accidental deletion.
 
 `disable` overwrites the local originals from the current Primary, verifies
 the result and retires the replicas. `purge` requires the same stopped VM and
@@ -415,6 +414,11 @@ the retired disk IDs and sizes, including detached volumes. Local writes after
 `disable` are allowed. Run `purge` before resizing or removing any disks.
 Use the resource ID from `ha operation`, not the VM name.
 
+If the standby previously ran this VM, its local disks are stale. It keeps
+the name and blocks local starts even after `purge`. You can enable HA again
+for the same VM with matching disks. The standby checks its local disk IDs
+and bindings before accepting the new resource. It never boots those originals.
+
 After a disconnect, query `ha operation` on the accepting host. Reusing the
 same request ID returns the receipt, without repeating the write. If the
 local backup failed before any replica operation (`failed`), correct the
@@ -422,6 +426,47 @@ backup problem and use a new request ID. If the phase is `recovery_required`,
 preserve the journals, originals and replicas.
 Compare all three nodes before manual repair. Never force another promotion
 or remove a start fence to bypass an incomplete copy.
+
+### Switch owners or recover after a reboot
+
+Run `switch` on the current owner. Both data hosts and the witness must be
+reachable. Use the current generation from `ha status NAME` and a fresh UUID.
+
+```sh
+ssh a -- --json ha status pg
+ssh a ha switch pg --to b --generation 1 --request-id "$switch_id"
+ssh b ha operation "$switch_id"
+ssh b -- --json ha status pg
+```
+
+B first checks the guest configuration, disks and available memory. It reserves
+RAM before A stops the guest. If B rejects preparation, A retains ownership.
+The switch stops a running guest, demotes A, then lets B promote only after
+it reads A's durable release over a separate authenticated connection. B boots
+the guest once. A stopped guest stays stopped. Generation 2 now belongs to B.
+For a switch receipt, `source` names the new owner and `target` the old one.
+If A reports `recovery_required` at `released`, repeat the exact command on A.
+This only checks B's receipt. It cannot promote, start or switch back.
+Confirm the receipt before requesting `recover`, `disable` or another switch
+on B, even if B has rebooted.
+
+After a host reboot, stop the guest if needed and run the following on the
+last confirmed owner. This retains the generation and leaves the guest stopped.
+It cannot take over for an unreachable peer or repair an interrupted switch.
+
+```sh
+ssh b ha recover pg --generation 2 --request-id "$recover_id"
+ssh b start pg
+```
+
+For offsite backups, schedule a maintenance window and stop the VM yourself.
+`backup schedule` reports a due backup on a running owner. It never stops the VM.
+Only the stopped owner can back up a bound VM. Both hosts must resolve the same
+policy and initialized store for scheduled backups. Each capture reads all
+DRBD devices in full, including detached disks. The store deduplicates chunks
+in the same backup series across switches. Restore under a different name.
+The new VM stays stopped and uses `external-only` networking. Check credentials
+on the copied guest disks before starting it. The restore does not scrub them.
 
 ## Admin and host commands
 

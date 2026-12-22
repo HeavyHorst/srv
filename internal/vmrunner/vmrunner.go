@@ -469,6 +469,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(haInventoryEndpoint, s.handleHAInventory)
 	mux.HandleFunc(haSourceEndpoint, s.handleHASource)
 	mux.HandleFunc(haApplyEndpoint, s.handleHAApply)
+	mux.HandleFunc(haBackupEndpoint, s.handleHABackup)
 	mux.HandleFunc(blockEndpoint, s.handleBlockVolume)
 	mux.HandleFunc(snapshotBlocksEndpoint, s.handleSnapshotBlocks)
 	mux.HandleFunc(backupBlocksEndpoint, s.handleBackupBlocks)

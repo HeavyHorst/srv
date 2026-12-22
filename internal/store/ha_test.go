@@ -95,7 +95,7 @@ func TestHAConcurrentAdmission(t *testing.T) {
 	}
 }
 
-func beginTestHA(t *testing.T, s *Store) HAOperation {
+func beginTestHA(t testing.TB, s *Store) HAOperation {
 	t.Helper()
 	inst := testInstance("pg", model.StateStopped, time.Now().UTC())
 	inst.ID = uuid.NewString()
@@ -109,7 +109,7 @@ func beginTestHA(t *testing.T, s *Store) HAOperation {
 	return op
 }
 
-func advanceTestHA(t *testing.T, s *Store, op HAOperation, steps ...string) HAOperation {
+func advanceTestHA(t testing.TB, s *Store, op HAOperation, steps ...string) HAOperation {
 	t.Helper()
 	for _, step := range steps {
 		phase := "running"

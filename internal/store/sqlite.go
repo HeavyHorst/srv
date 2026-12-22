@@ -78,6 +78,18 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := insertInstance(ctx, tx, inst); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func insertInstance(ctx context.Context, tx *sql.Tx, inst model.Instance) error {
 	if inst.RootFSBinding != (model.RootFSBinding{}) || inst.RootFSMove != "" {
 		return errors.New("new instances must start with a rootfs image")
 	}
@@ -85,12 +97,7 @@ func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
 		return fmt.Errorf("invalid guest network %q", inst.GuestNetwork)
 	}
 	normalizeInstanceMemory(&inst)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `
+	_, err := tx.ExecContext(ctx, `
 		INSERT INTO instances (
 			id, backup_series_id, name, state, created_at, updated_at, created_by_user, created_by_node,
 			vcpu_count, memory_mib, memory_mode, memory_pool_id, rootfs_size_bytes,
@@ -141,7 +148,7 @@ func (s *Store) CreateInstance(ctx context.Context, inst model.Instance) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // UpdateRootFS advances the caller's checkpoint only if the stopped VM still
@@ -826,9 +833,6 @@ func (s *Store) migrate(ctx context.Context) error {
 			resource_id TEXT NOT NULL UNIQUE,
 			operation_id TEXT NOT NULL UNIQUE REFERENCES ha_operations(id)
 		);`,
-		`CREATE TRIGGER IF NOT EXISTS ha_reserved_name BEFORE INSERT ON instances
-		WHEN EXISTS (SELECT 1 FROM ha_bindings WHERE name=NEW.name OR instance_id=NEW.id)
-		BEGIN SELECT RAISE(ABORT, 'HA reservation excludes instance creation'); END;`,
 		`CREATE TRIGGER IF NOT EXISTS ha_bound_instance BEFORE DELETE ON instances
 		WHEN EXISTS (SELECT 1 FROM ha_bindings WHERE name=OLD.name OR instance_id=OLD.id)
 		BEGIN SELECT RAISE(ABORT, 'HA binding excludes instance deletion'); END;`,
@@ -917,6 +921,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.ensureColumn(ctx, "ha_operations", "payload", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn(ctx, "ha_operations", "previous_id", "TEXT REFERENCES ha_operations(id)"); err != nil {
+		return err
+	}
 	for _, name := range []string{"backup_series_id", "migration_peer", "offsite_binding"} {
 		if err := s.ensureColumn(ctx, "import_receipts", name, "TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err
@@ -961,13 +968,30 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	for _, stmt := range []string{
-		`CREATE UNIQUE INDEX IF NOT EXISTS ha_active_resource_action ON ha_operations(resource_id, action) WHERE phase <> 'failed';`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS ha_once_per_resource ON ha_operations(resource_id, action)
+		WHERE phase <> 'failed' AND action IN ('enable','disable','purge');`,
+		`DROP INDEX IF EXISTS ha_active_resource_action;`,
 		`DROP INDEX IF EXISTS ha_resource_action;`,
 		`CREATE TABLE IF NOT EXISTS ha_standbys (
 			resource_id TEXT PRIMARY KEY REFERENCES ha_bindings(resource_id),
 			network_cidr TEXT NOT NULL UNIQUE, guest_mac TEXT NOT NULL COLLATE NOCASE UNIQUE,
 			tailnet_node_id TEXT UNIQUE, backup_series TEXT NOT NULL UNIQUE
 		);`,
+		// Only MaterializeHA can consume the standby claim before inserting
+		// the row. Other writers see either the claim or the instance.
+		`CREATE TRIGGER IF NOT EXISTS ha_reserved_instance BEFORE INSERT ON instances
+		WHEN EXISTS (SELECT 1 FROM ha_bindings b WHERE (b.name=NEW.name OR b.instance_id=NEW.id)
+			AND NOT (b.name=NEW.name AND b.instance_id=NEW.id AND NEW.state='stopped' AND NEW.kind='vm'
+			AND EXISTS (SELECT 1 FROM ha_operations WHERE id=b.operation_id AND action='switch' AND phase='running' AND step='prepared')
+			AND NOT EXISTS (SELECT 1 FROM ha_standbys WHERE resource_id=b.resource_id)))
+		BEGIN SELECT RAISE(ABORT, 'HA reservation excludes instance creation'); END;`,
+		`DROP TRIGGER IF EXISTS ha_reserved_name;`,
+		`CREATE TRIGGER IF NOT EXISTS ha_retired_standby BEFORE UPDATE OF state ON instances
+		WHEN OLD.state='deleted' AND NEW.state<>'deleted' AND EXISTS (
+			SELECT 1 FROM ha_operations d JOIN ha_operations p ON p.id=d.previous_id
+			WHERE d.instance_id=OLD.id AND d.name=OLD.name AND d.action='disable'
+			AND d.phase='completed' AND d.step='retired' AND p.step='standby')
+		BEGIN SELECT RAISE(ABORT, 'cannot revive retired HA standby'); END;`,
 		`CREATE TRIGGER IF NOT EXISTS ha_release_standby AFTER DELETE ON ha_bindings
 		BEGIN DELETE FROM ha_standbys WHERE resource_id=OLD.resource_id; END;`,
 		`CREATE TRIGGER IF NOT EXISTS ha_standby_conflict BEFORE INSERT ON ha_standbys

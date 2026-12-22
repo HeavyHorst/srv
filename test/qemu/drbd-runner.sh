@@ -12,9 +12,16 @@ ip link set eth0 up
 mount -t cgroup2 none /sys/fs/cgroup
 mkdir -p /var/lib/drbd /var/lock /var/run/drbd /etc/drbd.d /jailer
 echo 'global { usage-count no; }' >/etc/drbd.conf
+boot=1
+if grep -qw srv.boot=2 /proc/cmdline; then boot=2; fi
 if [ "$node" = witness ]; then
-    [ ! -e /dev/vda ]
+    # Journal only: no PV or DRBD backing device on the witness.
+    state=vda
+    [ "$(cat /sys/block/vda/serial)" = srv-test-witness-log ]
+    [ ! -e /dev/vdb ]
 else
+    state=vdb
+    [ "$(cat /sys/block/vdb/serial)" = "srv-test-$node-images" ]
     [ "$(cat /sys/block/vda/serial)" = "srv-test-$node-pv" ]
     /sbin/modprobe dm_mod
     mkdir -p /etc/lvm /etc/srv /run/lock/lvm /usr
@@ -23,17 +30,26 @@ else
 activation { udev_sync=0 udev_rules=0 monitoring=0 }
 backup { backup=0 archive=0 }
 EOF
-    vgcreate vg /dev/vda
     /sbin/modprobe dm_thin_pool
-    lvcreate --type thin-pool -L 224M -n pool vg
+    if [ "$boot" = 1 ]; then
+        vgcreate vg /dev/vda
+        lvcreate --type thin-pool -L 224M -n pool vg
+    else
+        lvm vgchange -ay vg
+    fi
     echo '{"pools":{"fast":"vg","thin":"vg/pool"}}' >/etc/srv/volumes.json
     chmod 600 /etc/srv/volumes.json
 fi
-if [ "$node" = a ]; then
-    [ "$(cat /sys/block/vdb/serial)" = srv-test-a-images ]
-    /sbin/modprobe btrfs
-    mkfs.btrfs -q /dev/vdb
-    mount -t btrfs /dev/vdb /disk
+/sbin/modprobe btrfs
+if [ "$boot" = 1 ]; then mkfs.btrfs -q /dev/$state; fi
+mount -t btrfs /dev/$state /disk
+mkdir -p /disk/instances /disk/jailer
+mount --bind /disk/jailer /jailer
+if [ "$node" != witness ]; then
+    # The original Thin and Thick disks still need their local claims when
+    # disable restores them after a cold boot. Never synthesize new claims.
+    mkdir -p /disk/instances/demo /disk/srv-block /var/lib/srv-block
+    mount --bind /disk/srv-block /var/lib/srv-block
     if [ -f /runner.img ]; then
         /sbin/modprobe tun
         /sbin/modprobe "$(cat /kvm-module)"
@@ -43,12 +59,16 @@ if [ "$node" = a ]; then
         ip link set tap-demo up
     fi
 fi
-mkdir /disk/instances
 if ! /ha-runner "$node"; then
     if [ -f /disk/instances/demo/serial.log ]; then tail -40 /disk/instances/demo/serial.log; fi
     drbdsetup events2 --now all
     dmesg | grep -i drbd | tail -60
     exit 1
+fi
+if [ "$boot" = 1 ] && grep -qw srv.cut=switch /proc/cmdline; then
+    sync
+    echo "SRV-REBOOT $node"
+    exit 0
 fi
 if [ "$node" != witness ]; then
     remaining=$(lvs --noheadings -o lv_name vg | awk '$1 != "pool" {print $1}' | sort)

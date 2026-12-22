@@ -107,6 +107,7 @@ type commandActionJSON struct {
 
 type instanceSummaryJSON struct {
 	Name            string `json:"name"`
+	HA              string `json:"ha,omitempty"`
 	Kind            string `json:"kind"`
 	GuestNetwork    string `json:"guest_network,omitempty"`
 	Image           string `json:"image"`
@@ -131,6 +132,7 @@ type inspectResponseJSON struct {
 
 type inspectInstanceJSON struct {
 	ID                  string          `json:"id"`
+	HA                  string          `json:"ha,omitempty"`
 	BackendID           string          `json:"backend_id"`
 	ImportPhase         string          `json:"import_phase,omitempty"`
 	BootstrapGeneration *int64          `json:"bootstrap_generation,omitempty"`
@@ -1096,7 +1098,7 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 	switch args[0] {
 	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "migrate", "project-template":
 	case "ha":
-		if len(args) < 2 || (args[1] != "enable" && args[1] != "disable" && args[1] != "purge") {
+		if len(args) < 2 || (args[1] != "enable" && args[1] != "disable" && args[1] != "purge" && args[1] != "switch" && args[1] != "recover") {
 			return func() {}
 		}
 	case "orb":
@@ -1525,12 +1527,20 @@ func (a *App) cmdList(ctx context.Context, actor model.Actor, outFormat outputFo
 		}
 	}
 	instances = filtered
+	ha, err := a.store.HAStates(ctx)
+	if err != nil {
+		return commandFailure(1, err)
+	}
 	if outFormat == outputFormatJSON {
 		payload := struct {
 			Instances []instanceSummaryJSON `json:"instances"`
 		}{Instances: make([]instanceSummaryJSON, 0, len(instances))}
 		for _, inst := range instances {
 			item := instanceSummaryPayload(a.cfg, inst, false)
+			item.HA = ha[inst.ID]
+			if item.HA != "" && item.HA != "owned" {
+				item.Connect = ""
+			}
 			migration, err := a.store.GetMigration(ctx, inst.ID)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return commandResult{stderr: err.Error() + "\n", exitCode: 1}, err
@@ -1557,6 +1567,9 @@ func (a *App) cmdList(ctx context.Context, actor model.Actor, outFormat outputFo
 		}
 		if kind == "all" {
 			row = append(row, inst.KindName())
+		}
+		if state := ha[inst.ID]; state != "" {
+			row[1] += " (HA: " + state + ")"
 		}
 		rows = append(rows, row)
 	}
@@ -1625,8 +1638,13 @@ func (a *App) cmdInspect(ctx context.Context, actor model.Actor, args []string, 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return commandResult{stderr: err.Error() + "\n", exitCode: 1}, err
 	}
+	ha, err := a.store.HAStates(ctx)
+	if err != nil {
+		return commandFailure(1, err)
+	}
 	if outFormat == outputFormatJSON {
 		payload := a.inspectPayload(inst, poolName, integrations, events)
+		payload.Instance.HA = ha[inst.ID]
 		payload.Instance.MigrationPhase, payload.Instance.MigrationTarget = migration.Phase, migration.Target
 		imported, err := a.store.GetImportReceipt(ctx, inst.ID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -1650,6 +1668,9 @@ func (a *App) cmdInspect(ctx context.Context, actor model.Actor, args []string, 
 	fmt.Fprintf(&b, "image: %s\n", inst.ImageName())
 	fmt.Fprintf(&b, "state: %s\n", inst.State)
 	fmt.Fprintf(&b, "kind: %s\n", inst.KindName())
+	if state := ha[inst.ID]; state != "" {
+		fmt.Fprintf(&b, "ha: %s\n", state)
+	}
 	if inst.GuestNetwork != "" {
 		fmt.Fprintf(&b, "guest-network: %s\n", inst.GuestNetwork)
 	}
@@ -3010,6 +3031,8 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"ha operation ID", "Read the local HA operation journal without retrying the request."},
 				{"ha plan NAME --to HOST", "Check HA storage and placement on all three nodes without reserving resources."},
 				{"ha enable NAME --to HOST --request-id ID", "Back up a stopped VM and provision synchronized DRBD replicas."},
+				{"ha switch NAME --to HOST --generation N --request-id ID", "Release a synchronized VM to its peer, preserving its running or stopped state."},
+				{"ha recover NAME --generation N --request-id ID", "Reconcile a stopped HA owner with its standby and witness after reboot."},
 				{"ha disable NAME --pool local --generation N --request-id ID", "Copy the stopped primary back to local storage and retire its replicas."},
 				{"ha purge RESOURCE_ID --generation N --request-id ID", "Verify a fresh local backup and remove retired replicas."},
 				{"pool create <name> --size SIZE", "Create a reserved memory pool."},

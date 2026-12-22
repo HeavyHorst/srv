@@ -1,0 +1,229 @@
+package service
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"srv/internal/config"
+	"srv/internal/model"
+	"srv/internal/offsite"
+	"srv/internal/provision"
+	"srv/internal/store"
+	"srv/internal/vmrunner"
+)
+
+func TestBackupScheduleHAWindow(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s, err := offsite.Open(offsite.Config{Directory: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.Initialize(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "stores.json")
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(`{"s":{"directory":%q,"store_id":%q}}`, dir, id)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "backup-policies.json"), []byte(`{"default":"daily","policies":{"daily":{"store":"s","every_hours":24,"keep_days":30,"restore_test_days":7}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := offsite.ReadSchedule(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm := serviceTestInstance("guest", model.StateStopped, time.Now())
+	vm.ID, vm.RootFSSizeBytes = uuid.NewString(), 512
+	p, err := plan.Resolve(path, vm.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var captures, probes atomic.Int32
+	host := func(name string) *App {
+		a := &App{store: newServiceTestStore(t), cfg: loadServiceTestConfig(t, nil), log: slog.Default()}
+		t.Cleanup(a.backupJobs.shutdown)
+		a.cfg.Hostname, a.cfg.HA = name, &config.HA{}
+		a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+			var b struct {
+				Nonce string
+				Probe bool
+			}
+			if r.URL.Path != "/vm/ha-backup-v1" || json.NewDecoder(r.Body).Decode(&b) != nil {
+				t.Error(r.URL.Path)
+				return
+			}
+			if unlock := a.acquireInstance(vm.Name, false); unlock != nil {
+				unlock()
+				t.Error("capture or maintenance without lock")
+			}
+			if b.Probe {
+				probes.Add(1)
+			} else {
+				captures.Add(1)
+				_, _ = io.WriteString(w, strings.Repeat("R", 512))
+			}
+			_, _ = io.WriteString(w, b.Nonce)
+		})
+		a.provisioner, err = provision.New(a.cfg, a.log, a.store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	a, b := host("a"), host("b")
+	status := func(app *App) []scheduleRow {
+		t.Helper()
+		r, err := app.showBackupSchedule(ctx, path, false, outputFormatJSON)
+		var report struct{ Instances []scheduleRow }
+		if err != nil || json.Unmarshal([]byte(r.stdout), &report) != nil {
+			t.Fatal(r, err)
+		}
+		return report.Instances
+	}
+	if err := a.store.CreateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	op, _, err := a.store.BeginHAEnable(ctx, store.HAEnableRequest{ID: uuid.NewString(), Actor: "admin", Name: vm.Name, InstanceID: vm.ID, Source: "a", Target: "b", Topology: a.cfg.HA.Digest()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := json.RawMessage(fmt.Sprintf(`{"name":%q,"instance_id":%q,"root_bytes":512,"backup_series":%q,"boot":{"backup_policy":%q}}`, vm.Name, vm.ID, vm.ID, p.Hash))
+	q := vmrunner.HARequest{Name: vm.Name, InstanceID: vm.ID, Generation: op.Generation, Set: vmrunner.HASet{ResourceID: op.ResourceID, Topology: op.Topology, ConfigHash: fmt.Sprintf("%x", sha256.Sum256(c)), Sizes: []int64{512}}, Disks: []vmrunner.HADisk{{ID: vmrunner.RootClaimID(vm.ID), Attached: true, Block: vmrunner.BlockVolume{SizeBytes: 512}}}}
+	if err := b.store.BeginHAStandby(ctx, op, store.HAStandbyIdentity{CIDR: vm.NetworkCIDR, MAC: vm.GuestMAC, BackupSeries: vm.BackupSeries()}); err != nil {
+		t.Fatal(err)
+	}
+	advance := func(app *App, op store.HAOperation, steps ...string) store.HAOperation {
+		t.Helper()
+		q.Generation, q.OperationID = op.Generation, op.ID
+		payload, err := json.Marshal(haBinding{Config: c, Request: q})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range steps {
+			phase := "running"
+			if step == "owned" || step == "standby" {
+				phase = "completed"
+			}
+			op, err = app.store.AdvanceHA(ctx, op, step, phase, string(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		return op
+	}
+	peer := advance(b, op, "reserved", "allocated", "configured", "ready", "standby")
+	op = advance(a, op, "reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
+	for _, state := range []string{model.StateReady, model.StateStopped} {
+		vm.State = state
+		if err := a.store.UpdateInstance(ctx, vm); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.backupTick(ctx, path); err != nil {
+			t.Fatal(err)
+		}
+		if state == model.StateReady && (len(a.backupJobs.jobs) != 0 || probes.Load() != 0) {
+			t.Fatal("scheduled a running owner")
+		}
+		if state == model.StateReady {
+			if rows := status(a); len(rows) != 1 || !strings.Contains(rows[0].Problem, "maintenance window") {
+				t.Fatal(rows)
+			}
+		}
+	}
+	if run := a.backupSchedule.get(vm.ID); run.problem != "" || run.slot == 0 || captures.Load() != 1 || probes.Load() < 2 {
+		t.Fatal(run, captures.Load(), probes.Load())
+	}
+	if _, last, err := s.SeriesStatus(ctx, vm.ID); err != nil || last.IsZero() {
+		t.Fatal(last, err)
+	}
+	switchID := uuid.NewString()
+	op, _, err = a.store.BeginHATransition(ctx, op, switchID, "admin", "switch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, _, err = b.store.BeginHATransition(ctx, peer, switchID, "admin", "switch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer = advance(b, peer, "prepared")
+	if err := b.store.MaterializeHA(ctx, peer, vm, store.VMPolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	checkSkipped := func(app *App) {
+		t.Helper()
+		before := probes.Load()
+		if err := app.backupTick(ctx, path); err != nil || len(status(app)) != 0 || probes.Load() != before || app.backupSchedule.get(vm.ID) != (scheduledRun{}) {
+			t.Fatal("scheduled a standby or pending switch", app.cfg.Hostname, err)
+		}
+	}
+	checkSkipped(a)
+	checkSkipped(b)
+	advance(a, op, "releasing", "released", "standby")
+	advance(b, peer, "acquiring", "owned")
+	checkSkipped(a)
+	// The new host has no local cache, but the previous owner filled this slot.
+	vm.State = model.StateReady
+	if err := b.store.UpdateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	if rows := status(b); len(rows) != 1 || rows[0].Problem != "" || !rows[0].Next.After(time.Now()) {
+		t.Fatal(rows)
+	}
+	vm.State = model.StateStopped
+	if err := b.store.UpdateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	before := probes.Load()
+	if err := b.backupTick(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if run := b.backupSchedule.get(vm.ID); run.problem != "" || run.slot != p.Slot(time.Now()) || probes.Load() <= before || captures.Load() != 1 {
+		t.Fatal("new owner failed to resume the shared slot", run, captures.Load(), probes.Load())
+	}
+	// Age the original generation past retention in this unencrypted store.
+	// Its restore receipt must be replaced before the new owner can expire it.
+	old, tested, err := s.SeriesStatus(ctx, vm.ID)
+	if err != nil || old.ID == "" || tested.IsZero() {
+		t.Fatal(old, tested, err)
+	}
+	key := "manifests/" + old.ID + ".json"
+	data, err := s.Get(ctx, key, 1<<20)
+	var manifest map[string]json.RawMessage
+	if err != nil || json.Unmarshal(data, &manifest) != nil {
+		t.Fatal("cannot read first backup", err)
+	}
+	past := time.Now().UTC().AddDate(0, 0, -31)
+	manifest["created_at"], _ = json.Marshal(past)
+	manifest["slot"], _ = json.Marshal(p.Slot(past))
+	data, err = json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, key, data); err != nil {
+		t.Fatal(err)
+	}
+	b.backupSchedule.set(vm.ID, scheduledRun{})
+	if err := b.backupTick(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	latest, drill, err := s.SeriesStatus(ctx, vm.ID)
+	if err != nil || !drill.After(tested) || latest.ID == old.ID || captures.Load() != 2 {
+		t.Fatal("missing replacement restore test", latest, drill, err, b.backupSchedule.get(vm.ID))
+	}
+	if history, err := s.List(ctx, vm.Name); err != nil || len(history) != 1 || history[0].ID != latest.ID {
+		t.Fatal("new owner did not expire old generation", history, err)
+	}
+}

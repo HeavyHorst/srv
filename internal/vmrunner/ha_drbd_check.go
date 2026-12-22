@@ -108,6 +108,8 @@ func (d haDRBD) checkShow(out string) error {
 	return nil
 }
 
+var errAlreadyPrimary = errors.New("DRBD owner already primary")
+
 func (d haDRBD) checkEvents(out, phase string) error {
 	inv, err := parseDRBDEvents(out)
 	if err != nil {
@@ -117,12 +119,13 @@ func (d haDRBD) checkEvents(out, phase string) error {
 		return errors.New("missing DRBD resource")
 	}
 	r := inv.Resources[0]
-	strict := phase != "down"
-	role := func(id int) string {
-		if phase != "initial" && phase != "down" && id == d.set.Source {
-			return "Primary"
+	attaching := phase == "recover-up" || phase == "attached"
+	strict := phase != "down" && !attaching
+	roleOK := func(id int, role string) bool {
+		if id != d.set.Source || phase == "initial" || phase == "down" || phase == "secondary" || phase == "attached" && id == d.node {
+			return role == "Secondary"
 		}
-		return "Secondary"
+		return role == "Primary" || role == "Secondary" && (attaching || phase == "recover" || phase == "recover-owner")
 	}
 	disk := func(id int) string {
 		if id == 2 {
@@ -133,7 +136,7 @@ func (d haDRBD) checkEvents(out, phase string) error {
 		}
 		return "UpToDate"
 	}
-	if r.Role != role(d.node) || strict && r.Suspended != "no" || len(r.Volumes) != len(d.set.Sizes) || len(r.Connections) != 2 {
+	if !roleOK(d.node, r.Role) || strict && r.Suspended != "no" || len(r.Volumes) != len(d.set.Sizes) || len(r.Connections) != 2 {
 		return errors.New("unexpected DRBD role, suspension or topology")
 	}
 	for peer, state := range r.Connections {
@@ -163,7 +166,7 @@ func (d haDRBD) checkEvents(out, phase string) error {
 		peer, _ := strconv.Atoi(fields["peer-node-id"])
 		switch tokens[1] {
 		case "connection":
-			if fields["role"] != role(peer) && (strict || fields["role"] != "Unknown" || fields["connection"] == "Connected") {
+			if !roleOK(peer, fields["role"]) && (strict || fields["role"] != "Unknown" || fields["connection"] == "Connected") {
 				return fmt.Errorf("unexpected DRBD peer %d role", peer)
 			}
 		case "path":
@@ -184,6 +187,9 @@ func (d haDRBD) checkEvents(out, phase string) error {
 			}
 		}
 	}
+	if phase == "recover-owner" && r.Role == "Primary" {
+		return errAlreadyPrimary
+	}
 	return nil
 }
 
@@ -194,7 +200,7 @@ func drbdClient(id int) string {
 	return "no"
 }
 
-func (d haDRBD) inspect(ctx context.Context, phase string) error {
+func (d haDRBD) checkConfig() error {
 	want, err := d.config()
 	if err != nil {
 		return err
@@ -211,6 +217,13 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 	}
 	if string(b) != want {
 		return errors.New("DRBD config differs from allocation")
+	}
+	return nil
+}
+
+func (d haDRBD) inspect(ctx context.Context, phase string) error {
+	if err := d.checkConfig(); err != nil {
+		return err
 	}
 	out, err := blockCommand(ctx, "drbdsetup", "show", d.name(), "--show-defaults", "--json")
 	if err != nil {
@@ -231,7 +244,8 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 			return errors.New("unexpected DRBD device node")
 		}
 		root := fmt.Sprintf("/sys/dev/block/147:%d/", minor)
-		if phase != "down" {
+		// A disconnected diskless witness may not know the size yet.
+		if phase != "down" && !(d.node == 2 && (phase == "attached" || phase == "recover-up")) {
 			size, err := os.ReadFile(root + "size")
 			if err != nil || strings.TrimSpace(string(size)) != strconv.FormatInt(d.set.Sizes[i]/512, 10) {
 				return fmt.Errorf("unexpected DRBD volume %d usable size", i)
@@ -263,14 +277,14 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 				return err
 			}
 		}
-		if phase == "down" || phase == "demote" {
+		if phase != "synced" {
 			holders, err := os.ReadDir(root + "holders")
 			if err != nil || len(holders) != 0 {
 				return errors.New("DRBD device has holders")
 			}
 		}
 	}
-	if phase == "down" || phase == "demote" || phase == "initial" {
+	if phase != "synced" {
 		if err := checkBlockOpeners(devices, -1, 0); err != nil {
 			return err
 		}

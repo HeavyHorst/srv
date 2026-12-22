@@ -19,14 +19,22 @@ def common_data():
     return hashlib.shake_256(b'srv-cluster').digest(8 << 20)
 
 
-def prepare_cluster(base, root, bench, large):
-    for host in ('front', 'node-a', 'node-b'):
+def prepare_cluster(base, root, bench, large, *, ha=False):
+    for host in ('a', 'b', 'witness') if ha else ('front', 'node-a', 'node-b'):
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root / host], check=True)
-    hosts = [dict(name=h, address=f'node-{h}.srv.test:22', host_key=(root / f'node-{h}.pub').read_text())
-             for h in ('a', 'b')]
-    (root / 'migration.json').write_text(json.dumps([hosts[1]]))
-    (root / 'front.json').write_text(json.dumps(dict(hostname='front', data_dir='/disk', listen_addr=':22',
-                                                    allowed_users=['LOGIN'], hosts=hosts)))
+    if ha:
+        def node(name, ip, **options):
+            return dict(name=name, node_id=f'ID_{name}', address=f'{name}.srv.test:22',
+                        replication_ip=f'192.0.2.{ip}', host_key=(root / f'{name}.pub').read_text().strip(), **options)
+        topology = dict(data=[node('a', 4, pool='thick'), node('b', 5, pool='thick')],
+                        witness=node('witness', 3), port_min=7700, port_max=7710, minor_min=0, minor_max=15)
+        (root / 'ha.template').write_text(json.dumps(topology))
+    else:
+        hosts = [dict(name=h, address=f'node-{h}.srv.test:22', host_key=(root / f'node-{h}.pub').read_text())
+                 for h in ('a', 'b')]
+        (root / 'migration.json').write_text(json.dumps([hosts[1]]))
+        (root / 'front.json').write_text(json.dumps(dict(hostname='front', data_dir='/disk', listen_addr=':22',
+                                                        allowed_users=['LOGIN'], hosts=hosts)))
     shutil.copy2(Path(__file__).with_name('cluster.sh'), root / 'cluster.sh')
     shutil.copy2(Path(__file__).with_name('cluster-receive.sh'), root / 'receive')
     inner = base / 'inner'
@@ -43,9 +51,12 @@ def prepare_cluster(base, root, bench, large):
         subprocess.run(['go', 'build', '-o', root / 'srv-store', './cmd/srv-store'], check=True,
                        cwd=Path(__file__).resolve().parents[2],
                        env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'})
-    shutil.copy2(Path(__file__).with_name('cluster-guest.sh'), inner / 'boot')
-    # Incompressible shared extents make resending a base measurable on the wire.
-    (inner / 'common').write_bytes(common_data())
+    if ha:
+        shutil.copy2(Path(__file__).with_name('ha-guest.sh'), inner / 'boot')
+    else:
+        shutil.copy2(Path(__file__).with_name('cluster-guest.sh'), inner / 'boot')
+        # Incompressible shared extents make resending a base measurable on the wire.
+        (inner / 'common').write_bytes(common_data())
     subprocess.run(['mkfs.ext4', '-q', '-F', '-d', inner, root / 'new.img', '64M'], check=True)
 
 

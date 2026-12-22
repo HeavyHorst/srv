@@ -8,6 +8,14 @@ args=$($bb cat /proc/cmdline)
 case "$args" in
     *drbd.layout=runner*)
         [ ! -e /dev/vdd ]
+        for arg in $args; do
+            case "$arg" in drbd.previous=*)
+                previous=${arg#*=}
+                [ "$($bb cat /root-marker)" = "root:$previous" ]
+                [ "$($bb head -c 41 /dev/vdb)" = "data:$previous" ]
+                [ "$($bb head -c 41 /dev/vdc)" = "thin:$previous" ];;
+            esac
+        done
         token=$($bb cat /proc/sys/kernel/random/uuid)
         printf 'root:%s' "$token" >/root-marker
         printf 'data:%s' "$token" >/dev/vdb

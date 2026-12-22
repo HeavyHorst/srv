@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,57 @@ import (
 
 func testHAFence() haStartFence {
 	return haStartFence{Name: "demo", InstanceID: uuid.NewString(), ResourceID: uuid.NewString(), RequestID: uuid.NewString()}
+}
+
+func TestHARetiredStandbyFence(t *testing.T) {
+	ctx := t.Context()
+	s, _, _ := newRunnerShutdownTestServer(t)
+	q := haCopyFixture()
+	q.Action, q.Generation = "retire", 2
+	q.Set.Source, q.Set.ResourceID, q.Set.RequestID = 1, uuid.NewString(), uuid.NewString()
+	if err := s.installHAStartFence(ctx, q.fence()); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := haRecord{Request: q}
+	next := haRecord{Request: q}
+	next.Request.Action, next.Request.Generation = "reserve", 1
+	next.Request.Set.ResourceID, next.Request.Set.RequestID = uuid.NewString(), uuid.NewString()
+	for _, step := range []string{"retired", "purged"} {
+		if err := s.executeHA(ctx, &r, haDRBD{node: 0}); err != nil {
+			t.Fatal(err)
+		}
+		r.Step = step
+		if err := r.write(dir); err != nil {
+			t.Fatal(err)
+		}
+		s = NewServer(s.log, s.config)
+		start := receiptRequest(t)
+		start.InstanceID = q.InstanceID
+		if _, err := receiptHTTPClient(t, s.Handler()).StartInstanceVM(ctx, start); err == nil || !strings.Contains(err.Error(), "HA start fence") {
+			t.Fatal(step, "stale local start not fenced", err)
+		}
+		if step == "retired" && s.bindHAFence(ctx, next.Request.fence(), &next) == nil {
+			t.Fatal("rebound before purge")
+		}
+		r.Request.Action = "purge"
+	}
+	wrong := next
+	wrong.Request.Disks = slices.Clone(q.Disks)
+	wrong.Request.Disks[1].Block.Token = uuid.NewString()
+	if s.bindHAFence(ctx, wrong.Request.fence(), &wrong) == nil || s.matchHAFence(q) != nil {
+		t.Fatal("rebound changed detached claim")
+	}
+	if err := s.bindHAFence(ctx, next.Request.fence(), &next); err != nil {
+		t.Fatal(err)
+	}
+	next.Request.Action = "retire"
+	if err := s.executeHA(ctx, &next, haDRBD{node: 0}); err != nil || s.matchHAFence(next.Request) != nil {
+		t.Fatal("lost inherited fence on generation-one disable", err)
+	}
 }
 
 func TestHAStartFenceRestartAndStaleDatabase(t *testing.T) {

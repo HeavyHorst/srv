@@ -2,6 +2,7 @@ package provision
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -79,7 +80,31 @@ func TestHABackupPolicy(t *testing.T) {
 		t.Fatalf("excluded: %q, %v", policy, err)
 	}
 	if _, err := haBackupPolicy(path, "scheduled"); err == nil {
-		t.Fatal("accepted an automatic backup policy")
+		t.Fatal("accepted a policy without a store")
+	}
+	if err := os.WriteFile(path, []byte(`{"remote":{"directory":"/backups","store_id":"14d397c4-8ec1-4391-b0aa-bbfc048179cb","freeze_command":["/bin/freeze"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Ordinary starts can compare the configured policy without a mounted
+	// archive. A handoff must reject a hash absent from the host's binding.
+	hash, err := haBackupPolicy(path, "scheduled")
+	if err != nil || len(hash) != 64 {
+		t.Fatal(hash, err)
+	}
+	if err := verifyHABackupPolicy(t.Context(), "scheduled", hash); err == nil {
+		t.Fatal("accepted a configured hash without the matching store binding")
+	}
+	for _, policy := range []string{"none", "exclude"} {
+		if err := verifyHABackupPolicy(t.Context(), "demo", policy); err != nil {
+			t.Fatal(policy, err)
+		}
+	}
+	freeze := strings.Replace(schedule, `"every_hours":24`, `"every_hours":24,"freeze":true`, 1)
+	if err := os.WriteFile(filepath.Join(dir, "backup-policies.json"), []byte(freeze), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := haBackupPolicy(path, "scheduled"); err == nil || !strings.Contains(err.Error(), "stopped VM") {
+		t.Fatal("expected a stopped-only policy", err)
 	}
 }
 
@@ -98,6 +123,89 @@ func TestHAStandbyNetworkAllocation(t *testing.T) {
 	p.cfg.VMNetworkCIDR = "10.0.0.0/30"
 	if _, _, _, _, err := p.allocateNetwork(ctx); err == nil {
 		t.Fatal("allocated reserved subnet")
+	}
+}
+
+func TestHARetainedStandbyDisks(t *testing.T) {
+	ctx := t.Context()
+	cfg := loadProvisionTestConfig(t, nil)
+	cfg.Hostname, cfg.HA, cfg.OutboundInterface = "a", &config.HA{}, "fixture0"
+	p := &Provisioner{cfg: cfg, store: newProvisionTestStore(t, cfg), readHostMemoryBytes: func() (int64, error) { return 16 << 30, nil }}
+	inst := provisionTestInstance(cfg, "guest", model.StateStopped, time.Now())
+	inst.ID, inst.GuestNetwork = uuid.NewString(), model.GuestNetworkHost
+	p.vmRunner = &bootReportRunner{serial: inst.SerialLogPath, report: true}
+	templateTestBootFiles(t, inst)
+	if err := p.store.CreateInstance(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.store.UpdateRootFS(ctx, &inst, model.RootFSBinding{Pool: "thin", Token: uuid.NewString()}, "", inst.RootFSSizeBytes); err != nil {
+		t.Fatal(err)
+	}
+	data, err := p.HAConfig(ctx, inst, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cfg.InstancesDir(), inst.Name, "volumes", "archive")
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	archive := vmrunner.BlockVolume{Storage: "thin", Token: uuid.NewString(), SizeBytes: 4096}
+	if err := writeBinding(path, archive); err != nil {
+		t.Fatal(err)
+	}
+	root := rootVolume(inst, inst.RootFSBinding)
+	disks := []vmrunner.HADisk{{ID: root.ID, Block: root.Block, Attached: true}, {ID: "archive", Block: archive}}
+	payload, err := json.Marshal(haEnvelope{Config: data, Request: vmrunner.HARequest{Disks: disks}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, _, err := p.store.BeginHAEnable(ctx, store.HAEnableRequest{ID: uuid.NewString(), Actor: "admin", Name: inst.Name, InstanceID: inst.ID, Source: "a", Target: "b", Topology: cfg.HA.Digest()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	advance := func(steps ...string) {
+		t.Helper()
+		for i, step := range steps {
+			phase := "running"
+			if i == len(steps)-1 {
+				phase = "completed"
+			}
+			op, err = p.store.AdvanceHA(ctx, op, step, phase, string(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	advance("reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
+	op, _, err = p.store.BeginHATransition(ctx, op, uuid.NewString(), "admin", "switch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	advance("releasing", "released", "standby")
+	for _, action := range []string{"disable", "purge"} {
+		op, _, err = p.store.BeginHAFollowup(ctx, op.ResourceID, 2, uuid.NewString(), "node:b", action)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if action == "disable" {
+			advance("down", "retired")
+		} else {
+			advance("purged")
+		}
+	}
+	if _, err := p.Start(ctx, inst.Name); !errors.Is(err, ErrStartRejected) {
+		t.Fatal("retired VM not fenced", err)
+	}
+	q := vmrunner.HARequest{Action: "reserve", Name: inst.Name, InstanceID: inst.ID, Disks: slices.Clone(disks)}
+	for i, d := range disks {
+		q.Disks[i].Block = vmrunner.BlockVolume{SizeBytes: d.Block.SizeBytes}
+	}
+	if got, err := p.HAStandbyDisks(ctx, data, q); err != nil || !slices.Equal(got, disks) {
+		t.Fatal("lost original claims", got, err)
+	}
+	q.Disks[1].Attached = true
+	if _, err := p.HAStandbyDisks(ctx, data, q); err == nil {
+		t.Fatal("accepted changed attachment")
 	}
 }
 
@@ -122,7 +230,7 @@ func TestHAOwnedLifecycle(t *testing.T) {
 	if err := p.store.SetVMPolicy(ctx, inst.ID, store.VMPolicy{Restart: "always"}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := p.HAConfig(ctx, inst)
+	data, err := p.HAConfig(ctx, inst, true)
 	if err != nil {
 		t.Fatal(err)
 	}

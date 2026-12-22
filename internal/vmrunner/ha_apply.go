@@ -68,6 +68,7 @@ type haRecord struct {
 	Request                       HARequest
 	Step, Pending, BootID, Digest string
 	LVs                           []haLV
+	RetainedLocal                 bool
 }
 
 func (r haRecord) result() HAResult {
@@ -87,7 +88,10 @@ func (s *Server) haNode() (int, error) {
 
 func (q HARequest) validate(h *config.HA, node int) error {
 	set := q.Set
-	if !canonicalColdUUID(set.ResourceID) || !canonicalColdUUID(set.RequestID) || !canonicalColdUUID(q.OperationID) || q.Generation != 1 || set.Topology != h.Digest() || set.Source < 0 || set.Source > 1 || len(set.Sizes) == 0 || len(set.Sizes) > 65535 {
+	if q.Generation <= 0 || q.Action == "reserve" && q.Generation != 1 {
+		return errors.New("invalid HA generation")
+	}
+	if !canonicalColdUUID(set.ResourceID) || !canonicalColdUUID(set.RequestID) || !canonicalColdUUID(q.OperationID) || set.Topology != h.Digest() || set.Source < 0 || set.Source > 1 || len(set.Sizes) == 0 || len(set.Sizes) > 65535 {
 		return errors.New("invalid HA identity or topology")
 	}
 	if hash, err := hex.DecodeString(set.ConfigHash); err != nil || len(hash) != 32 {
@@ -218,15 +222,15 @@ func (s *Server) reserveHA(ctx context.Context, node int, q HARequest, dir strin
 	if err != nil {
 		return HAResult{}, err
 	}
+	r := haRecord{Request: q, Step: "reserved", BootID: boot}
 	if node != 2 {
-		if err := s.installHAStartFence(ctx, q.fence()); err != nil {
+		if err := s.bindHAFence(ctx, q.fence(), &r); err != nil {
 			return HAResult{}, err
 		}
 	}
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return HAResult{}, err
 	}
-	r := haRecord{Request: q, Step: "reserved", BootID: boot}
 	if err := r.write(dir); err != nil {
 		return HAResult{}, err
 	}
@@ -298,11 +302,26 @@ func (r haRecord) verifyLVs(ctx context.Context, d haDRBD) error {
 	return nil
 }
 
-// A new request ID is mandatory at each destructive operation boundary.
+// A new operation ID is mandatory at each destructive operation boundary.
+// The allocation's request ID and local disk descriptors never change.
 func (r haRecord) next(q HARequest, node int) (string, error) {
 	old := r.Request
 	if r.Pending != "" {
 		return "", errors.New("unfinished HA action requires recovery")
+	}
+	switch r.Step {
+	case "owned":
+		if node != old.Set.Source || old.Action != "owned" && old.Action != "acquire" && old.Action != "recover-owner" {
+			return "", errors.New("conflicting HA ownership record")
+		}
+	case "standby":
+		if node == old.Set.Source || old.Action != "standby" && old.Action != "switch-standby" && old.Action != "recover-standby" {
+			return "", errors.New("conflicting HA standby record")
+		}
+	case "recover-up", "recover-check":
+		if old.Action != r.Step {
+			return "", errors.New("conflicting HA recovery record")
+		}
 	}
 	if r.Step == "reserved" {
 		for i, p := range old.Set.Nodes {
@@ -312,9 +331,18 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 		}
 	}
 	source := node == q.Set.Source
-	boundary := q.Action == "restore" || q.Action == "down" && !source || q.Action == "purge"
+	boundary := q.Action == "restore" || q.Action == "down" && !source || q.Action == "purge" ||
+		q.Action == "switch-check" || q.Action == "release" || q.Action == "recover-up" ||
+		q.Action == "acquire" || q.Action == "switch-standby" && node == 2
+	if q.Action == "acquire" || q.Action == "switch-standby" {
+		if old.Generation <= 0 || q.Generation <= old.Generation {
+			return "", errors.New("invalid HA generation change")
+		}
+		old.Set.Source = 1 - old.Set.Source
+		old.Generation++
+	}
 	if boundary {
-		if q.OperationID == old.OperationID || q.OperationID == q.Set.RequestID {
+		if !canonicalColdUUID(old.OperationID) || q.OperationID == old.OperationID || q.OperationID == q.Set.RequestID {
 			return "", errors.New("reused HA operation ID")
 		}
 		old.OperationID = q.OperationID
@@ -354,6 +382,38 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 		if source && r.Digest != "" {
 			return "owned", nil
 		}
+	case "standby/switch-check":
+		if !source {
+			return "standby", nil
+		}
+	case "owned/release":
+		if source {
+			return "released", nil
+		}
+	case "released/switch-standby":
+		if !source && node != 2 && r.Request.Action == "release" {
+			return "standby", nil
+		}
+	case "standby/switch-standby":
+		if node == 2 {
+			return "standby", nil
+		}
+	case "standby/acquire":
+		if source {
+			return "owned", nil
+		}
+	case "owned/recover-up", "standby/recover-up":
+		return "recover-up", nil
+	case "recover-up/recover-check":
+		return "recover-check", nil
+	case "recover-check/recover-owner":
+		if source {
+			return "owned", nil
+		}
+	case "recover-check/recover-standby":
+		if !source {
+			return "standby", nil
+		}
 	case "owned/restore":
 		if source {
 			return "restored", nil
@@ -370,6 +430,37 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 		return "purged", nil
 	}
 	return "", fmt.Errorf("invalid HA transition %s/%s", r.Step, q.Action)
+}
+
+// Only the last confirmed operation is replayable. Never dispatch a command
+// on replay, even if the observed role no longer matches the receipt.
+func (r haRecord) replayPhase(q HARequest, node int) string {
+	if r.Pending != "" || !reflect.DeepEqual(r.Request, q) {
+		return ""
+	}
+	source := node == q.Set.Source
+	switch r.Step + "/" + q.Action {
+	case "released/release":
+		if source {
+			return "secondary"
+		}
+	case "standby/switch-standby", "recover-check/recover-check":
+		if !source || r.Step == "recover-check" {
+			// The new owner may already have promoted.
+			return "recover"
+		}
+	case "owned/acquire", "owned/recover-owner":
+		if source {
+			return "synced"
+		}
+	case "standby/recover-standby":
+		if !source {
+			return "synced"
+		}
+	case "recover-up/recover-up":
+		return "recover-up"
+	}
+	return ""
 }
 
 func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
@@ -394,12 +485,16 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 	if err != nil {
 		return HAResult{}, err
 	}
-	next, err := r.next(q, node)
-	if err != nil {
-		return HAResult{}, err
+	replay := r.replayPhase(q, node)
+	var next string
+	if replay == "" {
+		next, err = r.next(q, node)
+		if err != nil {
+			return HAResult{}, err
+		}
 	}
 	boot, err := hostBootID()
-	if err != nil || boot != r.BootID {
+	if err != nil || r.BootID == "" || boot != r.BootID && (q.Action != "recover-up" || replay != "") {
 		return HAResult{}, errors.New("HA boot changed; recovery required")
 	}
 	if node != 2 {
@@ -409,7 +504,7 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 			return HAResult{}, err
 		}
 		defer unlock()
-		if q.Action != "purge" {
+		if q.Action != "purge" || r.RetainedLocal {
 			if err := s.matchHAFence(q); err != nil {
 				return HAResult{}, err
 			}
@@ -424,7 +519,28 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 			return HAResult{}, err
 		}
 	}
-	r.Request, r.Pending = q, q.Action
+	if replay != "" {
+		if err := d.inspect(ctx, replay); err != nil {
+			return HAResult{}, err
+		}
+		return r.result(), syncDirectory(dir)
+	}
+	if q.Action == "switch-check" || q.Action == "recover-check" {
+		if err := d.checkConfig(); err != nil {
+			return HAResult{}, err
+		}
+		if q.Action == "switch-check" {
+			return r.result(), haWait(ctx, 30*time.Second, d.synced)
+		}
+		// Peers may still be connecting after up. A failed read must not
+		// leave a pending command that blocks another check.
+		if err := haWait(ctx, 2*time.Minute, func(ctx context.Context) error { return d.inspect(ctx, "recover") }); err != nil {
+			return HAResult{}, err
+		}
+		r.Request, r.Step = q, next
+		return r.result(), r.write(dir)
+	}
+	r.Request, r.Pending, r.BootID = q, q.Action, boot
 	if err := r.write(dir); err != nil {
 		return HAResult{}, err
 	}
@@ -472,13 +588,30 @@ func (s *Server) executeHA(ctx context.Context, r *haRecord, d haDRBD) error {
 		}
 		r.Digest = digest
 		return d.synced(ctx)
-	case "standby", "owned":
+	case "standby", "owned", "recover-standby":
 		return d.synced(ctx)
+	case "release":
+		if err := d.demote(ctx); err != nil {
+			return err
+		}
+		return d.inspect(ctx, "secondary")
+	case "switch-standby":
+		return d.inspect(ctx, "secondary")
+	case "acquire", "recover-owner":
+		return d.promote(ctx, q.Action == "recover-owner")
+	case "recover-up":
+		return d.recoverUp(ctx)
 	case "demote":
 		return d.demote(ctx)
 	case "down":
 		return d.down(ctx)
 	case "retire":
+		// Once both hosts have held the guest, the standby's local disks
+		// must stay fenced, even through purge and later enable cycles.
+		if d.node != 2 && d.node != q.Set.Source && (q.Generation > 1 || r.RetainedLocal) {
+			r.RetainedLocal = true
+			return nil
+		}
 		// Reopen the actual local paths before lifting the start fence. A
 		// replaced file must not make an earlier readback authorize a boot.
 		if d.node == q.Set.Source {
@@ -489,6 +622,7 @@ func (s *Server) executeHA(ctx context.Context, r *haRecord, d haDRBD) error {
 			if digest == "" || digest != r.Digest {
 				return errors.New("local disks changed after HA restore")
 			}
+			r.RetainedLocal = false
 		}
 		if d.node != 2 {
 			path := s.haFencePath(q.Name)

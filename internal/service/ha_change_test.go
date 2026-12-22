@@ -29,7 +29,10 @@ import (
 // privileged device actions are simulated; drbd-runner tests those in QEMU.
 func TestHACoordination(t *testing.T) {
 	inspect, snapshot, readonly := storage.InspectSubvolume, storage.SnapshotSubvolume, storage.RequireReadonly
+	require := storage.RequireBtrfs
+	storage.RequireBtrfs = storage.ValidatePath
 	t.Cleanup(func() {
+		storage.RequireBtrfs = require
 		storage.InspectSubvolume, storage.SnapshotSubvolume, storage.RequireReadonly = inspect, snapshot, readonly
 	})
 	storage.InspectSubvolume = func(context.Context, string) (storage.SubvolumeIdentity, error) {
@@ -49,7 +52,7 @@ func TestHACoordination(t *testing.T) {
 			defer api.Close()
 			kernel := filepath.Join(t.TempDir(), "kernel")
 			writeSparseServiceTestFile(t, kernel, 4096)
-			var boots, plans atomic.Int32
+			var boots, plans, checks atomic.Int32
 			firstPlan, resume := make(chan struct{}), make(chan struct{})
 			var apps [3]*App
 			for node, n := range []*config.HANode{&h.Data[0], &h.Data[1], &h.Witness} {
@@ -89,6 +92,14 @@ func TestHACoordination(t *testing.T) {
 					}
 					if q.Action == "bootstrap" {
 						boots.Add(1)
+					}
+					if q.Action == "switch-check" {
+						if node == 0 && checks.Add(1) == 2 {
+							http.Error(w, "standby no longer ready", 409)
+							return
+						}
+						_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: "standby", BootID: "boot"})
+						return
 					}
 					if q.Action == fail {
 						http.Error(w, "lost reply", 500)
@@ -173,6 +184,34 @@ func TestHACoordination(t *testing.T) {
 			peer, err := apps[0].store.HAForName(ctx, inst.Name)
 			if err != nil || peer.Step != "standby" {
 				t.Fatal(peer, err)
+			}
+			// Two boot reconciliations can share a generation. A stale sender
+			// must not consume the current reservation or reach the runner.
+			var stale haBinding
+			if err := json.Unmarshal([]byte(peer.Payload), &stale); err != nil {
+				t.Fatal(err)
+			}
+			stale.Previous, stale.Request.OperationID = uuid.NewString(), uuid.NewString()
+			for _, action := range []string{"confirm-standby", "switch-preflight", "switch-check", "recover-up"} {
+				stale.Request.Action = action
+				if _, err := a.callHA(ctx, 0, stale); err == nil {
+					t.Fatal("accepted stale predecessor", action)
+				}
+				if current, err := apps[0].store.HAForName(ctx, inst.Name); err != nil || current != peer {
+					t.Fatal("stale request consumed standby", current, err)
+				}
+			}
+			// Reject after the read-only preflight, but before the peer's
+			// first durable write. Both old receipts must still be usable.
+			if err := os.MkdirAll(apps[0].cfg.InstancesDir(), 0700); err != nil {
+				t.Fatal(err)
+			}
+			rejected, err := a.changeHA(ctx, "ops", strings.Fields("ha switch db --to a --generation 1 --request-id "+uuid.NewString()))
+			if err == nil || rejected.Phase != "failed" || checks.Load() != 2 {
+				t.Fatal("expected explicit rejection", rejected, err, checks.Load())
+			}
+			if current, err := a.store.HAForName(ctx, inst.Name); err != nil || current != replay {
+				t.Fatal("rejection changed owner", current, err)
 			}
 			op, err = a.changeHA(ctx, "ops", strings.Fields("ha disable db --pool local --generation 1 --request-id "+uuid.NewString()))
 			if err != nil || op.Step != "retired" {

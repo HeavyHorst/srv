@@ -163,6 +163,31 @@ func (d haDRBD) configure(ctx context.Context) error {
 	if err := d.publish(); err != nil {
 		return err
 	}
+	return d.attach(ctx, true)
+}
+
+func (d haDRBD) recoverUp(ctx context.Context) error {
+	inv, err := ReadHAInventory(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range inv.Resources {
+		if r.Name == d.name() {
+			return d.inspect(ctx, "recover-up")
+		}
+	}
+	// Only a complete inventory proves absence. Never recreate the config
+	// or metadata, and require a freshly attached resource to be Secondary.
+	if err := d.checkConfig(); err != nil {
+		return err
+	}
+	if err := d.attach(ctx, false); err != nil {
+		return err
+	}
+	return d.inspect(ctx, "attached")
+}
+
+func (d haDRBD) attach(ctx context.Context, initialize bool) error {
 	if err := d.adm(ctx, "-d", "up"); err != nil {
 		return err
 	}
@@ -177,25 +202,25 @@ func (d haDRBD) configure(ctx context.Context) error {
 		}
 		defer pin.Close()
 		pins[i] = pin
-		if err := freshDRBDBacking(lv, pin); err != nil {
+		if err := checkDRBDBacking(lv, pin, initialize); err != nil {
 			return err
 		}
 	}
 	if err := d.free(ctx); err != nil {
 		return err
 	}
-	if d.node != 2 {
+	if initialize && d.node != 2 {
 		if err := d.createMetadata(ctx, pins); err != nil {
 			return err
 		}
 		if err := d.free(ctx); err != nil {
 			return err
 		}
-		for i, pin := range pins {
-			var st, current unix.Stat_t
-			if unix.Fstat(int(pin.Fd()), &st) != nil || unix.Stat(d.lvs[i].Path, &current) != nil || current.Mode&unix.S_IFMT != unix.S_IFBLK || current.Rdev != st.Rdev {
-				return errors.New("DRBD backing changed before attach")
-			}
+	}
+	for i, pin := range pins {
+		var st, current unix.Stat_t
+		if unix.Fstat(int(pin.Fd()), &st) != nil || unix.Stat(d.lvs[i].Path, &current) != nil || current.Mode&unix.S_IFMT != unix.S_IFBLK || current.Rdev != st.Rdev {
+			return errors.New("DRBD backing changed before attach")
 		}
 	}
 	return d.adm(ctx, "up")
@@ -225,7 +250,7 @@ func (d haDRBD) createMetadata(ctx context.Context, pins []*os.File) error {
 
 // Both thin and thick allocations read as zero before create-md. Check the
 // internal v09 superblock location as well as the start of the LV.
-func freshDRBDBacking(lv haLV, f *os.File) error {
+func checkDRBDBacking(lv haLV, f *os.File, initialize bool) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 		return err
@@ -252,6 +277,9 @@ func freshDRBDBacking(lv haLV, f *os.File) error {
 	}
 	if err := checkBlockOpeners(map[uint64]bool{st.Rdev: true}, int(f.Fd()), 0); err != nil {
 		return err
+	}
+	if !initialize {
+		return nil
 	}
 	var data [4096]byte
 	for _, off := range []int64{0, lv.Size/4096*4096 - 4096} {
@@ -295,11 +323,31 @@ func (d haDRBD) bootstrap(ctx context.Context) error {
 
 func (d haDRBD) synced(ctx context.Context) error { return d.inspect(ctx, "synced") }
 
+func (d haDRBD) promote(ctx context.Context, recovery bool) error {
+	if d.node != d.set.Source || d.node == 2 {
+		return errors.New("only owner may promote DRBD")
+	}
+	phase := "secondary"
+	if recovery {
+		phase = "recover-owner"
+	}
+	if err := d.inspect(ctx, phase); err != nil {
+		if recovery && errors.Is(err, errAlreadyPrimary) {
+			return nil
+		}
+		return err
+	}
+	if err := d.adm(ctx, "primary"); err != nil {
+		return err
+	}
+	return d.inspect(ctx, "primary-idle")
+}
+
 func (d haDRBD) demote(ctx context.Context) error {
 	if d.node != d.set.Source || d.node == 2 {
 		return errors.New("only source may demote DRBD")
 	}
-	if err := d.inspect(ctx, "demote"); err != nil {
+	if err := d.inspect(ctx, "primary-idle"); err != nil {
 		return err
 	}
 	return d.adm(ctx, "secondary")

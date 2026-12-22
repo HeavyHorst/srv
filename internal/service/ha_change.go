@@ -19,17 +19,24 @@ import (
 )
 
 type haBinding struct {
-	Request vmrunner.HARequest `json:"request"`
-	Config  json.RawMessage    `json:"config,omitempty"`
-	Backup  string             `json:"backup,omitempty"`
-	Digest  string             `json:"digest,omitempty"`
+	Request  vmrunner.HARequest `json:"request"`
+	Config   json.RawMessage    `json:"config,omitempty"`
+	Backup   string             `json:"backup,omitempty"`
+	Digest   string             `json:"digest,omitempty"`
+	Running  bool               `json:"running,omitempty"`
+	Release  string             `json:"release_boot,omitempty"`
+	Previous string             `json:"previous_operation,omitempty"`
 }
 
 func haOperationResult(req commandRequest, op store.HAOperation) (commandResult, error) {
 	if req.format == outputFormatJSON {
 		return jsonResult(op)
 	}
-	return commandResult{stdout: fmt.Sprintf("%s: %s %s -> %s, resource %s generation %d: %s (%s)\n", op.ID, op.Name, op.Source, op.Target, op.ResourceID, op.Generation, op.Phase, op.Step)}, nil
+	from, to := op.Source, op.Target
+	if op.Action == "switch" {
+		from, to = to, from
+	}
+	return commandResult{stdout: fmt.Sprintf("%s: %s %s %s -> %s, resource %s generation %d: %s (%s)\n", op.ID, op.Action, op.Name, from, to, op.ResourceID, op.Generation, op.Phase, op.Step)}, nil
 }
 
 func (a *App) changeHA(ctx context.Context, actor string, args []string) (op store.HAOperation, err error) {
@@ -46,9 +53,11 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 	var gen int64 = 1
 	switch {
 	case action == "enable" && len(args) == 7 && args[3] == "--to" && args[4] == target:
-	case action == "disable" && len(args) == 9 && args[3] == "--pool" && args[4] == "local" && args[5] == "--generation", action == "purge" && len(args) == 7 && args[3] == "--generation":
+	case action == "switch" && len(args) == 9 && args[3] == "--to" && args[4] == target && args[5] == "--generation",
+		action == "disable" && len(args) == 9 && args[3] == "--pool" && args[4] == "local" && args[5] == "--generation",
+		(action == "purge" || action == "recover") && len(args) == 7 && args[3] == "--generation":
 		gen, err = strconv.ParseInt(args[len(args)-3], 10, 64)
-		if err != nil || gen != 1 {
+		if err != nil || gen < 1 {
 			return op, errors.New("stale_generation")
 		}
 	default:
@@ -77,19 +86,33 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 	}
 	old, err := a.store.HAOperation(ctx, id)
 	if err == nil {
-		if old.Actor != actor || old.Action != action || old.InstanceID != inst.ID || old.Name != name || old.Source != a.cfg.Hostname || old.Target != target || old.Generation != gen || old.Topology != h.Digest() || action == "purge" && old.ResourceID != args[2] {
+		from, to := a.cfg.Hostname, target
+		if action == "switch" {
+			from, to, gen = to, from, gen+1
+		}
+		if old.Actor != actor || old.Action != action || old.InstanceID != inst.ID || old.Name != name || old.Source != from || old.Target != to || old.Generation != gen || old.Topology != h.Digest() || action == "purge" && old.ResourceID != args[2] {
 			return op, errors.New("HA request ID already bound")
+		}
+		if action == "switch" && old.Phase == "recovery_required" && old.Step == "released" {
+			return a.confirmSwitch(ctx, old)
 		}
 		return old, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return op, err
 	}
-	if inst.KindName() != model.KindVM || inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
+	if action == "recover" {
+		inst, err = a.provisioner.ReconcileInstanceRuntime(ctx, name)
+		if err != nil {
+			return op, err
+		}
+	}
+	running := action == "switch" && inst.State == model.StateReady && inst.FirecrackerPID > 1
+	if inst.KindName() != model.KindVM || !running && (inst.State != model.StateStopped || inst.FirecrackerPID != 0) {
 		return op, errors.New("stopped VM required")
 	}
 	var b haBinding
-	if action == "disable" {
+	if action == "disable" || action == "switch" || action == "recover" {
 		previous, err = a.store.HAForName(ctx, name)
 		if err != nil {
 			return op, err
@@ -100,13 +123,22 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 			return op, errors.New("HA binding unavailable or changed")
 		}
 	}
+	if action == "switch" || action == "recover" {
+		return a.transitionHA(ctx, inst, previous, b, id, actor, action)
+	}
+	if action == "disable" {
+		b.Previous = previous.ID
+		if _, err := a.haReceipt(ctx, 1-source, b, "confirm-standby", "standby"); err != nil {
+			return op, err
+		}
+	}
 	if action != "disable" {
 		volumes, blockers := a.provisioner.HAPlanDisks(ctx, inst)
 		if len(blockers) != 0 || len(volumes) == 0 {
 			return op, fmt.Errorf("HA blocked: %v", blockers)
 		}
 		if action == "enable" {
-			b.Config, err = a.provisioner.HAConfig(ctx, inst)
+			b.Config, err = a.provisioner.HAConfig(ctx, inst, true)
 			if err != nil {
 				return op, err
 			}

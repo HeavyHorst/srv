@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -39,12 +40,13 @@ func post(handler http.Handler, path string, req any, status int, reason string)
 	must(err)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+	q, _ := req.(vmrunner.HARequest)
 	r := httptest.NewRequestWithContext(ctx, http.MethodPost, path, bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, r)
 	if w.Code != status || !strings.Contains(w.Body.String(), reason) {
-		log.Fatalf("%s: expected HTTP %d %q, got %d: %s", path, status, reason, w.Code, w.Body.String())
+		log.Fatalf("%s %s: expected HTTP %d %q, got %d: %s", path, q.Action, status, reason, w.Code, w.Body.String())
 	}
 	return w.Body.Bytes()
 }
@@ -73,9 +75,30 @@ func staleStart(handler http.Handler, q vmrunner.HARequest) {
 	post(handler, "/vm/start-managed-v1", req, 500, "HA start fence blocks local VM start")
 }
 
-func bootGuest(handler http.Handler, q vmrunner.HARequest) string {
+func rejectHAStart(handler http.Handler, q vmrunner.HARequest) {
 	req := startRequest(q)
 	req.HAResource, req.HAGeneration = q.Set.ResourceID, q.Generation
+	var response vmrunner.StartResponse
+	must(json.Unmarshal(post(handler, "/vm/start-ha-v1", req, 200, ""), &response))
+	if response.Outcome != vmrunner.StartAbsent || !strings.Contains(response.Reason, "HA ownership not confirmed") {
+		log.Fatalf("expected HA start fence at generation %d: %+v", q.Generation, response)
+	}
+}
+
+func bootGuest(handler http.Handler, q vmrunner.HARequest, previous string) string {
+	req := startRequest(q)
+	req.HAResource, req.HAGeneration = q.Set.ResourceID, q.Generation
+	if previous != "" {
+		req.KernelArgs += " drbd.previous=" + previous
+	}
+	// Serial logs are append-only, including across host reboots.
+	path := filepath.Join(instances, q.Name, "serial.log")
+	var offset int64
+	if info, err := os.Stat(path); err == nil {
+		offset = info.Size()
+	} else if !os.IsNotExist(err) {
+		must(err)
+	}
 	var result vmrunner.StartResponse
 	must(json.Unmarshal(post(handler, "/vm/start-ha-v1", req, 200, ""), &result))
 	if result.Outcome != vmrunner.StartRunning || result.PID <= 0 {
@@ -84,9 +107,9 @@ func bootGuest(handler http.Handler, q vmrunner.HARequest) string {
 	marker := regexp.MustCompile(`(?m)^VM-WRITE ([a-f0-9-]{36})\r?$`)
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		serial, err := os.ReadFile(filepath.Join(instances, q.Name, "serial.log"))
+		serial, err := os.ReadFile(path)
 		must(err)
-		if match := marker.FindSubmatch(serial); match != nil {
+		if match := marker.FindSubmatch(serial[offset:]); match != nil {
 			q.Action, q.OperationID = "restore", disableID
 			post(handler, applyPath, q, 409, "another attempt occupies name")
 			post(handler, "/vm/stop", vmrunner.StopRequest{Name: q.Name, InstanceID: q.InstanceID,
@@ -150,13 +173,7 @@ func partialRestore(cfg vmrunner.ServerConfig, q vmrunner.HARequest) {
 			post(handler, applyPath, q, 409, "unfinished HA action requires recovery")
 		}
 		staleStart(handler, q)
-		req := startRequest(q)
-		req.HAResource, req.HAGeneration = q.Set.ResourceID, q.Generation
-		var response vmrunner.StartResponse
-		must(json.Unmarshal(post(handler, "/vm/start-ha-v1", req, 200, ""), &response))
-		if response.Outcome != vmrunner.StartAbsent || !strings.Contains(response.Reason, "HA ownership not confirmed") {
-			log.Fatalf("HA start after partial restore: %+v", response)
-		}
+		rejectHAStart(handler, q)
 		got, err := os.ReadFile(path)
 		must(err)
 		if !bytes.Equal(got, want) {
@@ -192,7 +209,7 @@ func main() {
 	}
 	var root []byte
 	var token string
-	if _, err := os.Stat("/runner.img"); err == nil && node == "a" {
+	if _, err := os.Stat("/runner.img"); err == nil && node != "witness" {
 		cfg.CgroupRoot = "/runner"
 		root, err = os.ReadFile("/runner.img")
 		must(err)
@@ -205,7 +222,17 @@ func main() {
 		Sizes: []int64{16 << 20, 20 << 20, 12 << 20, 8 << 20},
 	}}
 	q.OperationID = q.Set.RequestID
-	if node != "witness" {
+	const checkpoint = "/disk/request.json"
+	if slices.Contains(strings.Fields(string(cmdline)), "srv.boot=2") {
+		// Reopen only this host's controller request, never edit runner journals.
+		data, err := os.ReadFile(checkpoint)
+		must(err)
+		must(json.Unmarshal(data, &q))
+		if node != "witness" {
+			staleStart(handler, q)
+			rejectHAStart(handler, q)
+		}
+	} else if node != "witness" {
 		q.Name, q.InstanceID = "demo", "edb080b8-c5a0-4716-95e8-f8e9442a32c9"
 		for i, id := range []string{vmrunner.RootClaimID(q.InstanceID), "data", "thin", "fast"} {
 			block := vmrunner.BlockVolume{SizeBytes: q.Set.Sizes[i]}
@@ -215,9 +242,9 @@ func main() {
 			}
 			q.Disks = append(q.Disks, vmrunner.HADisk{ID: id, Attached: i != 3, Block: block})
 		}
-	}
-	if node == "a" {
-		checkImages(q, "create", root, token)
+		if node == "a" {
+			checkImages(q, "create", root, token)
+		}
 	}
 	fmt.Println("SRV-LINK", node)
 	input := bufio.NewScanner(os.Stdin)
@@ -227,16 +254,52 @@ func main() {
 		switch action {
 		case "allocate":
 			must(json.Unmarshal([]byte(payload), &q.Set.Nodes))
+		case "checkpoint":
+			data, err := json.Marshal(q)
+			must(err)
+			must(os.WriteFile(checkpoint, data, 0600))
+			fmt.Println("SRV-HA", node, action, "saved")
+			return
+		case "switch-check", "release", "recover-up", "recover-check", "recover-owner", "recover-standby":
+			q.OperationID = payload
+		case "switch-standby", "acquire":
+			q.OperationID = payload
+			q.Set.Source = 1 - q.Set.Source
+			q.Generation++
+		}
+		switch action {
+		case "release", "acquire", "recover-up":
+			wrong := q
+			wrong.Generation++
+			post(handler, applyPath, wrong, 409, "")
 		case "partial":
 			if node == "a" {
 				partialRestore(cfg, q)
 			}
 			fmt.Println("SRV-HA", node, action, "recovery required")
 			return
-		case "boot":
-			token = bootGuest(handler, q)
+		case "boot", "write":
+			if index != q.Set.Source || (action == "boot") != (root != nil) {
+				log.Fatalf("unexpected %s on %s", action, node)
+			}
+			previous, digest, _ := strings.Cut(payload, " ")
+			if previous != "" {
+				checkImages(q, "received", root, previous)
+				if fmt.Sprintf("%x", sha256.Sum256(root)) != digest {
+					log.Fatal("replicated root differs from stopped guest")
+				}
+			}
+			if root != nil {
+				token = bootGuest(handler, q, previous)
+			} else {
+				token = startRequest(q).RequestID
+				checkImages(q, "write", root, token)
+			}
+			if token == previous {
+				log.Fatal("repeated write token")
+			}
 			checkImages(q, "stopped", root, token)
-			fmt.Println("SRV-HA", node, action, "stopped after guest write", token)
+			fmt.Printf("SRV-HA %s %s %s %x\n", node, action, token, sha256.Sum256(root))
 			continue
 		case "restore", "demote", "down", "retire":
 			q.OperationID = disableID
@@ -264,6 +327,28 @@ func main() {
 		case "standby":
 			if node == "b" {
 				staleStart(handler, q)
+			}
+		case "release":
+			handler = vmrunner.NewServer(nil, cfg).Handler()
+			// A lost reply can be replayed, but never authorize a second operation.
+			post(handler, applyPath, q, 200, `"step":"released"`)
+			duplicate := q
+			duplicate.OperationID = startRequest(q).RequestID
+			post(handler, applyPath, duplicate, 409, "invalid HA transition released/release")
+			rejectHAStart(handler, q)
+		case "switch-standby", "recover-check", "recover-standby":
+			if node != "witness" {
+				staleStart(handler, q)
+				rejectHAStart(handler, q)
+			}
+		case "acquire", "recover-owner":
+			staleStart(handler, q)
+			old := q
+			old.Generation--
+			rejectHAStart(handler, old)
+			if node == "a" {
+				old.Generation = 1 // A's original start right must stay invalid on return.
+				rejectHAStart(handler, old)
 			}
 		case "owned", "restore":
 			staleStart(handler, q)
@@ -304,17 +389,28 @@ func checkImages(q vmrunner.HARequest, phase string, root []byte, token string) 
 			must(os.WriteFile(path, want, 0600))
 			continue
 		}
-		if phase == "owned" || phase == "stopped" {
+		if phase != "restore" {
 			path = fmt.Sprintf("/dev/drbd%d", q.Set.Nodes[q.Set.Source].Minors[i])
 		}
-		if token != "" && i != 0 && disk.Attached {
+		if token != "" && (i != 0 || root == nil) && disk.Attached {
 			copy(want, disk.ID+":"+token)
-		} else if phase == "restore" && root == nil {
+		} else if phase != "owned" && root == nil {
 			want[0] = 0xff
+		}
+		if phase == "write" {
+			if disk.Attached {
+				f, err := os.OpenFile(path, os.O_WRONLY, 0)
+				must(err)
+				_, err = f.WriteString(disk.ID + ":" + token)
+				must(err)
+				must(f.Sync())
+				must(f.Close())
+			}
+			continue
 		}
 		got, err := os.ReadFile(path)
 		must(err)
-		if phase == "stopped" && i == 0 {
+		if (phase == "stopped" || phase == "received") && i == 0 && root != nil {
 			// The ext4 mount changes metadata. Require the guest marker, then
 			// keep the entire stopped root as the reference for restore.
 			if len(got) != len(root) || !bytes.Contains(got, []byte("root:"+token)) {

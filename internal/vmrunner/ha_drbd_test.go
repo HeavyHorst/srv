@@ -71,7 +71,7 @@ func TestHADRBDCreateMetadataUsesPinnedDisks(t *testing.T) {
 		}
 		defer pin.Close()
 		pins = append(pins, pin)
-		if err := freshDRBDBacking(d.lvs[i], pin); err == nil {
+		if checkDRBDBacking(d.lvs[i], pin, true) == nil || checkDRBDBacking(d.lvs[i], pin, false) == nil {
 			t.Fatal("accepted regular file as LV")
 		}
 	}
@@ -188,8 +188,34 @@ func TestHADRBDStates(t *testing.T) {
 	if d.checkEvents(synced, "down") == nil || d.checkEvents(synced, "initial") == nil || d.checkEvents(initial, "synced") == nil {
 		t.Fatal("accepted wrong phase")
 	}
+	secondary := strings.Replace(synced, "role:Primary", "role:Secondary", 1)
+	for _, phase := range []string{"secondary", "recover", "recover-owner", "recover-up", "attached"} {
+		if err := d.checkEvents(secondary, phase); err != nil {
+			t.Fatal(phase, err)
+		}
+	}
+	if d.checkEvents(synced, "secondary") == nil || d.checkEvents(synced, "attached") == nil || d.checkEvents(secondary, "synced") == nil {
+		t.Fatal("accepted wrong handoff role")
+	}
+	if d.checkEvents(synced, "recover-owner") != errAlreadyPrimary || d.checkEvents(synced, "recover") != nil || d.checkEvents(synced, "recover-up") != nil {
+		t.Fatal("did not recognize original primary")
+	}
+	peerPrimary := strings.Replace(secondary, "conn-name:b connection:Connected role:Secondary", "conn-name:b connection:Connected role:Primary", 1)
+	if d.checkEvents(peerPrimary, "recover") == nil || d.checkEvents(peerPrimary, "recover-up") == nil {
+		t.Fatal("accepted wrong primary during recovery")
+	}
+	peer := d
+	peer.set.Source = 1
+	if peer.checkEvents(peerPrimary, "recover") != nil || peer.checkEvents(peerPrimary, "secondary") == nil || peer.checkEvents(synced, "recover") == nil {
+		t.Fatal("ignored changed owner")
+	}
+	disconnected := strings.Replace(secondary, "Connected role:Secondary", "Connecting role:Unknown", 1)
+	if d.checkEvents(disconnected, "attached") != nil || d.checkEvents(disconnected, "recover") == nil || d.checkEvents(disconnected, "secondary") == nil {
+		t.Fatal("confused attach with synchronous status")
+	}
 	for from, to := range map[string]string{"quorum:yes": "quorum:no", "Connected": "Connecting", "established:yes": "established:no", "role:Secondary": "role:Primary", "peer-disk:Diskless": "peer-disk:UpToDate", "peer-disk:UpToDate": "peer-disk:Outdated", "Established": "SyncSource", "minor:1": "minor:2", "7790": "7791", "exists -": ""} {
-		if d.checkEvents(strings.Replace(synced, from, to, 1), "synced") == nil {
+		bad := strings.Replace(synced, from, to, 1)
+		if d.checkEvents(bad, "synced") == nil || d.checkEvents(bad, "recover") == nil || d.checkEvents(bad, "recover-owner") == errAlreadyPrimary || d.checkEvents(strings.Replace(secondary, from, to, 1), "secondary") == nil {
 			t.Errorf("accepted change to %s", from)
 		}
 	}

@@ -34,10 +34,11 @@ type HARequest struct {
 }
 
 type HAResult struct {
-	Set    HASet  `json:"set"`
-	Step   string `json:"step"`
-	Digest string `json:"digest,omitempty"`
-	BootID string `json:"boot_id,omitempty"`
+	Set      HASet  `json:"set"`
+	Step     string `json:"step"`
+	Previous string `json:"previous_operation,omitempty"`
+	Digest   string `json:"digest,omitempty"`
+	BootID   string `json:"boot_id,omitempty"`
 }
 
 type haLV struct {

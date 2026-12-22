@@ -106,17 +106,6 @@ type haBoot struct {
 	BackupPolicy string `json:"backup_policy"`
 }
 
-func haBackupPolicy(path, name string) (string, error) {
-	s, err := offsite.ReadSchedule(path)
-	if err != nil || s == nil {
-		return "none", err
-	}
-	if s.Overrides[name] != "exclude" {
-		return "", errors.New("automatic backup requires a safe HA capture, which is not available")
-	}
-	return "exclude", nil
-}
-
 func (p *Provisioner) haBoot(ctx context.Context, inst model.Instance) (haBoot, error) {
 	var b haBoot
 	policy, err := haBackupPolicy(offsite.StoresPath, inst.Name)
@@ -183,8 +172,9 @@ func (c haConfig) validate() error {
 	return nil
 }
 
-// HAConfig runs under the source instance lock, both at enable and on start.
-func (p *Provisioner) HAConfig(ctx context.Context, inst model.Instance) ([]byte, error) {
+// HAConfig checks the local configuration under the instance lock. Only a
+// handoff needs a live archive, never a start or same-owner boot recovery.
+func (p *Provisioner) HAConfig(ctx context.Context, inst model.Instance, handoff bool) ([]byte, error) {
 	if inst.KindName() != model.KindVM || inst.NormalizedMemoryMode() != model.MemoryModeFixed || inst.MemoryPoolID != "" {
 		return nil, errors.New("HA requires a fixed-memory VM without a local memory pool")
 	}
@@ -214,16 +204,79 @@ func (p *Provisioner) HAConfig(ctx context.Context, inst model.Instance) ([]byte
 	if c.Boot, err = p.haBoot(ctx, inst); err != nil {
 		return nil, err
 	}
+	if handoff {
+		if err := verifyHABackupPolicy(ctx, inst.Name, c.Boot.BackupPolicy); err != nil {
+			return nil, err
+		}
+	}
 	return json.Marshal(c)
 }
 
 // CheckHAConfig resolves only target-local boot files, never paths supplied by a peer.
 func (p *Provisioner) CheckHAConfig(ctx context.Context, data []byte) error {
-	var c haConfig
-	if err := json.Unmarshal(data, &c); err != nil {
+	var c haTarget
+	if err := p.checkHATarget(ctx, data, true, &c); err != nil || c.local == nil {
 		return err
 	}
-	canonical, err := json.Marshal(c)
+	op, err := p.store.HAForName(ctx, c.Name)
+	if err != nil || op.Target != p.cfg.Hostname || op.InstanceID != c.ID || op.Action != "enable" || op.Phase != "running" {
+		return errors.New("HA target is not a reserved standby")
+	}
+	return nil
+}
+
+// HAStandbyDisks accepts only portable descriptors from the peer. The original
+// local LV claims stay on this host, including those on detached volumes.
+func (p *Provisioner) HAStandbyDisks(ctx context.Context, data []byte, q vmrunner.HARequest) ([]vmrunner.HADisk, error) {
+	var c haTarget
+	if err := p.checkHATarget(ctx, data, true, &c); err != nil {
+		return nil, err
+	}
+	for _, d := range q.Disks {
+		if d.Block != (vmrunner.BlockVolume{SizeBytes: d.Block.SizeBytes}) {
+			return nil, errors.New("unexpected peer HA disk binding")
+		}
+	}
+	if c.local == nil {
+		return q.Disks, nil
+	}
+	op, err := p.store.HAForName(ctx, c.Name)
+	var local haEnvelope
+	if err != nil || op.Target != p.cfg.Hostname || op.InstanceID != c.ID ||
+		!(op.Action == "disable" && op.Step == "retired" && op.Phase == "completed" || op.Action == "enable" && op.ID == q.OperationID) ||
+		json.Unmarshal([]byte(op.Payload), &local) != nil || len(local.Request.Disks) != len(q.Disks) {
+		return nil, errors.New("no matching retained HA standby")
+	}
+	inst := *c.local
+	if !inst.RootFSBinding.Valid() || coldDiskRootFSPresent(inst) != nil || !inst.RootFSBinding.Managed() && checkImageSize(inst.RootFSPath, inst.RootFSSizeBytes) != nil {
+		return nil, errors.New("retained HA root unavailable")
+	}
+	volumes, err := p.ListVolumes(c.Name)
+	if err != nil || len(volumes)+1 != len(q.Disks) {
+		return nil, errors.New("retained HA volumes changed")
+	}
+	for i, v := range append([]VolumeInfo{rootVolume(inst, inst.RootFSBinding)}, volumes...) {
+		d, wire := local.Request.Disks[i], q.Disks[i]
+		if d.ID != v.ID || d.Attached != (i == 0 || v.Attached) || d.Block.SizeBytes != v.SizeBytes ||
+			d.ID != wire.ID || d.Attached != wire.Attached || d.Block.SizeBytes != wire.Block.SizeBytes ||
+			d.Block.Token != v.Block.Token || d.Block.Storage != v.Block.Storage || v.Block.Device != "" {
+			return nil, errors.New("retained HA disk binding changed")
+		}
+	}
+	return local.Request.Disks, nil
+}
+
+type haTarget struct {
+	haConfig
+	image config.Image
+	local *model.Instance
+}
+
+func (p *Provisioner) checkHATarget(ctx context.Context, data []byte, verifyStore bool, c *haTarget) error {
+	if err := json.Unmarshal(data, &c.haConfig); err != nil {
+		return err
+	}
+	canonical, err := json.Marshal(c.haConfig)
 	if err != nil || !bytes.Equal(data, canonical) {
 		return errors.New("noncanonical HA configuration")
 	}
@@ -239,22 +292,48 @@ func (p *Provisioner) CheckHAConfig(ctx context.Context, data []byte) error {
 		return err
 	}
 	for _, local := range instances {
-		if local.Name == c.Name || local.ID == c.ID || local.NetworkCIDR == c.CIDR || local.GuestMAC == c.MAC || c.TailnetNode != "" && local.TailnetNodeID == c.TailnetNode || local.BackupSeries() == c.BackupSeries {
+		if local.Name == c.Name && local.ID == c.ID {
+			c.local = &local
+			continue
+		}
+		if local.Name == c.Name || local.ID == c.ID || local.TapDevice == tapName(c.Name) || local.NetworkCIDR == c.CIDR || local.GuestMAC == c.MAC || c.TailnetNode != "" && local.TailnetNodeID == c.TailnetNode || local.BackupSeries() == c.BackupSeries {
 			return errors.New("HA guest identity or network already in use")
 		}
 	}
-	image, err := p.cfg.ResolveImage(c.Image)
+	if err := p.ensureHostMemoryCapacity(ctx, c.Name, c.MemoryMiB); err != nil {
+		return err
+	}
+	if c.local != nil {
+		if c.local.State != model.StateStopped || c.local.FirecrackerPID != 0 || c.local.RootFSMove != "" || c.local.StopSaveState {
+			return errors.New("HA standby is not stopped or has pending storage changes")
+		}
+		if err := p.ramStateFence(c.Name); err != nil {
+			return err
+		}
+		current, err := p.HAConfig(ctx, *c.local, verifyStore)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(current, data) {
+			return errors.New("HA standby configuration changed")
+		}
+		return nil
+	}
+	c.image, err = p.cfg.ResolveImage(c.Image)
 	if err != nil {
 		return err
 	}
-	boot, err := p.haBoot(ctx, model.Instance{Name: c.Name, GuestNetwork: c.GuestNetwork, KernelPath: image.Kernel, InitrdPath: image.Initrd})
+	boot, err := p.haBoot(ctx, model.Instance{Name: c.Name, GuestNetwork: c.GuestNetwork, KernelPath: c.image.Kernel, InitrdPath: c.image.Initrd})
 	if err != nil {
 		return err
 	}
 	if boot != c.Boot {
 		return errors.New("HA boot artifacts, settings or backup policy differ")
 	}
-	return p.ensureHostMemoryCapacity(ctx, "", c.MemoryMiB)
+	if verifyStore {
+		return verifyHABackupPolicy(ctx, c.Name, boot.BackupPolicy)
+	}
+	return nil
 }
 
 func (p *Provisioner) localHA(ctx context.Context, inst model.Instance) (store.HAOperation, error) {
@@ -271,6 +350,11 @@ func (p *Provisioner) localHA(ctx context.Context, inst model.Instance) (store.H
 	return op, nil
 }
 
+type haEnvelope struct {
+	Config  json.RawMessage    `json:"config"`
+	Request vmrunner.HARequest `json:"request"`
+}
+
 func (p *Provisioner) checkHAStart(ctx context.Context, inst model.Instance, op store.HAOperation) ([]string, error) {
 	if p.cfg.HA == nil || op.Topology != p.cfg.HA.Digest() || inst.RootFSMove != "" || inst.StopSaveState {
 		return nil, errors.New("HA configuration changed or pending storage change")
@@ -278,14 +362,11 @@ func (p *Provisioner) checkHAStart(ctx context.Context, inst model.Instance, op 
 	if err := p.ramStateFence(inst.Name); err != nil {
 		return nil, err
 	}
-	var envelope struct {
-		Config  json.RawMessage    `json:"config"`
-		Request vmrunner.HARequest `json:"request"`
-	}
+	var envelope haEnvelope
 	if err := json.Unmarshal([]byte(op.Payload), &envelope); err != nil {
 		return nil, err
 	}
-	current, err := p.HAConfig(ctx, inst)
+	current, err := p.HAConfig(ctx, inst, false)
 	if err != nil {
 		return nil, err
 	}

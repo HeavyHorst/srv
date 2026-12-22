@@ -26,6 +26,7 @@ type haObservation struct {
 	FreePorts      int                   `json:"free_ports"`
 	FreeMinors     int                   `json:"free_minors"`
 	NameTaken      *bool                 `json:"name_taken,omitempty"`
+	RetainedID     string                `json:"retained_instance_id,omitempty"`
 	Resources      []vmrunner.HAResource `json:"resources"`
 	Error          string                `json:"error,omitempty"`
 }
@@ -95,6 +96,9 @@ func (a *App) localHAInventory(ctx context.Context, name string) haObservation {
 		if name != "" {
 			o.NameTaken = new(bool)
 			_, *o.NameTaken, err = a.store.FindInstance(ctx, name)
+			if err == nil && *o.NameTaken {
+				o.RetainedID, err = a.store.RetainedHAInstance(ctx, name, o.Host, h.Digest())
+			}
 			if err == nil && !*o.NameTaken {
 				var id string
 				id, err = a.store.HAReservation(ctx, name)

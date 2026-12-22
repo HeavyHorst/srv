@@ -604,16 +604,15 @@ Für die kleine Witness-VM ist eine eingeschränkte srv-Rolle vorgesehen. Sie nu
 
 Seit 6.3a stehen [ha plan und ha status](../reference/ssh-commands.md#drbd-inventory-and-planning) direkt auf den Datenhosts bereit. `ha status` liest das Inventar aller drei Knoten. `ha status pg` zeigt ohne lokale Bindung `unbound`. Port- und Minor-Zahlen berücksichtigen aktive Belegungen. Vor der Reservierung muss srv zusätzlich inaktive Konfigurationen prüfen.
 
-6.3b verbindet `ha enable`, `ha operation`, `ha disable` und `ha purge` mit dem [Auftragsjournal](../../internal/store/ha.go) und den [Runner-Belegen](../../internal/vmrunner/ha_apply.go). Die [Bedienung](../reference/ssh-commands.md#provision-and-retire-a-replica-set) beschreibt Generation 1. Der Dreiknotentest prüft den Hin- und Rückweg für Btrfs, Thin und Thick. Bei unklarem Ergebnis bleiben die Sperren bestehen. Es gibt noch keine automatische Reparatur. `switch`, `takeover`, `rejoin` und spätere Generationen im Beispiel sind geplant. `pg` ist die VM und `b` ein bekannter Peer.
+6.3b verbindet `ha enable`, `ha operation`, `ha disable` und `ha purge` mit dem [Auftragsjournal](../../internal/store/ha.go) und den [Runner-Belegen](../../internal/vmrunner/ha_apply.go). 6.3c ergänzt [Wechsel und Boot-Recovery](../reference/ssh-commands.md#switch-owners-or-recover-after-a-reboot). `switch` erhöht die Generation um eins. `recover` bestätigt den letzten Besitzer nach einem Neustart ohne Generationswechsel. Bei unklarem Ergebnis bleiben die Sperren bestehen. `takeover` und `rejoin` sind erst für 6.3d geplant.
 
 ```text
 ssh srv-a ha plan pg --to b
 ssh srv-a ha enable pg --to b --request-id ID
 ssh srv-a -- --json ha status pg
 ssh srv-a ha switch pg --to b --generation 7 --request-id ID
-ssh srv-b ha takeover pg --from a --prepare --generation 7 --request-id ID
+ssh srv-b ha recover pg --generation 8 --request-id ID
 ssh srv-b ha operation ID
-ssh srv-b ha rejoin pg --peer a --generation 8 --request-id ID
 ssh srv-b ha disable pg --pool local --generation 8 --request-id ID
 ```
 
@@ -639,6 +638,8 @@ Der Quellhost koordiniert `enable`. Er speichert die erzeugte Ressourcen-ID vor 
 
 **Rückbau:** Bei abgebrochener Einrichtung und nach `disable` prüft srv auf allen drei Knoten die Bindung und offene Nutzer. Erst nach bestätigter Demotion und gesichertem Rückweg deaktiviert es die eigene Ressource, entfernt die zugehörigen Konfigurationen und gibt Reservierungen frei. Bei Teilfehlern bleiben die betroffenen IDs gesperrt. Die Daten-LVs bleiben nach `disable` mit ihren UUIDs im Inventar. Ein separater Admin-Auftrag `ha purge RESOURCE_ID --generation N --request-id ID` entfernt ausschließlich nachweislich ausgemusterte, ungenutzte Replikate nach erneuter Prüfung des Rückwegs. Kein Löschen anhand eines Namenspräfixes oder durch einen Timeout.
 
+Hat der Standby die VM schon einmal betrieben, bleiben seine lokalen Disks, der Name und die Startsperre auch nach `purge` erhalten. Ein altes SQLite-Backup darf die veralteten Disks nicht wieder startbar machen. Erst nach bestätigtem `purge` kann dieselbe VM mit passenden lokalen Disk-Belegen die Sperre für eine neue HA-Ressource übernehmen. Der Standby startet weiterhin ausschließlich über DRBD nach einem bestätigten Besitzerwechsel.
+
 ### 6.6. Nur ein Host erhält die Startberechtigung
 
 Der Besitzer bezeichnet den Host, der die VM starten darf. Er ist unabhängig davon, ob die VM läuft. Die lokale Operation speichert vor jeder Außenwirkung den nächsten Schritt und danach den Beleg. Der Store prüft erwartete Generation und Phase in derselben Transaktion. Eine höhere Zahl allein beweist keinen Besitz. Bei unklarer Antwort zuerst beide Journale, Runner-Belege, offene Geräte, Prozesse und DRBD vergleichen. Ein Neustart des Daemons darf eine laufende VM wiedererkennen, aber keine neue Promotion auslösen.
@@ -650,7 +651,9 @@ Der Besitzer bezeichnet den Host, der die VM starten darf. Er ist unabhängig da
 | `releasing` zu `released(A,7,B,8)` | Alle Volumes synchron, A demotet sauber, prüft Secondary und persistiert den unwiderruflichen Freigabebeleg für genau B. | Nach Freigabe kein lokaler Rückstart, auch wenn die Antwort verloren geht. B kann den Beleg erneut abrufen. |
 | `released` zu `owned(B,8)` | B verbraucht den Beleg einmalig, prüft Konfiguration und alle Geräte erneut, promotet normal und kontrolliert die tatsächliche Rolle. Laufende VM einmal starten, gestoppte gestoppt lassen. | Bei unklarem Start `recovery_required`. Kein automatischer Wechsel zurück. Fehlgeschlagene Bereitschaft getrennt vom Besitz anzeigen. |
 | `owned(B,8)` zu `rejoining(A)` | A bootet isoliert und ohne Gaststart. B bleibt Besitzer. A übernimmt die neue Generation als Standby, erst dann kontrolliert verbinden und Resync verfolgen. | Bei divergierenden Daten stoppen und beide Kopien erhalten. Kein automatisches Verwerfen einer Seite. |
-| `owned(B,8)` zu `unbound` | Gestoppt auf lokale Disks zurückkopieren, vergleichen, DRBD demoten und beide Bindungen dauerhaft widerrufen. | Keine automatische Löschung von Replikaten. Bei fehlendem Peer keine einseitige Freigabe. |
+| `owned(B,8)` zu `unbound` | Gestoppt auf lokale Disks zurückkopieren, vergleichen, DRBD demoten und nur B lokal freigeben. A bleibt bei vorhandenen Originaldisks in `retired`. | Keine automatische Löschung von Replikaten. Bei fehlendem Peer keine einseitige Freigabe. |
+
+Geht die Antwort nach dem Erwerb verloren, bestätigt A mit derselben Auftrags-ID den aktuellen Besitzerbeleg von B. Bis dahin verweigert B `switch`, `recover` und `disable`, damit der Beleg auch nach einem Neustart erhalten bleibt. Bei einer eindeutigen Ablehnung vor `releasing` setzt A die Bindung in derselben Transaktion auf den unveränderten Vorgänger zurück, in der es den abgelehnten Versuch als `failed` markiert.
 
 Nach Host-Reboot gilt für HA-VMs zunächst Startsperre, auch bei einem alten SQLite-Backup. Der Runner braucht eine vom Gastzustand unabhängige, persistente Gerätesperre. Fehlende oder widersprüchliche Zuordnungen sperren auch direkte LV-Zugriffe und alte Autostart-Pfade. Erst nach Abgleich mit dem Peer oder bestätigter Notübernahme darf ein neuer Boot die Berechtigung nutzen. Ein VM-Stopp gibt den Besitz nicht an den Peer ab.
 

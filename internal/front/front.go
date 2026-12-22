@@ -130,6 +130,7 @@ func (r *Router) resolve(ctx context.Context, a model.Actor, name string) (Host,
 		var p struct {
 			Instances []struct {
 				Name           string `json:"name"`
+				HA             string `json:"ha"`
 				MigrationPhase string `json:"migration_phase"`
 			} `json:"instances"`
 		}
@@ -137,7 +138,7 @@ func (r *Router) resolve(ctx context.Context, a model.Actor, name string) (Host,
 			return Host{}, "", err
 		}
 		for _, v := range p.Instances {
-			if v.Name == name && v.MigrationPhase != "completed" {
+			if v.Name == name && v.MigrationPhase != "completed" && (v.HA == "" || v.HA == "owned") {
 				h, _ := r.host(res.Host)
 				matches = append(matches, h)
 			}
@@ -1382,6 +1383,7 @@ func renderAggregate(out io.Writer, cmd string, results []Result) error {
 				CPU             int64  `json:"vcpu_count"`
 				RAM             int64  `json:"memory_mib"`
 				Disk            int64  `json:"rootfs_size_bytes"`
+				HA              string `json:"ha"`
 				MigrationPhase  string `json:"migration_phase"`
 				MigrationTarget string `json:"migration_target"`
 			} `json:"instances"`
@@ -1391,6 +1393,9 @@ func renderAggregate(out io.Writer, cmd string, results []Result) error {
 		}
 		for _, v := range p.Instances {
 			migration := ""
+			if v.HA != "" {
+				v.State += " (HA: " + v.HA + ")"
+			}
 			if v.MigrationPhase != "" {
 				migration = v.MigrationPhase + " -> " + v.MigrationTarget
 			}

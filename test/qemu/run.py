@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in x86-64 QEMU tests. Backup, lifecycle, cluster, drbd-vm and orb-cold require nested KVM.
+"""Opt-in x86-64 QEMU tests. Backup, lifecycle, cluster, ha-cluster, drbd-vm and orb-cold require nested KVM.
 
 Supply a Linux kernel with devtmpfs, initramfs, namespaces and the requested
 drivers (tested with Debian 12's amd64 kernel and its matching modules).
@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 sys.dont_write_bytecode = True
 from block_replay import BlockReplay
@@ -204,9 +205,11 @@ def initramfs(args, base, mode):
             prepare_orb(base, root, libraries)
         if args.mode == 'cluster':
             from cluster import prepare_cluster
-            prepare_cluster(base, root, args.migration_bench, args.migration_large)
+            prepare_cluster(base, root, args.migration_bench, args.migration_large, ha=args.ha_cluster)
             (root / 'drivers').write_text(' '.join(NET_MODULES))
             binaries.update({name: tool(name) for name in ('setpriv', 'fallocate')})
+            if args.ha_cluster:
+                binaries.update({name: tool(name) for name in ('drbdadm', 'drbdmeta', 'drbdsetup')})
     if mode_btrfs or args.mode in ('orb-cold', 'cluster'):
         from orb_cold import prepare_vault
         prepare_vault(root)
@@ -266,6 +269,8 @@ def initramfs(args, base, mode):
         drivers += ('virtio_net', args.kvm_module)
     if mode == 'lifecycle':
         drivers += ('tun', 'loop')
+        if args.ha_cluster:
+            drivers += ('drbd_transport_tcp', 'crc32c_generic')
     if args.mode in ('lifecycle', 'cluster'):
         drivers += ('dm_thin_pool', 'dm_snapshot')
     if ha_runner:
@@ -296,7 +301,10 @@ def initramfs(args, base, mode):
         command('go', 'build', '-o', root / 'cold-store', './cmd/srv-cold-store', cwd=REPO, env=env)
     if mode in ('backup', 'lifecycle'):
         if args.mode == 'cluster':
-            command('go', 'build', '-o', str(root) + '/', './cmd/srv-front', './cmd/srv-net-helper', cwd=REPO, env=env)
+            packages = ['./cmd/srv-net-helper']
+            if not args.ha_cluster:
+                packages.append('./cmd/srv-front')
+            command('go', 'build', '-o', str(root) + '/', *packages, cwd=REPO, env=env)
         tags = ['-tags', 'srv_qemu_lifecycle'] if args.mode == 'lifecycle' else []
         command('go', 'build', *tags, '-o', root / 'runner', './cmd/srv-vm-runner', cwd=REPO, env=env)
     if mode == 'lifecycle' and args.mode != 'cluster':
@@ -404,7 +412,8 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
                 '-device', f'virtio-blk-pci,drive={path.name},serial=srv-test-{path.name}']
     if mode.startswith('cluster-'):
         from cluster import network
-        cmd += network(mode.removeprefix('cluster-'), link)
+        ports = ('witness' if args.ha_cluster else 'front', 'a', 'b')
+        cmd += network(mode.removeprefix('cluster-'), link, ports=ports)
     elif mode.startswith(('quorum-', 'runner-')):
         from cluster import network
         cmd += network(mode.split('-', 1)[1], link, hub='witness', ports=('a', 'b'))
@@ -522,7 +531,7 @@ def btrfs(args, archive, base):
 
 
 def drbd_runner(args, archive, base):
-    for case in ('roundtrip', 'partial'):
+    for case in ('roundtrip', 'partial', 'switch'):
         drbd_runner_case(args, archive, base, case)
 
 
@@ -531,20 +540,28 @@ def drbd_runner_case(args, archive, base, case):
     work = base / case
     work.mkdir()
     nodes = ('a', 'b', 'witness')
-    with ExitStack() as stack:
-        hosts = {}
+    hosts = {}
+
+    def start(boot):
+        link = work / str(boot)
+        link.mkdir()
         for node in reversed(nodes):  # The witness owns the private Ethernet hub.
             disks = []
-            for kind in {'a': ('pv', 'images'), 'b': ('pv',), 'witness': ()}[node]:
+            for kind in (('log',) if node == 'witness' else ('pv', 'images')):
                 path = work / f'{node}-{kind}'
-                with path.open('xb') as f:
-                    f.truncate(512 << 20)
+                if boot == 1:
+                    with path.open('xb') as f:
+                        f.truncate(512 << 20)
                 disks.append(path)
             mode = 'runner-' + node
-            log = f'{mode}.log' if case == 'roundtrip' else f'{mode}-{case}.log'
+            suffix = '' if case == 'roundtrip' else '-' + case
+            log = f'{mode}{suffix}.log' if boot == 1 else f'{mode}-recover.log'
             hosts[node] = stack.enter_context(guest(args, archive, base / log, mode,
-                                                    extra_disks=disks, link=work, cut=case, boot=1))
+                                                    extra_disks=disks, link=link, cut=case, boot=boot))
             hosts[node].until('SRV-LINK ' + node)
+
+    with ExitStack() as stack:
+        start(1)
 
         def apply(action, targets=nodes, payload=''):
             results = []
@@ -553,6 +570,13 @@ def drbd_runner_case(args, archive, base, case):
                 marker = f'SRV-HA {node} {action} '
                 results.append(hosts[node].until(marker).removeprefix(marker))
             return results
+
+        def switch(owner, target):
+            op = ' ' + str(uuid.uuid4())
+            apply('switch-check', (target, 'witness'), op)
+            apply('release', (owner,), op)
+            apply('switch-standby', (owner, 'witness'), op)
+            apply('acquire', (target,), op)
 
         placements = apply('reserve')
         apply('allocate', payload=' [' + ','.join(placements) + ']')
@@ -566,7 +590,27 @@ def drbd_runner_case(args, archive, base, case):
         if case == 'partial':
             apply('partial')
         else:
-            if args.mode == 'drbd-vm':
+            if case == 'switch':
+                # Carry the last acknowledged write outside the cluster, including
+                # across a cold boot of all three kernels with B still the owner.
+                write = 'boot' if args.mode == 'drbd-vm' else 'write'
+                first, = apply(write, ('a',))
+                switch('a', 'b')
+                second, = apply(write, ('b',), ' ' + first)
+                apply('checkpoint', ('b', 'a', 'witness'))
+                for node in nodes:
+                    hosts[node].until('SRV-REBOOT ' + node)
+                stack.close()
+                start(2)
+                op = ' ' + str(uuid.uuid4())
+                apply('recover-up', payload=op)
+                apply('recover-check', payload=op)
+                apply('recover-owner', ('b',), op)
+                apply('recover-standby', ('a', 'witness'), op)
+                third, = apply(write, ('b',), ' ' + second)
+                switch('b', 'a')
+                apply(write, ('a',), ' ' + third)
+            elif args.mode == 'drbd-vm':
                 apply('boot', ('a',))
             for action in ('restore', 'demote'):
                 apply(action, ('a',))
@@ -758,7 +802,7 @@ def drbd(args, archive, base, case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'drbd-runner', 'drbd-vm', 'backup', 'lifecycle', 'orb-cold', 'cluster', 'all'))
+    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'drbd-runner', 'drbd-vm', 'backup', 'lifecycle', 'orb-cold', 'cluster', 'ha-cluster', 'all'))
     parser.add_argument('--upgrade-kernel', type=Path, help='lifecycle: second PCI-capable Firecracker vmlinux')
     parser.add_argument('--firecracker', type=Path, help='patched Firecracker binary (lifecycle and backup need a matching jailer alongside it)')
     parser.add_argument('--guest-kernel', type=Path, help='Firecracker vmlinux with ext4 and virtio-mmio (backup) or virtio-pci (lifecycle)')
@@ -795,15 +839,20 @@ def main():
 
     # Keep sparse raw images off the orb's small /tmp tmpfs. Keep paths short
     # for the cluster's Unix network sockets and clean up on exit as usual.
-    scratch = '/var/tmp' if args.mode in ('drbd', 'drbd-runner', 'drbd-vm') or args.migration_large == '102400' else '/tmp'
+    scratch = '/var/tmp' if args.mode in ('drbd', 'drbd-runner', 'drbd-vm', 'ha-cluster') or args.migration_large == '102400' else '/tmp'
+    # Share cluster's host image, nested guest and private network setup.
+    args.ha_cluster = args.mode == 'ha-cluster'
     with tempfile.TemporaryDirectory(prefix='srv-qemu-', dir=scratch) as tmp:
         base = Path(tmp)
         try:
-            if args.mode in ('orb-cold', 'cluster', 'lifecycle', 'backup', 'drbd-vm'):
+            if args.mode in ('orb-cold', 'cluster', 'ha-cluster', 'lifecycle', 'backup', 'drbd-vm'):
                 if not args.firecracker or not args.guest_kernel:
                     parser.error(f'{args.mode} needs --firecracker and --guest-kernel')
                 mode = 'lifecycle'
-                if args.mode == 'cluster':
+                if args.ha_cluster:
+                    from ha_cluster import run
+                    args.mode = 'cluster'
+                elif args.mode == 'cluster':
                     from cluster import run
                 elif args.mode == 'orb-cold':
                     from orb_cold import run

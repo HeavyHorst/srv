@@ -23,22 +23,23 @@ type haDisk struct {
 }
 
 type haReport struct {
-	Name     string           `json:"name,omitempty"`
-	Source   string           `json:"source"`
-	Target   string           `json:"target,omitempty"`
-	Witness  string           `json:"witness"`
-	Volumes  []haDisk         `json:"volumes,omitempty"`
-	Downtime string           `json:"downtime,omitempty"`
-	Nodes    [3]haObservation `json:"nodes"`
-	Blockers []string         `json:"blockers"`
-	Warnings []string         `json:"warnings,omitempty"`
+	instanceID string
+	Name       string           `json:"name,omitempty"`
+	Source     string           `json:"source"`
+	Target     string           `json:"target,omitempty"`
+	Witness    string           `json:"witness"`
+	Volumes    []haDisk         `json:"volumes,omitempty"`
+	Downtime   string           `json:"downtime,omitempty"`
+	Nodes      [3]haObservation `json:"nodes"`
+	Blockers   []string         `json:"blockers"`
+	Warnings   []string         `json:"warnings,omitempty"`
 }
 
 func haAdminOnly(args []string) bool { return len(args) != 3 || args[1] != "status" }
 
 func (a *App) cmdHA(ctx context.Context, actor model.Actor, req commandRequest) (commandResult, error) {
 	args := req.args
-	if len(args) > 1 && (args[1] == "enable" || args[1] == "disable" || args[1] == "purge") {
+	if len(args) > 1 && (args[1] == "enable" || args[1] == "disable" || args[1] == "purge" || args[1] == "switch" || args[1] == "recover") {
 		if !a.isAdmin(actor) {
 			return commandFailure(1, errors.New("HA changes require admin access"))
 		}
@@ -86,12 +87,17 @@ func (a *App) cmdHA(ctx context.Context, actor model.Actor, req commandRequest) 
 				return commandFailure(1, err)
 			}
 			phase = op.Step
-			if op.Phase == "recovery_required" {
+			if op.Phase != "completed" {
 				phase = op.Phase
 			}
-			if req.format == outputFormatJSON {
-				return jsonResult(map[string]any{"name": inst.Name, "configured": h != nil, "phase": phase, "operation_id": id, "resource_id": op.ResourceID, "generation": op.Generation, "step": op.Step})
+			owner := "unknown"
+			if op.Phase == "completed" && (op.Step == "owned" || op.Step == "standby") {
+				owner = op.Source
 			}
+			if req.format == outputFormatJSON {
+				return jsonResult(map[string]any{"name": inst.Name, "configured": h != nil, "phase": phase, "operation_id": id, "resource_id": op.ResourceID, "generation": op.Generation, "step": op.Step, "owner": owner, "state": inst.State})
+			}
+			return commandResult{stdout: fmt.Sprintf("%s: %s (%s), owner %s, generation %d, guest %s, operation %s\n", inst.Name, phase, op.Step, owner, op.Generation, inst.State, id)}, nil
 		}
 		if req.format == outputFormatJSON {
 			return jsonResult(map[string]any{"name": inst.Name, "configured": h != nil, "phase": phase})
@@ -134,6 +140,7 @@ func (a *App) planHASource(ctx context.Context, r *haReport) error {
 	if inst.KindName() != model.KindVM {
 		return errors.New("HA requires a VM")
 	}
+	r.instanceID = inst.ID
 	volumes, blockers := a.provisioner.HAPlanDisks(ctx, inst)
 	r.Blockers = append(r.Blockers, blockers...)
 	return r.sizeDisks(volumes)
@@ -188,7 +195,7 @@ func (r *haReport) checkNodes() {
 		if r.Target == "" {
 			continue
 		}
-		if n.NameTaken != nil && *n.NameTaken {
+		if n.NameTaken != nil && *n.NameTaken && (n.RetainedID == "" || n.RetainedID != r.instanceID) {
 			r.Blockers = append(r.Blockers, n.Host+":name_taken")
 		}
 		if n.Host != r.Witness {

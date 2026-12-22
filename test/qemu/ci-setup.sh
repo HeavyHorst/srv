@@ -26,8 +26,11 @@ case "$1" in
             apt-get install -y --no-install-recommends xfsprogs
         fi
         ;;
-    drbd|drbd-vm|drbd-runner)
-        if [[ $1 == drbd-runner || $1 == drbd-vm ]]; then
+    drbd|drbd-vm|drbd-runner|ha-cluster)
+        if [[ $1 == ha-cluster ]]; then
+            apt-get install -y --no-install-recommends openssh-client openssh-server
+        fi
+        if [[ $1 != drbd ]]; then
             apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools
         fi
         apt-get install -y --no-install-recommends curl linux-headers-amd64 build-essential \

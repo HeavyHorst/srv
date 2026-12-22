@@ -961,6 +961,11 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	} else if op.ResourceID != "" && (opts.SaveState || opts.CacheState || opts.CacheStopID != "") {
 		return inst, errors.New("HA forbids RAM snapshots and cache stops")
 	}
+	return p.stopInstance(ctx, inst, opts)
+}
+
+func (p *Provisioner) stopInstance(ctx context.Context, inst model.Instance, opts StopOptions) (model.Instance, error) {
+	name := inst.Name
 	if inst.State == model.StateDeleting {
 		return inst, fmt.Errorf("instance %q is being deleted; stop cannot cancel deletion", name)
 	}
@@ -1246,7 +1251,10 @@ func (p *Provisioner) Start(ctx context.Context, name string) (inst model.Instan
 	return p.StartWithOptions(ctx, name, StartOptions{})
 }
 
-type StartOptions struct{ DiscardState bool }
+type StartOptions struct {
+	DiscardState  bool
+	switchReceipt *store.HAOperation
+}
 
 func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts StartOptions) (inst model.Instance, err error) {
 	return p.startWithOptions(ctx, name, opts, nil)
@@ -1259,7 +1267,13 @@ func (p *Provisioner) startWithOptions(ctx context.Context, name string, opts St
 	if err != nil {
 		return inst, err
 	}
-	ha, err := p.localHA(ctx, inst)
+	owner := func(inst model.Instance) (store.HAOperation, error) {
+		if op := opts.switchReceipt; op != nil {
+			return *op, p.requireHASwitch(ctx, *op, "starting", op.Source)
+		}
+		return p.localHA(ctx, inst)
+	}
+	ha, err := owner(inst)
 	if err != nil {
 		return inst, fmt.Errorf("%w: %w", ErrStartRejected, err)
 	}
@@ -1335,7 +1349,7 @@ func (p *Provisioner) startWithOptions(ctx context.Context, name string, opts St
 		}
 		p.applyConfiguredBootArtifacts(&current)
 		inst = current
-		if op, err := p.localHA(ctx, current); err != nil || op != ha {
+		if op, err := owner(current); err != nil || op != ha {
 			return errors.Join(ErrStartRejected, errors.New("HA binding changed during start"), err)
 		}
 		if bound {
@@ -1853,16 +1867,16 @@ func (p *Provisioner) CapacitySummary(ctx context.Context) (host.CapacitySummary
 	stateCounts := make(map[string]int)
 	var runningCount int
 	var allocatedVCPUs int64
-	var fixedReservedBytes int64
 	for _, inst := range instances {
 		stateCounts[inst.State]++
 		if instanceHasActiveRuntime(inst) {
 			runningCount++
 			allocatedVCPUs += p.effectiveVCPUCount(inst)
 		}
-		if instanceReservesFixedHostMemory(inst) {
-			fixedReservedBytes += vmrunner.FixedMemoryLimitBytes(p.effectiveMemoryMiB(inst))
-		}
+	}
+	fixedReservedBytes, err := p.fixedReservedMemoryBytes(ctx, instances, "")
+	if err != nil {
+		return host.CapacitySummary{}, err
 	}
 	var poolReservedBytes int64
 	for _, pool := range pools {
@@ -2013,28 +2027,34 @@ func (p *Provisioner) filesystemUsage(path string) (host.FilesystemUsage, bool, 
 	return usage, true, err
 }
 
-func (p *Provisioner) sumReservedCapacity(ctx context.Context, excludeName, label string, includeDeleted bool, measure func(model.Instance) int64) (int64, error) {
-	instances, err := p.store.ListInstances(ctx, includeDeleted)
+func (p *Provisioner) fixedReservedMemoryBytes(ctx context.Context, instances []model.Instance, excludeName string) (int64, error) {
+	switches, err := p.store.HASwitchMemoryMiB(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("list instances for %s capacity: %w", label, err)
+		return 0, fmt.Errorf("list HA switch memory reservations: %w", err)
 	}
 	var total int64
 	for _, inst := range instances {
-		if strings.EqualFold(inst.Name, excludeName) {
+		if strings.EqualFold(inst.Name, excludeName) || !instanceReservesFixedHostMemory(inst) {
 			continue
 		}
-		total += measure(inst)
+		// Start publishes provisioning before the switch receipt leaves starting.
+		delete(switches, inst.Name)
+		total += vmrunner.FixedMemoryLimitBytes(p.effectiveMemoryMiB(inst))
+	}
+	for name, mib := range switches {
+		if !strings.EqualFold(name, excludeName) {
+			total += vmrunner.FixedMemoryLimitBytes(mib)
+		}
 	}
 	return total, nil
 }
 
 func (p *Provisioner) totalReservedHostMemoryBytes(ctx context.Context, excludeName string) (int64, error) {
-	fixedReservedBytes, err := p.sumReservedCapacity(ctx, excludeName, "memory", false, func(inst model.Instance) int64 {
-		if !instanceReservesFixedHostMemory(inst) {
-			return 0
-		}
-		return vmrunner.FixedMemoryLimitBytes(p.effectiveMemoryMiB(inst))
-	})
+	instances, err := p.store.ListInstances(ctx, false)
+	if err != nil {
+		return 0, fmt.Errorf("list instances for memory capacity: %w", err)
+	}
+	fixedReservedBytes, err := p.fixedReservedMemoryBytes(ctx, instances, excludeName)
 	if err != nil {
 		return 0, err
 	}

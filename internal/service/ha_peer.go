@@ -18,7 +18,7 @@ import (
 
 func (a *App) callHA(ctx context.Context, node int, b haBinding) (vmrunner.HAResult, error) {
 	h := a.cfg.HA
-	if node == b.Request.Set.Source {
+	if node != 2 && h.Data[node].Name == a.cfg.Hostname {
 		return vmrunner.NewClient(a.cfg.VMRunnerSocketPath).ApplyHA(ctx, b.Request)
 	}
 	peer := h.Witness
@@ -27,6 +27,9 @@ func (a *App) callHA(ctx context.Context, node int, b haBinding) (vmrunner.HARes
 		b = haBinding{Request: vmrunner.HARequest{Action: b.Request.Action, Set: b.Request.Set, OperationID: b.Request.OperationID, Generation: b.Request.Generation}}
 	} else {
 		peer = h.Data[node]
+		if len(b.Request.Disks) != len(b.Request.Set.Sizes) {
+			return vmrunner.HAResult{}, errors.New("invalid HA disk count")
+		}
 		b.Request.Disks = append([]vmrunner.HADisk(nil), b.Request.Disks...)
 		for i := range b.Request.Disks {
 			b.Request.Disks[i].Block = vmrunner.BlockVolume{SizeBytes: b.Request.Set.Sizes[i]}
@@ -70,7 +73,7 @@ func (a *App) handleHAApply(s gssh.Session, args []string) {
 		var b haBinding
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
-		if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || b.Request.Set.Source != source || b.Request.Set.Topology != h.Digest() {
+		if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || haSender(b.Request) != source || b.Request.Set.Topology != h.Digest() {
 			return
 		}
 		res, err := a.applyPeerHA(ctx, b)
@@ -85,6 +88,14 @@ func (a *App) handleHAApply(s gssh.Session, args []string) {
 	}
 }
 
+func haSender(q vmrunner.HARequest) int {
+	switch q.Action {
+	case "switch-standby", "acquire", "confirm-owner":
+		return 1 - q.Set.Source
+	}
+	return q.Set.Source
+}
+
 func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResult, err error) {
 	q := b.Request
 	h := a.cfg.HA
@@ -92,6 +103,11 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
 	switch q.Action {
 	case "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge":
+	case "switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby":
+	case "acquire", "confirm-owner", "confirm-release", "confirm-standby", "switch-preflight":
+		if a.cfg.IsWitness() {
+			return res, errors.New("data host required")
+		}
 	default:
 		return res, errors.New("source-only HA action")
 	}
@@ -107,8 +123,11 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		ID   string `json:"instance_id"`
 		Root int64  `json:"root_bytes"`
 	}
-	if q.Generation != 1 || len(q.Set.Sizes) == 0 || json.Unmarshal(b.Config, &identity) != nil || identity.Name != q.Name || identity.ID != q.InstanceID || identity.Root != q.Set.Sizes[0] || fmt.Sprintf("%x", sha256.Sum256(b.Config)) != q.Set.ConfigHash {
+	if q.Generation < 1 || len(q.Set.Sizes) == 0 || json.Unmarshal(b.Config, &identity) != nil || identity.Name != q.Name || identity.ID != q.InstanceID || identity.Root != q.Set.Sizes[0] || fmt.Sprintf("%x", sha256.Sum256(b.Config)) != q.Set.ConfigHash {
 		return res, errors.New("standby identity mismatch")
+	}
+	if q.Action == "confirm-release" || q.Action == "confirm-owner" {
+		return a.switchReceipt(ctx, b)
 	}
 	unlock := a.acquireInstance(q.Name, false)
 	if unlock == nil {
@@ -118,18 +137,37 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	actor := "node:" + source.NodeID
 	var op store.HAOperation
 	switch q.Action {
-	case "reserve":
-		if q.Set.RequestID != q.OperationID {
+	case "confirm-standby", "switch-preflight", "switch-check", "acquire", "recover-up", "recover-check", "recover-standby":
+		return a.peerTransition(ctx, b, "node:"+h.Data[haSender(q)].NodeID)
+	case "reserve", "allocate", "configure", "ready", "synced", "standby":
+		if q.Generation != 1 || q.Set.RequestID != q.OperationID {
 			return res, errors.New("wrong enable operation")
 		}
-		if err = a.provisioner.CheckHAConfig(ctx, b.Config); err != nil {
-			return res, err
-		}
-		op = store.HAOperation{HAEnableRequest: store.HAEnableRequest{ID: q.OperationID, Actor: actor, InstanceID: q.InstanceID, Name: q.Name, Source: source.Name, Target: a.cfg.Hostname, Topology: q.Set.Topology}, ResourceID: q.Set.ResourceID, Generation: q.Generation, Action: "enable"}
-		if err = a.store.BeginHAStandby(ctx, op, identity.HAStandbyIdentity); err != nil {
-			return res, err
+		if q.Action == "reserve" {
+			q.Disks, err = a.provisioner.HAStandbyDisks(ctx, b.Config, q)
+			if err != nil {
+				return res, err
+			}
+			op = store.HAOperation{HAEnableRequest: store.HAEnableRequest{ID: q.OperationID, Actor: actor, InstanceID: q.InstanceID, Name: q.Name, Source: source.Name, Target: a.cfg.Hostname, Topology: q.Set.Topology}, ResourceID: q.Set.ResourceID, Generation: q.Generation, Action: "enable"}
+			if err = a.store.BeginHAStandby(ctx, op, identity.HAStandbyIdentity); err != nil {
+				return res, err
+			}
 		}
 		op, err = a.store.HAOperation(ctx, q.OperationID)
+		if err == nil && q.Action != "reserve" {
+			var local haBinding
+			if json.Unmarshal([]byte(op.Payload), &local) != nil || len(local.Request.Disks) != len(q.Disks) {
+				return res, errors.New("missing reserved HA disks")
+			}
+			for i, d := range local.Request.Disks {
+				d.Block = vmrunner.BlockVolume{SizeBytes: d.Block.SizeBytes}
+				if d != q.Disks[i] {
+					return res, errors.New("reserved HA disk changed")
+				}
+			}
+			q.Disks = local.Request.Disks
+		}
+		b.Request = q
 	case "down", "purge":
 		action := "disable"
 		if q.Action == "purge" {
@@ -141,7 +179,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		} else {
 			previous, err = a.store.HARetired(ctx, q.Set.ResourceID)
 		}
-		if err != nil || previous.Actor != actor || previous.ResourceID != q.Set.ResourceID || previous.InstanceID != q.InstanceID || previous.Name != q.Name || previous.Topology != q.Set.Topology {
+		if err != nil || previous.Source != source.Name || previous.Target != a.cfg.Hostname || previous.Generation != q.Generation || previous.ResourceID != q.Set.ResourceID || previous.InstanceID != q.InstanceID || previous.Name != q.Name || previous.Topology != q.Set.Topology {
 			return res, errors.New("wrong standby binding")
 		}
 		op, _, err = a.store.BeginHAFollowup(ctx, q.Set.ResourceID, q.Generation, q.OperationID, actor, action)
@@ -151,8 +189,16 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	if err != nil {
 		return res, err
 	}
-	if op.Actor != actor || op.Topology != q.Set.Topology || op.ResourceID != q.Set.ResourceID || op.InstanceID != q.InstanceID || op.Name != q.Name || op.Phase == "completed" || op.Phase == "recovery_required" {
+	if op.Actor != actor || op.Generation != q.Generation || op.Topology != q.Set.Topology || op.ResourceID != q.Set.ResourceID || op.InstanceID != q.InstanceID || op.Name != q.Name || op.Phase == "completed" || op.Phase == "recovery_required" {
 		return res, errors.New("stale standby operation")
+	}
+	if q.Action == "down" || q.Action == "retire" || q.Action == "purge" {
+		var local haBinding
+		if json.Unmarshal([]byte(op.Payload), &local) != nil {
+			return res, errors.New("missing local HA disks")
+		}
+		q.Disks = local.Request.Disks
+		b.Request = q
 	}
 	if op.Phase == "pending" {
 		if err = a.advanceHA(ctx, &op, b, op.Step, "running"); err != nil {

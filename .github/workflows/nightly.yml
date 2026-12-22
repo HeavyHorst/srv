@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           models=(TestLifecycleStateMachine TestConcurrentCacheStopLifecycle TestRestoreStateMachine
-                  TestVolumeStateMachine TestMigrationStateMachine TestBackupGCStateMachine)
+                  TestVolumeStateMachine TestMigrationStateMachine TestBackupGCStateMachine TestHAStateMachine)
           pattern=$(IFS='|'; echo "${models[*]}")
           go test -v -count=1 -timeout=55m ./internal/{store,service,provision,offsite} \
             -run "^($pattern)$" | tee lifecycle.log
@@ -53,14 +53,15 @@ jobs:
         run: |
           grep -E 'Statistics |% of test cases|SRV_LIFECYCLE_SEED=' lifecycle.log >> "$GITHUB_STEP_SUMMARY"
           status=0
-          if [[ $(grep -Fc 'Statistics (over 500 test cases):' lifecycle.log) != 6 ]]; then
-            echo '::error::Expected 500 cases for each of the six lifecycle models'
+          if [[ $(grep -Fc 'Statistics (over 500 test cases):' lifecycle.log) != 7 ]]; then
+            echo '::error::Expected 500 cases for each of the seven lifecycle models'
             status=1
           fi
           for event in begin-request-succeeded begin-cache-stop-succeeded commit-succeeded finalize-succeeded interrupt reserve-collision contender/foreign-resume \
                        restore-cut/{intent,copy,prepared,root,exchange,commit,cleanup} restore-retry restore-interrupted-rollback \
                        volume-{retry,lost-ack,grant-revoked,precopy-fence,precopy-recovery} migration-retry migration-start-grant \
-                       migration-live-{delta,lost-ack,reopen,abort-first,commit-first,budget,terminal-recovery} gc-shared-purge; do
+                       migration-live-{delta,lost-ack,reopen,abort-first,commit-first,budget,terminal-recovery} gc-shared-purge \
+                       ha-cut/switch/{prepared,releasing,released,materialize,acquiring,owned} ha-cut/recover/recovering; do
             if ! grep -Eq "^[[:space:]]+\\* $event: [0-9.]*[1-9][0-9.]*% of test cases$" lifecycle.log; then
               echo "::error::No lifecycle cases exercised $event"
               status=1

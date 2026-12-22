@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 )
@@ -37,13 +38,19 @@ func (s *Store) VMPolicy(ctx context.Context, id string) (VMPolicy, error) {
 }
 
 func (s *Store) SetVMPolicy(ctx context.Context, id string, p VMPolicy) error {
+	return setVMPolicy(ctx, s.db, id, p)
+}
+
+func setVMPolicy(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, id string, p VMPolicy) error {
 	if p.Restart != "" && p.Restart != "always" && p.Restart != "on-failure" && p.Restart != "no" {
 		return errors.New("restart must be always, on-failure or no")
 	}
 	if p.ShutdownSeconds < 0 || p.ShutdownSeconds > 300 {
 		return errors.New("invalid shutdown timeout")
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE instances SET restart_policy=?, shutdown_seconds=?,
+	res, err := db.ExecContext(ctx, `UPDATE instances SET restart_policy=?, shutdown_seconds=?,
 		restart_due=CASE WHEN ? IN ('no','') THEN 0 ELSE restart_due END
 		WHERE id=? AND kind='vm' AND deleted_at IS NULL AND (state='stopped' OR shutdown_seconds=?)`, p.Restart, p.ShutdownSeconds, p.Restart, id, p.ShutdownSeconds)
 	if err != nil {

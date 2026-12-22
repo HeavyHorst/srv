@@ -86,6 +86,11 @@ func (p *Provisioner) CaptureOffsite(ctx context.Context, name string, freeze []
 	if err != nil {
 		return nil, err
 	}
+	if ha, err := p.haOffsite(ctx, vm, freeze); err != nil {
+		return nil, err
+	} else if ha != nil {
+		return ha.capture(ctx, save)
+	}
 	if err := p.CheckSeriesOwner(ctx, vm); err != nil {
 		return nil, err
 	}
@@ -117,7 +122,8 @@ func offsiteScope(storeID, series string) string {
 }
 
 func (p *Provisioner) PruneOffsiteRefs(ctx context.Context, inst model.Instance, images, thin []string) error {
-	if err := p.store.CheckHAFence(ctx, inst.Name); err != nil {
+	if id, err := p.store.HAReservation(ctx, inst.Name); err != nil || id != "" {
+		// No local delta references are used or modified during HA.
 		return err
 	}
 	r, ok := p.vmRunner.(interface {
@@ -150,6 +156,19 @@ type OffsiteBlocked struct{ error }
 // CreateOffsite holds the caller's instance lock across capture, publication
 // and reference promotion. A replayed slot never calls the capture callback.
 func (p *Provisioner) CreateOffsite(ctx context.Context, inst model.Instance, freeze []string, s *offsite.Store, storeID string, opts offsite.CreateOptions) (offsite.Info, error) {
+	if ha, err := p.haOffsite(ctx, inst, freeze); err != nil {
+		return offsite.Info{}, OffsiteBlocked{err}
+	} else if ha != nil {
+		if opts.Slot != 0 {
+			if err := ha.checkPolicy(opts.PolicyHash); err != nil {
+				return offsite.Info{}, OffsiteBlocked{err}
+			}
+		}
+		opts.SeriesID, opts.Incremental, opts.ImageMode = inst.BackupSeries(), false, "full"
+		return s.CreateSeries(ctx, inst.Name, opts, func(save offsite.SaveDisk, _ *offsite.DeltaWriter) (json.RawMessage, error) {
+			return ha.capture(ctx, save)
+		})
+	}
 	if err := p.CheckOffsiteOwner(ctx, inst); err != nil {
 		return offsite.Info{}, OffsiteBlocked{err}
 	}
@@ -421,6 +440,19 @@ func (p *Provisioner) RestoreOffsite(ctx context.Context, actor model.Actor, nam
 	m, err := parseOffsiteManifest(metadata)
 	if err != nil {
 		return model.Instance{}, err
+	}
+	var source struct {
+		HA bool `json:"ha"`
+	}
+	if err := json.Unmarshal(metadata, &source); err != nil {
+		return model.Instance{}, err
+	}
+	if source.HA {
+		if m.Instance.Name == name {
+			return model.Instance{}, errors.New("HA restore requires a different VM name")
+		}
+		m.Instance.GuestNetwork = model.GuestNetworkExternalOnly
+		m.Version = max(m.Version, 5)
 	}
 	if m.Instance.Name != name {
 		m.Instance.Name = name

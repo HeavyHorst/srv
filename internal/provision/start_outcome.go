@@ -14,6 +14,14 @@ type startResolver interface {
 	ResolveInstanceStart(context.Context, vmrunner.StartResultRequest) (vmrunner.StartResponse, error)
 }
 
+func (p *Provisioner) queueRestart(ctx context.Context, inst model.Instance, halted bool) error {
+	// Never leave an HA exit queued for replay after the binding is retired.
+	if id, err := p.store.HAReservation(ctx, inst.Name); err != nil || id != "" {
+		return err
+	}
+	return p.store.QueueRestart(ctx, inst.ID, halted, time.Now())
+}
+
 func (p *Provisioner) persistInstance(inst model.Instance) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -57,7 +65,7 @@ func (p *Provisioner) resolveRuntime(ctx context.Context, inst *model.Instance) 
 		}
 	case vmrunner.StartAbsent:
 		if inst.KindName() == model.KindVM && (inst.State == model.StateReady || inst.State == model.StateAwaitingGuest || inst.State == model.StateAwaitingTailnet) {
-			if err := p.store.QueueRestart(ctx, inst.ID, serialLogShowsGuestHalted(inst.SerialLogPath), time.Now()); err != nil {
+			if err := p.queueRestart(ctx, *inst, serialLogShowsGuestHalted(inst.SerialLogPath)); err != nil {
 				return err
 			}
 		}

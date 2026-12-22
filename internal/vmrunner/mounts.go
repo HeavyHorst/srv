@@ -106,8 +106,9 @@ func readBlockBinding(dir string) (*BlockVolume, error) {
 
 type blockDrive struct {
 	blockClaim
-	pin *os.File
-	seq uint64
+	drbd bool
+	pin  *os.File
+	seq  uint64
 }
 
 // Resolve all drives against one registry read, and skip it for file-only VMs.
@@ -132,6 +133,18 @@ func bindBlockDrives(name string, blocks map[int]*blockDrive) func(int, string, 
 }
 
 func (s *Server) blockDrives(req StartRequest) (map[int]*blockDrive, error) {
+	if req.HAResource != "" {
+		if req.resume != nil || len(req.haPins) != 1+len(req.Volumes) {
+			return nil, errors.New("HA requires a complete set of pinned DRBD drives")
+		}
+		for i := range len(req.haPins) {
+			d := req.haPins[i]
+			if d == nil || !d.drbd || d.pin == nil || d.seq == 0 {
+				return nil, errors.New("unverified HA drive")
+			}
+		}
+		return req.haPins, nil
+	}
 	blocks := make(map[int]*blockDrive)
 	bind := bindBlockDrives(req.Name, blocks)
 	if req.RootFS != nil {
@@ -166,7 +179,14 @@ func (c *blockDrive) pinIdle(ctx context.Context) error {
 func (c *blockDrive) jail(ctx context.Context, root, name string, uid, gid int) error {
 	// A resume already owns the exclusive open after lifting write protection.
 	// Never drop it to reopen by path. Firecracker opens without O_EXCL.
-	if c.pin == nil {
+	if c.drbd {
+		if c.pin == nil || c.seq == 0 {
+			return errors.New("missing DRBD pin")
+		}
+		if err := haCheckDRBD(c.pin, int(unix.Minor(c.Rdev)), c.Block.SizeBytes); err != nil {
+			return err
+		}
+	} else if c.pin == nil {
 		if err := c.pinIdle(ctx); err != nil {
 			return err
 		}
@@ -224,6 +244,9 @@ func (c *blockDrive) verifyAttached(ctx context.Context, pid int) error {
 		}
 		if seq != c.seq {
 			return errors.New("disk changed during Firecracker attachment")
+		}
+		if c.drbd {
+			return c.inspectDRBD(fd)
 		}
 		return c.inspect(ctx, fd, c.Rdev, false, true)
 	}

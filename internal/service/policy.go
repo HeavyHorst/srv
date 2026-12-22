@@ -59,6 +59,9 @@ func (a *App) cmdPolicy(ctx context.Context, actor model.Actor, args []string, f
 		}
 	}
 	if len(seen) > 0 {
+		if err := a.store.CheckHAFence(ctx, inst.Name); err != nil {
+			return cleanupError(err)
+		}
 		if err := a.store.SetVMPolicy(ctx, inst.ID, p); err != nil {
 			return cleanupError(err)
 		}

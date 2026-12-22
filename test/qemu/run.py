@@ -37,7 +37,7 @@ CONSOLE_TIMEOUT = 180
 INIT = '''#!/bin/busybox sh
 set -eu
 # The jailer's pivot_root cannot run from the initial ramfs.
-if [ -f /life.sh ] && [ "$#" = 0 ]; then
+if { [ -f /life.sh ] || [ -f /bin/jailer ]; } && [ "$#" = 0 ]; then
     /bin/busybox mkdir /realroot
     /bin/busybox mount -t tmpfs tmpfs /realroot
     for path in /*; do
@@ -68,6 +68,10 @@ elif [ "${mode#life-}" != "$mode" ]; then
     /bin/sh /life.sh "${mode#life-}"
 elif [ "${mode#backup-}" != "$mode" ]; then
     /bin/sh /backup.sh "${mode#backup-}"
+elif [ "${mode#quorum-}" != "$mode" ]; then
+    /bin/sh /drbd-quorum.sh "${mode#quorum-}"
+elif [ "${mode#runner-}" != "$mode" ]; then
+    /bin/sh /drbd-runner.sh "${mode#runner-}"
 elif [ "${mode#drbd-}" != "$mode" ]; then
     /bin/sh /drbd-guest.sh "${mode#drbd-}"
 elif [ "$mode" = net ]; then
@@ -180,6 +184,13 @@ def initramfs(args, base, mode):
     mode_btrfs = mode in ('btrfs', 'all')
     mode_front = mode == 'front'
     binaries = {'modprobe': tool('modprobe')}
+    ha_runner = args.mode in ('drbd-runner', 'drbd-vm')
+    if args.mode in ('lifecycle', 'cluster') or ha_runner:
+        binaries.update({name: tool(name) for name in ('lvm', 'dmsetup')})
+        if ha_runner:
+            binaries['thin_check'] = tool('thin_check')
+        for name in ('vgcreate', 'lvs', 'lvcreate', 'lvextend', 'lvremove', 'lvchange'):
+            (root / 'sbin' / name).symlink_to('lvm')
     if mode == 'lifecycle':
         from lifecycle import prepare
         prepare(args, base, root)
@@ -187,9 +198,7 @@ def initramfs(args, base, mode):
         if args.mode == 'lifecycle':
             binaries['mkfs.xfs'] = tool('mkfs.xfs')
         if args.mode in ('lifecycle', 'cluster'):
-            binaries.update({name: tool(name) for name in ('lvm', 'thin_check', 'resize2fs', 'thin_delta', 'dmsetup')})
-            for name in ('vgcreate', 'lvs', 'lvcreate', 'lvextend', 'lvremove', 'lvchange'):
-                (root / 'sbin' / name).symlink_to('lvm')
+            binaries.update({name: tool(name) for name in ('thin_check', 'resize2fs', 'thin_delta')})
         if args.mode == 'orb-cold':
             from orb_cold import prepare_orb
             prepare_orb(base, root, libraries)
@@ -208,10 +217,17 @@ def initramfs(args, base, mode):
         copy(tool('versitygw'), root / 'sbin/versitygw')
         binaries.update({name: tool(name) for name in ('btrfs', 'ssh', 'sshd', 'zstd', 'losetup')})
     if mode == 'drbd':
-        copy(REPO / 'test/qemu/drbd-guest.sh', root / 'drbd-guest.sh')
-        binaries.update({name: tool(name) for name in ('drbdadm', 'drbdmeta', 'drbdsetup', 'mkfs.btrfs', 'sqlite3')})
+        binaries.update({name: tool(name) for name in ('drbdadm', 'drbdmeta', 'drbdsetup', 'mkfs.btrfs')})
+        if ha_runner:
+            copy(REPO / 'test/qemu/drbd-runner.sh', root / 'drbd-runner.sh')
+        if args.mode != 'drbd-runner':
+            copy(REPO / 'test/qemu/drbd-guest.sh', root / 'drbd-guest.sh')
+            copy(REPO / 'test/qemu/drbd-quorum.sh', root / 'drbd-quorum.sh')
+            copy(REPO / 'test/qemu/drbd-ha.conf', root / 'drbd-ha.conf')
+            binaries['sqlite3'] = tool('sqlite3')
         if args.mode == 'drbd-vm':
             from drbd_vm import prepare
+            binaries['ip'] = tool('ip')
             prepare(args, base, root, libraries)
     if mode_front:
         binaries['btrfs'] = tool('btrfs')
@@ -252,6 +268,10 @@ def initramfs(args, base, mode):
         drivers += ('tun', 'loop')
     if args.mode in ('lifecycle', 'cluster'):
         drivers += ('dm_thin_pool', 'dm_snapshot')
+    if ha_runner:
+        drivers += ('dm_mod', 'dm_thin_pool')
+    if args.mode == 'drbd-vm':
+        drivers += ('tun',)
     if mode == 'drbd':
         drivers += ('virtio_net', 'drbd_transport_tcp', 'crc32c_generic')
     if mode_front or mode == 'lifecycle':
@@ -268,6 +288,10 @@ def initramfs(args, base, mode):
     (root / 'init').write_text(init)
     (root / 'init').chmod(0o755)
     env = {**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'}
+    if args.mode == 'drbd':
+        command('go', 'build', '-tags', 'srv_qemu_ha', '-o', root / 'ha-inventory', './test/qemu', cwd=REPO, env=env)
+    if ha_runner:
+        command('go', 'build', '-tags', 'srv_qemu_ha_runner', '-o', root / 'ha-runner', './test/qemu', cwd=REPO, env=env)
     if mode_btrfs or args.mode in ('orb-cold', 'cluster', 'backup'):
         command('go', 'build', '-o', root / 'cold-store', './cmd/srv-cold-store', cwd=REPO, env=env)
     if mode in ('backup', 'lifecycle'):
@@ -381,6 +405,9 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     if mode.startswith('cluster-'):
         from cluster import network
         cmd += network(mode.removeprefix('cluster-'), link)
+    elif mode.startswith(('quorum-', 'runner-')):
+        from cluster import network
+        cmd += network(mode.split('-', 1)[1], link, hub='witness', ports=('a', 'b'))
     elif link:
         server = mode in ('drbd-b', 'backup-b', 'life-b', 'life-vault')
         mac = '02:00:00:00:00:' + ('02' if server else '01')
@@ -396,7 +423,8 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
                 if p.wait() != -signal.SIGKILL:
                     raise RuntimeError('offsite guest exited before crash')
                 return
-            if not mode.startswith('cluster-') and mode not in ('record', 'drbd-a') and p.wait(timeout=15) != 0:
+            crash_target = 'quorum-a' if args.mode == 'drbd-vm' else 'quorum-b'
+            if not mode.startswith('cluster-') and mode not in ('record', 'drbd-a', crash_target) and p.wait(timeout=15) != 0:
                 raise RuntimeError(f'QEMU exited with {p.returncode}')
         finally:
             if p.poll() is None:
@@ -491,6 +519,118 @@ def btrfs(args, archive, base):
         console.until('SRV-CUT upload ')
     with guest(args, archive, base / 'offsite-retry.log', 'offsite', disk=source, cut='retry', boot=original) as console:
         console.until('SRV-PASS offsite')
+
+
+def drbd_runner(args, archive, base):
+    for case in ('roundtrip', 'partial'):
+        drbd_runner_case(args, archive, base, case)
+
+
+def drbd_runner_case(args, archive, base, case):
+    # A partial restore deliberately leaves a fenced set. Never reuse its disks.
+    work = base / case
+    work.mkdir()
+    nodes = ('a', 'b', 'witness')
+    with ExitStack() as stack:
+        hosts = {}
+        for node in reversed(nodes):  # The witness owns the private Ethernet hub.
+            disks = []
+            for kind in {'a': ('pv', 'images'), 'b': ('pv',), 'witness': ()}[node]:
+                path = work / f'{node}-{kind}'
+                with path.open('xb') as f:
+                    f.truncate(512 << 20)
+                disks.append(path)
+            mode = 'runner-' + node
+            log = f'{mode}.log' if case == 'roundtrip' else f'{mode}-{case}.log'
+            hosts[node] = stack.enter_context(guest(args, archive, base / log, mode,
+                                                    extra_disks=disks, link=work, cut=case, boot=1))
+            hosts[node].until('SRV-LINK ' + node)
+
+        def apply(action, targets=nodes, payload=''):
+            results = []
+            for node in targets:
+                hosts[node].advance(action + payload)
+                marker = f'SRV-HA {node} {action} '
+                results.append(hosts[node].until(marker).removeprefix(marker))
+            return results
+
+        placements = apply('reserve')
+        apply('allocate', payload=' [' + ','.join(placements) + ']')
+        apply('configure')
+        apply('ready')
+        apply('bootstrap', ('a',))
+        apply('synced')
+        apply('copy', ('a',))
+        apply('standby', ('b', 'witness'))
+        apply('owned', ('a',))
+        if case == 'partial':
+            apply('partial')
+        else:
+            if args.mode == 'drbd-vm':
+                apply('boot', ('a',))
+            for action in ('restore', 'demote'):
+                apply(action, ('a',))
+            apply('down')
+            for action in ('retire', 'purge'):
+                apply(action, ('witness', 'b', 'a'))
+        for node in nodes:
+            hosts[node].until('SRV-PASS runner ' + node)
+
+
+def drbd_quorum(args, archive, base):
+    with ExitStack() as stack:
+        hosts = {}
+        for node in ('witness', 'b', 'a'):
+            disks = []
+            if node != 'witness':
+                for volume in ('root', 'data'):
+                    path = base / f'{node}-{volume}'
+                    with path.open('xb') as f:
+                        f.truncate(96 << 20)
+                    disks.append(path)
+            mode = 'quorum-' + node
+            hosts[node] = stack.enter_context(guest(args, archive, base / f'{mode}.log', mode,
+                                                    extra_disks=disks, link=base))
+            hosts[node].until('SRV-LINK ' + node)
+        a, b, witness = hosts['a'], hosts['b'], hosts['witness']
+        a.until('SRV-SYNCED both volumes')
+        witness.until('SRV-MESH witness')
+        if args.mode == 'drbd-vm':
+            from drbd_vm import takeover
+            takeover(a, b, base / 'quorum-a.log', multi=True)
+            witness.advance('finish')
+            witness.until('SRV-PASS witness')
+            return
+        a.until('SRV-READY a')
+        b.until('SRV-READY b')
+        a.advance('split')
+        b.advance('split')
+        a.until('SRV-SPLIT a')
+        b.until('SRV-SPLIT b')
+        witness.advance('check-mesh')
+        witness.until('SRV-SPLIT witness')
+        a.advance('heal')
+        b.advance('heal')
+        a.until('SRV-HEALED a')
+        b.until('SRV-HEALED b')
+        witness.advance('check-healed')
+        witness.until('SRV-HEALED witness')
+        witness.advance('isolate')
+        a.until('SRV-PAIR both volumes')
+        a.until('SRV-BLOCKED both volumes')
+        a.advance('reconnect')
+        a.until('SRV-RESUMED both volumes')
+        witness.advance('reconnect')
+        a.until('SRV-SYNCED both volumes')
+        witness.until('SRV-MESH witness')
+        b.proc.kill()
+        if b.proc.wait(timeout=10) != -signal.SIGKILL:
+            raise RuntimeError('secondary did not crash')
+        a.until('SRV-DEGRADED both volumes')
+        a.until('SRV-ALONE both volumes')
+        a.until('SRV-PASS quorum')
+        witness.advance('finish')
+        witness.until('SRV-PASS witness')
 
 
 def drbd(args, archive, base, case):
@@ -618,7 +758,7 @@ def drbd(args, archive, base, case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'drbd-vm', 'backup', 'lifecycle', 'orb-cold', 'cluster', 'all'))
+    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'drbd-runner', 'drbd-vm', 'backup', 'lifecycle', 'orb-cold', 'cluster', 'all'))
     parser.add_argument('--upgrade-kernel', type=Path, help='lifecycle: second PCI-capable Firecracker vmlinux')
     parser.add_argument('--firecracker', type=Path, help='patched Firecracker binary (lifecycle and backup need a matching jailer alongside it)')
     parser.add_argument('--guest-kernel', type=Path, help='Firecracker vmlinux with ext4 and virtio-mmio (backup) or virtio-pci (lifecycle)')
@@ -655,7 +795,7 @@ def main():
 
     # Keep sparse raw images off the orb's small /tmp tmpfs. Keep paths short
     # for the cluster's Unix network sockets and clean up on exit as usual.
-    scratch = '/var/tmp' if args.migration_large == '102400' else '/tmp'
+    scratch = '/var/tmp' if args.mode in ('drbd', 'drbd-runner', 'drbd-vm') or args.migration_large == '102400' else '/tmp'
     with tempfile.TemporaryDirectory(prefix='srv-qemu-', dir=scratch) as tmp:
         base = Path(tmp)
         try:
@@ -677,10 +817,19 @@ def main():
                     from lifecycle import run
                     if not args.upgrade_kernel:
                         parser.error('lifecycle needs --upgrade-kernel')
-                run(base, guest, args, initramfs(args, base, mode))
+                archive = initramfs(args, base, mode)
+                if args.mode == 'drbd-vm':
+                    drbd_runner(args, archive, base)
+                run(base, guest, args, archive)
+                if args.mode == 'drbd-vm':
+                    drbd_quorum(args, archive, base)
+                return
+            if args.mode == 'drbd-runner':
+                drbd_runner(args, initramfs(args, base, 'drbd'), base)
                 return
             if args.mode == 'drbd':
                 archive = initramfs(args, base, 'drbd')
+                drbd_quorum(args, archive, base)
                 for case in ('replacement', 'connected', 'reconnect', 'disconnected', 'gap'):
                     drbd(args, archive, base, case)
                 return

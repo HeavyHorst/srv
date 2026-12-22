@@ -94,33 +94,51 @@ func (c blockClaim) rootCapacity(ctx context.Context, need int64) error {
 		}
 		return nil
 	}
-	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "lv_size,data_percent,lv_metadata_size,metadata_percent,chunk_size,lv_name,lv_attr", c.Target)
+	available, _, err := c.thinCapacity(ctx)
 	if err != nil {
 		return err
 	}
+	if need > available {
+		return errors.New("invalid or insufficient thin pool data or metadata capacity")
+	}
+	return nil
+}
+
+func (c blockClaim) thinCapacity(ctx context.Context) (int64, int64, error) {
+	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "lv_size,data_percent,lv_metadata_size,metadata_percent,chunk_size,lv_name,lv_attr", c.Target)
+	if err != nil {
+		return 0, 0, err
+	}
 	fields := strings.SplitN(report, ":", 6)
 	if len(fields) != 6 {
-		return errors.New("invalid thin capacity report")
+		return 0, 0, errors.New("invalid thin capacity report")
 	}
 	if err := c.checkThinZeroing(fields[5], 't'); err != nil {
-		return err
+		return 0, 0, err
+	}
+	_, attr, _ := strings.Cut(fields[5], ":")
+	if attr[1] != 'w' || attr[4] != 'a' || attr[8] != '-' {
+		return 0, 0, errors.New("thin pool must be writable, active and healthy")
 	}
 	chunk, err := strconv.ParseInt(strings.TrimSpace(fields[4]), 10, 64)
-	if err != nil || chunk < 64<<10 || chunk > 1<<30 {
-		return errors.New("invalid thin chunk size")
+	if err != nil || chunk < 64<<10 || chunk%(64<<10) != 0 || chunk > 1<<30 {
+		return 0, 0, errors.New("invalid thin chunk size")
 	}
-	chunks := 1 + (need-1)/chunk
+	var chunks int64
 	// Budget 64 bytes of metadata per mapped chunk and leave headroom for
 	// percentage rounding. This is a preflight, not a reservation.
 	for i, unit := range []int64{chunk, 64} {
 		size, err := strconv.ParseInt(strings.TrimSpace(fields[2*i]), 10, 64)
 		used, parseErr := strconv.ParseFloat(strings.TrimSpace(fields[2*i+1]), 64)
-		if err != nil || parseErr != nil || size <= 0 || !(used >= 0 && used < 99.99) ||
-			float64(size/unit)*(99.99-used)/100 < float64(chunks) {
-			return errors.New("invalid or insufficient thin pool data or metadata capacity")
+		if err != nil || parseErr != nil || size <= 0 || !(used >= 0 && used <= 100) {
+			return 0, 0, errors.New("invalid thin pool data or metadata capacity")
+		}
+		available := int64(float64(size/unit) * max(0, 99.99-used) / 100)
+		if i == 0 || available < chunks {
+			chunks = available
 		}
 	}
-	return nil
+	return chunks * chunk, chunk, nil
 }
 
 func (c blockClaim) pinRoot(ctx context.Context) (*os.File, error) {

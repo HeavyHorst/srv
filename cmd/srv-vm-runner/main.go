@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"srv/internal/coldstore"
+	"srv/internal/config"
 	"srv/internal/format"
 	"srv/internal/vmrunner"
 )
@@ -39,6 +40,8 @@ func main() {
 	)
 
 	defaultDataDir := getenv("SRV_DATA_DIR", "/var/lib/srv")
+	haFile := flag.String("ha-file", os.Getenv("SRV_HA_FILE"), "trusted HA topology file")
+	haHost := flag.String("ha-host", getenv("SRV_HOSTNAME", "srv"), "local HA node name")
 	flag.StringVar(&socketPath, "socket", getenv("SRV_VM_RUNNER_SOCKET", vmrunner.DefaultSocketPath), "unix socket path for the Firecracker runner helper")
 	flag.StringVar(&clientGroup, "client-group", getenv("SRV_VM_RUNNER_CLIENT_GROUP", "srv"), "group allowed to connect to the VM runner socket")
 	flag.StringVar(&instancesDir, "instances-dir", filepath.Join(defaultDataDir, "instances"), "base directory containing per-instance runtime artifacts")
@@ -72,6 +75,25 @@ func main() {
 		return
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var topology *config.HA
+	if *haFile != "" {
+		var err error
+		topology, err = config.LoadRunnerHA(*haFile, *haHost)
+		if err != nil {
+			logger.Error("invalid HA topology", "err", err)
+			os.Exit(2)
+		}
+		if topology.Witness.Name == *haHost {
+			s := vmrunner.NewServer(logger, vmrunner.ServerConfig{HA: topology, HAHost: *haHost, JailerBaseDir: jailerBaseDir})
+			if err := s.ServeHAWitness(ctx, socketPath, clientGroup); err != nil {
+				logger.Error("HA witness helper", "err", err)
+				os.Exit(1)
+			}
+			return
+		}
+	}
 	uid, gid, err := resolveProcessIdentity(jailerUser, jailerGroup)
 	if err != nil {
 		logger.Error("resolve jailer identity", "err", err)
@@ -84,6 +106,7 @@ func main() {
 		os.Exit(2)
 	}
 	cfg := vmrunner.ServerConfig{
+		HA: topology, HAHost: *haHost,
 		FirecrackerBinary: firecrackerBinary,
 		JailerBinary:      jailerBinary,
 		JailerBaseDir:     jailerBaseDir,
@@ -104,9 +127,6 @@ func main() {
 		os.Exit(2)
 	}
 	server := vmrunner.NewServer(logger, cfg)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	if err := server.ServeUnix(ctx, socketPath, clientGroup); err != nil {
 		logger.Error("vm runner exited", "err", err)

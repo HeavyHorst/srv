@@ -37,6 +37,10 @@ func TestCommandKeepAliveOverSSH(t *testing.T) {
 		{"resize vm --cpus 4", false, true},
 		{"fsck vm", false, true},
 		{"project-template create vm template-id", false, true},
+		{"ha enable vm --to peer --request-id id", false, true},
+		{"ha disable vm --pool local --generation 1 --request-id id", false, true},
+		{"ha purge resource --generation 1 --request-id id", false, true},
+		{"ha status vm", false, false},
 		{"list", false, false},    // Same quiet workload without keepalive times out.
 		{"start vm", true, false}, // Explicit stop restores the idle timeout.
 	} {

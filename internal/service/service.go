@@ -452,6 +452,17 @@ func (a *App) inspectPayload(inst model.Instance, poolName string, integrations 
 }
 
 func New(cfg config.Config, logger *slog.Logger) (*App, error) {
+	if cfg.HA != nil {
+		if err := cfg.Validate(); err != nil {
+			return nil, err
+		}
+		if cfg.IsWitness() {
+			if err := os.MkdirAll(cfg.TSNetDir(), 0o700); err != nil {
+				return nil, fmt.Errorf("create witness state: %w", err)
+			}
+			return &App{cfg: cfg, log: logger}, nil
+		}
+	}
 	// Validate before touching state. Legacy file layouts on btrfs migrate at
 	// start; unsupported filesystems require an explicit offline operator move.
 	if err := storage.ValidatePath(cfg.DataDirAbs()); err != nil {
@@ -541,28 +552,44 @@ func (a *App) acquireInstance(name string, wait bool) func() {
 }
 
 func (a *App) Run(ctx context.Context) error {
-	defer func() {
-		if err := a.store.Close(); err != nil {
-			a.log.Error("close store", "err", err)
+	witness := a.cfg.IsWitness()
+	if !witness {
+		defer func() {
+			if err := a.store.Close(); err != nil {
+				a.log.Error("close store", "err", err)
+			}
+		}()
+		if err := a.store.InterruptLifecycleRequests(ctx); err != nil {
+			return fmt.Errorf("fence interrupted lifecycle requests: %w", err)
 		}
-	}()
-	if err := a.store.InterruptLifecycleRequests(ctx); err != nil {
-		return fmt.Errorf("fence interrupted lifecycle requests: %w", err)
+		if err := a.store.InterruptHA(ctx); err != nil {
+			return fmt.Errorf("fence interrupted HA operations: %w", err)
+		}
+		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		budget, err := vmrunner.NewClient(a.cfg.VMRunnerSocketPath).TransferBudget(probe, &a.cfg.Transfers)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("load transfer policy: %w", err)
+		}
+		a.transfers = budget
 	}
-
-	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
-	budget, err := vmrunner.NewClient(a.cfg.VMRunnerSocketPath).TransferBudget(probe, &a.cfg.Transfers)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("load transfer policy: %w", err)
-	}
-	a.transfers = budget
 	hostSigner, err := ensureHostSigner(a.cfg.HostKeyPath())
 	if err != nil {
 		return fmt.Errorf("ensure host signer: %w", err)
 	}
 	a.backendID = ssh.FingerprintSHA256(hostSigner.PublicKey())
-	a.provisioner.SetCleanup(a.backendID, a.closeInstanceGateways)
+	var localNode config.HANode
+	if h := a.cfg.HA; h != nil {
+		for _, node := range [...]config.HANode{h.Data[0], h.Data[1], h.Witness} {
+			if node.Name == a.cfg.Hostname {
+				localNode = node
+			}
+		}
+		key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(localNode.HostKey))
+		if err != nil || !bytes.Equal(key.Marshal(), hostSigner.PublicKey().Marshal()) {
+			return errors.New("local SSH host key does not match HA configuration")
+		}
+	}
 	a.log.Info("ssh host key", "public_key", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey()))))
 
 	a.tailscale = &tsnet.Server{
@@ -579,9 +606,13 @@ func (a *App) Run(ctx context.Context) error {
 		},
 	}
 
+	defer a.tailscale.Close()
 	status, err := a.tailscale.Up(ctx)
 	if err != nil {
 		return fmt.Errorf("bring tsnet node up: %w", err)
+	}
+	if a.cfg.HA != nil && (status.Self == nil || string(status.Self.ID) != localNode.NodeID) {
+		return errors.New("local Tailscale stable ID does not match HA configuration")
 	}
 	a.log.Info("tailscale ready", "backend_state", status.BackendState)
 
@@ -589,16 +620,18 @@ func (a *App) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("open tailscale local api client: %w", err)
 	}
-	a.provisioner.SetLocalClient(a.localAPI)
-	if err := a.enableWazuhMonitoring(ctx); err != nil {
-		return fmt.Errorf("wazuh monitoring: %w", err)
-	}
-
 	a.migrationDial = a.tailscale.Dial
 	if status.Self != nil {
 		a.log.Info("migration source identity", "node_id", status.Self.ID)
 	}
-	if a.cfg.MigrationHostsFile != "" {
+	if !witness {
+		a.provisioner.SetCleanup(a.backendID, a.closeInstanceGateways)
+		a.provisioner.SetLocalClient(a.localAPI)
+		if err := a.enableWazuhMonitoring(ctx); err != nil {
+			return fmt.Errorf("wazuh monitoring: %w", err)
+		}
+	}
+	if !witness && a.cfg.MigrationHostsFile != "" {
 		stop, err := a.startMigrations(ctx, string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
 		if err != nil {
 			return fmt.Errorf("configure migrations: %w", err)
@@ -621,9 +654,6 @@ func (a *App) Run(ctx context.Context) error {
 	}
 
 	g, groupCtx := errgroup.WithContext(ctx)
-	if a.cfg.MetricsAddr != "" {
-		g.Go(func() error { return a.runMetrics(groupCtx) })
-	}
 	g.Go(func() error {
 		err := a.sshServer.Serve(listener)
 		// Shutdown on cancellation makes Serve return ErrServerClosed.
@@ -632,6 +662,20 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		return nil
 	})
+	g.Go(func() error {
+		<-groupCtx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = a.sshServer.Shutdown(shutdownCtx)
+		_ = listener.Close() // Cancellation may precede Serve registering its listener.
+		return nil
+	})
+	if witness {
+		return g.Wait()
+	}
+	if a.cfg.MetricsAddr != "" {
+		g.Go(func() error { return a.runMetrics(groupCtx) })
+	}
 	g.Go(func() error {
 		a.restoreInstances(groupCtx)
 		if err := a.provisioner.ResumeMonitoring(groupCtx); err != nil {
@@ -663,8 +707,6 @@ func (a *App) Run(ctx context.Context) error {
 	})
 	g.Go(func() error {
 		<-groupCtx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
 		if a.integrationGateway != nil {
 			a.integrationGateway.Close()
 		}
@@ -677,22 +719,10 @@ func (a *App) Run(ctx context.Context) error {
 		if a.deepseekGateway != nil {
 			a.deepseekGateway.Close()
 		}
-		if a.sshServer != nil {
-			_ = a.sshServer.Shutdown(shutdownCtx)
-		}
-		if a.tailscale != nil {
-			_ = a.tailscale.Close()
-		}
 		return nil
 	})
 
-	if err := g.Wait(); err != nil {
-		return err
-	}
-	if ctx.Err() != nil {
-		return nil
-	}
-	return nil
+	return g.Wait()
 }
 
 func (a *App) restoreInstances(ctx context.Context) {
@@ -849,6 +879,14 @@ func (a *App) handleSession(sess gssh.Session) {
 	if len(rawArgs) > 0 {
 		command = rawArgs[0]
 	}
+	if command == "ha-apply-v1" {
+		a.handleHAApply(sess, rawArgs)
+		return
+	}
+	if a.cfg.IsWitness() || command == "ha-inventory-v1" {
+		a.handleHAInventory(sess, rawArgs)
+		return
+	}
 	// Data only: the already-authorized receiving command owns the
 	// operation and supplies all metadata, never this connection.
 	if command == "migration-stream" && len(rawArgs) == 1 {
@@ -907,6 +945,9 @@ func (a *App) handleSession(sess gssh.Session) {
 	audit.Command = command
 
 	allowed, reason := a.authorize(actor, command)
+	if command == "ha" && haAdminOnly(req.args) && !a.isAdmin(actor) {
+		allowed, reason = false, "HA planning and host inventory require admin access"
+	}
 	if command == "backup" && isOffsiteBackup(req.args) && !a.isAdmin(actor) {
 		allowed, reason = false, "offsite backup requires admin access"
 	}
@@ -1046,7 +1087,7 @@ func (a *App) handleSession(sess gssh.Session) {
 	_ = sess.Exit(result.exitCode)
 }
 
-// startCommandKeepAlive protects quiet cold-disk work, not idle shells or
+// startCommandKeepAlive protects quiet long-running work, not idle shells or
 // unauthenticated sessions. Logs and top have their own keepalives.
 func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Duration) context.CancelFunc {
 	if len(args) == 0 {
@@ -1054,6 +1095,10 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 	}
 	switch args[0] {
 	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "migrate", "project-template":
+	case "ha":
+		if len(args) < 2 || (args[1] != "enable" && args[1] != "disable" && args[1] != "purge") {
+			return func() {}
+		}
 	case "orb":
 		if len(args) < 2 || args[1] != "bootstrap" {
 			return func() {}
@@ -1147,6 +1192,8 @@ func (a *App) dispatch(ctx context.Context, actor model.Actor, req commandReques
 		return a.cmdInspect(ctx, actor, req.args, req.format)
 	case "status":
 		return a.cmdStatus(ctx, actor, req.args, req.format)
+	case "ha":
+		return a.cmdHA(ctx, actor, req)
 	case "pool":
 		return a.cmdPool(ctx, actor, req.args, req.format)
 	case "restore":
@@ -2950,6 +2997,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 		{
 			header: "DIAGNOSTICS",
 			entries: []helpEntry{
+				{"ha status NAME", "Show the VM's HA binding without querying other hosts."},
 				{"logs <name> [serial|firecracker]", "View instance logs."},
 				{"logs -f <name> <target>", "Follow logs in real time."},
 				{"top [--interval DURATION]", "Watch live CPU, memory, disk, and network usage."},
@@ -2958,6 +3006,12 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 		{
 			header: "ADMIN COMMANDS",
 			entries: []helpEntry{
+				{"ha status", "Read DRBD inventory across both data hosts and the diskless witness."},
+				{"ha operation ID", "Read the local HA operation journal without retrying the request."},
+				{"ha plan NAME --to HOST", "Check HA storage and placement on all three nodes without reserving resources."},
+				{"ha enable NAME --to HOST --request-id ID", "Back up a stopped VM and provision synchronized DRBD replicas."},
+				{"ha disable NAME --pool local --generation N --request-id ID", "Copy the stopped primary back to local storage and retire its replicas."},
+				{"ha purge RESOURCE_ID --generation N --request-id ID", "Verify a fresh local backup and remove retired replicas."},
 				{"pool create <name> --size SIZE", "Create a reserved memory pool."},
 				{"pool resize <name> --size SIZE", "Resize a memory pool live (shrink requires usage headroom)."},
 				{"pool list", "List reserved memory pools."},

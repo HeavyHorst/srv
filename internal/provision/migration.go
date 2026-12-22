@@ -40,6 +40,9 @@ func (p *Provisioner) migrationDiskRPC(ctx context.Context, q vmrunner.Migration
 // The service binds the disk under its instance lock before releasing live
 // transfers. The final generation requires the durable fence and its token.
 func (p *Provisioner) TransferMigrationDisk(ctx context.Context, q vmrunner.MigrationDiskRequest, in io.Reader, out io.Writer) (vmrunner.MigrationDiskResult, error) {
+	if err := p.store.CheckHAFence(ctx, q.Name); err != nil {
+		return vmrunner.MigrationDiskResult{}, err
+	}
 	// Only the local inventory can authorize the runner to open a claim.
 	q.Plan = nil
 	q.PackedCleanup = q.Action == "cleanup" && q.Job != nil && q.Job.Inventory != ""
@@ -208,6 +211,13 @@ func (p *Provisioner) CheckSeriesOwner(ctx context.Context, inst model.Instance)
 }
 
 func (p *Provisioner) stoppedMigrationFence(ctx context.Context, inst model.Instance) error {
+	if err := p.store.CheckHAFence(ctx, inst.Name); err != nil {
+		return err
+	}
+	return p.checkMigrationOwnership(ctx, inst)
+}
+
+func (p *Provisioner) checkMigrationOwnership(ctx context.Context, inst model.Instance) error {
 	name := inst.Name
 	if err := p.store.CheckCleanupFence(ctx, inst.ID); err != nil {
 		return err
@@ -288,6 +298,9 @@ func (p *Provisioner) PreparePreCopy(ctx context.Context, name, target, token, g
 }
 
 func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token, generation string, options ...ImportOptions) (model.Migration, error) {
+	if err := p.store.CheckHAFence(ctx, name); err != nil {
+		return model.Migration{}, err
+	}
 	if _, err := p.AttachedVolumes(name); err != nil {
 		return model.Migration{}, err
 	}
@@ -472,6 +485,9 @@ func (p *Provisioner) prepareMigration(ctx context.Context, name, target, token,
 // ReleaseSparseMigration runs under the instance lock after the coordinator
 // checked the private target receipt. The key never leaves here on failure.
 func (p *Provisioner) ReleaseSparseMigration(ctx context.Context, q vmrunner.MigrationDiskRequest) error {
+	if err := p.store.CheckHAFence(ctx, q.Name); err != nil {
+		return err
+	}
 	m, err := p.MigrationStatus(ctx, q.Name)
 	if err != nil {
 		return err
@@ -497,6 +513,9 @@ func (p *Provisioner) ReleaseSparseMigration(ctx context.Context, q vmrunner.Mig
 func (p *Provisioner) FinishMigration(ctx context.Context, name, token string, recoverSource bool) (model.Migration, error) {
 	p.admissionMu.Lock()
 	defer p.admissionMu.Unlock()
+	if err := p.store.CheckHAFence(ctx, name); err != nil {
+		return model.Migration{}, err
+	}
 	m, err := p.MigrationStatus(ctx, name)
 	if err != nil {
 		return m, err

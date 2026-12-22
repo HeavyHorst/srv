@@ -228,7 +228,34 @@ needs neither root nor KVM. QEMU has no external NIC.
   a module tree containing DRBD 9 and its TCP transport. The `drbd` CI job builds
   the pinned driver for the guest kernel. The host also needs `drbd-utils`,
   `mkfs.btrfs`, and `sqlite3`. No DRBD resource or module runs on the host.
-  Two QEMU guests replicate over a private socket link using Protocol C,
+  The [quorum test](../../test/qemu/drbd-quorum.sh) starts two data hosts with
+  two volumes each and a diskless witness on a private Ethernet hub. With the
+  witness offline, partitioning the data hosts must block both direct writes
+  until reconnect. The test checks both writers and reads back both volumes.
+  In reverse order, after killing B and writing with the witness, A retains
+  quorum even after losing the witness on the pinned driver. This measures
+  block I/O, not permission to start another VM. The test also disconnects
+  only the data link while both hosts can reach the witness. Check the disk
+  state independently of quorum: B can report `Outdated` with quorum. The
+  guest runs the same inventory reader as srv, unprivileged on the witness.
+  `go test ./internal/service -run 'TestHA|TestWitness'` exercises the SSH
+  exchange with simulated WhoIs and runner responses. `TestHACoordination`
+  runs both SQLite journals and the witness SSH handler, including lost
+  replies during initialization, copying and standby confirmation.
+
+  The separate `drbd-runner` job also needs `lvm2` and `thin-provisioning-tools`.
+  It drives the runner HTTP handlers on three disposable guests. A copies
+  two Btrfs images and two managed LVs (Thin and detached Thick) to a Thick
+  replica on A and a Thin replica on B. The test changes every DRBD volume,
+  verifies the changes after reverse copy and checks that purge leaves the
+  original LVs in place. It also checks a repeated bootstrap, a local start
+  with stale state and a substituted replica LV. A second cluster interrupts
+  the reverse copy after one block and checks both start paths after reload.
+  `drbd-vm` runs the round trip with a Firecracker guest through the HA runner
+  start and stop endpoints and checks the guest write after reverse copy.
+  Neither test uses a tailnet.
+
+  The remaining cases use two QEMU guests on a private socket link with Protocol C,
   Single-Primary and `quorum off`, as in the [failover runbook](../tasks/drbd-failover.md).
   The harness records SQLite commits over serial and kills the primary QEMU
   process. With synchronised disks, B must recover every acknowledged value and
@@ -476,7 +503,9 @@ automatic retries. See [migration recovery](../getting-started/multi-host.md#int
 
 For a replicated disk rather than a migration, run the separate
 [DRBD Firecracker takeover test](../../test/qemu/drbd-vm.md). It verifies
-SQLite commits acknowledged before the primary died. The harness confirms
+SQLite commits on both the original Btrfs image and a separate replicated
+data volume. The second run includes a diskless witness and compares the
+root disk marker across the restart. In both cases the harness confirms
 that the primary QEMU process has exited before authorizing promotion.
 
 ### Orb cold storage across host restarts

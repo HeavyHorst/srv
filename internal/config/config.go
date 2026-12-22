@@ -55,6 +55,7 @@ type Config struct {
 	TrustedFrontends       []string
 	MigrationHostsFile     string
 	MigrationSources       []string
+	HA                     *HA
 	Transfers              transfer.Limits
 	ProviderNodes          identity.Providers
 
@@ -120,10 +121,11 @@ func (c Config) ResolveImage(name string) (Image, error) {
 
 func Load() (Config, error) {
 	var cfg Config
+	haFile := flag.String("ha-file", os.Getenv("SRV_HA_FILE"), "JSON file describing the fixed HA data pair and witness")
 	providerNodes := flag.String("provider-nodes", os.Getenv("SRV_PROVIDER_NODES"), "JSON object mapping stable Tailscale node IDs to service owner names")
 	imagesFile := flag.String("images-file", os.Getenv("SRV_IMAGES_FILE"), "JSON file mapping image names to kernel, initrd and rootfs paths")
 
-	flag.StringVar(&cfg.DataDir, "data-dir", getenv("SRV_DATA_DIR", defaultDataDir), "service state directory (must be a btrfs subvolume root; requires btrfs-progs and user_subvol_rm_allowed)")
+	flag.StringVar(&cfg.DataDir, "data-dir", getenv("SRV_DATA_DIR", defaultDataDir), "service state directory (except on a witness, must be a btrfs subvolume root; requires btrfs-progs and user_subvol_rm_allowed)")
 	flag.StringVar(&cfg.Hostname, "hostname", getenv("SRV_HOSTNAME", defaultHostname), "tailscale hostname for the control plane")
 	flag.StringVar(&cfg.ListenAddr, "listen-addr", getenv("SRV_LISTEN_ADDR", defaultListenAddr), "tailnet TCP listen address for the SSH API")
 	flag.StringVar(&cfg.MetricsAddr, "metrics-addr", getenv("SRV_METRICS_ADDR", ""), "Prometheus listen address (disabled when empty)")
@@ -178,18 +180,34 @@ func Load() (Config, error) {
 		return Config{}, errors.New("srv accepts flags only, no positional arguments")
 	}
 
+	var err error
+	cfg.dataDirAbs, err = filepath.Abs(cfg.DataDir)
+	if err != nil {
+		return Config{}, fmt.Errorf("resolve data dir: %w", err)
+	}
+	cfg.TailscaleAdvertiseTags = splitCSV(*advertiseTags)
+	if *haFile != "" {
+		cfg.HA, err = loadHA(*haFile)
+		if err != nil {
+			return Config{}, err
+		}
+		if cfg.IsWitness() {
+			if err := cfg.Validate(); err != nil {
+				return Config{}, err
+			}
+			return cfg, nil
+		}
+	}
 	cfg.AllowedUsers = splitCSV(*allowedUsers)
 	cfg.AdminUsers = splitCSV(*adminUsers)
 	cfg.TrustedFrontends = splitCSV(*trustedFrontends)
 	cfg.MigrationSources = splitCSV(*migrationSources)
-	cfg.TailscaleAdvertiseTags = splitCSV(*advertiseTags)
 	cfg.VMDNSServers = splitCSV(*vmDNS)
 	cfg.ExternalUplinks = splitCSV(*externalUplinks)
 	cfg.ExternalDenyCIDRs = splitCSV(*externalDeny)
 	cfg.GuestAuthTags = splitCSV(*guestTags)
 	cfg.GuestTailscaleAuthOnce = true
 
-	var err error
 	if cfg.Transfers, err = transfer.Environment(); err != nil {
 		return Config{}, err
 	}
@@ -220,11 +238,6 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("parse guest ready timeout: %w", err)
 	}
 
-	cfg.dataDirAbs, err = filepath.Abs(cfg.DataDir)
-	if err != nil {
-		return Config{}, fmt.Errorf("resolve data dir: %w", err)
-	}
-
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -235,6 +248,23 @@ func Load() (Config, error) {
 func (c Config) Validate() error {
 	if c.TailscalePort < 0 || c.TailscalePort > 65535 {
 		return errors.New("tailscale port must be between 0 and 65535")
+	}
+	if c.Hostname == "" {
+		return errors.New("hostname is required")
+	}
+	if c.ListenAddr == "" {
+		return errors.New("listen address is required")
+	}
+	if c.DataDir == "" {
+		return errors.New("data dir is required")
+	}
+	if c.HA != nil {
+		if err := c.HA.validate(c.Hostname); err != nil {
+			return err
+		}
+		if c.IsWitness() {
+			return nil
+		}
 	}
 	if c.ColdStorageAfterStop && c.ColdStorageHost == "" {
 		return errors.New("cold-storage-after-stop requires cold-storage-host")
@@ -270,15 +300,6 @@ func (c Config) Validate() error {
 		if !filepath.IsAbs(image.Kernel) || !filepath.IsAbs(image.RootFS) || (image.Initrd != "" && !filepath.IsAbs(image.Initrd)) {
 			return fmt.Errorf("image %q requires absolute kernel and rootfs paths and an optional absolute initrd path", name)
 		}
-	}
-	if c.Hostname == "" {
-		return errors.New("hostname is required")
-	}
-	if c.ListenAddr == "" {
-		return errors.New("listen address is required")
-	}
-	if c.DataDir == "" {
-		return errors.New("data dir is required")
 	}
 	if c.NetHelperSocketPath == "" {
 		return errors.New("network helper socket path is required")

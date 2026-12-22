@@ -1,0 +1,185 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	gssh "github.com/gliderlabs/ssh"
+	"srv/internal/front"
+	"srv/internal/store"
+	"srv/internal/vmrunner"
+)
+
+func (a *App) callHA(ctx context.Context, node int, b haBinding) (vmrunner.HAResult, error) {
+	h := a.cfg.HA
+	if node == b.Request.Set.Source {
+		return vmrunner.NewClient(a.cfg.VMRunnerSocketPath).ApplyHA(ctx, b.Request)
+	}
+	peer := h.Witness
+	b.Backup = ""
+	if node == 2 {
+		b = haBinding{Request: vmrunner.HARequest{Action: b.Request.Action, Set: b.Request.Set, OperationID: b.Request.OperationID, Generation: b.Request.Generation}}
+	} else {
+		peer = h.Data[node]
+		b.Request.Disks = append([]vmrunner.HADisk(nil), b.Request.Disks...)
+		for i := range b.Request.Disks {
+			b.Request.Disks[i].Block = vmrunner.BlockVolume{SizeBytes: b.Request.Set.Sizes[i]}
+		}
+	}
+	var res vmrunner.HAResult
+	data, err := json.Marshal(b)
+	if err != nil {
+		return res, err
+	}
+	t := front.SSHTransport{Dial: a.migrationDial}
+	var response haResponse
+	if err := t.HAApply(ctx, front.Host{Name: peer.Name, Address: peer.Address, HostKey: peer.HostKey}, bytes.NewReader(data), &response); err != nil {
+		return res, err
+	}
+	err = json.Unmarshal(response.buf.Bytes(), &res)
+	return res, err
+}
+
+func (a *App) handleHAApply(s gssh.Session, args []string) {
+	code := 1
+	defer func() { _ = s.Exit(code) }()
+	h := a.cfg.HA
+	if h == nil || len(args) != 1 || rejectPTY(s, args[0]) != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.Context(), 24*time.Hour)
+	defer cancel()
+	who, err := a.localAPI.WhoIs(ctx, s.RemoteAddr().String())
+	if err != nil || who == nil || who.Node == nil || who.Node.StableID == "" {
+		return
+	}
+	for source, n := range h.Data {
+		if n.Name == a.cfg.Hostname || n.NodeID != string(who.Node.StableID) {
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(s, (1<<20)+1))
+		if err != nil || len(data) > 1<<20 {
+			return
+		}
+		var b haBinding
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || b.Request.Set.Source != source || b.Request.Set.Topology != h.Digest() {
+			return
+		}
+		res, err := a.applyPeerHA(ctx, b)
+		if err != nil {
+			a.log.Warn("HA peer operation failed", "source", n.Name, "operation", b.Request.OperationID, "action", b.Request.Action, "error", err)
+			return
+		}
+		if json.NewEncoder(s).Encode(res) == nil {
+			code = 0
+		}
+		return
+	}
+}
+
+func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResult, err error) {
+	q := b.Request
+	h := a.cfg.HA
+	source := h.Data[q.Set.Source]
+	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
+	switch q.Action {
+	case "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge":
+	default:
+		return res, errors.New("source-only HA action")
+	}
+	if a.cfg.IsWitness() {
+		if len(b.Config) != 0 || b.Digest != "" || b.Backup != "" {
+			return res, errors.New("unexpected witness payload")
+		}
+		return runner.ApplyHA(ctx, q)
+	}
+	var identity struct {
+		store.HAStandbyIdentity
+		Name string `json:"name"`
+		ID   string `json:"instance_id"`
+		Root int64  `json:"root_bytes"`
+	}
+	if q.Generation != 1 || len(q.Set.Sizes) == 0 || json.Unmarshal(b.Config, &identity) != nil || identity.Name != q.Name || identity.ID != q.InstanceID || identity.Root != q.Set.Sizes[0] || fmt.Sprintf("%x", sha256.Sum256(b.Config)) != q.Set.ConfigHash {
+		return res, errors.New("standby identity mismatch")
+	}
+	unlock := a.acquireInstance(q.Name, false)
+	if unlock == nil {
+		return res, errors.New("instance_busy")
+	}
+	defer unlock()
+	actor := "node:" + source.NodeID
+	var op store.HAOperation
+	switch q.Action {
+	case "reserve":
+		if q.Set.RequestID != q.OperationID {
+			return res, errors.New("wrong enable operation")
+		}
+		if err = a.provisioner.CheckHAConfig(ctx, b.Config); err != nil {
+			return res, err
+		}
+		op = store.HAOperation{HAEnableRequest: store.HAEnableRequest{ID: q.OperationID, Actor: actor, InstanceID: q.InstanceID, Name: q.Name, Source: source.Name, Target: a.cfg.Hostname, Topology: q.Set.Topology}, ResourceID: q.Set.ResourceID, Generation: q.Generation, Action: "enable"}
+		if err = a.store.BeginHAStandby(ctx, op, identity.HAStandbyIdentity); err != nil {
+			return res, err
+		}
+		op, err = a.store.HAOperation(ctx, q.OperationID)
+	case "down", "purge":
+		action := "disable"
+		if q.Action == "purge" {
+			action = "purge"
+		}
+		var previous store.HAOperation
+		if action == "disable" {
+			previous, err = a.store.HAForName(ctx, q.Name)
+		} else {
+			previous, err = a.store.HARetired(ctx, q.Set.ResourceID)
+		}
+		if err != nil || previous.Actor != actor || previous.ResourceID != q.Set.ResourceID || previous.InstanceID != q.InstanceID || previous.Name != q.Name || previous.Topology != q.Set.Topology {
+			return res, errors.New("wrong standby binding")
+		}
+		op, _, err = a.store.BeginHAFollowup(ctx, q.Set.ResourceID, q.Generation, q.OperationID, actor, action)
+	default:
+		op, err = a.store.HAOperation(ctx, q.OperationID)
+	}
+	if err != nil {
+		return res, err
+	}
+	if op.Actor != actor || op.Topology != q.Set.Topology || op.ResourceID != q.Set.ResourceID || op.InstanceID != q.InstanceID || op.Name != q.Name || op.Phase == "completed" || op.Phase == "recovery_required" {
+		return res, errors.New("stale standby operation")
+	}
+	if op.Phase == "pending" {
+		if err = a.advanceHA(ctx, &op, b, op.Step, "running"); err != nil {
+			return res, err
+		}
+	}
+	defer func() {
+		if err != nil {
+			err = a.recoveryHA(op, err)
+		}
+	}()
+	if q.Action == "standby" {
+		if err = a.provisioner.CheckHAConfig(ctx, b.Config); err != nil {
+			return res, err
+		}
+	}
+	res, err = runner.ApplyHA(ctx, q)
+	if err != nil {
+		return res, err
+	}
+	b.Request.Set = res.Set
+	if q.Action == "synced" {
+		return res, nil
+	}
+	phase := "running"
+	if q.Action == "standby" || q.Action == "retire" || q.Action == "purge" {
+		phase = "completed"
+	}
+	return res, a.advanceHA(ctx, &op, b, res.Step, phase)
+}

@@ -91,6 +91,9 @@ type AgentProber interface {
 // enrollment when it is opted in. Opting out stops later enrollments; it
 // neither stops an agent that already reports nor retires its registration.
 func (p *Provisioner) SetWazuhOptIn(ctx context.Context, name string, on bool) (model.Instance, error) {
+	if err := p.store.CheckHAFence(ctx, name); err != nil {
+		return model.Instance{}, err
+	}
 	inst, err := p.store.GetInstance(ctx, name)
 	if err != nil {
 		return inst, err

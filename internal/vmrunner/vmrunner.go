@@ -26,6 +26,7 @@ import (
 	models "github.com/firecracker-microvm/firecracker-go-sdk/client/models"
 
 	"srv/internal/coldstore"
+	"srv/internal/config"
 	"srv/internal/model"
 	"srv/internal/storage"
 	"srv/internal/transfer"
@@ -120,6 +121,9 @@ type Metadata struct {
 
 type StartRequest struct {
 	resume              *ramState    // Checked under the lifecycle lock, never accepted over RPC.
+	haPins              ramDrives    // Owned by receiptStart until Firecracker attachment completes.
+	HAResource          string       `json:"ha_resource,omitempty"`
+	HAGeneration        int64        `json:"ha_generation,omitempty"`
 	RootFS              *BlockVolume `json:"rootfs,omitempty"`
 	Volumes             []string     `json:"volumes,omitempty"`
 	DiscardState        bool         `json:"discard_state,omitempty"`
@@ -240,6 +244,9 @@ func (c *Client) StartInstanceVM(ctx context.Context, req StartRequest) (StartRe
 	if req.RootFS != nil {
 		endpoint = "/vm/start-root-lv-v1"
 	}
+	if req.HAResource != "" {
+		endpoint = haStartEndpoint
+	}
 	if err := c.post(ctx, endpoint, req, &resp); err != nil {
 		return StartResponse{}, err
 	}
@@ -331,6 +338,8 @@ type MetricsFunc func(context.Context, MetricsRequest) (MetricsResponse, error)
 type DeleteMemoryPoolFunc func(context.Context, MemoryPoolRequest) error
 
 type ServerConfig struct {
+	HA                *config.HA
+	HAHost            string
 	FirecrackerBinary string
 	JailerBinary      string
 	JailerBaseDir     string
@@ -448,6 +457,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/start-state-v1", s.handleStart)
 	mux.HandleFunc("/vm/start-managed-v1", s.handleStart)
 	mux.HandleFunc("/vm/start-root-lv-v1", s.handleStart)
+	mux.HandleFunc(haStartEndpoint, s.handleStart)
 	mux.HandleFunc("/vm/boot-artifacts-v1", s.handleBootArtifacts)
 	mux.HandleFunc("/vm/start-result", s.handleStartResult)
 	mux.HandleFunc("/vm/stop", s.handleStop)
@@ -456,6 +466,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/cleanup-proof-v1", s.handleCleanupProof)
 	mux.HandleFunc("/vm/cleanup-proof-v2", s.handleCleanupProof)
 	mux.HandleFunc("/vm/storage-idle-v1", s.handleStorageIdle)
+	mux.HandleFunc(haInventoryEndpoint, s.handleHAInventory)
+	mux.HandleFunc(haSourceEndpoint, s.handleHASource)
+	mux.HandleFunc(haApplyEndpoint, s.handleHAApply)
 	mux.HandleFunc(blockEndpoint, s.handleBlockVolume)
 	mux.HandleFunc(snapshotBlocksEndpoint, s.handleSnapshotBlocks)
 	mux.HandleFunc(backupBlocksEndpoint, s.handleBackupBlocks)
@@ -875,6 +888,10 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, errors.New("image-aware start requires a kernel path"))
 		return
 	}
+	if (r.URL.Path == haStartEndpoint) != (req.HAResource != "") {
+		respondError(w, http.StatusBadRequest, errors.New("HA binding does not match start endpoint"))
+		return
+	}
 	if (r.URL.Path == "/vm/start-root-lv-v1") != (req.RootFS != nil) {
 		respondError(w, http.StatusBadRequest, errors.New("rootfs binding does not match start endpoint"))
 		return
@@ -991,7 +1008,7 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 	if err != nil {
 		return StartResponse{}, err
 	}
-	if err := validateStartRuntimeFiles(bootConfig, paths, req.RootFS == nil); err != nil {
+	if err := validateStartRuntimeFiles(bootConfig, paths, req.RootFS == nil && req.HAResource == ""); err != nil {
 		return StartResponse{}, err
 	}
 	resume := req.resume
@@ -1013,7 +1030,7 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 			return StartResponse{}, errors.New("block drives changed during RAM resume")
 		}
 		blocks = resume.pins
-	} else {
+	} else if req.HAResource == "" {
 		defer ramDrives(blocks).close()
 	}
 	if err := os.MkdirAll(s.config.JailerBaseDir, 0o755); err != nil {
@@ -1052,13 +1069,19 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 	gid := s.config.JailerGID
 	numaNode := disabledJailerNumaNode
 
+	drives := instanceDrives(paths.RootFSPath, req.Volumes)
+	if req.HAResource != "" {
+		for i := range drives {
+			drives[i].PathOnHost = firecracker.String(blocks[i].pin.Name())
+		}
+	}
 	fcCfg := firecracker.Config{
 		SocketPath:      filepath.Base(paths.SocketPath),
 		LogPath:         filepath.Base(paths.LogPath),
 		KernelImagePath: bootConfig.KernelPath,
 		InitrdPath:      bootConfig.InitrdPath,
 		KernelArgs:      req.KernelArgs,
-		Drives:          instanceDrives(paths.RootFSPath, req.Volumes),
+		Drives:          drives,
 		NetworkInterfaces: firecracker.NetworkInterfaces{{
 			StaticConfiguration: &firecracker.StaticNetworkConfiguration{
 				MacAddress:  req.GuestMAC,
@@ -1130,9 +1153,9 @@ func (s *Server) startVM(ctx context.Context, req StartRequest) (StartResponse, 
 					if err := drive.verifyAttached(ctx, pid); err != nil {
 						return fmt.Errorf("verify attached volume %s: %w", drive.ID, err)
 					}
-					if resume != nil {
+					if resume != nil || drive.drbd {
 						if err := checkBlockOpeners(map[uint64]bool{drive.Rdev: true}, int(drive.pin.Fd()), pid); err != nil {
-							return fmt.Errorf("check resumed volume %s: %w", drive.ID, err)
+							return fmt.Errorf("check volume %s: %w", drive.ID, err)
 						}
 					}
 				}
@@ -1494,6 +1517,14 @@ func liveProcessPIDs(pids []int) []int {
 var dataVolumeID = model.VolumeID
 
 func (r StartRequest) Validate() error {
+	if r.HAResource != "" || r.HAGeneration != 0 {
+		if r.Kind != model.KindVM || r.RequestID == "" || !canonicalColdUUID(r.InstanceID) || !canonicalColdUUID(r.HAResource) || r.HAGeneration < 1 {
+			return errors.New("HA requires a managed VM, resource UUID and positive generation")
+		}
+		if r.RootFS != nil || r.DiscardState {
+			return errors.New("HA boot cannot specify a local root LV or discard RAM state")
+		}
+	}
 	if b := r.RootFS; b != nil {
 		if r.Kind != model.KindVM || r.RequestID == "" || !rootInstance.MatchString(r.InstanceID) || !b.validRoot() {
 			return errors.New("rootfs requires a managed VM and an ext4 LV claim")
@@ -1662,6 +1693,7 @@ func (c ServerConfig) normalized() ServerConfig {
 		pidsMax = defaultVMPIDsMax
 	}
 	return ServerConfig{
+		HA: c.HA, HAHost: c.HAHost,
 		FirecrackerBinary: strings.TrimSpace(c.FirecrackerBinary),
 		JailerBinary:      strings.TrimSpace(c.JailerBinary),
 		JailerBaseDir:     strings.TrimSpace(c.JailerBaseDir),

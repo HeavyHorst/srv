@@ -67,11 +67,24 @@ func (s *Server) handleStorageIdle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unlock()
+	if err := s.checkLocalDiskLocked(q.Name); err != nil {
+		respondError(w, http.StatusConflict, err)
+		return
+	}
 	if err := s.storageIdleLocked(q.Name); err != nil {
 		respondError(w, http.StatusConflict, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// Check under the name lock, independent of the caller's incarnation or DB.
+// HA itself must still be able to check runtime idleness behind its own fence.
+func (s *Server) checkLocalDiskLocked(name string) error {
+	if _, err := os.Lstat(s.haFencePath(name)); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("HA binding blocks local disk operations")
+	}
+	return nil
 }
 
 func (s *Server) storageIdleLocked(name string) error {
@@ -107,6 +120,9 @@ func (s *Server) verifyDeletion(ctx context.Context, q StartResultRequest) error
 		return err
 	}
 	defer unlock()
+	if err := s.checkLocalDiskLocked(q.Name); err != nil {
+		return err
+	}
 	data, err := os.ReadFile(s.coldDeletedPath(ColdRequest{Name: q.Name, InstanceID: q.InstanceID}))
 	if err != nil {
 		return err
@@ -198,6 +214,9 @@ func VerifyCleanup(ctx context.Context, cfg ServerConfig, q StartResultRequest) 
 		}
 	}
 	defer unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+	if err := s.checkLocalDiskLocked(q.Name); err != nil {
+		return err
+	}
 	r, err := s.readReceipt(q)
 	if err != nil {
 		return err

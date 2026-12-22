@@ -352,6 +352,77 @@ Pooled exports require an explicit destination memory policy. For coordinated
 cold migration, host-qualified names, and `node list` across servers, see the
 [multi-host frontend](../getting-started/multi-host.md).
 
+## DRBD inventory and planning
+
+Connect directly to a [configured data host](configuration.md#optional-drbd-inventory).
+These commands work without `srv-front`.
+
+```sh
+ssh a help ha
+ssh a ha status
+ssh a -- --json ha plan pg --to b
+ssh a ha status pg
+```
+
+Admins can read the three nodes' inventory and plan placement. A successful
+command returns a report even when `blockers` is nonempty. Check that array
+before using the estimate. Missing observations block planning. `warnings`
+describe existing DRBD resources, which may belong to other applications.
+Quorum alone does not prove that a replica has current data.
+
+Each data host reports `estimated_bytes`. srv adds 16 MiB plus 1/1024 of
+each disk's logical size for metadata, then rounds each disk up to that
+host's allocation unit. A stopped VM needs a runner check for stale runtime
+state and missing or replaced LVs. Planning reports
+a required stop without stopping the VM. It neither reserves capacity nor
+creates a resource. Downtime is unknown. Owners can run `ha status NAME` for
+their own VM without querying peers. A matching DRBD resource name alone
+never establishes a binding. Admins can inspect a local journal entry with
+`ha operation ID`.
+
+### Provision and retire a replica set
+
+These admin commands run on the source host. Stop the VM first. Supply a
+different UUID for each command and save it before starting the operation.
+
+```sh
+ssh a -- --json ha enable pg --to b --request-id "$enable_id"
+ssh a ha operation "$enable_id"
+ssh a ha disable pg --pool local --generation 1 --request-id "$disable_id"
+ssh a ha purge "$resource_id" --generation 1 --request-id "$purge_id"
+```
+
+`enable` records the request ID before creating and verifying a local backup.
+The peer reserves the VM name, subnet, MAC address, tailnet node ID (if any)
+and backup series until `disable` retires the replicas. Both data hosts
+allocate fresh LVs. The witness stores no guest data.
+After the first sync the source copies and reads back every disk, including
+detached volumes. Budget for the full logical size, including holes. Only the original
+host can start the VM. `start` requires the same host boot and a synchronized
+set. No command in this release switches the owner or recovers a rebooted host.
+
+Use fixed memory and matching boot files, network settings and policies.
+Raw devices, excluded disks, local integration bindings, Wazuh enrollment and
+active scheduled backup policies block enablement. While bound, srv blocks
+local and offsite backups, storage changes, RAM snapshots, policy and
+integration changes, and automatic restarts. Replication does not protect
+against accidental deletion in the VM.
+
+`disable` overwrites the local originals from the current Primary, verifies
+the result and retires the replicas. `purge` requires the same stopped VM and
+a fresh verified backup. Both the local inventory and the backup must match
+the retired disk IDs and sizes, including detached volumes. Local writes after
+`disable` are allowed. Run `purge` before resizing or removing any disks.
+Use the resource ID from `ha operation`, not the VM name.
+
+After a disconnect, query `ha operation` on the accepting host. Reusing the
+same request ID returns the receipt, without repeating the write. If the
+local backup failed before any replica operation (`failed`), correct the
+backup problem and use a new request ID. If the phase is `recovery_required`,
+preserve the journals, originals and replicas.
+Compare all three nodes before manual repair. Never force another promotion
+or remove a start fence to bypass an incomplete copy.
+
 ## Admin and host commands
 
 | Command | Description |

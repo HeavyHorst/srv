@@ -76,6 +76,53 @@ Use either `TS_AUTHKEY` or `TS_CLIENT_ID`/`TS_CLIENT_SECRET` for the control-pla
 | `SRV_JAILER_BIN` | `/usr/bin/jailer` | Path to the jailer binary |
 | `SRV_RAM_CACHE_SIZE` | `0` (disabled) | Runner setting. Host limit for RAM kept by `stop --cache-state`, for example `64G`. The runner evicts the least recently saved images to stay within it. See [the RAM cache for pauses](../examples/amp-orbs.md#optional-ram-cache-for-pauses) |
 
+## Optional DRBD inventory
+
+Set `SRV_HA_FILE` (or `--ha-file`) to the same JSON file on both data hosts
+and the diskless witness. Leave it unset to run a normal VM host without HA.
+Each `SRV_HOSTNAME` must match its own `name`. Array order fixes DRBD node IDs:
+the two data hosts are 0 and 1, the witness is 2. Replace the example IDs and
+public keys with the identities of the embedded srv nodes, not host tailscaled
+or the system SSH server.
+
+```json
+{
+  "data": [
+    {"name":"a", "node_id":"id-a", "address":"a:22", "host_key":"ssh-ed25519 <key-a>", "replication_ip":"10.8.0.1", "pool":"thin"},
+    {"name":"b", "node_id":"id-b", "address":"b:22", "host_key":"ssh-ed25519 <key-b>", "replication_ip":"10.8.0.2", "pool":"thick"}
+  ],
+  "witness": {"name":"w", "node_id":"id-w", "address":"w:22", "host_key":"ssh-ed25519 <key-w>", "replication_ip":"10.8.0.3"},
+  "port_min": 7789, "port_max": 7899, "minor_min": 0, "minor_max": 255
+}
+```
+
+Install `drbd-utils` and load DRBD 9 (at least 9.0.18) on each node. Use runner block pool aliases
+on the data hosts. `address` is the tailnet SSH endpoint. `replication_ip` is
+the address on the protected storage network. Planning counts available ports
+and minors within the inclusive ranges on each host. These counts reflect
+kernel state only. Inactive configuration files may refer to the same numbers.
+Planning does not test storage network reachability or allocate devices.
+
+Run the same `srv` binary on the witness with its own persistent state directory.
+Inventory needs tsnet, SSH and permission to read `drbdsetup events2 --now`
+and the local TCP tables. The witness needs no Btrfs, KVM, LVM or VM database.
+For provisioning, run `srv-vm-runner` on **all three hosts** with the same
+`SRV_HA_FILE` and local `SRV_HOSTNAME` as `srv`. On the witness the helper
+serves only the HA endpoint. Keep the topology file under root control and
+the jailer base directory persistent. The runner stores its independent
+journal and generated configurations in `.ha-v1` there. The kernel's
+`drbdadm` callbacks must see that directory and the same hostname as the
+runner. Do not rename the machine or change the topology while bound.
+
+For a new witness, generate a private Ed25519 SSH key without a passphrase at
+`$SRV_DATA_DIR/state/host_key` as the service user (mode 0600). Pin its public
+key in the file. If the stable node ID is unknown, use a temporary unique ID
+for the first enrollment. srv joins the tailnet and refuses to serve with an
+ID mismatch. Read the assigned ID from the tailnet administrator console,
+update all three files and restart with the same `state/tsnet` directory.
+Only the two configured data nodes may query the witness. See the
+[HA commands](ssh-commands.md#drbd-inventory-and-planning).
+
 ## Optional cold storage
 
 See [cold-disk setup and recovery](operations.md#optional-cold-disks-over-ssh).

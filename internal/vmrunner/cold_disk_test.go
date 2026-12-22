@@ -752,6 +752,55 @@ func TestColdDiskIncarnationAndLocalIdentityFence(t *testing.T) {
 	}
 }
 
+func TestDiskAdmissionRejectsStaleIncarnationBehindHAFence(t *testing.T) {
+	f := newColdFixture(t)
+	f.s.config.MigrationStoreDir = t.TempDir()
+	if err := f.s.installHAStartFence(t.Context(), testHAFence()); err != nil {
+		t.Fatal(err)
+	}
+	f.must("status", "hot")
+	for _, action := range []string{"offload", "hydrate", "purge", "delete", "fence-delete"} {
+		if _, err := f.call(action); err == nil || !strings.Contains(err.Error(), "HA binding") {
+			t.Errorf("cold %s: expected HA rejection, got %v", action, err)
+		}
+	}
+	if _, err := os.Lstat(f.s.coldDeletedPath(f.q)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected deletion tombstone: %v", err)
+	}
+	for _, action := range []string{"prepare", "cleanup", "discard", "publish", "drop-precopy", "index-refresh", "index-confirmed"} {
+		q := MigrationDiskRequest{Name: f.q.Name, InstanceID: f.q.InstanceID, Token: uuid.NewString(), Action: action, PreCopy: action == "drop-precopy"}
+		if _, err := f.c.MigrationDisk(t.Context(), q, nil, nil); err == nil || !strings.Contains(err.Error(), "HA binding") {
+			t.Errorf("migration %s: expected HA rejection, got %v", action, err)
+		}
+	}
+}
+
+func TestDeletionProofBlockedByLaterHAFence(t *testing.T) {
+	f := newColdFixture(t)
+	q := resultRequest(receiptRequest(t))
+	q.InstanceID = f.q.InstanceID
+	if _, err := f.c.ResolveInstanceStart(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	f.must("fence-delete", "hot")
+	for _, fenced := range []bool{false, true} {
+		if fenced {
+			if err := f.s.installHAStartFence(t.Context(), testHAFence()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for proof, err := range map[string]error{
+			"storage-idle": f.c.VerifyInstanceIdle(t.Context(), q.Name),
+			"cleanup-v1":   VerifyCleanup(t.Context(), f.s.config, q),
+			"cleanup-v2":   f.c.VerifyInstanceAbsent(t.Context(), q),
+		} {
+			if (err != nil) != fenced || err != nil && !strings.Contains(err.Error(), "HA binding") {
+				t.Errorf("%s fenced=%t: %v", proof, fenced, err)
+			}
+		}
+	}
+}
+
 func TestColdDiskDeleteFencesLateOffload(t *testing.T) {
 	for _, action := range []string{"delete", "fence-delete"} {
 		t.Run(action, func(t *testing.T) {

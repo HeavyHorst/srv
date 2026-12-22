@@ -26,7 +26,10 @@ case "$1" in
             apt-get install -y --no-install-recommends xfsprogs
         fi
         ;;
-    drbd|drbd-vm)
+    drbd|drbd-vm|drbd-runner)
+        if [[ $1 == drbd-runner || $1 == drbd-vm ]]; then
+            apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools
+        fi
         apt-get install -y --no-install-recommends curl linux-headers-amd64 build-essential \
             coccinelle patch drbd-utils sqlite3
         kernel=$(readlink -e /vmlinuz)

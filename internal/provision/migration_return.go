@@ -34,6 +34,9 @@ func (p *Provisioner) RepairSparseReturn(ctx context.Context, name, token string
 }
 
 func (p *Provisioner) returnSparseMigration(ctx context.Context, name, token string, repair bool) (model.Migration, error) {
+	if err := p.store.CheckHAFence(ctx, name); err != nil {
+		return model.Migration{}, err
+	}
 	inst, err := p.store.GetInstance(ctx, name)
 	if err != nil {
 		return model.Migration{}, err
@@ -202,7 +205,13 @@ func (p *Provisioner) returnOriginalVM(ctx context.Context, inst model.Instance,
 // legacy disk conversion on this path.
 func (p *Provisioner) startMigrationFence(ctx context.Context, inst model.Instance, j *model.PreCopy) error {
 	if j == nil {
-		return p.liveMigrationFence(ctx, inst)
+		if err := p.upgradeFence(inst.Name); err != nil {
+			return err
+		}
+		return p.checkMigrationOwnership(ctx, inst)
+	}
+	if err := p.store.CheckHAFence(ctx, inst.Name); err != nil {
+		return err
 	}
 	m, err := p.store.GetMigration(ctx, inst.ID)
 	if err != nil {

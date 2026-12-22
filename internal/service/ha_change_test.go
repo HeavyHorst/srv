@@ -1,0 +1,221 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"srv/internal/config"
+	"srv/internal/model"
+	"srv/internal/provision"
+	"srv/internal/storage"
+	"srv/internal/vmrunner"
+	"tailscale.com/client/local"
+	"tailscale.com/client/tailscale/apitype"
+	"tailscale.com/tailcfg"
+)
+
+// Exercise both SQLite journals and the authenticated SSH handlers. Only the
+// privileged device actions are simulated; drbd-runner tests those in QEMU.
+func TestHACoordination(t *testing.T) {
+	inspect, snapshot, readonly := storage.InspectSubvolume, storage.SnapshotSubvolume, storage.RequireReadonly
+	t.Cleanup(func() {
+		storage.InspectSubvolume, storage.SnapshotSubvolume, storage.RequireReadonly = inspect, snapshot, readonly
+	})
+	storage.InspectSubvolume = func(context.Context, string) (storage.SubvolumeIdentity, error) {
+		return storage.SubvolumeIdentity{UUID: "test-disk", ID: "257"}, nil
+	}
+	storage.RequireReadonly = func(context.Context, string) error { return nil }
+	storage.SnapshotSubvolume = func(_ context.Context, src, dst string, _ bool) error {
+		return os.CopyFS(dst, os.DirFS(src))
+	}
+	for _, fail := range []string{"", "bootstrap", "copy", "standby", "collision"} {
+		t.Run("failure-"+fail, func(t *testing.T) {
+			ctx := t.Context()
+			h := &config.HA{Data: [2]config.HANode{{Name: "a", NodeID: "id-a"}, {Name: "b", NodeID: "id-b"}}, Witness: config.HANode{Name: "w"}}
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(apitype.WhoIsResponse{Node: &tailcfg.Node{StableID: "id-b"}})
+			}))
+			defer api.Close()
+			kernel := filepath.Join(t.TempDir(), "kernel")
+			writeSparseServiceTestFile(t, kernel, 4096)
+			var boots, plans atomic.Int32
+			firstPlan, resume := make(chan struct{}), make(chan struct{})
+			var apps [3]*App
+			for node, n := range []*config.HANode{&h.Data[0], &h.Data[1], &h.Witness} {
+				cfg := loadServiceTestConfig(t, nil)
+				cfg.HA = h
+				cfg.Hostname = n.Name
+				cfg.OutboundInterface = "fixture0"
+				cfg.VMNetworkCIDR = "172.28.0.0/16"
+				cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/vm/cold-disk-v1":
+						_ = json.NewEncoder(w).Encode(vmrunner.ColdStatus{Phase: "hot"})
+						return
+					case "/vm/ha-source-v1":
+						if fail == "collision" && plans.Add(1) == 1 {
+							close(firstPlan)
+							select {
+							case <-resume:
+							case <-r.Context().Done():
+								return
+							}
+						}
+						_ = json.NewEncoder(w).Encode(map[string]bool{"verified": true})
+						return
+					case "/vm/boot-artifacts-v1":
+						_ = json.NewEncoder(w).Encode(vmrunner.BootFiles{KernelPath: kernel})
+						return
+					}
+					var q vmrunner.HARequest
+					if r.URL.Path != "/vm/ha-apply-v1" || json.NewDecoder(r.Body).Decode(&q) != nil {
+						t.Error(r.URL.Path)
+						http.Error(w, "bad action", 400)
+						return
+					}
+					if node == 2 && (q.Name != "" || q.InstanceID != "" || len(q.Disks) > 0) || node == 0 && q.Disks[0].Block.Token != "" {
+						t.Error("private disk state leaked")
+					}
+					if q.Action == "bootstrap" {
+						boots.Add(1)
+					}
+					if q.Action == fail {
+						http.Error(w, "lost reply", 500)
+						return
+					}
+					if q.Action == "reserve" {
+						q.Set.Nodes[node] = vmrunner.HAPlacement{Port: 7789 + node, Minors: []int{node}}
+					}
+					steps := map[string]string{"reserve": "reserved", "allocate": "allocated", "configure": "configured", "ready": "ready", "bootstrap": "initialized", "synced": "synced", "copy": "copied", "standby": "standby", "owned": "owned", "restore": "restored", "demote": "demoted", "down": "down", "retire": "retired", "purge": "purged"}
+					_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: steps[q.Action], BootID: "boot", Digest: "verified"})
+				})
+				a := &App{cfg: cfg, store: newServiceTestStore(t), log: slog.Default(), migrationDial: (&net.Dialer{}).DialContext, localAPI: &local.Client{Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "tcp", api.Listener.Addr().String())
+				}}}
+				apps[node] = a
+				var err error
+				a.provisioner, err = provision.New(cfg, a.log, a.store)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if node != 1 {
+					testHAPeer(t, n, a.handleSession)
+				}
+			}
+			a := apps[1]
+			inst := serviceTestInstance("db", model.StateStopped, time.Now())
+			inst.ID = uuid.NewString()
+			inst.GuestNetwork = model.GuestNetworkHost
+			inst.MemoryMiB = 512
+			inst.RootFSPath = filepath.Join(a.cfg.InstancesDir(), inst.Name, "disk/rootfs.img")
+			inst.RootFSSizeBytes = 4096
+			writeSparseServiceTestFile(t, inst.RootFSPath, inst.RootFSSizeBytes)
+			if err := a.store.CreateInstance(ctx, inst); err != nil {
+				t.Fatal(err)
+			}
+			id := uuid.NewString()
+			if fail == "collision" {
+				other := inst
+				other.ID, other.Name = uuid.NewString(), "other"
+				other.RootFSPath = filepath.Join(a.cfg.InstancesDir(), other.Name, "disk/rootfs.img")
+				writeSparseServiceTestFile(t, other.RootFSPath, other.RootFSSizeBytes)
+				if err := a.store.CreateInstance(ctx, other); err != nil {
+					t.Fatal(err)
+				}
+				loser := make(chan error, 1)
+				go func() {
+					_, err := a.changeHA(ctx, "ops", strings.Fields("ha enable other --to a --request-id "+id))
+					loser <- err
+				}()
+				select {
+				case <-firstPlan:
+				case err := <-loser:
+					t.Fatal("second VM did not reach planning", err)
+				}
+				_, err := a.changeHA(ctx, "ops", strings.Fields("ha enable db --to a --request-id "+id))
+				close(resume)
+				if rejected := <-loser; err != nil || rejected == nil || !strings.Contains(rejected.Error(), "already bound") {
+					t.Fatal(err, rejected)
+				}
+				if backups, err := a.provisioner.ListBackups(ctx, other.Name); err != nil || len(backups) != 0 {
+					t.Fatal("losing request created a backup", backups, err)
+				}
+				return
+			}
+			op, err := a.changeHA(ctx, "ops", strings.Fields("ha enable db --to a --request-id "+id))
+			if fail != "" && err == nil || fail == "" && err != nil {
+				t.Fatal(err)
+			}
+			replay, err := a.changeHA(ctx, "ops", strings.Fields("ha enable db --to a --request-id "+id))
+			if err != nil || boots.Load() != 1 {
+				t.Fatal(replay, err, boots.Load())
+			}
+			if fail != "" {
+				if replay.Phase != "recovery_required" || a.store.CheckHAFence(ctx, inst.Name) == nil {
+					t.Fatal(replay)
+				}
+				return
+			}
+			if replay.Step != "owned" {
+				t.Fatal(replay)
+			}
+			peer, err := apps[0].store.HAForName(ctx, inst.Name)
+			if err != nil || peer.Step != "standby" {
+				t.Fatal(peer, err)
+			}
+			op, err = a.changeHA(ctx, "ops", strings.Fields("ha disable db --pool local --generation 1 --request-id "+uuid.NewString()))
+			if err != nil || op.Step != "retired" {
+				t.Fatal(op, err)
+			}
+			purge := strings.Fields("ha purge " + op.ResourceID + " --generation 1 --request-id " + uuid.NewString())
+			if err := os.Truncate(inst.RootFSPath, inst.RootFSSizeBytes*2); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.changeHA(ctx, "ops", purge); err == nil {
+				t.Fatal("purged despite changed root")
+			}
+			writeSparseServiceTestFile(t, inst.RootFSPath, inst.RootFSSizeBytes)
+			op, err = a.changeHA(ctx, "ops", purge)
+			if err != nil || op.Step != "purged" {
+				t.Fatal(op, err)
+			}
+			if backups, err := a.provisioner.ListBackups(ctx, inst.Name); err != nil || len(backups) != 2 {
+				t.Fatal("expected one backup per request", backups, err)
+			}
+			for _, app := range apps[:2] {
+				if err := app.store.CheckHAFence(ctx, inst.Name); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestHAPurgeRequiresDetachedDisk(t *testing.T) {
+	q := vmrunner.HARequest{Set: vmrunner.HASet{Sizes: []int64{4096, 8192}}, Disks: []vmrunner.HADisk{
+		{ID: "root", Attached: true, Block: vmrunner.BlockVolume{SizeBytes: 4096}},
+		{ID: "db", Block: vmrunner.BlockVolume{SizeBytes: 8192}},
+	}}
+	volumes := []provision.VolumeInfo{{ID: "root", SizeBytes: 4096}, {ID: "db", SizeBytes: 8192}}
+	if err := checkHADisks(q, volumes); err != nil {
+		t.Fatal(err)
+	}
+	if checkHADisks(q, volumes[:1]) == nil {
+		t.Fatal("missing detached disk accepted")
+	}
+	volumes[1].ID = "other"
+	if checkHADisks(q, volumes) == nil {
+		t.Fatal("different disk of same size accepted")
+	}
+}

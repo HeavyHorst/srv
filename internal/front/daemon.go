@@ -82,6 +82,19 @@ func (t SSHTransport) SendMigration(ctx context.Context, h Host, in io.Reader) e
 	return t.runSSH(ctx, h, "migration-stream", in, io.Discard, io.Discard)
 }
 
+// HAInventory authenticates the calling node, without forwarding a user.
+func (t SSHTransport) HAInventory(ctx context.Context, h Host, topology, name string, out io.Writer) error {
+	command := "ha-inventory-v1 " + quote(topology)
+	if name != "" {
+		command += " " + quote(name)
+	}
+	return t.runSSH(ctx, h, command, nil, out, io.Discard)
+}
+
+func (t SSHTransport) HAApply(ctx context.Context, h Host, in io.Reader, out io.Writer) error {
+	return t.runSSH(ctx, h, "ha-apply-v1", in, out, io.Discard)
+}
+
 func (t SSHTransport) runSSH(ctx context.Context, h Host, command string, in io.Reader, out, stderr io.Writer) error {
 	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(h.HostKey))
 	if err != nil {

@@ -325,6 +325,9 @@ func (p *Provisioner) Create(ctx context.Context, name string, actor model.Actor
 	if !validName.MatchString(name) {
 		return model.Instance{}, fmt.Errorf("invalid instance name %q", name)
 	}
+	if err := p.store.CheckHAFence(ctx, name); err != nil {
+		return inst, err
+	}
 	if opts.Kind == "" {
 		opts.Kind = model.KindVM
 	}
@@ -650,6 +653,12 @@ func (p *Provisioner) RestoreInstance(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
+	if op, err := p.localHA(ctx, inst); err != nil {
+		return err
+	} else if op.ResourceID != "" {
+		// Runtime observation only: never recover original disks or autostart.
+		return p.resolveRuntime(ctx, &inst)
+	}
 	if inst.KindName() == model.KindVM && inst.State != model.StateDeleted {
 		dir, err := p.instanceDir(name)
 		if err != nil {
@@ -770,6 +779,12 @@ func (p *Provisioner) ReconcileInstance(ctx context.Context, name string) (model
 func (p *Provisioner) ReconcileInstanceForSweep(ctx context.Context, name string) (model.Instance, bool, error) {
 	inst, err := p.store.GetInstance(ctx, name)
 	if err != nil {
+		return inst, false, err
+	}
+	if op, err := p.localHA(ctx, inst); err != nil {
+		return inst, false, err
+	} else if op.ResourceID != "" {
+		inst, err = p.ReconcileInstanceRuntime(ctx, name)
 		return inst, false, err
 	}
 	if inst.State == model.StateDeleting {
@@ -914,7 +929,7 @@ func (p *Provisioner) reconcileRuntime(ctx context.Context, inst model.Instance)
 	} else {
 		p.recordEvent(inst.ID, "runtime", "guest halted; stopping firecracker runtime", map[string]any{"pid": inst.FirecrackerPID})
 	}
-	if err := p.store.QueueRestart(ctx, inst.ID, guestHalted || serialLogShowsGuestHalted(inst.SerialLogPath), time.Now()); err != nil {
+	if err := p.queueRestart(ctx, inst, guestHalted || serialLogShowsGuestHalted(inst.SerialLogPath)); err != nil {
 		return false, err
 	}
 	// Stop persists cleanup intent first and retains it on either helper failure.
@@ -940,6 +955,11 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	inst, err := p.store.GetInstance(ctx, name)
 	if err != nil {
 		return model.Instance{}, err
+	}
+	if op, err := p.localHA(ctx, inst); err != nil {
+		return inst, err
+	} else if op.ResourceID != "" && (opts.SaveState || opts.CacheState || opts.CacheStopID != "") {
+		return inst, errors.New("HA forbids RAM snapshots and cache stops")
 	}
 	if inst.State == model.StateDeleting {
 		return inst, fmt.Errorf("instance %q is being deleted; stop cannot cancel deletion", name)
@@ -1239,6 +1259,14 @@ func (p *Provisioner) startWithOptions(ctx context.Context, name string, opts St
 	if err != nil {
 		return inst, err
 	}
+	ha, err := p.localHA(ctx, inst)
+	if err != nil {
+		return inst, fmt.Errorf("%w: %w", ErrStartRejected, err)
+	}
+	bound := ha.ResourceID != ""
+	if bound && (opts.DiscardState || returning != nil) {
+		return inst, fmt.Errorf("%w: HA requires an explicit disk-only start", ErrStartRejected)
+	}
 	if err := p.startMigrationFence(ctx, inst, returning); err != nil {
 		return inst, err
 	}
@@ -1279,11 +1307,12 @@ func (p *Provisioner) startWithOptions(ctx context.Context, name string, opts St
 		return inst, fmt.Errorf("instance %q is already running", name)
 	}
 
-	if returning == nil {
+	if returning == nil && !bound {
 		if err := p.hydrateColdDisk(ctx, inst); err != nil {
 			return inst, err
 		}
 	}
+	var haVolumes []string
 	var pool model.MemoryPool
 	var firstBoot bool
 	err = func() error {
@@ -1306,25 +1335,34 @@ func (p *Provisioner) startWithOptions(ctx context.Context, name string, opts St
 		}
 		p.applyConfiguredBootArtifacts(&current)
 		inst = current
+		if op, err := p.localHA(ctx, current); err != nil || op != ha {
+			return errors.Join(ErrStartRejected, errors.New("HA binding changed during start"), err)
+		}
+		if bound {
+			haVolumes, err = p.checkHAStart(ctx, current, ha)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrStartRejected, err)
+			}
+		}
 		if current.State == model.StateProvisioning {
 			return fmt.Errorf("instance %q is already starting", name)
 		}
 		if err := p.checkDiskBudget(0); err != nil {
 			return fmt.Errorf("%w: %w", ErrStartRejected, err)
 		}
-		if !current.RootFSBinding.Managed() {
+		if !bound && !current.RootFSBinding.Managed() {
 			if err := p.ensureDiskLayout(ctx, &current); err != nil {
 				return err
 			}
 		}
 		inst = current
-		if err := p.ensureStartPrereqs(current); err != nil {
+		if err := p.checkStartPrereqs(current, bound); err != nil {
 			return fmt.Errorf("%w: %w", ErrStartRejected, err)
 		}
 		if current.FirecrackerPID > 0 && processExists(current.FirecrackerPID) {
 			return fmt.Errorf("instance %q is already running", name)
 		}
-		if current.KindName() == model.KindVM && current.State == model.StateStopped && current.FirecrackerPID == 0 &&
+		if !bound && current.KindName() == model.KindVM && current.State == model.StateStopped && current.FirecrackerPID == 0 &&
 			current.StartRequestID == "" && current.StartBootID == "" && !hasTailnetIdentity(current) {
 			firstBoot, err = p.store.PendingRootCreate(ctx, current.ID)
 			if err != nil {
@@ -1403,8 +1441,10 @@ func (p *Provisioner) startWithOptions(ctx context.Context, name string, opts St
 	if err := p.cleanupNetworking(context.Background(), inst); err != nil {
 		return inst, fmt.Errorf("cleanup stale networking before start: %w", err)
 	}
-	if err := p.ensureInstanceRuntimePermissions(inst); err != nil {
-		return inst, err
+	if !bound {
+		if err := p.ensureInstanceRuntimePermissions(inst); err != nil {
+			return inst, err
+		}
 	}
 	p.recordEvent(inst.ID, "start", "start requested", nil)
 	if firstBoot {
@@ -1434,7 +1474,7 @@ func (p *Provisioner) startWithOptions(ctx context.Context, name string, opts St
 	if returning != nil {
 		requestID = migrationReturnID(*returning)
 	}
-	pid, err := p.startFirecrackerWithID(ctx, &inst, pool, bootstrap, opts.DiscardState, requestID)
+	pid, err := p.startFirecrackerWithID(ctx, &inst, pool, bootstrap, opts.DiscardState, requestID, ha, haVolumes)
 	if err != nil {
 		inst.LastError = err.Error()
 		return inst, err
@@ -1738,6 +1778,10 @@ func (p *Provisioner) applyConfiguredBootArtifacts(inst *model.Instance) {
 }
 
 func (p *Provisioner) ensureStartPrereqs(inst model.Instance) error {
+	return p.checkStartPrereqs(inst, false)
+}
+
+func (p *Provisioner) checkStartPrereqs(inst model.Instance, ha bool) error {
 	if err := p.upgradeFence(inst.Name); err != nil {
 		return err
 	}
@@ -1757,7 +1801,7 @@ func (p *Provisioner) ensureStartPrereqs(inst model.Instance) error {
 		return errors.New("start requires TS_TAILNET and TS_CLIENT_SECRET so the control plane can observe guest tailnet readiness")
 	}
 	files := []string{inst.KernelPath}
-	if !inst.RootFSBinding.Managed() {
+	if !ha && !inst.RootFSBinding.Managed() {
 		files = append(files, inst.RootFSPath)
 	}
 	for _, path := range files {
@@ -2125,15 +2169,9 @@ func (p *Provisioner) ensureInstanceRuntimePermissions(inst model.Instance) erro
 }
 
 func (p *Provisioner) allocateNetwork(ctx context.Context) (networkCIDR, hostAddr, guestAddr, gateway string, err error) {
-	instances, err := p.store.ListInstances(ctx, false)
+	used, err := p.store.UsedNetworks(ctx)
 	if err != nil {
 		return "", "", "", "", err
-	}
-	used := make(map[string]struct{}, len(instances))
-	for _, inst := range instances {
-		if inst.NetworkCIDR != "" {
-			used[inst.NetworkCIDR] = struct{}{}
-		}
 	}
 
 	baseIP, baseNet, err := net.ParseCIDR(p.cfg.VMNetworkCIDR)
@@ -2324,10 +2362,10 @@ func (p *Provisioner) writeMetadataFile(inst model.Instance, bootstrap guestBoot
 }
 
 func (p *Provisioner) startFirecracker(ctx context.Context, inst *model.Instance, pool model.MemoryPool, bootstrap guestBootstrap, discardState bool) (int, error) {
-	return p.startFirecrackerWithID(ctx, inst, pool, bootstrap, discardState, uuid.NewString())
+	return p.startFirecrackerWithID(ctx, inst, pool, bootstrap, discardState, uuid.NewString(), store.HAOperation{}, nil)
 }
 
-func (p *Provisioner) startFirecrackerWithID(ctx context.Context, inst *model.Instance, pool model.MemoryPool, bootstrap guestBootstrap, discardState bool, requestID string) (int, error) {
+func (p *Provisioner) startFirecrackerWithID(ctx context.Context, inst *model.Instance, pool model.MemoryPool, bootstrap guestBootstrap, discardState bool, requestID string, ha store.HAOperation, volumes []string) (int, error) {
 	if p.vmRunner == nil {
 		return 0, errors.New("vm runner client is unavailable")
 	}
@@ -2335,9 +2373,11 @@ func (p *Provisioner) startFirecrackerWithID(ctx context.Context, inst *model.In
 	if err != nil {
 		return 0, err
 	}
-	volumes, err := p.AttachedVolumes(inst.Name)
-	if err != nil {
-		return 0, err
+	if ha.ResourceID == "" {
+		volumes, err = p.AttachedVolumes(inst.Name)
+		if err != nil {
+			return 0, err
+		}
 	}
 	bootID, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
@@ -2355,11 +2395,12 @@ func (p *Provisioner) startFirecrackerWithID(ctx context.Context, inst *model.In
 		bootstrap.BootNonce = inst.StartRequestID
 	}
 	var root *vmrunner.BlockVolume
-	if b := inst.RootFSBinding; b.Managed() {
+	if b := inst.RootFSBinding; ha.ResourceID == "" && b.Managed() {
 		volume := rootVolume(*inst, b)
 		root = &volume.Block
 	}
 	resp, err := p.vmRunner.StartInstanceVM(ctx, vmrunner.StartRequest{
+		HAResource: ha.ResourceID, HAGeneration: ha.Generation,
 		InstanceID: inst.ID, RequestID: inst.StartRequestID, HostBootID: inst.StartBootID,
 		RootFS:                 root,
 		ShutdownTimeoutSeconds: policy.ShutdownSeconds,

@@ -1,0 +1,349 @@
+package vmrunner
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+const haInventoryEndpoint = "/vm/ha-inventory-v1"
+
+type HAInventory struct {
+	Version        string       `json:"version"`
+	UsedMinors     []int        `json:"used_minors"`
+	UsedPorts      []int        `json:"used_ports"`
+	FreeBytes      int64        `json:"free_bytes"`
+	AllocationUnit int64        `json:"allocation_unit"`
+	Resources      []HAResource `json:"resources"`
+}
+
+type HAResource struct {
+	Name        string           `json:"name"`
+	Role        string           `json:"role"`
+	Suspended   string           `json:"suspended"`
+	Volumes     []HAVolume       `json:"volumes"`
+	Connections map[int]string   `json:"connections"`
+	Paths       map[int][]HAPath `json:"paths"`
+}
+
+type HAPath struct {
+	Local string `json:"local"`
+	Peer  string `json:"peer"`
+}
+
+type HAVolume struct {
+	Number int                  `json:"number"`
+	Minor  int                  `json:"minor"`
+	Disk   string               `json:"disk"`
+	Quorum string               `json:"quorum"`
+	Peers  map[int]HAPeerVolume `json:"peers"`
+}
+
+type HAPeerVolume struct {
+	Disk        string `json:"disk"`
+	Replication string `json:"replication"`
+}
+
+type haInventoryRequest struct {
+	Pool string `json:"pool"`
+}
+
+func (q haInventoryRequest) valid() bool {
+	return validName.MatchString(q.Pool) && q.Pool != "btrfs"
+}
+
+// ValidHAVersion accepts numeric DRBD 9 releases starting at 9.0.18.
+func ValidHAVersion(version string) bool {
+	major, rest, _ := strings.Cut(version, ".")
+	m, p, _ := strings.Cut(rest, ".")
+	minor, errMinor := strconv.ParseUint(m, 10, 32)
+	patch, errPatch := strconv.ParseUint(p, 10, 32)
+	return major == "9" && errMinor == nil && errPatch == nil && (minor > 0 || patch >= 18)
+}
+
+func (c *Client) HAInventory(ctx context.Context, pool string) (HAInventory, error) {
+	q := haInventoryRequest{Pool: pool}
+	if !q.valid() {
+		return HAInventory{}, errors.New("invalid HA pool alias")
+	}
+	var inv HAInventory
+	if err := c.post(ctx, haInventoryEndpoint, q, &inv); err != nil {
+		return HAInventory{}, err
+	}
+	if !ValidHAVersion(inv.Version) || inv.AllocationUnit <= 0 || inv.FreeBytes < 0 || inv.FreeBytes%inv.AllocationUnit != 0 || inv.Resources == nil || inv.UsedPorts == nil || inv.UsedMinors == nil {
+		return HAInventory{}, errors.New("invalid HA inventory response")
+	}
+	return inv, nil
+}
+
+func (s *Server) handleHAInventory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, errors.New("HA inventory requires POST"))
+		return
+	}
+	var q haInventoryRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&q) != nil || dec.Decode(new(any)) != io.EOF || !q.valid() {
+		respondError(w, http.StatusBadRequest, errors.New("invalid HA pool request"))
+		return
+	}
+	p, err := readBlockPolicy()
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
+	target, err := p.target(BlockVolume{Storage: q.Pool})
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err)
+		return
+	}
+	inv, err := ReadHAInventory(r.Context())
+	if err == nil {
+		inv.FreeBytes, inv.AllocationUnit, err = haCapacity(r.Context(), target)
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(inv)
+}
+
+func haCapacity(ctx context.Context, target string) (int64, int64, error) {
+	vg, _, thin := strings.Cut(target, "/")
+	extent, free, err := vgCapacity(ctx, vg)
+	if err != nil {
+		return 0, 0, err
+	}
+	if thin {
+		available, chunk, err := (blockClaim{Target: target}).thinCapacity(ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		// Each allocation must cover whole extents and whole thin chunks.
+		gcd, rem := extent, chunk
+		for rem != 0 {
+			gcd, rem = rem, gcd%rem
+		}
+		if extent/gcd > math.MaxInt64/chunk {
+			return 0, 0, errors.New("invalid thin allocation unit")
+		}
+		unit := extent / gcd * chunk
+		return available / unit * unit, unit, nil
+	}
+	if free > math.MaxInt64/extent {
+		return 0, 0, errors.New("invalid VG capacity")
+	}
+	return free * extent, extent, nil
+}
+
+// ReadHAInventory observes an already loaded DRBD module and local sockets.
+// A diskless witness needs neither a runner nor a pool; FreeBytes stays zero.
+func ReadHAInventory(ctx context.Context) (HAInventory, error) {
+	version, err := os.ReadFile("/sys/module/drbd/version")
+	if err != nil {
+		return HAInventory{}, err
+	}
+	v := strings.TrimSpace(string(version))
+	if !ValidHAVersion(v) {
+		return HAInventory{}, errors.New("HA requires DRBD 9 starting at 9.0.18")
+	}
+	out, err := exec.CommandContext(ctx, "drbdsetup", "events2", "--now").Output()
+	if err != nil {
+		return HAInventory{}, fmt.Errorf("drbdsetup events2: %w", err)
+	}
+	inv, err := parseDRBDEvents(string(out))
+	if err != nil {
+		return HAInventory{}, err
+	}
+	inv.Version = v
+	for _, path := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		f, err := os.Open(path)
+		if err != nil {
+			if canSkipTCP6(path, err, unix.Socket) {
+				continue
+			}
+			return HAInventory{}, err
+		}
+		err = inv.addTCPPorts(f)
+		f.Close()
+		if err != nil {
+			return HAInventory{}, fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	slices.Sort(inv.UsedPorts)
+	inv.UsedPorts = slices.Compact(inv.UsedPorts)
+	return inv, nil
+}
+
+// A missing proc entry alone does not prove IPv6 is unavailable.
+func canSkipTCP6(path string, openErr error, socket func(int, int, int) (int, error)) bool {
+	if path != "/proc/net/tcp6" || !errors.Is(openErr, os.ErrNotExist) {
+		return false
+	}
+	fd, err := socket(unix.AF_INET6, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, unix.IPPROTO_TCP)
+	if err == nil {
+		unix.Close(fd)
+	}
+	return errors.Is(err, unix.EAFNOSUPPORT)
+}
+
+func (inv *HAInventory) addTCPPorts(r io.Reader) error {
+	s := bufio.NewScanner(r)
+	if !s.Scan() {
+		return errors.New("missing TCP header")
+	}
+	header := strings.Fields(s.Text())
+	if len(header) < 12 || header[0] != "sl" || header[1] != "local_address" || header[11] != "inode" {
+		return errors.New("invalid TCP header")
+	}
+	for s.Scan() {
+		fields := strings.Fields(s.Text())
+		if len(fields) < 10 {
+			return errors.New("incomplete TCP row")
+		}
+		addr, raw, _ := strings.Cut(fields[1], ":")
+		port, err := strconv.ParseUint(raw, 16, 16)
+		if err != nil || len(raw) != 4 || port == 0 || len(addr) != 8 && len(addr) != 32 {
+			return errors.New("invalid TCP port")
+		}
+		inv.UsedPorts = append(inv.UsedPorts, int(port))
+	}
+	return s.Err()
+}
+
+func drbdEndpoint(raw string) (netip.AddrPort, error) {
+	family, address, _ := strings.Cut(raw, ":")
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil || ap.Port() == 0 || ap.Addr().Zone() != "" || !(family == "ipv4" && ap.Addr().Is4() || family == "ipv6" && ap.Addr().Is6()) {
+		return netip.AddrPort{}, errors.New("invalid DRBD address")
+	}
+	return ap, nil
+}
+
+// events2 emits a resource before its children and a final 'exists -' even
+// when no resources exist. Never turn a partial dump into free identifiers.
+func parseDRBDEvents(out string) (HAInventory, error) {
+	inv := HAInventory{UsedMinors: []int{}, UsedPorts: []int{}, Resources: []HAResource{}}
+	resources := make(map[string]int)
+	volumes := make(map[string]map[int]int)
+	minors := make(map[int]bool)
+	complete := false
+	for line := range strings.Lines(out) {
+		line = strings.TrimSuffix(line, "\n")
+		if complete {
+			return HAInventory{}, errors.New("unexpected data after DRBD snapshot")
+		}
+		if line == "exists -" {
+			complete = true
+			continue
+		}
+		tokens := strings.Fields(line)
+		if len(tokens) < 3 || tokens[0] != "exists" {
+			return HAInventory{}, errors.New("invalid DRBD event")
+		}
+		fields := make(map[string]string)
+		for _, token := range tokens[2:] {
+			key, value, ok := strings.Cut(token, ":")
+			if _, duplicate := fields[key]; !ok || key == "" || duplicate {
+				return HAInventory{}, errors.New("invalid DRBD field")
+			}
+			fields[key] = value
+		}
+		name, kind := fields["name"], tokens[1]
+		i, exists := resources[name]
+		if kind == "resource" {
+			if name == "" || exists || fields["role"] != "Primary" && fields["role"] != "Secondary" || fields["suspended"] == "" {
+				return HAInventory{}, errors.New("invalid or duplicate DRBD resource")
+			}
+			resources[name] = len(inv.Resources)
+			volumes[name] = make(map[int]int)
+			inv.Resources = append(inv.Resources, HAResource{Name: name, Role: fields["role"], Suspended: fields["suspended"], Connections: map[int]string{}, Paths: map[int][]HAPath{}, Volumes: []HAVolume{}})
+			continue
+		}
+		if !exists {
+			return HAInventory{}, errors.New("missing DRBD resource")
+		}
+		r := &inv.Resources[i]
+		var peer, number int
+		if kind != "device" {
+			id, err := strconv.ParseUint(fields["peer-node-id"], 10, 5)
+			peer = int(id)
+			if err != nil || (r.Connections[peer] == "") != (kind == "connection") {
+				return HAInventory{}, errors.New("invalid or duplicate DRBD peer")
+			}
+		}
+		if kind == "device" || kind == "peer-device" {
+			n, err := strconv.ParseUint(fields["volume"], 10, 16)
+			number = int(n)
+			if _, ok := volumes[name][number]; err != nil || ok == (kind == "device") {
+				return HAInventory{}, errors.New("invalid or duplicate DRBD volume")
+			}
+		}
+		switch kind {
+		case "connection":
+			if fields["connection"] == "" {
+				return HAInventory{}, errors.New("missing DRBD connection state")
+			}
+			r.Connections[peer] = fields["connection"]
+		case "device":
+			minor, err := strconv.ParseUint(fields["minor"], 10, 20)
+			if err != nil || minors[int(minor)] || fields["disk"] == "" || fields["quorum"] != "yes" && fields["quorum"] != "no" {
+				return HAInventory{}, errors.New("invalid DRBD device")
+			}
+			minors[int(minor)] = true
+			inv.UsedMinors = append(inv.UsedMinors, int(minor))
+			volumes[name][number] = len(r.Volumes)
+			r.Volumes = append(r.Volumes, HAVolume{Number: number, Minor: int(minor), Disk: fields["disk"], Quorum: fields["quorum"], Peers: map[int]HAPeerVolume{}})
+		case "peer-device":
+			v := &r.Volumes[volumes[name][number]]
+			if _, ok := v.Peers[peer]; ok || fields["peer-disk"] == "" || fields["replication"] == "" {
+				return HAInventory{}, errors.New("invalid DRBD peer device")
+			}
+			v.Peers[peer] = HAPeerVolume{Disk: fields["peer-disk"], Replication: fields["replication"]}
+		case "path":
+			local, err := drbdEndpoint(fields["local"])
+			if err != nil {
+				return HAInventory{}, err
+			}
+			remote, err := drbdEndpoint(fields["peer"])
+			if err != nil {
+				return HAInventory{}, err
+			}
+			r.Paths[peer] = append(r.Paths[peer], HAPath{Local: local.Addr().Unmap().String(), Peer: remote.Addr().Unmap().String()})
+			inv.UsedPorts = append(inv.UsedPorts, int(local.Port()))
+		default:
+			return HAInventory{}, errors.New("unknown DRBD event type")
+		}
+	}
+	if !complete {
+		return HAInventory{}, errors.New("incomplete DRBD snapshot")
+	}
+	for _, r := range inv.Resources {
+		if len(r.Paths) != len(r.Connections) {
+			return HAInventory{}, errors.New("incomplete DRBD connection paths")
+		}
+		for _, v := range r.Volumes {
+			if len(v.Peers) != len(r.Connections) {
+				return HAInventory{}, errors.New("incomplete DRBD peer devices")
+			}
+		}
+		slices.SortFunc(r.Volumes, func(a, b HAVolume) int { return a.Number - b.Number })
+	}
+	slices.Sort(inv.UsedMinors)
+	return inv, nil
+}

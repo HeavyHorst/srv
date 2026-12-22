@@ -816,6 +816,22 @@ func (s *Store) migrate(ctx context.Context) error {
 			last_error TEXT NOT NULL DEFAULT '',
 			deleted_at TEXT
 		);`,
+		`CREATE TABLE IF NOT EXISTS ha_operations (
+			id TEXT PRIMARY KEY, actor TEXT NOT NULL, resource_id TEXT NOT NULL,
+			instance_id TEXT NOT NULL, name TEXT NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL,
+			topology TEXT NOT NULL, generation INTEGER NOT NULL, phase TEXT NOT NULL, step TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS ha_bindings (
+			name TEXT PRIMARY KEY, instance_id TEXT NOT NULL UNIQUE,
+			resource_id TEXT NOT NULL UNIQUE,
+			operation_id TEXT NOT NULL UNIQUE REFERENCES ha_operations(id)
+		);`,
+		`CREATE TRIGGER IF NOT EXISTS ha_reserved_name BEFORE INSERT ON instances
+		WHEN EXISTS (SELECT 1 FROM ha_bindings WHERE name=NEW.name OR instance_id=NEW.id)
+		BEGIN SELECT RAISE(ABORT, 'HA reservation excludes instance creation'); END;`,
+		`CREATE TRIGGER IF NOT EXISTS ha_bound_instance BEFORE DELETE ON instances
+		WHEN EXISTS (SELECT 1 FROM ha_bindings WHERE name=OLD.name OR instance_id=OLD.id)
+		BEGIN SELECT RAISE(ABORT, 'HA binding excludes instance deletion'); END;`,
 		`CREATE TABLE IF NOT EXISTS memory_pools (
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL UNIQUE,
@@ -895,6 +911,12 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("run migration %q: %w", stmt, err)
 		}
 	}
+	if err := s.ensureColumn(ctx, "ha_operations", "action", "TEXT NOT NULL DEFAULT 'enable'"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn(ctx, "ha_operations", "payload", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	for _, name := range []string{"backup_series_id", "migration_peer", "offsite_binding"} {
 		if err := s.ensureColumn(ctx, "import_receipts", name, "TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err
@@ -939,6 +961,28 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	for _, stmt := range []string{
+		`CREATE UNIQUE INDEX IF NOT EXISTS ha_active_resource_action ON ha_operations(resource_id, action) WHERE phase <> 'failed';`,
+		`DROP INDEX IF EXISTS ha_resource_action;`,
+		`CREATE TABLE IF NOT EXISTS ha_standbys (
+			resource_id TEXT PRIMARY KEY REFERENCES ha_bindings(resource_id),
+			network_cidr TEXT NOT NULL UNIQUE, guest_mac TEXT NOT NULL COLLATE NOCASE UNIQUE,
+			tailnet_node_id TEXT UNIQUE, backup_series TEXT NOT NULL UNIQUE
+		);`,
+		`CREATE TRIGGER IF NOT EXISTS ha_release_standby AFTER DELETE ON ha_bindings
+		BEGIN DELETE FROM ha_standbys WHERE resource_id=OLD.resource_id; END;`,
+		`CREATE TRIGGER IF NOT EXISTS ha_standby_conflict BEFORE INSERT ON ha_standbys
+		WHEN EXISTS (SELECT 1 FROM instances WHERE state <> 'deleted' AND (
+			network_cidr=NEW.network_cidr OR guest_mac=NEW.guest_mac COLLATE NOCASE OR
+			tailnet_node_id=NEW.tailnet_node_id OR COALESCE(NULLIF(backup_series_id,''),id)=NEW.backup_series))
+		BEGIN SELECT RAISE(ABORT, 'HA standby conflicts with local instance'); END;`,
+		`CREATE TRIGGER IF NOT EXISTS ha_reserved_identity BEFORE INSERT ON instances
+		WHEN EXISTS (SELECT 1 FROM ha_standbys WHERE network_cidr=NEW.network_cidr OR guest_mac=NEW.guest_mac OR
+			tailnet_node_id=NEW.tailnet_node_id OR backup_series=COALESCE(NULLIF(NEW.backup_series_id,''),NEW.id))
+		BEGIN SELECT RAISE(ABORT, 'HA standby excludes instance creation'); END;`,
+		`CREATE TRIGGER IF NOT EXISTS ha_reserved_identity_update BEFORE UPDATE OF network_cidr,guest_mac,tailnet_node_id,backup_series_id ON instances
+		WHEN EXISTS (SELECT 1 FROM ha_standbys WHERE network_cidr=NEW.network_cidr OR guest_mac=NEW.guest_mac OR
+			tailnet_node_id=NEW.tailnet_node_id OR backup_series=COALESCE(NULLIF(NEW.backup_series_id,''),NEW.id))
+		BEGIN SELECT RAISE(ABORT, 'HA standby excludes instance update'); END;`,
 		// Track state transitions centrally, including runtime reconciliation and
 		// imports. Metadata-only updates must not extend the retention period.
 		`CREATE TRIGGER IF NOT EXISTS instances_stopped_insert AFTER INSERT ON instances

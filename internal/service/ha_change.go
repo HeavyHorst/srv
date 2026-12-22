@@ -1,0 +1,256 @@
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+	"srv/internal/model"
+	"srv/internal/provision"
+	"srv/internal/store"
+	"srv/internal/vmrunner"
+)
+
+type haBinding struct {
+	Request vmrunner.HARequest `json:"request"`
+	Config  json.RawMessage    `json:"config,omitempty"`
+	Backup  string             `json:"backup,omitempty"`
+	Digest  string             `json:"digest,omitempty"`
+}
+
+func haOperationResult(req commandRequest, op store.HAOperation) (commandResult, error) {
+	if req.format == outputFormatJSON {
+		return jsonResult(op)
+	}
+	return commandResult{stdout: fmt.Sprintf("%s: %s %s -> %s, resource %s generation %d: %s (%s)\n", op.ID, op.Name, op.Source, op.Target, op.ResourceID, op.Generation, op.Phase, op.Step)}, nil
+}
+
+func (a *App) changeHA(ctx context.Context, actor string, args []string) (op store.HAOperation, err error) {
+	h := a.cfg.HA
+	if h == nil || a.cfg.IsWitness() || actor == "" {
+		return op, errors.New("HA data host and administrator required")
+	}
+	source := 0
+	if a.cfg.Hostname == h.Data[1].Name {
+		source = 1
+	}
+	target := h.Data[1-source].Name
+	action := args[1]
+	var gen int64 = 1
+	switch {
+	case action == "enable" && len(args) == 7 && args[3] == "--to" && args[4] == target:
+	case action == "disable" && len(args) == 9 && args[3] == "--pool" && args[4] == "local" && args[5] == "--generation", action == "purge" && len(args) == 7 && args[3] == "--generation":
+		gen, err = strconv.ParseInt(args[len(args)-3], 10, 64)
+		if err != nil || gen != 1 {
+			return op, errors.New("stale_generation")
+		}
+	default:
+		return op, errors.New("invalid HA command or destination; see help ha")
+	}
+	id, name := args[len(args)-1], args[2]
+	if u, e := uuid.Parse(id); e != nil || u == uuid.Nil || u.String() != id || args[len(args)-2] != "--request-id" {
+		return op, errors.New("--request-id requires a canonical UUID")
+	}
+	var previous store.HAOperation
+	if action == "purge" {
+		previous, err = a.store.HARetired(ctx, name)
+		if err != nil {
+			return op, err
+		}
+		name = previous.Name
+	}
+	unlock := a.acquireInstance(name, false)
+	if unlock == nil {
+		return op, errors.New("instance_busy")
+	}
+	defer unlock()
+	inst, err := a.store.GetInstance(ctx, name)
+	if err != nil {
+		return op, err
+	}
+	old, err := a.store.HAOperation(ctx, id)
+	if err == nil {
+		if old.Actor != actor || old.Action != action || old.InstanceID != inst.ID || old.Name != name || old.Source != a.cfg.Hostname || old.Target != target || old.Generation != gen || old.Topology != h.Digest() || action == "purge" && old.ResourceID != args[2] {
+			return op, errors.New("HA request ID already bound")
+		}
+		return old, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return op, err
+	}
+	if inst.KindName() != model.KindVM || inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
+		return op, errors.New("stopped VM required")
+	}
+	var b haBinding
+	if action == "disable" {
+		previous, err = a.store.HAForName(ctx, name)
+		if err != nil {
+			return op, err
+		}
+	}
+	if action != "enable" {
+		if previous.Source != a.cfg.Hostname || previous.InstanceID != inst.ID || previous.Generation != gen || previous.Topology != h.Digest() || previous.Phase != "completed" || json.Unmarshal([]byte(previous.Payload), &b) != nil || b.Request.Set.ResourceID != previous.ResourceID || b.Request.Set.Source != source || b.Digest == "" {
+			return op, errors.New("HA binding unavailable or changed")
+		}
+	}
+	if action != "disable" {
+		volumes, blockers := a.provisioner.HAPlanDisks(ctx, inst)
+		if len(blockers) != 0 || len(volumes) == 0 {
+			return op, fmt.Errorf("HA blocked: %v", blockers)
+		}
+		if action == "enable" {
+			b.Config, err = a.provisioner.HAConfig(ctx, inst)
+			if err != nil {
+				return op, err
+			}
+			b.Request = vmrunner.HARequest{Name: name, InstanceID: inst.ID, Generation: gen, OperationID: id, Set: vmrunner.HASet{Source: source, RequestID: id, Topology: h.Digest(), ConfigHash: fmt.Sprintf("%x", sha256.Sum256(b.Config))}}
+			for i, v := range volumes {
+				v.Block.SizeBytes = v.SizeBytes
+				b.Request.Disks = append(b.Request.Disks, vmrunner.HADisk{ID: v.ID, Attached: i == 0 || v.Attached, Block: v.Block})
+				b.Request.Set.Sizes = append(b.Request.Set.Sizes, v.SizeBytes)
+			}
+		} else if err := checkHADisks(b.Request, volumes); err != nil {
+			return op, err
+		}
+	}
+	var fresh bool
+	if action == "enable" {
+		op, fresh, err = a.store.BeginHAEnable(ctx, store.HAEnableRequest{ID: id, Actor: actor, InstanceID: inst.ID, Name: name, Source: a.cfg.Hostname, Target: target, Topology: h.Digest()})
+		b.Request.Set.ResourceID = op.ResourceID
+	} else {
+		op, fresh, err = a.store.BeginHAFollowup(ctx, previous.ResourceID, gen, id, actor, action)
+	}
+	if err != nil || !fresh {
+		return op, err
+	}
+	b.Request.OperationID = id
+	if action != "disable" {
+		backup, err := a.provisioner.CreateHABackup(ctx, op)
+		if err != nil {
+			return op, a.stopHA(op, "failed", err)
+		}
+		b.Backup = backup.ID
+		if err := a.advanceHA(ctx, &op, b, op.Step, "pending"); err != nil {
+			return op, a.recoveryHA(op, err)
+		}
+		if err := a.provisioner.VerifyHABackup(ctx, op, backup.ID, b.Request.Disks); err != nil {
+			return op, a.stopHA(op, "failed", err)
+		}
+	}
+	return a.coordinateHA(ctx, op, b)
+}
+
+// Inventory order is root first, then all data disks sorted by ID, including detached disks.
+func checkHADisks(q vmrunner.HARequest, volumes []provision.VolumeInfo) error {
+	if len(q.Disks) != len(volumes) || len(q.Set.Sizes) != len(volumes) {
+		return errors.New("HA disk set changed")
+	}
+	for i, v := range volumes {
+		if v.ID != q.Disks[i].ID || v.SizeBytes != q.Set.Sizes[i] || v.SizeBytes != q.Disks[i].Block.SizeBytes {
+			return fmt.Errorf("HA disk %q changed", q.Disks[i].ID)
+		}
+	}
+	return nil
+}
+
+func (a *App) advanceHA(ctx context.Context, op *store.HAOperation, b haBinding, step, phase string) error {
+	payload, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	updated, err := a.store.AdvanceHA(ctx, *op, step, phase, string(payload))
+	if err == nil {
+		*op = updated
+	}
+	return err
+}
+
+func (a *App) recoveryHA(op store.HAOperation, cause error) error {
+	return a.stopHA(op, "recovery_required", cause)
+}
+
+func (a *App) stopHA(op store.HAOperation, phase string, cause error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := a.store.AdvanceHA(ctx, op, op.Step, phase, op.Payload)
+	return fmt.Errorf("HA operation %s stopped at %s; inspect ha operation %s: %w", op.ID, op.Step, op.ID, errors.Join(cause, err))
+}
+
+type haStage struct {
+	action, step string
+	nodes        []int
+}
+
+func haStages(action string, source int) []haStage {
+	all, local, peers := []int{0, 1, 2}, []int{source}, []int{1 - source, 2}
+	release := []int{2, 1 - source, source}
+	switch action {
+	case "enable":
+		return []haStage{{"reserve", "reserved", all}, {"allocate", "allocated", all}, {"configure", "configured", all}, {"ready", "ready", all}, {"bootstrap", "initialized", local}, {"synced", "synced", all}, {"copy", "copied", local}, {"standby", "standby", peers}, {"owned", "owned", local}}
+	case "disable":
+		return []haStage{{"restore", "restored", local}, {"demote", "demoted", local}, {"down", "down", all}, {"retire", "retired", release}}
+	case "purge":
+		return []haStage{{"purge", "purged", release}}
+	}
+	return nil
+}
+
+func (a *App) coordinateHA(ctx context.Context, op store.HAOperation, b haBinding) (result store.HAOperation, err error) {
+	defer func() {
+		if err != nil {
+			err = a.recoveryHA(op, err)
+		}
+	}()
+	if err = a.advanceHA(ctx, &op, b, op.Step, "running"); err != nil {
+		return op, err
+	}
+	stages := haStages(op.Action, b.Request.Set.Source)
+	for i, stage := range stages {
+		b.Request.Action = stage.action
+		if stage.action == "bootstrap" || stage.action == "restore" {
+			step := "bootstrap"
+			if stage.action == "restore" {
+				step = "returning"
+			}
+			if err = a.advanceHA(ctx, &op, b, step, "running"); err != nil {
+				return op, err
+			}
+		}
+		for _, node := range stage.nodes {
+			res, e := a.callHA(ctx, node, b)
+			if e != nil {
+				return op, fmt.Errorf("%s node %d: %w", stage.action, node, e)
+			}
+			if stage.action == "reserve" {
+				b.Request.Set.Nodes[node] = res.Set.Nodes[node]
+			}
+			if res.Step != stage.step || res.BootID == "" || !reflect.DeepEqual(res.Set, b.Request.Set) {
+				return op, errors.New("inconsistent HA receipt")
+			}
+			if stage.action == "copy" || stage.action == "restore" {
+				if res.Digest == "" {
+					return op, errors.New("missing copy digest")
+				}
+				b.Digest = res.Digest
+			}
+		}
+		if stage.action == "bootstrap" || stage.action == "standby" {
+			continue
+		}
+		phase := "running"
+		if i == len(stages)-1 {
+			phase = "completed"
+		}
+		if err = a.advanceHA(ctx, &op, b, stage.step, phase); err != nil {
+			return op, err
+		}
+	}
+	return op, nil
+}

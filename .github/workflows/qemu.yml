@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [net, durability, btrfs, front, drbd]
+        suite: [net, durability, btrfs, front, drbd, drbd-runner]
     steps:
       - uses: actions/checkout@v4
       - name: Install QEMU and guest kernel
@@ -101,7 +101,7 @@ jobs:
             echo "::error::QEMU=$QEMU, nested=$NESTED. Nested KVM requires SRV_NESTED_KVM=true and the default branch."
             exit 1
           fi
-          echo "All ten QEMU suites passed for $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+          echo "All QEMU suites passed for $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
 
   release-candidate:
     needs: release-gate

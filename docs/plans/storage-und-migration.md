@@ -1,6 +1,6 @@
 # Storage, Pre-Copy und HA für srv
 
-**Planungsstand: 21. Dezember 2026.** Phase 5.8 sichert VMs über Hostwechsel hinweg. Phase 5.9 soll die Offsite-Sicherung aller virtuellen Disks vereinheitlichen. Vor Phase 6 (DRBD) muss der Restore einer umgezogenen VM ohne ihren bisherigen Host auch mit gemischten Sicherungsformaten funktionieren.
+**Stand: 22. Dezember 2026.** Phase 5.9.1 ist abgeschlossen. Der DRBD-Pilot hat die Übernahme in QEMU gezeigt. Die produktive Integration ab Abschnitt 6.3 ist ein Entwurf. Für produktive VMs ändert sich noch nichts.
 
 Dieses Dokument beschreibt den Zielzustand. Die Befehle, Konfigurationsschlüssel und Zahlenbeispiele sind Entwürfe. Für den heutigen Betrieb gelten [Cold Migration](../getting-started/multi-host.md), [Volumes](../tasks/volumes.md) und [Backup und Restore](../tasks/backup-and-restore.md).
 
@@ -557,18 +557,134 @@ Nach der VM-Löschung blieben null Referenzen und 8 KiB zusätzliche Daten. Geme
 
 ## 6. DRBD erst nach gesicherter lokaler und externer Wiederherstellung
 
-Das [bestehende Runbook](../tasks/drbd-failover.md) repliziert den ganzen Datenbestand mit zwei Hosts und `quorum off`. Es gilt **nicht** für die geplante VM-HA. Der bisherige [Firecracker-Test](../../test/qemu/drbd-vm.md) belegt keine Übernahme einer Multi-Volume-Ressource mit Witness.
+Das [bestehende Runbook](../tasks/drbd-failover.md) repliziert den ganzen Datenbestand mit zwei Hosts und `quorum off`. Es gilt **nicht** für die geplante VM-HA. Der [Firecracker-Test](../../test/qemu/drbd-vm.md) prüft beide Varianten getrennt.
 
 Vorschlag für den Pilot: pro VM eine DRBD-9-Ressource mit Single-Primary und Protocol C. Volume 0 enthält ext4 direkt auf dem replizierten Gerät, weitere Nummern bleiben den Daten-Disks stabil zugeordnet. Beide Hosts dürfen unterschiedliche VMs aktiv betreiben. Ein unabhängiger diskless Witness beteiligt sich am Quorum. Der Gast sieht ausschließlich die DRBD-Geräte, nie die darunterliegenden LVs.
 
-Vor der Umsetzung entscheiden und im isolierten Pilot prüfen:
+### 6.1. Quorum und Schreibfreigabe im Pilot
 
-- Wie legen wir DRBD-Metadaten an, ohne bestehende Nutzdaten zu überschreiben? Zunächst neue Ziel-LVs und überprüfte Kopien bevorzugen. Rückweg vor dem ersten Schreibzugriff testen.
-- Wie erhält der Peer die richtige Konfigurationsgeneration, Boot-Artefakte, Netzwerkidentität und benötigten Secrets? Start nur bei passender Konfiguration, gültigem Gerätebestand und eindeutiger Startberechtigung.
-- Was geschieht bei Verlust des Quorums, getrenntem Replikationslink oder veraltetem Peer? Schreibverhalten und externe Abschaltung des bisherigen Hosts nachweisen. Ein Witness ersetzt kein Host-Fencing.
-- Wie sichern wir einen konsistenten Stand über DRBD? Kein ungeprüfter Zugriff auf die Backing-LVs. Unabhängige Backups und getesteten Restore vor produktiver Freigabe verlangen.
+**Entscheidung A:** Der laufende Primary darf mit einer aktuellen Kopie und verbundenem Witness weiterschreiben, solange beide Volumes Quorum haben. Der Verlust der zweiten Kopie muss einen Alarm auslösen. Bis zum vollständigen Resync können bei einem weiteren Ausfall bereits bestätigte Änderungen verloren gehen. Ein neuer Start auf dem Peer braucht zusätzlich den Nachweis, dass der alte Schreiber ausgeschaltet und jede Disk aktuell ist.
 
-**Abnahme:** Geplante Übergabe, Stromausfall, isolierter Primary, Witness-Ausfall, kombinierte Partition, veraltete Disk und Rückkehr des alten Hosts während des Resync testen. Bei unklarem Datenstand oder fehlendem Ausschluss des alten Schreibers bleibt der Peer passiv. Kein automatisches Failover oder Failback im ersten Pilot.
+Der [QEMU-Test](../../test/qemu/drbd-quorum.sh) nutzt [DRBD 9.2.16 mit `quorum majority`](../../test/qemu/drbd-ha.conf), zwei leere Blockgeräte pro Datenhost und einen diskless Witness. Auf beiden Volumes prüft er direkte 4-KiB-Schreibzugriffe mit `fsync` und liest die Daten zum Vergleich zurück. Die Reihenfolge der Ausfälle zählt:
+
+| Reihenfolge | Gemessen im Drei-Knoten-Test |
+| --- | --- |
+| Erst Witness isoliert, dann A von B getrennt | A und B schreiben zunächst synchron weiter. Nach der Trennung meldet A auf beiden Volumes `quorum:no`. Beide Schreibprozesse blockieren. Nach Wiederverbindung mit B schließen beide ab, die Daten stimmen. |
+| Nach vollständiger Synchronisation B hart beendet, dann A vom Witness getrennt | A schreibt mit Witness weiter. Nach Verlust des Witness meldet A weiterhin `quorum:yes` und bestätigt weitere Schreibzugriffe auf beiden Volumes. |
+
+**DRBD entscheidet über laufende Schreibzugriffe.** `on-no-quorum suspend-io` blockiert bei tatsächlichem Quorumverlust. Solange DRBD Quorum meldet, hält srv den laufenden Primary auch bei vollständiger Isolation nicht zusätzlich an. Der Verlust der Replikation bleibt ein Alarm. Quorum allein berechtigt den Peer niemals zur Übernahme.
+
+### 6.2. Übernahme und Rückweg
+
+Beim Absturztest öffnet Firecracker die beiden DRBD-Geräte direkt. Der Testtreiber protokolliert die bestätigten Transaktionen außerhalb der Hosts. Erst nachdem der QEMU-Prozess von A nachweislich durch `SIGKILL` beendet ist, erlaubt er B die Übernahme ohne `--force`. B prüft vor der Übernahme als Secondary für beide Volumes `UpToDate` und Quorum sowie die Verbindung zum Witness. Im ersten Lauf stimmte die zufällige Kennung auf der Root-Disk. SQLite auf Volume 1 bestand die Integritätsprüfung, lieferte alle 16 bestätigten Transaktionen in Reihenfolge und las eine neue Transaktion zurück.
+
+**Fencing, Variante C:** Bei ungeplanter Übernahme schaltet der Betreiber den gesamten alten Host manuell ab oder autorisiert einmalig `fence_command`. In beiden Fällen prüft [srv-fence](../tasks/drbd-pilot-test.md#fencing-from-the-independent-client) auf dem unabhängigen Management-Rechner über `fence_probe` die Geräteidentität, den aktuellen Stromzustand und die Wiederanlaufsperre. Der Prozessnachweis gilt nur im QEMU-Test. Die Abschaltung allein belegt keinen aktuellen Datenstand. Eine geplante Übergabe nach sauberer Demotion benötigt keine Hostabschaltung.
+
+Der Pilot nutzt die Hooks außerhalb des Daemons. Im Dreiknotentest mit DRBD 9.2.16 blieb der Witness nach Trennung des Datenlinks für beide Hosts erreichbar. B meldete für beide Disks `Outdated` trotz Quorum. Fällt A nach ungespiegelten Schreibzugriffen aus, darf B fehlende Daten nicht durch eine erzwungene Promotion überspringen.
+
+### 6.3. Eine VM wechselt als Einheit den Host
+
+**Vorschlag:** srv verwaltet die VM und ihre Startberechtigung. DRBD repliziert die Blöcke und entscheidet über Schreibzugriffe. Die erste produktive Version unterstützt manuell ausgelöste Wechsel zwischen zwei fest konfigurierten Datenhosts. Weder `srv-front` noch ein ständig erreichbarer Management-Client sind zum Weiterbetrieb nötig. Der Gast bootet nach einem Wechsel neu. RAM, offene Verbindungen und laufende Prozesse wandern nicht mit.
+
+Pro VM gibt es eine Ressource mit einer unveränderlichen ID. Volume 0 ist die Root-Disk, jede weitere persistente Disk bekommt eine feste Nummer, unabhängig von der Reihenfolge in der CLI. Keine lokalen Rest-Disks, keine einzeln umschaltbaren Datenvolumes. Normale VMs und Orbs behalten ihre bisherigen Speicherpfade. HA ist eine Eigenschaft der VM, kein zusätzlicher Pooltyp neben Thin und Thick.
+
+| Zuständigkeit | Erweiterung im bestehenden Code |
+| --- | --- |
+| `internal/service` | SSH-Befehle, Hilfe, JSON, `WhoIs`, Audit und direkte Peer-Verbindung wie in [migration_host.go](../../internal/service/migration_host.go). Die Quelle koordiniert die Übergabe, das Ziel die Notübernahme. |
+| `internal/store` und `internal/model` | Additive SQLite-Tabellen für Ressource, Disk-Zuordnungen und Operationen. Auf B zunächst nur eine reservierte Standby-Identität. Keine zweite aktive Instanz im Scheduler, keine Kopie von `app.db`. |
+| `internal/provision` | Eine Übergangsfunktion je HA-Operation. Gemeinsame Startprüfung vor [Reconcile und Hydration](../../internal/provision/provision.go), auch bei Restart, Recovery und Boot. Bestehende VM-Sperre, Startbelege und Block-Recovery verwenden. |
+| `internal/vmrunner` | Privilegierte DRBD-Aufrufe und Geräteprüfung direkt vor dem Öffnen. An [Blockoperationen](../../internal/vmrunner/block.go) und Runner-Belege anbinden. Nur registrierte Ressourcen und Volume-IDs akzeptieren, keine frei wählbaren Pfade oder Shell-Kommandos. |
+| Unabhängiger Management-Client | [srv-fence](../../cmd/srv-fence/main.go) prüft die Abschaltung. Nur hier liegen Zugangsdaten für BMC oder Hypervisor. Der Witness erhält weder diese Zugangsdaten noch Gastdaten. |
+
+**Entscheidung B:** srv legt die DRBD-Ressourcen auf allen drei Knoten selbst an, verwaltet sie und baut sie kontrolliert zurück. Der Betreiber richtet einmalig DRBD 9, die Dienste, das geschützte Replikationsnetz und die Vertrauensbeziehungen ein. Eine feste Zuordnung pro Hostpaar benennt Witness, Knoten-IDs, Adressen, erlaubte Port- und Minor-Bereiche sowie je Datenhost einen Thin- oder Thick-Pool. Pro VM sind keine manuellen Schritte auf dem Witness nötig. Fremde Ressourcen bleiben unangetastet. Die automatische Einrichtung ändert nichts an der manuellen Freigabe eines Hostwechsels.
+
+Für die kleine Witness-VM ist eine eingeschränkte srv-Rolle vorgesehen. Sie nutzt den bestehenden SSH-Transport und eine lokale privilegierte Schnittstelle nur für den diskless Teil eigener Ressourcen. Erlaubt sind Status, Reservierung, Anwenden und Rückbau für das konfigurierte Hostpaar. Der Witness erzeugt die Konfiguration lokal aus geprüften Feldern. Er akzeptiert weder fertige Konfigurationsdateien noch Shell-Befehle oder Gerätepfade. Er braucht kein KVM, LVM, Gastnetz oder VM-Inventar. Die Rolle darf keine Primary-Rolle anfordern. Ihr Verwaltungsdienst muss für die Einrichtung erreichbar sein, entscheidet aber nie über laufende Schreibzugriffe.
+
+### 6.4. Die SSH-API ist zugleich die CLI
+
+Seit 6.3a stehen [ha plan und ha status](../reference/ssh-commands.md#drbd-inventory-and-planning) direkt auf den Datenhosts bereit. `ha status` liest das Inventar aller drei Knoten. `ha status pg` zeigt ohne lokale Bindung `unbound`. Port- und Minor-Zahlen berücksichtigen aktive Belegungen. Vor der Reservierung muss srv zusätzlich inaktive Konfigurationen prüfen.
+
+6.3b verbindet `ha enable`, `ha operation`, `ha disable` und `ha purge` mit dem [Auftragsjournal](../../internal/store/ha.go) und den [Runner-Belegen](../../internal/vmrunner/ha_apply.go). Die [Bedienung](../reference/ssh-commands.md#provision-and-retire-a-replica-set) beschreibt Generation 1. Der Dreiknotentest prüft den Hin- und Rückweg für Btrfs, Thin und Thick. Bei unklarem Ergebnis bleiben die Sperren bestehen. Es gibt noch keine automatische Reparatur. `switch`, `takeover`, `rejoin` und spätere Generationen im Beispiel sind geplant. `pg` ist die VM und `b` ein bekannter Peer.
+
+```text
+ssh srv-a ha plan pg --to b
+ssh srv-a ha enable pg --to b --request-id ID
+ssh srv-a -- --json ha status pg
+ssh srv-a ha switch pg --to b --generation 7 --request-id ID
+ssh srv-b ha takeover pg --from a --prepare --generation 7 --request-id ID
+ssh srv-b ha operation ID
+ssh srv-b ha rejoin pg --peer a --generation 8 --request-id ID
+ssh srv-b ha disable pg --pool local --generation 8 --request-id ID
+```
+
+- `plan` prüft alle drei Knoten ohne Reservierung. Es meldet Witness, Pools, Platzbedarf einschließlich Metadaten, freie Ports und Minors, fehlende Fähigkeiten, Konflikte, nötige Ausfallzeit als Schätzung oder `unknown` und blockierende Operationen. `enable` prüft unter Sperre erneut. Die erste Version verlangt eine gestoppte VM. srv erzeugt ausschließlich neue Zielressourcen.
+- `status` zeigt lokal beobachtete Rolle, Besitzer, Generation, laufende Operation, Zeitpunkt und Alter der Beobachtung, Witness, Quorum, Disk- und Peer-Zustand je Volume, Resync und konkrete Sperrgründe. Fehlende Beobachtungen sind `unknown`. `inspect` und `list` markieren Standbys ausdrücklich. Sie gelten nie als zweites aktives Ziel für Routing oder Backups.
+- Eigentümer dürfen den Zustand ihrer VM lesen. Nur Admins dürfen planen, binden, umschalten, zurückführen oder lösen. Hostinventar, andere betroffene VMs und Fencing-Details bleiben Admins vorbehalten. Die normale Bedienung mit `start`, `stop` und `restart` bleibt auf dem berechtigten Host erhalten. `start` führt nie eine Übernahme aus.
+- Jede Änderung erhält eine eigene Request-ID. Wiederholung mit demselben Akteur und denselben Argumenten liefert den gespeicherten Stand. Andere Argumente oder eine veraltete Generation scheitern vor Nebenwirkungen. Bei `enable` bindet der Auftrag zusätzlich die VM-Inkarnation. Nach Verbindungsabbruch fragt der Client `ha operation ID` beim annehmenden Host ab. Keine blinde Wiederholung von Start, Promotion oder Abschaltung.
+- JSON enthält `operation_id`, `resource_id`, `generation`, `phase`, `owner`, `blockers` und bei Status `volumes`. Annahme ist kein Abschluss. `phase` unterscheidet `pending`, `running`, `awaiting_proof`, `completed`, `failed` und `recovery_required`. Fehler wie `stale_generation`, `peer_unreachable`, `history_gap`, `fence_required` und `disk_not_current` bleiben maschinenlesbar. Abgewiesene Befehle liefern einen Exitcode ungleich null. Text, `--json` und `help` teilen einen Katalog.
+
+Interne Peer-Befehle sind keine Admin-Abkürzung. Beide Hosts prüfen die konfigurierte Tailscale-Knoten-ID, den gepinnten SSH-Hostschlüssel der Gegenseite beim Verbindungsaufbau und die Bindung an Operation, Ressource, Richtung und Generation. Ein Migrationsticket berechtigt nie zu HA-Aktionen. `srv-front` kann später Befehle weiterreichen, darf aber bei widersprüchlichen Besitzern kein Ziel erraten.
+
+### 6.5. Vor dem ersten Start müssen Daten und Konfiguration zusammenpassen
+
+Der Quellhost koordiniert `enable`. Er speichert die erzeugte Ressourcen-ID vor dem ersten Peer-Aufruf. Jeder Knoten protokolliert seine lokalen Schritte unter derselben Auftrags-ID. Die Schritte `reserved`, `allocated`, `configured`, `initialized`, `synced` und `verified` konkretisieren `staging` aus Abschnitt 6.6. Der Witness überspringt die LV- und Metadatenschritte.
+
+1. In stabiler Knotenreihenfolge reserviert srv die Ressource, je Knoten einen Port und pro Volume eine lokale Minor-Nummer. Die Datenhosts reservieren zusätzlich VM-Namen, Disk-Satz und Kapazität. Lokale Eindeutigkeitsregeln und der Abgleich mit tatsächlichen Geräten, Konfigurationen und Ports schützen auch bei gleichzeitigen Aufträgen von A und B. Bei Konflikt nur eigene bestätigte Reservierungen lösen. Nach Timeout zuerst den Auftrag abfragen. Zeitablauf allein gibt keine Nummer zur Wiederverwendung frei.
+2. Beide Runner erzeugen neue LVs mit Auftrags- und Volume-Kennung und speichern deren UUIDs. Kein `create-md` auf vorhandenen VM-Disks. Jeder Knoten schreibt seine eigene Konfiguration atomar und dauerhaft, prüft sie und aktiviert nur die neue Ressource. Auf den Datenhosts vor dem Aktivieren interne Metadaten anlegen. Nach der Aktivierung sichtbare Nutzgröße, Geräteidentität, Knoten und effektive Optionen aus Abschnitt 6.1 prüfen. Auf dem Witness muss jedes Volume diskless sein. Bei Abweichung stoppen.
+
+   Die [Erstinitialisierung im Pilot](../../test/qemu/drbd-quorum.sh) verwendet `primary --force`. Diesen Sonderfall ausschließlich im einmaligen Bootstrap einer nachweislich neuen, unbeschriebenen Ressource zulassen. Beide Runner müssen die frisch erzeugten LV-UUIDs und den initialen Metadatenzustand bestätigen. Alle drei Knoten müssen dieselbe Topologie bestätigen. Nur A darf initialisieren. Vor dem Aufruf die Berechtigung dauerhaft verbrauchen. Bei verlorener Antwort Zustand ermitteln, niemals erneut erzwingen. Für Start, Wechsel, Wiederanlauf und Rejoin existiert keine Force-Option. Ohne eindeutigen Erstzustand bleibt der Auftrag in `recovery_required`.
+3. Nach geprüftem Backup und bestätigtem Stillstand kopiert A die logischen Inhalte von Btrfs, Thin oder Thick über die geöffneten DRBD-Geräte. Sparse-Bereiche müssen auf dem Ziel nachweislich null sein. Transferlimits und [Blockvergleich](../../internal/diskhash) wiederverwenden. Größen, vollständige Prüfsummen und Synchronität aller Volumes prüfen. Ausreichend Platz für Original, beide Replikate, Metadaten und Reserve einplanen.
+4. A überträgt eine versionierte Beschreibung mit VM-ID, Besitzer, Boot-Artefakt-Hashes, CPU/RAM, Disk-IDs und Reihenfolge, Netzwerkidentität, Integrationsreferenzen, Backup-Reihe und Policy. B prüft lokale Artefakte, Secrets, Netzwerk und verfügbare Kapazität. Host-PIDs, TAPs, lokale Pfade, Zugriffsschlüssel und laufende Jobs bleiben lokal. Gastidentität erhalten, hostgebundene Netzressourcen neu anlegen. Nicht übertragbare Bindungen vor dem Stopp melden.
+5. Beide Seiten speichern denselben Konfigurations-Hash und die Generation dauerhaft. Änderungen, die den nächsten Boot betreffen, brauchen eine neue beidseitig bestätigte Generation. Eine offene Änderung blockiert den Wechsel. Vor dem ersten möglichen Gastschreibzugriff die alte Startzuordnung dauerhaft sperren. Davor ist ein geprüfter Abbruch zum Original möglich. Danach führt `disable` ausschließlich über eine neue, geprüfte Kopie vom aktuellen Primary zurück. Alte Images nie einfach wieder starten.
+
+**Rückbau:** Bei abgebrochener Einrichtung und nach `disable` prüft srv auf allen drei Knoten die Bindung und offene Nutzer. Erst nach bestätigter Demotion und gesichertem Rückweg deaktiviert es die eigene Ressource, entfernt die zugehörigen Konfigurationen und gibt Reservierungen frei. Bei Teilfehlern bleiben die betroffenen IDs gesperrt. Die Daten-LVs bleiben nach `disable` mit ihren UUIDs im Inventar. Ein separater Admin-Auftrag `ha purge RESOURCE_ID --generation N --request-id ID` entfernt ausschließlich nachweislich ausgemusterte, ungenutzte Replikate nach erneuter Prüfung des Rückwegs. Kein Löschen anhand eines Namenspräfixes oder durch einen Timeout.
+
+### 6.6. Nur ein Host erhält die Startberechtigung
+
+Der Besitzer bezeichnet den Host, der die VM starten darf. Er ist unabhängig davon, ob die VM läuft. Die lokale Operation speichert vor jeder Außenwirkung den nächsten Schritt und danach den Beleg. Der Store prüft erwartete Generation und Phase in derselben Transaktion. Eine höhere Zahl allein beweist keinen Besitz. Bei unklarer Antwort zuerst beide Journale, Runner-Belege, offene Geräte, Prozesse und DRBD vergleichen. Ein Neustart des Daemons darf eine laufende VM wiedererkennen, aber keine neue Promotion auslösen.
+
+| Übergang | Voraussetzung und dauerhafter Abschluss | Abbruch oder unklare Antwort |
+| --- | --- | --- |
+| `unbound` zu `staging` zu `owned(A,7)` | Kopie und Konfiguration geprüft, B bestätigt `standby`, A bindet alle Disks gemeinsam. | Ohne geklärte Zuordnung bleiben beide Starts gesperrt. |
+| `owned(A,7)` zu `releasing` | B reserviert Kapazität. A sperrt neue Starts und Jobs, merkt sich den Laufzustand, stoppt Firecracker und prüft alle Geräte auf offene Nutzer. | Vor Freigabe nur bei nachweislich unverändertem Besitz abbrechen. Ein Timeout beweist keinen Stopp. |
+| `releasing` zu `released(A,7,B,8)` | Alle Volumes synchron, A demotet sauber, prüft Secondary und persistiert den unwiderruflichen Freigabebeleg für genau B. | Nach Freigabe kein lokaler Rückstart, auch wenn die Antwort verloren geht. B kann den Beleg erneut abrufen. |
+| `released` zu `owned(B,8)` | B verbraucht den Beleg einmalig, prüft Konfiguration und alle Geräte erneut, promotet normal und kontrolliert die tatsächliche Rolle. Laufende VM einmal starten, gestoppte gestoppt lassen. | Bei unklarem Start `recovery_required`. Kein automatischer Wechsel zurück. Fehlgeschlagene Bereitschaft getrennt vom Besitz anzeigen. |
+| `owned(B,8)` zu `rejoining(A)` | A bootet isoliert und ohne Gaststart. B bleibt Besitzer. A übernimmt die neue Generation als Standby, erst dann kontrolliert verbinden und Resync verfolgen. | Bei divergierenden Daten stoppen und beide Kopien erhalten. Kein automatisches Verwerfen einer Seite. |
+| `owned(B,8)` zu `unbound` | Gestoppt auf lokale Disks zurückkopieren, vergleichen, DRBD demoten und beide Bindungen dauerhaft widerrufen. | Keine automatische Löschung von Replikaten. Bei fehlendem Peer keine einseitige Freigabe. |
+
+Nach Host-Reboot gilt für HA-VMs zunächst Startsperre, auch bei einem alten SQLite-Backup. Der Runner braucht eine vom Gastzustand unabhängige, persistente Gerätesperre. Fehlende oder widersprüchliche Zuordnungen sperren auch direkte LV-Zugriffe und alte Autostart-Pfade. Erst nach Abgleich mit dem Peer oder bestätigter Notübernahme darf ein neuer Boot die Berechtigung nutzen. Ein VM-Stopp gibt den Besitz nicht an den Peer ab.
+
+### 6.7. Eine Notübernahme braucht zwei unabhängige Nachweise
+
+**A ist aus** und **B hat alle bestätigten Daten** sind getrennte Aussagen. Fällt B aus, schreibt A allein weiter und fällt danach ebenfalls aus, kann B trotz abgeschaltetem A veraltet sein. In diesem Fall wartet der Betreiber auf A oder stellt ein Backup separat wieder her.
+
+1. `ha takeover ... --prepare` auf B prüft zuerst den Datenstand und nennt alle bekannten Auswirkungen einer Abschaltung von A. Es gibt eine kurzlebige, einmalige Challenge für Auftrag, VM, alte und neue Generation, Asset, Zielhost und Konfigurations-Hash aus. Prepare schaltet keinen Host ab. Bei unbekanntem Inventar den gesamten Host als betroffen kennzeichnen.
+2. Der Betreiber schaltet A manuell ab oder genehmigt auf dem Management-Rechner einmalig `srv-fence power-off ASSET`. Der Hook betrifft **alle VMs auf A**. Die unabhängige Probe bestätigt die Identität, ausgeschalteten Zustand und dauerhafte Wiederanlaufsperre. Ein neuer Versuch nach Timeout beginnt mit `check-off`, nie mit einem zweiten Abschaltbefehl.
+3. Vorschlag für den Belegtransport: `srv-fence` auf dem zugelassenen Management-Knoten um die Übergabe an `ssh srv-b ha takeover pg --confirm ID` über stdin erweitern. B akzeptiert nur die dedizierte, per `WhoIs` geprüfte Knotenidentität zum offenen Admin-Auftrag. Die Probe unmittelbar vor Bestätigung neu ausführen. Challenge nach spätestens 30 Sekunden verwerfen, bei Ablauf neu ausstellen und erneut prüfen. Verbrauch und Wechselabsicht atomar speichern. Kein frei übergebenes `--fenced`, kein Beleg in argv oder Logs. Die Sperre muss bis zur kontrollierten Rückkehr bestehen bleiben.
+4. Unabhängig davon braucht B eine lückenlose Replikationshistorie je Volume bis zur Abschaltung. Den externen Ereignismitschnitt des Piloten um Boot-IDs, Reihenfolge, Erkennung von Lücken und die Zuordnung zum Abschaltzeitpunkt ergänzen. **Offener Machbarkeitsnachweis:** Kann die Beobachtung einen harten Ausfall von einer vorherigen Trennung mit Solo-Writes unterscheiden? Ein letzter grüner Messpunkt reicht nicht. Solange der Nachweis fehlt, bleibt die Notübernahme gesperrt, auch mit gültiger Probe. Keine neue srv-Abstimmung über laufende I/O.
+5. B prüft unmittelbar vor normaler Promotion erneut lokale Secondary-Rolle, Witness, Quorum, `UpToDate` aller erwarteten Volumes, fehlende Konflikte und gültige Belege. Bei Ablauf oder Prozessabbruch vor Promotion neue Prüfung verlangen. Nach unklarem Ausgang nur beobachten. A bleibt gesperrt. `ha rejoin` verlangt isolierten Boot, deaktivierte Startpfade und geprüfte Resync-Richtung. Zurückwechseln nur mit neuem `ha switch`.
+
+### 6.8. Backups bleiben unabhängig von der Replikation
+
+Nur der Besitzer führt die Backup-Policy aus. Vor Übergabe laufende Sicherungen und Wartung abschließen oder nachweislich abbrechen. Auf B dieselbe Backup-Reihe übernehmen, lokale Delta-Referenzen nicht übertragen. Der erste Lauf liest vollständig über DRBD und nutzt die vorhandenen desync-Indizes, Parts-Grenzen und Store-Treiber. Kein `thin_delta` und kein Snapshot eines ungeprüften Backing-LV. Restore zunächst in eine isolierte neue VM ohne ursprüngliche Netzwerkidentität. Replikation schützt nicht vor versehentlichem Löschen.
+
+Für den ersten Teststand alle Disks bei gestoppter VM gemeinsam sichern. Vor produktiver Freigabe regelmäßige Sicherungen laufender VMs nachweisen: einen konsistenten, unveränderlichen Satz über dem replizierten Gerät erzeugen oder den Betrieb ausdrücklich auf Wartungsfenster begrenzen. Eine kurze Pause mit anschließendem Lesen der wieder beschreibbaren Geräte genügt nicht. Ohne sicheren Aufnahmeweg keine stillschweigende Umstellung bestehender Policies. Die Funktionsmatrix für RAM-Snapshots, Resize, Attach/Detach, `fsck`, Upgrade, Cold Storage, Migration, Restore und Löschen im bestehenden Policy-Test abdecken. Solange eine Operation die Bindung umgehen könnte, vor jeder Änderung mit konkretem Grund ablehnen. Für normale LVM-VMs bleibt der bisherige Umfang erhalten.
+
+### 6.9. Umsetzung und Freigabekriterien
+
+| Etappe | Lieferumfang | Nachweis vor dem nächsten Schritt |
+| --- | --- | --- |
+| 6.3a | Nur lesende Runner- und Witness-Fähigkeiten, Hostpaar-Konfiguration, `ha plan`, `ha status`, Hilfe und JSON. | Leerer Cluster ohne vorbereitete Ressourcen, fremde Belegungen, fehlendes Volume, falscher Peer, getrennter Link bei beidseitig verbundenem Witness, alte Versionen und fehlende Rechte. Kein Seiteneffekt. |
+| 6.3b | Store, Start- und Gerätesperren, automatische Drei-Knoten-Provisionierung, `enable`, `operation`, `disable` und `purge`. | Btrfs, Thin und Thick mit mehreren Disks hin und zurück vergleichen. Gegenläufige Reservierungen, Witness-Ausfall, LV-Tausch, verlorene Bootstrap-Antwort, Teilkopie, veraltete DB und Neustart an jeder Schreibgrenze. Fremde Ressourcen bleiben unverändert, kein zweiter Bootstrap. |
+| 6.3c | Direkte Peer-Übergabe, `switch`, `operation`, Boot-Recovery, Backup-Reihe und Restore. | Echter srv-Cluster ohne Frontend, zwei VMs mit gegenläufigen Besitzern, verlorene Antworten, paralleler Start, gestoppte VM, Gastidentität und externe Schreibbelege. |
+| 6.3d | Externer Historiennachweis und Fencing-Protokoll zuerst im isolierten Pilot, dann `takeover` und `rejoin`. | Harter Ausfall und vorherige Partition als getrennte Kontrollfälle. Veraltete Disk, Replay, falscher Knoten, abgelaufene Probe, Wiederanlauf und Lücken müssen sperren. Reale unabhängige Abschaltung nur auf freigegebener Testhardware. |
+| 6.3e | Betriebshandbuch, Wiederherstellung, Monitoring und gestufte Freigabe. | Lokaler und Offsite-Restore über Directory, SSH und S3, produktionsgerechte Backup-Aufnahme, Ausfallübung und zwei unabhängige Reviews. Erst danach HA für eine einzelne Test-VM freigeben. |
+
+Die Etappen sind interne Lieferstände. Unfertige Mutationen bleiben standardmäßig aus. Einen Ausfalltest mit externer Liste bestätigter Transaktionen und anschließendem Vollvergleich je Disk auswerten. Je Szenario mindestens fünf Durchläufe: Zeit bis Gastbereitschaft, HTTP-Unterbrechung, Replikationslatenz bei `fsync`, Durchsatz mit und ohne Resync sowie Platzbedarf gegen dieselbe lokale LV-VM messen. Abschaltzeit und Bedienzeit separat angeben. Keine RPO- oder RTO-Zusage aus dem einzelnen Pilotlauf ableiten.
+
+Für die [bestehende Teststrategie](../reference/testing.md) `TestHAStateMachine` neben den Migrations- und Volume-Modellen ergänzen. Nach jedem simulierten Absturz Recovery zweimal ausführen. Invarianten: höchstens ein startberechtigter Host, kein Zugriff auf Backing-LVs, kein Start bei unvollständigem Disk-Satz, keine zweite Abschaltung. Mutationstests entfernen gezielt einzelne Sperren. Go-, Race-, QEMU- und Firecracker-Tests einschließlich der unveränderten Nicht-HA-Pfade bleiben Pflicht.
+
+Bei Replikationsverlust, suspendierten I/Os, fehlender Historie und festhängenden Operationen alarmieren. Aggregierte Metriken ohne VM-Namen, Einzelheiten in Status und Audit mit Akteur, Auftrag, Generation und Sperrgrund. Zunächst beide Runner aktualisieren, dann beide Dienste. Ohne passende Fähigkeiten keine Bindung. Vor Downgrade alle Ressourcen kontrolliert lösen und offene Belege klären. Ein älterer Daemon darf keinen Standby als normale VM starten.
 
 ## Tests, Messwerte und Rollout
 

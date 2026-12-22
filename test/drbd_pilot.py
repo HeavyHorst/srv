@@ -139,8 +139,8 @@ class Pilot:
         need(evidence and input('Type CONFIRM to continue: ') == 'CONFIRM', 'checkpoint aborted')
         self.note('operator', checkpoint=action, evidence=evidence)
 
-    def run(self, args, timeout=45):
-        p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    def run(self, args, timeout=45, payload=''):
+        p = subprocess.run(args, input=payload, capture_output=True, text=True, timeout=timeout)
         self.note('command', argv=args, rc=p.returncode, stdout=p.stdout, stderr=p.stderr)
         need(p.returncode == 0, p.stderr or str(args))
         return p.stdout.strip()
@@ -172,15 +172,24 @@ class Pilot:
             raise
 
     def fence(self, power, blocked=False):
-        probe = Path(self.c['fence_probe'])
-        need(probe.is_absolute(), 'need absolute path to independent read-only probe')
-        status = json.loads(self.run([str(probe), self.c['a_asset']]))
-        need(status['asset'] == self.c['a_asset'] and status['power'] == power and
-             0 <= time.time() - status['observed_unix'] <= 30, 'wrong asset, stale or wrong power state')
-        if power == 'off':
-            need(status['restart_inhibited'] is True, 'A may automatically restart')
-        if blocked:
-            need(status['replication_paths_blocked'] is True, 'replication not externally isolated')
+        self.fence_hook('check-' + power, blocked)
+
+    def fence_hook(self, action, blocked=False):
+        asset = self.c['a_asset']
+        cfg = dict(asset=asset, fence_probe=self.c['fence_probe'], fence_command=self.c.get('fence_command', ''))
+        args = ['srv-fence', *(['-blocked'] if blocked else []), action, asset]
+        proof = json.loads(self.run(args, timeout=150, payload=json.dumps(cfg)))
+        need(proof['asset'] == asset and proof['power'] == action.split('-')[1], 'unexpected fence proof')
+
+    def power_off(self):
+        if self.c.get('fence_command'):
+            self.gate(f"Authorize ONE hard power-off and restart inhibition for A ({self.c['a_asset']}) "
+                      f"using {self.c['fence_command']}. This affects every VM on A.")
+            self.fence_hook('power-off')
+        else:
+            self.gate('Hard power off A with independent BMC/hypervisor, disable auto-restart. Record '
+                      'asset ID, timestamp, power-off confirmation and maintained fence; SSH failure is NOT proof.')
+            self.fence('off')
 
     def disk(self, n, role, link=None, peer=None):
         snapshot(self.host(n, 'sudo -n drbdsetup events2 --now --color=never srv'), role, link, peer)
@@ -373,9 +382,7 @@ class Pilot:
                         return
                 else:
                     self.gate('Interrupt independent event capture after last green sample; leave writes possible.')
-            self.gate('Hard power off A with independent BMC/hypervisor, disable auto-restart. Record '
-                      'asset ID, timestamp, power-off confirmation and maintained fence; SSH failure is NOT proof.')
-            self.fence('off')
+            self.power_off()
             self.passive('b', 'down')
             if mode in ('gap', 'solo'):
                 self.gate('STOP takeover: evidence gap or known solo writes. Record owner escalation and '

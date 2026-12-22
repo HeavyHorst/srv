@@ -49,17 +49,16 @@ def prepare_cluster(base, root, bench, large):
     subprocess.run(['mkfs.ext4', '-q', '-F', '-d', inner, root / 'new.img', '64M'], check=True)
 
 
-def network(host, base):
-    ports = ('front', 'a', 'b')
+def network(host, base, hub='store', ports=('front', 'a', 'b')):
     args = []
-    if host == 'store':
+    if host == hub:
         for peer in ports:
             args += ['-netdev', f'stream,id={peer},server=on,addr.type=unix,addr.path={base}/{peer}.sock',
                      '-netdev', f'hubport,id=hub-{peer},hubid=0,netdev={peer}']
         args += ['-netdev', 'hubport,id=lan,hubid=0']
     else:
         args += ['-netdev', f'stream,id=lan,server=off,addr.type=unix,addr.path={base}/{host}.sock']
-    mac = ('store', *ports).index(host) + 2
+    mac = (hub, *ports).index(host) + 2
     return args + ['-device', f'virtio-net-pci,netdev=lan,mac=02:00:00:00:00:0{mac}']
 
 

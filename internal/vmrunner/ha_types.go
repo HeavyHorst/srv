@@ -1,0 +1,47 @@
+package vmrunner
+
+// HASet is the immutable placement agreed by both runners and the witness.
+// Disk zero is the root. IDs and attachment information stay on data hosts.
+type HASet struct {
+	ResourceID string         `json:"resource_id"`
+	RequestID  string         `json:"request_id"`
+	Source     int            `json:"source"`
+	Topology   string         `json:"topology"`
+	ConfigHash string         `json:"config_hash"`
+	Sizes      []int64        `json:"sizes"`
+	Nodes      [3]HAPlacement `json:"nodes"`
+}
+
+type HAPlacement struct {
+	Port   int   `json:"port"`
+	Minors []int `json:"minors"`
+}
+
+type HADisk struct {
+	ID       string      `json:"id"`
+	Attached bool        `json:"attached"`
+	Block    BlockVolume `json:"block"`
+}
+
+type HARequest struct {
+	Action      string   `json:"action"`
+	Set         HASet    `json:"set"`
+	Name        string   `json:"name,omitempty"`
+	InstanceID  string   `json:"instance_id,omitempty"`
+	Disks       []HADisk `json:"disks,omitempty"`
+	OperationID string   `json:"operation_id"`
+	Generation  int64    `json:"generation"`
+}
+
+type HAResult struct {
+	Set    HASet  `json:"set"`
+	Step   string `json:"step"`
+	Digest string `json:"digest,omitempty"`
+	BootID string `json:"boot_id,omitempty"`
+}
+
+type haLV struct {
+	Path string `json:"path"`
+	UUID string `json:"uuid"`
+	Size int64  `json:"size"`
+}

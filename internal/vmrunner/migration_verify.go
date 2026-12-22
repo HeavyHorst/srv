@@ -112,7 +112,7 @@ func (s *Server) verifyReceipt(ctx context.Context, q MigrationDiskRequest, cand
 		lock = s.lockMigrationTarget
 	}
 	// Admission must not wait behind a full scan, and one busy VM must not
-	// stall the whole queue. Stop the timer after acquiring the side lock:
+	// stall the whole queue. Stop the timer after admission:
 	// the inherited lock context is also used for the actual disk reads.
 	var timer *time.Timer
 	if candidate != nil || q.Action == "index-check" || q.Action == "index-confirmed" {
@@ -122,16 +122,25 @@ func (s *Server) verifyReceipt(ctx context.Context, q MigrationDiskRequest, cand
 		timer = time.AfterFunc(150*time.Millisecond, cancel)
 	}
 	ctx, release, err := lock(ctx, q.Name)
-	if timer != nil && !timer.Stop() {
-		if release != nil {
-			release()
+	if release != nil {
+		defer release()
+	}
+	if err == nil && (q.Action == "index-refresh" || q.Action == "index-confirmed") {
+		// These writes bypass withDiskAdmission. As for live pre-copy, keep
+		// only the generation lock for the potentially long scan.
+		var unlock func()
+		unlock, err = s.lockNameContext(ctx, q.Name)
+		if err == nil {
+			err = s.checkLocalDiskLocked(q.Name)
+			unlock()
 		}
+	}
+	if timer != nil && !timer.Stop() {
 		return result, errors.New("migration generation busy; retry verification")
 	}
 	if err != nil {
 		return result, err
 	}
-	defer release()
 	r, err := readVerificationReceipt(path)
 	if err != nil {
 		return result, err

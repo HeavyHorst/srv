@@ -1,0 +1,327 @@
+package vmrunner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+	"srv/internal/config"
+)
+
+// Match ha plan: allow for internal DRBD metadata on every volume before
+// rounding up to a whole number of extents (and thin chunks).
+func haReplicaSize(size, unit int64) (int64, error) {
+	reserve := (16 << 20) + size/1024
+	if size <= 0 || size%512 != 0 || unit <= 0 || size > math.MaxInt64-reserve {
+		return 0, errors.New("invalid HA replica size")
+	}
+	n := (size+reserve-1)/unit + 1
+	if n > math.MaxInt64/unit {
+		return 0, errors.New("HA replica size overflow")
+	}
+	return n * unit, nil
+}
+
+// Caller serializes inventory, placement and durable publication. The witness
+// has local minors and a TCP port but never reads the block policy or LVM.
+func haReserve(ctx context.Context, h *config.HA, node int, set HASet, others []HASet) (HAPlacement, error) {
+	if h == nil || node < 0 || node > 2 || len(set.Sizes) == 0 {
+		return HAPlacement{}, errors.New("invalid HA reservation")
+	}
+	inv, err := ReadHAInventory(ctx)
+	if err != nil {
+		return HAPlacement{}, err
+	}
+	dump, err := blockCommand(ctx, "drbdadm", "dump")
+	if err != nil {
+		return HAPlacement{}, err
+	}
+	if err := haConfiguredIDs(&inv, dump); err != nil {
+		return HAPlacement{}, err
+	}
+	if node != 2 {
+		p, err := readBlockPolicy()
+		if err != nil {
+			return HAPlacement{}, err
+		}
+		target, err := p.target(BlockVolume{Storage: h.Data[node].Pool})
+		if err != nil {
+			return HAPlacement{}, err
+		}
+		inv.FreeBytes, inv.AllocationUnit, err = haCapacity(ctx, target)
+		if err != nil {
+			return HAPlacement{}, err
+		}
+	}
+	return haPlacementFor(h, node, set, others, inv)
+}
+
+// drbdadm normalizes statements to separate lines. Include even remote
+// endpoints/minors: a foreign host stanza need not use srv's node names.
+func haConfiguredIDs(inv *HAInventory, dump string) error {
+	for line := range strings.Lines(dump) {
+		line, _, _ = strings.Cut(line, "#")
+		fields := strings.Fields(strings.TrimSuffix(strings.TrimSpace(line), ";"))
+		if len(fields) == 0 {
+			continue
+		}
+		last := fields[len(fields)-1]
+		switch fields[0] {
+		case "resource":
+			if len(fields) < 2 {
+				return errors.New("invalid DRBD resource declaration")
+			}
+			inv.Resources = append(inv.Resources, HAResource{Name: strings.Trim(fields[1], `"`)})
+		case "device":
+			if len(fields) == 2 && strings.HasPrefix(last, "/dev/drbd") {
+				last = strings.TrimPrefix(last, "/dev/drbd")
+			} else if len(fields) < 3 || fields[len(fields)-2] != "minor" {
+				return errors.New("unrecognized DRBD device declaration")
+			}
+			minor, err := strconv.ParseUint(last, 10, 20)
+			if err != nil {
+				return errors.New("invalid configured DRBD minor")
+			}
+			inv.UsedMinors = append(inv.UsedMinors, int(minor))
+		case "address", "host", "floating":
+			if last == "{" && len(fields) > 1 {
+				last = fields[len(fields)-2]
+			}
+			colon := strings.LastIndexByte(last, ':')
+			if fields[0] == "host" && colon == -1 && !slices.Contains(fields, "port") && !slices.Contains(fields, "address") {
+				continue // host <name>; inherits its address
+			}
+			port, err := strconv.ParseUint(last[colon+1:], 10, 16)
+			if err != nil || port == 0 {
+				return errors.New("invalid configured DRBD port")
+			}
+			inv.UsedPorts = append(inv.UsedPorts, int(port))
+		}
+	}
+	return nil
+}
+
+func haPlacementFor(h *config.HA, node int, set HASet, others []HASet, inv HAInventory) (HAPlacement, error) {
+	name := (haDRBD{set: set}).name()
+	for _, resource := range inv.Resources {
+		if resource.Name == name {
+			return HAPlacement{}, errors.New("DRBD resource already exists")
+		}
+	}
+	// HASet has no allocation receipts. Charge every outstanding promise in
+	// full rather than inferring a completed allocation from a name or tag.
+	for _, other := range others {
+		if other.ResourceID == set.ResourceID || other.RequestID == set.RequestID {
+			return HAPlacement{}, errors.New("conflicting HA reservation")
+		}
+		p := other.Nodes[node]
+		inv.UsedPorts = append(inv.UsedPorts, p.Port)
+		inv.UsedMinors = append(inv.UsedMinors, p.Minors...)
+	}
+	if node != 2 {
+		for _, pending := range slices.Concat(others, []HASet{set}) {
+			for _, size := range pending.Sizes {
+				need, err := haReplicaSize(size, inv.AllocationUnit)
+				if err != nil {
+					return HAPlacement{}, err
+				}
+				if need > inv.FreeBytes {
+					return HAPlacement{}, errors.New("insufficient HA replica capacity")
+				}
+				inv.FreeBytes -= need
+			}
+		}
+	}
+	ports := haFreeIDs(inv.UsedPorts, h.PortMin, h.PortMax, 1)
+	if len(ports) == 0 {
+		return HAPlacement{}, errors.New("no free HA port")
+	}
+	minors := haFreeIDs(inv.UsedMinors, h.MinorMin, h.MinorMax, len(set.Sizes))
+	if len(minors) != len(set.Sizes) {
+		return HAPlacement{}, errors.New("insufficient free HA minors")
+	}
+	return HAPlacement{Port: ports[0], Minors: minors}, nil
+}
+
+func haFreeIDs(used []int, low, high, count int) []int {
+	taken := make(map[int]bool, len(used))
+	for _, id := range used {
+		taken[id] = true
+	}
+	var free []int
+	for id := low; id <= high && len(free) < count; id++ {
+		if !taken[id] {
+			free = append(free, id)
+		}
+	}
+	return free
+}
+
+func haReplicaClaim(p blockPolicy, pool string, set HASet, index int) (blockClaim, error) {
+	if !canonicalColdUUID(set.ResourceID) || !canonicalColdUUID(set.RequestID) || index < 0 || index >= len(set.Sizes) {
+		return blockClaim{}, errors.New("invalid HA volume identity")
+	}
+	b := BlockVolume{Storage: pool, Token: fmt.Sprintf("ha-%s-%d", set.ResourceID, index)}
+	target, err := p.target(b)
+	return blockClaim{Block: b, Target: target, Image: true}, err
+}
+
+// lvcreate is create-only. A failure (including lost output or a failed
+// postcondition) must leave any LV for recovery, never adopt or remove it.
+func haAllocateLV(ctx context.Context, pool string, set HASet, index int) (haLV, error) {
+	return (blockRegistry{blockDir, loadBlockState}).allocateReplica(ctx, pool, set, index)
+}
+
+func (r blockRegistry) allocateReplica(ctx context.Context, pool string, set HASet, index int) (haLV, error) {
+	var lv haLV
+	err := r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+		c, err := haReplicaClaim(p, pool, set, index)
+		if err != nil {
+			return err
+		}
+		free, unit, err := haCapacity(ctx, c.Target)
+		if err != nil {
+			return err
+		}
+		c.Block.SizeBytes, err = haReplicaSize(set.Sizes[index], unit)
+		if err != nil {
+			return err
+		}
+		if c.Block.SizeBytes > free {
+			return errors.New("insufficient HA replica capacity")
+		}
+		args := []string{"-y", "-n", filepath.Base(c.lv()), "--addtag", "srv." + c.Block.Token, "--addtag", "srv.request." + set.RequestID}
+		amount := fmt.Sprintf("%dB", c.Block.SizeBytes)
+		if strings.Contains(c.Target, "/") {
+			args = append(args, "-V", amount, "-T", c.Target)
+		} else {
+			args = append(args, "-L", amount, c.Target)
+		}
+		if _, err := blockCommand(ctx, "lvcreate", args...); err != nil {
+			return err
+		}
+		f, err := c.open(ctx, true)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err := claims.available(c); err != nil {
+			return err
+		}
+		id, err := haReplicaUUID(ctx, c, set.RequestID)
+		if err != nil {
+			return err
+		}
+		if err := c.initializeLV(ctx, f); err != nil {
+			return err
+		}
+		lv = haLV{Path: "/dev/" + c.lv(), UUID: id, Size: c.Block.SizeBytes}
+		return nil
+	})
+	return lv, err
+}
+
+var haLVMID = regexp.MustCompile(`^[a-zA-Z0-9]{6}(-[a-zA-Z0-9]{4}){5}-[a-zA-Z0-9]{6}$`)
+
+func haReplicaUUID(ctx context.Context, c blockClaim, request string) (string, error) {
+	report, err := blockCommand(ctx, "lvs", "--noheadings", "--separator", ":", "-o", "vg_uuid,lv_uuid,lv_tags,lv_attr,pool_lv,origin_uuid,lv_descendants", c.lv())
+	if err != nil {
+		return "", err
+	}
+	return haMatchReplica(c, request, report)
+}
+
+func haMatchReplica(c blockClaim, request, report string) (string, error) {
+	f := strings.Split(report, ":")
+	if len(f) != 7 || !haLVMID.MatchString(f[0]) || !haLVMID.MatchString(f[1]) ||
+		c.Identity != "dm/uuid:LVM-"+strings.ReplaceAll(f[0]+f[1], "-", "") || f[5] != "" || f[6] != "" {
+		return "", errors.New("unexpected HA LV identity or snapshot relationship")
+	}
+	tags := strings.Split(f[2], ",")
+	if !slices.Contains(tags, "srv."+c.Block.Token) || !slices.Contains(tags, "srv.request."+request) {
+		return "", errors.New("HA LV ownership mismatch")
+	}
+	_, pool, thin := strings.Cut(c.Target, "/")
+	attr := f[3]
+	if len(attr) != 10 || attr[1] != 'w' || attr[4] != 'a' || attr[8] != '-' || f[4] != pool ||
+		thin && (attr[0] != 'V' || attr[7] != 'z') || !thin && attr[0] != '-' {
+		return "", errors.New("unexpected HA LV type, pool or health")
+	}
+	return f[1], nil
+}
+
+func haVerifyLV(ctx context.Context, pool string, set HASet, index int, lv haLV) error {
+	return haCheckReplica(ctx, pool, set, index, lv, false)
+}
+
+func haPurgeLV(ctx context.Context, pool string, set HASet, index int, lv haLV) error {
+	return haCheckReplica(ctx, pool, set, index, lv, true)
+}
+
+func haCheckReplica(ctx context.Context, pool string, set HASet, index int, lv haLV, purge bool) error {
+	return withBlockRegistry(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+		c, err := haReplicaClaim(p, pool, set, index)
+		if err != nil {
+			return err
+		}
+		minimum, err := haReplicaSize(set.Sizes[index], 1)
+		if err != nil || lv.Size < minimum || lv.Path != "/dev/"+c.lv() || !haLVMID.MatchString(lv.UUID) {
+			return errors.New("invalid HA LV receipt")
+		}
+		c.Block.SizeBytes = lv.Size
+		var f *os.File
+		if purge {
+			f, err = c.open(ctx, false)
+		} else {
+			// DRBD holds the lower device exclusively while attached.
+			f, err = os.Open(lv.Path)
+		}
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if !purge {
+			if err := c.inspect(ctx, int(f.Fd()), 0, false, false); err != nil {
+				return err
+			}
+		}
+		if err := claims.available(c); err != nil {
+			return err
+		}
+		id, err := haReplicaUUID(ctx, c, set.RequestID)
+		if err != nil {
+			return err
+		}
+		if id != lv.UUID {
+			return errors.New("HA LV UUID changed")
+		}
+		if !purge {
+			return nil
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		// Match again inside LVM's VG lock, not just by a reusable name.
+		vg, name, _ := strings.Cut(c.lv(), "/")
+		selection := fmt.Sprintf("vg_name=%s && lv_name=%s && lv_uuid=%s && lv_tags={srv.%s,srv.request.%s} && lv_descendants=[]", vg, name, id, c.Block.Token, set.RequestID)
+		if _, err := blockCommand(ctx, "lvremove", "-y", "--select", selection); err != nil {
+			return err
+		}
+		present, err := c.lvPresent(ctx, claims)
+		if err != nil {
+			return err
+		}
+		if present {
+			return errors.New("HA LV still present after purge")
+		}
+		return nil
+	})
+}

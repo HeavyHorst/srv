@@ -75,6 +75,7 @@ type startReceipt struct {
 	State        string
 	PID          int
 	Ticks        uint64
+	HAResource   string       `json:",omitempty"`
 	ResumeConfig string       `json:",omitempty"`
 	Volumes      []string     `json:",omitempty"`
 	RootLV       bool         `json:",omitempty"`
@@ -302,6 +303,9 @@ func (s *Server) readReceipt(q StartResultRequest) (*startReceipt, error) {
 	if r.ShutdownTimeoutSeconds < 0 || r.ShutdownTimeoutSeconds > maxShutdownTimeoutSeconds {
 		return nil, errors.New("corrupt receipt shutdown timeout")
 	}
+	if r.HAResource != "" && (r.SaveState || r.RAMCache || r.CacheStopID != "") {
+		return nil, errors.New("HA receipt cannot contain RAM stop state")
+	}
 	if r.State == "started" && (r.PID <= 0 || r.Ticks == 0 || r.Digest == "") {
 		return nil, errors.New("corrupt started receipt")
 	}
@@ -517,7 +521,29 @@ func (s *Server) finishDeadReceiptLocked(r *startReceipt) (StartResponse, error)
 	return StartResponse{Outcome: StartAbsent, Reason: "dead owned runtime cleaned"}, nil
 }
 
+func (s *Server) checkStartFencesLocked(req StartRequest) error {
+	fence, err := os.Lstat(s.haFencePath(req.Name))
+	if req.HAResource != "" {
+		// haOwned matches the entire binding under this same name lock.
+		if err != nil || !fence.Mode().IsRegular() {
+			return errors.New("missing or invalid HA start fence")
+		}
+		return s.coldDeletionFence(ColdRequest{Name: req.Name, InstanceID: req.InstanceID})
+	}
+	// Even a corrupt fence blocks the entire name. A restored database may
+	// supply a different incarnation or no instance identity at all.
+	if !errors.Is(err, os.ErrNotExist) {
+		return errors.New("HA start fence blocks local VM start")
+	}
+	return s.coldStartFence(ColdRequest{Name: req.Name, InstanceID: req.InstanceID, Root: req.RootFS})
+}
+
 func (s *Server) receiptStart(ctx context.Context, req StartRequest) (StartResponse, error) {
+	if req.HAResource != "" || req.HAGeneration != 0 {
+		if err := req.Validate(); err != nil {
+			return StartResponse{}, err
+		}
+	}
 	// Empty configurations exist only in legacy injected-handler fixtures.
 	if req.RequestID == "" && s.config.JailerBaseDir == "" {
 		return s.start(ctx, req)
@@ -534,7 +560,7 @@ func (s *Server) receiptStart(ctx context.Context, req StartRequest) (StartRespo
 		if req.ShutdownTimeoutSeconds != 0 {
 			return StartResponse{}, errors.New("custom shutdown timeout requires a managed start attempt")
 		}
-		if err := s.coldStartFence(ColdRequest{Name: req.Name, InstanceID: req.InstanceID, Root: req.RootFS}); err != nil {
+		if err := s.checkStartFencesLocked(req); err != nil {
 			return StartResponse{}, err
 		}
 		a, err := s.activeReceipt(req.Name)
@@ -566,8 +592,8 @@ func (s *Server) receiptStart(ctx context.Context, req StartRequest) (StartRespo
 		return s.resultLocked(r)
 	}
 	// Replays resolve the recorded outcome; only a new attempt may start a VM
-	// and must pass the disk/incarnation fence.
-	if err := s.coldStartFence(ColdRequest{Name: req.Name, InstanceID: req.InstanceID, Root: req.RootFS}); err != nil {
+	// and must pass the start fences.
+	if err := s.checkStartFencesLocked(req); err != nil {
 		return StartResponse{}, err
 	}
 	boot, err := hostBootID()
@@ -611,7 +637,12 @@ func (s *Server) receiptStart(ctx context.Context, req StartRequest) (StartRespo
 	}
 	// Verify and unlock suspended LVs before the short launch timeout.
 	// The same name lock excludes block operations through attachment.
-	req.resume, err = s.checkRAMState(ctx, req)
+	if req.HAResource != "" {
+		req.haPins, err = s.pinHABootLocked(ctx, req)
+		defer req.haPins.close()
+	} else {
+		req.resume, err = s.checkRAMState(ctx, req)
+	}
 	if err != nil {
 		if writeErr := s.writeReceipt(*r); writeErr != nil {
 			return StartResponse{}, errors.Join(err, writeErr)
@@ -622,7 +653,10 @@ func (s *Server) receiptStart(ctx context.Context, req StartRequest) (StartRespo
 		defer req.resume.pins.close()
 	}
 	r.State = "accepted"
-	r.ResumeConfig = resumeConfig(req)
+	r.HAResource = req.HAResource
+	if req.HAResource == "" {
+		r.ResumeConfig = resumeConfig(req)
+	}
 	r.RootLV = req.RootFS != nil
 	r.RootFS = req.RootFS
 	r.Volumes = slices.Clone(req.Volumes) // Validated in drive order before acceptance.
@@ -737,6 +771,9 @@ func (s *Server) receiptStop(ctx context.Context, req StopRequest) error {
 	}
 	if r == nil {
 		return errors.New("start receipt not found")
+	}
+	if r.HAResource != "" && (req.SaveState || req.CacheState || req.CacheStopID != "") {
+		return errors.New("HA supports disk-only shutdown, not RAM save or cache")
 	}
 	if r.State != "closed" && r.CacheStopID != "" && r.CacheStopID != req.CacheStopID {
 		return errors.New("another cache stop owns this runtime")

@@ -1,0 +1,293 @@
+package vmrunner
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+// drbdsetup show --json --show-defaults. Zero is a valid local/remote
+// node ID, volume and minor; a missing field must not stand in for it.
+type drbdShow struct {
+	Name    string `json:"resource"`
+	Options struct {
+		Promote  *bool  `json:"auto-promote"`
+		Quorum   string `json:"quorum"`
+		NoQuorum string `json:"on-no-quorum"`
+		NoData   string `json:"on-no-data-accessible"`
+	} `json:"options"`
+	Host struct {
+		ID      *int `json:"node-id"`
+		Volumes []struct {
+			Number  *int           `json:"volume_nr"`
+			Minor   *int           `json:"device_minor"`
+			Backing string         `json:"backing-disk"`
+			Meta    string         `json:"meta-disk"`
+			Disk    jsontext.Value `json:"disk"`
+		} `json:"volumes"`
+	} `json:"_this_host"`
+	Connections []struct {
+		ID   *int `json:"_peer_node_id"`
+		Path struct {
+			Local  string `json:"_this_host"`
+			Remote string `json:"_remote_host"`
+		} `json:"path"`
+		Net struct {
+			Protocol string `json:"protocol"`
+			Dual     *bool  `json:"allow-two-primaries"`
+		} `json:"net"`
+		Volumes []struct {
+			Number *int `json:"volume_nr"`
+			Disk   struct {
+				Bitmap *bool `json:"bitmap"`
+			} `json:"disk"`
+		} `json:"volumes"`
+	} `json:"connections"`
+}
+
+func (d haDRBD) checkShow(out string) error {
+	var resources []drbdShow
+	if err := json.Unmarshal([]byte(out), &resources); err != nil {
+		return fmt.Errorf("drbdsetup show: %w", err)
+	}
+	if len(resources) != 1 || resources[0].Name != d.name() {
+		return errors.New("unexpected DRBD resource")
+	}
+	r := resources[0]
+	o := r.Options
+	if o.Promote == nil || *o.Promote || o.Quorum != "majority" || o.NoQuorum != "suspend-io" || o.NoData != "suspend-io" {
+		return errors.New("unexpected DRBD resource options")
+	}
+	if r.Host.ID == nil || *r.Host.ID != d.node || len(r.Host.Volumes) != len(d.set.Sizes) || len(r.Connections) != 2 {
+		return errors.New("unexpected DRBD topology")
+	}
+	seen := make(map[int]bool)
+	for _, v := range r.Host.Volumes {
+		if v.Number == nil || *v.Number < 0 || *v.Number >= len(d.set.Sizes) || seen[*v.Number] || v.Minor == nil || *v.Minor != d.set.Nodes[d.node].Minors[*v.Number] {
+			return errors.New("unexpected DRBD volume")
+		}
+		i := *v.Number
+		seen[i] = true
+		if d.node == 2 {
+			if v.Backing != "" || v.Meta != "" || string(v.Disk) != `"none"` {
+				return errors.New("DRBD witness is not diskless")
+			}
+			continue
+		}
+		var disk struct {
+			Size      string `json:"size"`
+			Flushes   bool   `json:"disk-flushes"`
+			MDFlushes bool   `json:"md-flushes"`
+		}
+		if v.Backing != d.lvs[i].Path || v.Meta != "internal" || json.Unmarshal(v.Disk, &disk) != nil || disk.Size != fmt.Sprintf("%ds", d.set.Sizes[i]/512) || !disk.Flushes || !disk.MDFlushes {
+			return fmt.Errorf("unexpected DRBD volume %d backing or options", i)
+		}
+	}
+	peers := map[int]bool{d.node: true}
+	for _, c := range r.Connections {
+		if c.ID == nil || *c.ID < 0 || *c.ID > 2 || peers[*c.ID] || c.Path.Local != d.endpoint(d.node) || c.Path.Remote != d.endpoint(*c.ID) ||
+			c.Net.Protocol != "C" || c.Net.Dual == nil || *c.Net.Dual || len(c.Volumes) != len(d.set.Sizes) {
+			return errors.New("unexpected DRBD connection or protocol")
+		}
+		peers[*c.ID] = true
+		clear(seen)
+		for _, v := range c.Volumes {
+			if v.Number == nil || *v.Number < 0 || *v.Number >= len(d.set.Sizes) || seen[*v.Number] || v.Disk.Bitmap == nil || *v.Disk.Bitmap != (*c.ID != 2) {
+				return errors.New("unexpected DRBD peer bitmap")
+			}
+			seen[*v.Number] = true
+		}
+	}
+	return nil
+}
+
+func (d haDRBD) checkEvents(out, phase string) error {
+	inv, err := parseDRBDEvents(out)
+	if err != nil {
+		return err
+	}
+	if len(inv.Resources) != 1 || inv.Resources[0].Name != d.name() {
+		return errors.New("missing DRBD resource")
+	}
+	r := inv.Resources[0]
+	strict := phase != "down"
+	role := func(id int) string {
+		if phase != "initial" && phase != "down" && id == d.set.Source {
+			return "Primary"
+		}
+		return "Secondary"
+	}
+	disk := func(id int) string {
+		if id == 2 {
+			return "Diskless"
+		}
+		if phase == "initial" {
+			return "Inconsistent"
+		}
+		return "UpToDate"
+	}
+	if r.Role != role(d.node) || strict && r.Suspended != "no" || len(r.Volumes) != len(d.set.Sizes) || len(r.Connections) != 2 {
+		return errors.New("unexpected DRBD role, suspension or topology")
+	}
+	for peer, state := range r.Connections {
+		if peer > 2 || peer == d.node || len(r.Paths[peer]) != 1 || strict && state != "Connected" {
+			return fmt.Errorf("unexpected DRBD peer %d state", peer)
+		}
+	}
+	for i, v := range r.Volumes {
+		if v.Number != i || v.Minor != d.set.Nodes[d.node].Minors[i] || strict && (v.Quorum != "yes" || v.Disk != disk(d.node)) || (v.Disk == "Diskless") != (d.node == 2) {
+			return fmt.Errorf("unexpected DRBD volume %d state", i)
+		}
+		for peer, p := range v.Peers {
+			if strict && (p.Replication != "Established" || p.Disk != disk(peer)) {
+				return fmt.Errorf("unexpected DRBD volume %d peer %d state", i, peer)
+			}
+		}
+	}
+	// Inventory deliberately omits peer roles and path establishment.
+	// Read them from the same validated snapshot, not another status call.
+	for line := range strings.Lines(out) {
+		tokens := strings.Fields(line)
+		fields := make(map[string]string)
+		for _, t := range tokens[2:] {
+			k, v, _ := strings.Cut(t, ":")
+			fields[k] = v
+		}
+		peer, _ := strconv.Atoi(fields["peer-node-id"])
+		switch tokens[1] {
+		case "connection":
+			if fields["role"] != role(peer) && (strict || fields["role"] != "Unknown" || fields["connection"] == "Connected") {
+				return fmt.Errorf("unexpected DRBD peer %d role", peer)
+			}
+		case "path":
+			if strict && fields["established"] != "yes" || fields["local"] != strings.Replace(d.endpoint(d.node), " ", ":", 1) || fields["peer"] != strings.Replace(d.endpoint(peer), " ", ":", 1) {
+				return errors.New("unexpected DRBD path")
+			}
+		case "resource":
+			if strict && fields["force-io-failures"] != "no" {
+				return errors.New("DRBD I/O unavailable")
+			}
+		case "device":
+			if fields["client"] != drbdClient(d.node) {
+				return errors.New("unexpected DRBD client")
+			}
+		case "peer-device":
+			if strict && (fields["peer-client"] != drbdClient(peer) || fields["resync-suspended"] != "no") {
+				return errors.New("unexpected DRBD peer device")
+			}
+		}
+	}
+	return nil
+}
+
+func drbdClient(id int) string {
+	if id == 2 {
+		return "yes"
+	}
+	return "no"
+}
+
+func (d haDRBD) inspect(ctx context.Context, phase string) error {
+	want, err := d.config()
+	if err != nil {
+		return err
+	}
+	if err := checkBlockOwner(d.dir, unix.S_IFDIR); err != nil {
+		return err
+	}
+	if err := checkBlockOwner(d.path(), unix.S_IFREG); err != nil {
+		return err
+	}
+	b, err := os.ReadFile(d.path())
+	if err != nil {
+		return err
+	}
+	if string(b) != want {
+		return errors.New("DRBD config differs from allocation")
+	}
+	out, err := blockCommand(ctx, "drbdsetup", "show", d.name(), "--show-defaults", "--json")
+	if err != nil {
+		return err
+	}
+	if err := d.checkShow(out); err != nil {
+		return err
+	}
+	devices := make(map[uint64]bool)
+	for i, minor := range d.set.Nodes[d.node].Minors {
+		dev := unix.Mkdev(147, uint32(minor))
+		devices[dev] = true
+		var st unix.Stat_t
+		if err := unix.Lstat(fmt.Sprintf("/dev/drbd%d", minor), &st); err != nil {
+			return err
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFBLK || st.Rdev != dev {
+			return errors.New("unexpected DRBD device node")
+		}
+		root := fmt.Sprintf("/sys/dev/block/147:%d/", minor)
+		if phase != "down" {
+			size, err := os.ReadFile(root + "size")
+			if err != nil || strings.TrimSpace(string(size)) != strconv.FormatInt(d.set.Sizes[i]/512, 10) {
+				return fmt.Errorf("unexpected DRBD volume %d usable size", i)
+			}
+		}
+		slaves, err := os.ReadDir(root + "slaves")
+		if err != nil {
+			return err
+		}
+		if d.node == 2 {
+			if len(slaves) != 0 {
+				return errors.New("unexpected DRBD witness backing")
+			}
+		} else {
+			// show may retain the original path even after an LV swap.
+			// Match the actual kernel slave to the UUID-verified LV.
+			if err := unix.Stat(d.lvs[i].Path, &st); err != nil {
+				return err
+			}
+			if st.Mode&unix.S_IFMT != unix.S_IFBLK || len(slaves) != 1 {
+				return errors.New("missing DRBD backing device")
+			}
+			slave := root + "slaves/" + slaves[0].Name()
+			actual, err := os.ReadFile(slave + "/dev")
+			if err != nil || strings.TrimSpace(string(actual)) != fmt.Sprintf("%d:%d", unix.Major(st.Rdev), unix.Minor(st.Rdev)) {
+				return errors.New("DRBD backing device changed")
+			}
+			if err := d.lvs[i].checkUUID(slave); err != nil {
+				return err
+			}
+		}
+		if phase == "down" || phase == "demote" {
+			holders, err := os.ReadDir(root + "holders")
+			if err != nil || len(holders) != 0 {
+				return errors.New("DRBD device has holders")
+			}
+		}
+	}
+	if phase == "down" || phase == "demote" || phase == "initial" {
+		if err := checkBlockOpeners(devices, -1, 0); err != nil {
+			return err
+		}
+	}
+	out, err = blockCommand(ctx, "drbdsetup", "events2", "--now", d.name())
+	if err != nil {
+		return err
+	}
+	return d.checkEvents(out, phase)
+}
+
+func (lv haLV) checkUUID(root string) error {
+	// DM reports LVM-<32-byte VG ID><32-byte LV ID> without dashes.
+	uuid, err := os.ReadFile(root + "/dm/uuid")
+	id := strings.TrimSpace(string(uuid))
+	if err != nil || len(id) != 68 || !strings.HasPrefix(id, "LVM-") || id[36:] != strings.ReplaceAll(lv.UUID, "-", "") {
+		return errors.New("DRBD backing LV UUID changed")
+	}
+	return nil
+}

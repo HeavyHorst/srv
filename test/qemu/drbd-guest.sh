@@ -86,12 +86,7 @@ until synced; do sleep 1; done
 boot_vm() {
     /sbin/modprobe "$(cat /kvm-module)"
     [ -c /dev/kvm ]
-    cat >/tmp/config <<EOF
-{"boot-source":{"kernel_image_path":"/vmlinux","boot_args":"console=ttyS0 reboot=k panic=1 quiet root=/dev/vda rw init=/init drbd.node=$node"},
- "machine-config":{"vcpu_count":1,"mem_size_mib":128},
- "drives":[{"drive_id":"rootfs","path_on_host":"/disk/root.img","is_root_device":true,"is_read_only":false,"cache_type":"Writeback"}]}
-EOF
-    /fc --no-api --config-file /tmp/config </dev/null
+    /fc --no-api --config-file "/image-$node.json" </dev/null
 }
 
 commit() {

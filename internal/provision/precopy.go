@@ -53,6 +53,9 @@ func preCopyAllowed(phase model.PreCopyPhase, action string) bool {
 // the frontend's last observation so a delayed acknowledgement cannot promote
 // a superseded snapshot or dispose of another job's parent.
 func (p *Provisioner) AdvancePreCopy(ctx context.Context, inst model.Instance, action string, seen model.PreCopy, sample *model.PreCopySample) (model.PreCopy, error) {
+	if err := p.store.CheckHAFence(ctx, inst.Name); err != nil {
+		return model.PreCopy{}, err
+	}
 	var j model.PreCopy
 	var err error
 	if seen.Aborting || action == "pre-abort" {

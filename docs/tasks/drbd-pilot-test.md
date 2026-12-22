@@ -30,13 +30,27 @@ The client needs `tailscale whois --json`; pin the provisioned `Node.StableID` f
 
 Set `firecracker_bin` to the actual runner executable setting (`SRV_FIRECRACKER_BIN`) and `guest_ready_seconds` to srv's effective guest readiness timeout in seconds (`SRV_GUEST_READY_TIMEOUT`, rounded up). Verify both settings on both hosts before the drill. The binary must be present outside DRBD on both hosts and must not change during a run. Root scans actual executable links, checks the content of matching jailer copies against this binary, and reads populated `firecracker-vms` and `firecracker-pools` cgroups independently. A passive host must have neither a matching process nor any populated guest group. On the active host both inventory entries must have kind `vm`; only the canary's inspected Firecracker PID may exist, in exactly its own named cgroup. An empty cgroup is not a running VM.
 
-`fence_probe` is a **site-supplied read-only executable** on the independent client. It receives the asset ID as its sole argument. It must query current independent power, reboot inhibition and replication ACL state over authenticated management APIs (not SSH, ping, guest reports or a cached file). Return nonzero on uncertainty; output just JSON, without credentials, for example:
+### Fencing from the independent client
+
+For `crash`, `solo` and `gap`, build `go build -o srv-fence ./cmd/srv-fence` and install it on the independent Linux client in a trusted directory on `PATH`. Keep the configuration, executables and their parent directories under operator control. The driver passes only `asset` (from `a_asset`), `fence_probe` and optionally `fence_command` to `srv-fence` on stdin. Use absolute paths without shell arguments. Both executables receive only the immutable asset ID. Keep management credentials in the hooks' private configuration. The probe needs read-only access.
+
+Without `fence_command`, the operator powers off A and inhibits restart manually. To authorize the driver to do this instead, add `"fence_command": "/secure/pilot/power-off"` to the site file. **This shuts down the whole host, including unrelated VMs.** The driver requests explicit confirmation before each attempt. `srv-fence power-off` checks that the named host is on, calls the command once, then invokes the separate probe again. The command must wait for shutdown and inhibit restart. Its output cannot prove the fence. Each hook has 45 seconds. On failure or timeout stop and reconcile with a read-only check. Never retry blindly. Planned handovers use neither hook.
+
+For an independent read-only check, pass the same three fields directly. The asset argument must match the configuration. Use `-blocked` before `check-off` or `check-on` to also require replication isolation during rejoin.
+
+```sh
+srv-fence check-off pilot-chassis-A <<'JSON'
+{"asset":"pilot-chassis-A","fence_probe":"/secure/pilot/read-fence-status"}
+JSON
+```
+
+`fence_probe` must query current independent power, reboot inhibition and replication ACL state over authenticated management APIs (not SSH, ping, guest reports or a cached file). Return nonzero on uncertainty; output one JSON object of at most 4096 bytes, without credentials, for example:
 
 ```json
 {"asset":"pilot-chassis-A","power":"off","restart_inhibited":true,"replication_paths_blocked":false,"observed_unix":1900000000.0}
 ```
 
-`observed_unix` is the actual observation time, not an example to copy. The driver rejects observations older than 30 seconds, future timestamps, wrong assets and inconsistent values. The probe must not change power or policy. Approvals and switches remain manual. Without a real probe and independent history do **not** run the crash takeover.
+`observed_unix` is the actual Unix observation time in seconds. `srv-fence` rejects observations older than 30 seconds, future timestamps, wrong assets and inconsistent values. The probe must not change power or policy. Promotion remains manual. Without a real probe and independent replication history do **not** run the crash takeover. A positive power check says nothing about missing writes.
 
 ## Run one scenario at a time
 

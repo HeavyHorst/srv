@@ -218,6 +218,9 @@ func (p *Provisioner) cleanupColdForRemoval(ctx context.Context, inst model.Inst
 
 // ColdDisk requires the caller's instance lifecycle lock.
 func (p *Provisioner) ColdDisk(ctx context.Context, name, action string) (vmrunner.ColdStatus, error) {
+	if err := p.store.CheckHAFence(ctx, name); err != nil {
+		return vmrunner.ColdStatus{}, err
+	}
 	inst, err := p.store.GetInstance(ctx, name)
 	if err != nil {
 		return vmrunner.ColdStatus{}, err

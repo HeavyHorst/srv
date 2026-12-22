@@ -117,6 +117,9 @@ func offsiteScope(storeID, series string) string {
 }
 
 func (p *Provisioner) PruneOffsiteRefs(ctx context.Context, inst model.Instance, images, thin []string) error {
+	if err := p.store.CheckHAFence(ctx, inst.Name); err != nil {
+		return err
+	}
 	r, ok := p.vmRunner.(interface {
 		PruneOffsiteRefs(context.Context, string, string, []string, []string) error
 	})

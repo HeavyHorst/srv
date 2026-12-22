@@ -226,6 +226,9 @@ func (a *App) cmdIntegration(ctx context.Context, actor model.Actor, args []stri
 		if err != nil {
 			return missingInstanceResult("integration enable", vmName, err)
 		}
+		if err := a.store.CheckHAFence(ctx, inst.Name); err != nil {
+			return commandFailure(1, err)
+		}
 		migration, err := a.store.GetMigration(ctx, inst.ID)
 		if err == nil && migration.Phase != "aborted" {
 			err = fmt.Errorf("instance %q is fenced by migration (%s)", vmName, migration.Phase)
@@ -269,9 +272,14 @@ func (a *App) cmdIntegration(ctx context.Context, actor model.Actor, args []stri
 		if err != nil {
 			return commandResult{stderr: err.Error() + "\n", exitCode: 2}, err
 		}
+		unlock := a.lockInstance(vmName)
+		defer unlock()
 		inst, err := a.lookupVisibleInstance(ctx, actor, vmName)
 		if err != nil {
 			return missingInstanceResult("integration disable", vmName, err)
+		}
+		if err := a.store.CheckHAFence(ctx, inst.Name); err != nil {
+			return commandFailure(1, err)
 		}
 		integration, err := a.store.GetIntegrationByName(ctx, integrationName)
 		if err != nil {

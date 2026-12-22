@@ -192,6 +192,11 @@ func (s *Server) lockBlock(w http.ResponseWriter, r *http.Request, name string, 
 		release()
 		s.startAdmission.RUnlock()
 	}
+	if err := s.checkLocalDiskLocked(name); err != nil {
+		unlock()
+		respondError(w, http.StatusConflict, err)
+		return nil, nil
+	}
 	if requireIdle {
 		if err := s.storageIdleLocked(name); err != nil {
 			unlock()

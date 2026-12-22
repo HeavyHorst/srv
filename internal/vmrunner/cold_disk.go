@@ -347,6 +347,10 @@ func (s *Server) withDiskAdmission(ctx context.Context, w http.ResponseWriter, n
 		return ctx
 	})
 	defer releaseName()
+	if err := s.checkLocalDiskLocked(name); err != nil {
+		respondError(w, http.StatusConflict, err)
+		return
+	}
 	serve(locked, releaseName)
 }
 

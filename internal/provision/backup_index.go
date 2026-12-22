@@ -369,6 +369,13 @@ func (m backupManifest) checkParentAge(now time.Time) error {
 
 // VerifyBackup runs under the same per-instance lock as deletion and restore.
 func (p *Provisioner) VerifyBackup(ctx context.Context, name, id string) error {
+	return p.verifyInstanceBackup(ctx, name, id, nil)
+}
+
+func (p *Provisioner) verifyInstanceBackup(ctx context.Context, name, id string, disks []vmrunner.HADisk) error {
+	if err := p.checkBackupAccess(ctx, name); err != nil {
+		return err
+	}
 	inst, err := p.requireBackupVM(ctx, name)
 	if err != nil {
 		return err
@@ -379,6 +386,11 @@ func (p *Provisioner) VerifyBackup(ctx context.Context, name, id string) error {
 	}
 	if m.Version != indexedBackupVersion || m.Instance.ID != inst.ID {
 		return errors.New("backup has no block index for this VM")
+	}
+	if disks != nil {
+		if err := m.checkHADisks(disks); err != nil {
+			return err
+		}
 	}
 	return p.verifyBackup(transfer.WithPriority(ctx, transfer.Backup), m, dir)
 }

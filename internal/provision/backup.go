@@ -368,6 +368,9 @@ func (p *Provisioner) ListBackups(ctx context.Context, name string) ([]BackupInf
 }
 
 func (p *Provisioner) DeleteBackup(ctx context.Context, name, backupID string) (BackupInfo, error) {
+	if err := p.store.CheckHAFence(ctx, name); err != nil {
+		return BackupInfo{}, err
+	}
 	inst, err := p.requireBackupVM(ctx, name)
 	if err != nil {
 		return BackupInfo{}, err
@@ -649,6 +652,9 @@ func (p *Provisioner) requireStoppedInstance(ctx context.Context, name string) (
 }
 
 func (p *Provisioner) requireExistingInstance(ctx context.Context, name string) (model.Instance, error) {
+	if err := p.checkBackupAccess(ctx, name); err != nil {
+		return model.Instance{}, err
+	}
 	if err := p.upgradeFence(name); err != nil {
 		return model.Instance{}, err
 	}
@@ -1237,6 +1243,9 @@ func (p *Provisioner) importManifest(ctx context.Context, actor model.Actor, man
 	}
 
 	targetName := manifest.Instance.Name
+	if err := p.store.CheckHAFence(ctx, targetName); err != nil {
+		return model.Instance{}, info, err
+	}
 	if opts.offsiteRestore {
 		if existing, found, err := p.store.FindInstance(ctx, targetName); err != nil {
 			return model.Instance{}, info, err

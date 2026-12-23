@@ -8,13 +8,38 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/crypto/ssh"
 	"tailscale.com/util/dnsname"
 )
+
+// HAMaintenance is sampled independently by each daemon before serving. The
+// unprivileged controller need not be able to read the root-owned marker.
+func HAMaintenance() (bool, error) {
+	return haMaintenance("/etc/srv/ha-maintenance", 0)
+}
+
+func haMaintenance(path string, uid uint32) (bool, error) {
+	for _, name := range []string{filepath.Dir(path), path} {
+		info, err := os.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return true, fmt.Errorf("check HA maintenance: %w", err)
+		}
+		if info.Sys().(*syscall.Stat_t).Uid != uid || info.Mode().Perm()&0o022 != 0 ||
+			(name == path && !info.Mode().IsRegular()) || (name != path && !info.IsDir()) {
+			return true, fmt.Errorf("unsafe HA maintenance path: %s", name)
+		}
+	}
+	return true, nil
+}
 
 // HA fixes DRBD node IDs by position: data[0], data[1], then witness (2).
 type HA struct {

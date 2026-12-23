@@ -406,6 +406,7 @@ type Server struct {
 	limits           transfer.Limits
 	log              *slog.Logger
 	config           ServerConfig
+	haMaintenance    bool
 	start            StartFunc
 	stop             StopFunc
 	metrics          MetricsFunc
@@ -452,6 +453,14 @@ func NewServerWithHandlers(logger *slog.Logger, cfg ServerConfig, start StartFun
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc(haInventoryEndpoint, s.handleHAInventory)
+	mux.HandleFunc(haApplyEndpoint, s.handleHAApply)
+	mux.HandleFunc("/vm/start-result", s.handleStartResult)
+	if s.haMaintenance {
+		// systemd's ExecStop always asks for a drain. No guests were admitted.
+		mux.HandleFunc("POST /vm/drain", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+		return mux
+	}
 	mux.HandleFunc("/vm/start", s.handleStart)
 	mux.HandleFunc("/vm/start-v2", s.handleStart)
 	mux.HandleFunc("/vm/start-state-v1", s.handleStart)
@@ -459,16 +468,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/start-root-lv-v1", s.handleStart)
 	mux.HandleFunc(haStartEndpoint, s.handleStart)
 	mux.HandleFunc("/vm/boot-artifacts-v1", s.handleBootArtifacts)
-	mux.HandleFunc("/vm/start-result", s.handleStartResult)
 	mux.HandleFunc("/vm/stop", s.handleStop)
 	mux.HandleFunc("/vm/stop-state-v1", s.handleStop)
 	mux.HandleFunc("/vm/cache-stop-v1", s.handleStop)
 	mux.HandleFunc("/vm/cleanup-proof-v1", s.handleCleanupProof)
 	mux.HandleFunc("/vm/cleanup-proof-v2", s.handleCleanupProof)
 	mux.HandleFunc("/vm/storage-idle-v1", s.handleStorageIdle)
-	mux.HandleFunc(haInventoryEndpoint, s.handleHAInventory)
 	mux.HandleFunc(haSourceEndpoint, s.handleHASource)
-	mux.HandleFunc(haApplyEndpoint, s.handleHAApply)
 	mux.HandleFunc(haBackupEndpoint, s.handleHABackup)
 	mux.HandleFunc(blockEndpoint, s.handleBlockVolume)
 	mux.HandleFunc(snapshotBlocksEndpoint, s.handleSnapshotBlocks)
@@ -493,10 +499,20 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) ServeUnix(ctx context.Context, socketPath, clientGroup string) error {
-	if err := s.configureTransfers(); err != nil {
-		return fmt.Errorf("transfer policy: %w", err)
+	maintenance, err := config.HAMaintenance()
+	if err != nil {
+		return err
 	}
-	s.recoverBlockSnapshots(ctx)
+	s.haMaintenance = maintenance
+	if err := s.checkMaintenanceExit(ctx); err != nil {
+		return fmt.Errorf("HA maintenance: %w", err)
+	}
+	if !s.haMaintenance {
+		if err := s.configureTransfers(); err != nil {
+			return fmt.Errorf("transfer policy: %w", err)
+		}
+		s.recoverBlockSnapshots(ctx)
+	}
 	listener, err := listenUnixSocket(socketPath, clientGroup)
 	if err != nil {
 		return err
@@ -526,20 +542,20 @@ func (s *Server) ServeUnix(ctx context.Context, socketPath, clientGroup string) 
 		}
 		cancel()
 	}()
-	balloonDone := make(chan struct{})
-	go func() { defer close(balloonDone); s.runBalloonLoop(workerCtx) }()
-	verifyDone := make(chan struct{})
-	go func() { defer close(verifyDone); s.runMigrationVerification(workerCtx) }()
+	var workers sync.WaitGroup
+	if !s.haMaintenance {
+		workers.Go(func() { s.runBalloonLoop(workerCtx) })
+		workers.Go(func() { s.runMigrationVerification(workerCtx) })
+	}
 
 	err = server.Serve(listener)
 	cancelWorkers()
 	<-shutdownDone
-	<-balloonDone
-	<-verifyDone
+	workers.Wait()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && !s.haMaintenance {
 		drainCtx, cancel := context.WithTimeout(context.Background(), runnerShutdownTimeout)
 		defer cancel()
 		if err := s.shutdownRunningVMs(drainCtx); err != nil {

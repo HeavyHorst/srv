@@ -21,6 +21,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTANTS = [
     {
+        "name": "ha-rejoin-wrong-direction",
+        "file": "internal/vmrunner/ha_lineage.go",
+        "old": "case bc != ac && ba != ac:",
+        "new": "case bc != ac && ba == 0:",
+        "package": "./internal/vmrunner",
+        "test": "TestHALineage",
+        "assertion": "accepted wrong bitmap",
+    },
+    {
+        "name": "ha-rejoin-equal-uuid-only",
+        "file": "internal/vmrunner/ha_lineage.go",
+        "old": " || b.Digest != a.Digest",
+        "new": "",
+        "package": "./internal/vmrunner",
+        "test": "TestHALineage",
+        "assertion": "accepted different payload without a delta",
+    },
+    {
         "name": "ha-accept-old-promotion-boot",
         "file": "internal/service/ha_promotion.go",
         "old": " || r.BootID != b.Request.TakeoverBoot",

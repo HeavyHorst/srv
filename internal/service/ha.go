@@ -40,6 +40,12 @@ func haAdminOnly(args []string) bool { return len(args) != 3 || args[1] != "stat
 
 func (a *App) cmdHA(ctx context.Context, actor model.Actor, req commandRequest) (commandResult, error) {
 	args := req.args
+	if len(args) > 1 && args[1] == "rejoin" {
+		if !a.isAdmin(actor) || req.via != "" || a.cfg.HA == nil || a.cfg.IsWitness() || a.haMaintenance || a.cfg.HA.ManagementNodeID == "" {
+			return commandFailure(1, errors.New("HA rejoin requires direct administrator access on the surviving data host with fencing configured"))
+		}
+		return a.cmdHARejoin(ctx, actor.UserLogin, req)
+	}
 	if len(args) > 1 && args[1] == "takeover" {
 		if !a.isAdmin(actor) || req.via != "" {
 			return commandFailure(1, errors.New("HA takeover requires direct administrator access"))

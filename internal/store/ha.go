@@ -34,7 +34,7 @@ type HAOperation struct {
 
 const selectHA = `SELECT id,actor,instance_id,name,source,target,topology,resource_id,generation,phase,step,action,payload FROM ha_operations `
 
-func readHA(row *sql.Row) (HAOperation, error) {
+func readHA(row interface{ Scan(...any) error }) (HAOperation, error) {
 	var op HAOperation
 	err := row.Scan(&op.ID, &op.Actor, &op.InstanceID, &op.Name, &op.Source, &op.Target, &op.Topology, &op.ResourceID, &op.Generation, &op.Phase, &op.Step, &op.Action, &op.Payload)
 	return op, err
@@ -57,6 +57,24 @@ func (s *Store) HARetired(ctx context.Context, resource string) (HAOperation, er
 
 func (s *Store) HAForName(ctx context.Context, name string) (HAOperation, error) {
 	return readHA(s.db.QueryRowContext(ctx, selectHA+`WHERE id=(SELECT operation_id FROM ha_bindings WHERE name=?)`, name))
+}
+
+// HABindings includes unfinished operations and standbys without a local VM.
+func (s *Store) HABindings(ctx context.Context) ([]HAOperation, error) {
+	rows, err := s.db.QueryContext(ctx, selectHA+`WHERE id IN (SELECT operation_id FROM ha_bindings) ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ops []HAOperation
+	for rows.Next() {
+		op, err := readHA(rows)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, op)
+	}
+	return ops, rows.Err()
 }
 
 // HAStates avoids loading disk descriptors or querying once per VM in list.
@@ -339,6 +357,11 @@ func (s *Store) advanceHA(ctx context.Context, op HAOperation, step, phase, payl
 	if !confirm && !op.canAdvance(source, step, phase, payload) {
 		return HAOperation{}, fmt.Errorf("invalid HA %s transition %s/%s -> %s/%s", op.Action, op.Step, op.Phase, step, phase)
 	}
+	if op.Action == "rejoin" && phase == "completed" {
+		if err := checkHARejoin(ctx, tx, next, local); err != nil {
+			return HAOperation{}, err
+		}
+	}
 	if phase != "recovery_required" && !stopped && (step == "released" || step == "acquiring" ||
 		step == "owned" && op.Action == "takeover" ||
 		phase == "completed" && step == "standby" && (local || op.Action == "switch")) {
@@ -363,6 +386,9 @@ func (s *Store) advanceHA(ctx context.Context, op HAOperation, step, phase, payl
 }
 
 func (op HAOperation) canAdvance(source bool, step, phase, payload string) bool {
+	if op.Action == "rejoin" {
+		return op.Phase == "running" && step == op.Step && phase == "recovery_required" && payload == op.Payload
+	}
 	if op.Action == "takeover" {
 		return !source && op.Phase == "running" && op.Step == "promoting" && payload == op.Payload &&
 			(step == op.Step && phase == "recovery_required" || step == "owned" && phase == "completed")

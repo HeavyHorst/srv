@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"srv/internal/config"
 	"srv/internal/storage"
 )
 
@@ -163,20 +164,32 @@ func NewServerWithRunner(logger *slog.Logger, tapUser string, runner Runner) *Se
 }
 
 func (s *Server) Handler() http.Handler {
+	return s.handler(false)
+}
+
+func (s *Server) handler(maintenance bool) http.Handler {
 	mux := http.NewServeMux()
+	// Resolving a previous-boot start receipt still requires fenced cleanup.
+	mux.HandleFunc("/network/cleanup-v2", s.handleCleanup)
+	if maintenance {
+		return mux
+	}
 	mux.HandleFunc("/network/setup", s.handleSetup)
 	mux.HandleFunc("/network/cleanup", s.handleCleanup)
 	mux.HandleFunc("/network/setup-v2", s.handleSetup)
 	mux.HandleFunc("/network/setup-external-v1", s.handleSetup)
 	mux.HandleFunc("/network/verify-external-v1", s.handleVerifyExternal)
 	mux.HandleFunc("/network/reapply-external-v1", s.handleReapplyExternal)
-	mux.HandleFunc("/network/cleanup-v2", s.handleCleanup)
 	mux.HandleFunc("/network/finalize-v1", s.handleFinalize)
 	mux.HandleFunc("/network/cleanup-proof-v1", s.handleCleanupProof)
 	return mux
 }
 
 func (s *Server) ServeUnix(ctx context.Context, socketPath, clientGroup string) error {
+	maintenance, err := config.HAMaintenance()
+	if err != nil {
+		return err
+	}
 	listener, err := listenUnixSocket(socketPath, clientGroup)
 	if err != nil {
 		return err
@@ -187,7 +200,7 @@ func (s *Server) ServeUnix(ctx context.Context, socketPath, clientGroup string) 
 	}()
 
 	server := &http.Server{
-		Handler:           s.Handler(),
+		Handler:           s.handler(maintenance),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

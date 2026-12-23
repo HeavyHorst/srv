@@ -13,7 +13,7 @@ from cluster import require
 
 
 def run(base, guest, args, archive):
-    # Separate terminal cases: never boot the old owner after a promotion.
+    # Separate takeover cases: only return the lost owner under isolation.
     takeover = os.environ.get('SRV_HA_TAKEOVER', '')
     require(takeover in ('', 'a-b', 'b-a'), 'SRV_HA_TAKEOVER must be a-b or b-a')
     with ExitStack() as stack:
@@ -198,6 +198,160 @@ def run(base, guest, args, archive):
             require('HA' in error, error)
             inspect(host, name, 'stopped')
 
+        def rejoin(source, target, generation):
+            generations = {'alpha': generation + 1, 'beta': generation}
+
+            def paths(op, vm):
+                for peer in (target, 'witness'):
+                    action(peer, f'ha-filter {op} srv-{resources[vm]} {source}')
+
+            def check_power(power):
+                for vm in generations:
+                    paths('-C', vm)
+                asset = 'rack-' + source
+                obs = json.loads(ssh(target, f'fence -blocked check-{power} {asset}'))
+                require(obs['asset'] == asset and obs['power'] == power and obs['replication_paths_blocked'] and
+                        (power == 'on' or obs['restart_inhibited']), obs)
+
+            inventory = query(target, 'ha rejoin --inventory')
+            require(len(inventory) == len(generations) and
+                    {op['name']: op['generation'] for op in inventory} == generations, inventory)
+            for op in inventory:
+                vm = op['name']
+                require(op['source'] == target and op['target'] == source and op['resource_id'] == resources[vm] and
+                        op['phase'] == 'completed' and op['step'] == 'owned', op)
+                inspect(target, vm, 'stopped')
+                paths('-I', vm)
+            check_power('off')
+            node = boot(source, 2)
+            node.until('WAIT-CONTROL')
+            node.advance(control)
+            enrolled = node.until('ENROLLED ').split()[1]
+            require(enrolled == ids[hosts.index(source)], enrolled)
+            node.advance(' '.join(ids) + ' maintenance')
+            node.until('NODE-UP')
+            after_restart(source, 'ha status alpha')
+            action(source, 'ha-isolated')
+            check_power('on')
+            error = ssh(source, 'start alpha', fail=True)
+            require('HA maintenance' in error, error)
+            stale = ssh(target, f'ha rejoin alpha --generation {generation} --request-id {uuid4()}', fail=True)
+            require('stale' in stale or 'generation' in stale, stale)
+            owned(target, 'alpha', generation + 1)
+
+            previous = query(source, 'ha status alpha')
+            require(previous['phase'] == 'owned' and previous['generation'] == generation, previous)
+            for vm, current in generations.items():
+                action(source, 'ha-snapshot-' + vm)
+                request = str(uuid4())
+                prefix = f'ha rejoin {vm} --generation {current} --request-id '
+                cmd = prefix + request
+                operation = 'ha operation ' + request
+                if vm == 'beta':
+                    if takeover == 'a-b':
+                        action(source, 'ha-diverge ' + resources[vm])
+                        require('equality not proven' in ssh(target, cmd, fail=True), cmd)
+                        require(query(target, operation)['step'] == 'reserved', cmd)
+                        paths('-C', vm)
+                        action(source, 'ha-repair ' + resources[vm])
+                    # Lose the first admin response after the isolated commit.
+                    require(ssh(target, 'lose --json ' + cmd) == 'reply lost', cmd)
+                    isolated = query(target, operation)
+                else:
+                    isolated = query(target, cmd)
+                    require(isolated == query(target, operation), isolated)
+                require(isolated['phase'] == 'running' and isolated['step'] == 'isolated' and
+                        isolated['operation_id'] == request and isolated['action'] == 'rejoin' and
+                        isolated['name'] == vm and isolated['instance_id'] == identities[vm][0] and
+                        isolated['generation'] == current and isolated['resource_id'] == resources[vm], isolated)
+                require(query(source, operation) == isolated, isolated)
+                fenced(target, vm)
+                error = ssh(source, 'start ' + vm, fail=True)
+                require('HA maintenance' in error, error)
+                paths('-C', vm)
+                if vm == 'alpha':
+                    # Lose the returning runner's standby reply before either
+                    # controller can commit it. Keep DRBD and runner state live.
+                    action(source, 'ha-cut-standby ' + resources[vm])
+                    paths('-D', vm)
+                    send(target, cmd, 'abandon')
+                    action(source, 'ha-check-standby ' + request)
+                action(target, 'kill-source')
+                action(target, 'restart-source')
+                interrupted = after_restart(target, operation)
+                require(interrupted == dict(isolated, phase='recovery_required'), interrupted)
+                fenced(target, vm)
+                if vm == 'alpha':
+                    action(source, 'ha-rollback-alpha')
+                    restored = after_restart(source, 'ha status alpha')
+                    require(restored == previous, restored)
+                    require('no rows' in ssh(source, operation, fail=True), request)
+                    require(query(target, operation) == interrupted, interrupted)
+                else:
+                    paths('-C', vm)
+                    paths('-D', vm)
+                    # Lose the second connect. Neither a stale witness nor a
+                    # stale owner receipt may allow another connect attempt.
+                    action(source, 'ha-cut-connect')
+                    ssh(target, cmd, fail=True)
+                    action(source, 'ha-rollback-beta')
+                    require(after_restart(source, 'ha status beta')['phase'] == 'standby', vm)
+                    require('no rows' in ssh(source, operation, fail=True), request)
+                    for host in ('witness', target):
+                        action(host, 'ha-stale-boot ' + resources[vm])
+                        require('unconfirmed rejoin boot' in ssh(target, cmd, fail=True), host)
+                        action(host, 'ha-good-boot ' + resources[vm])
+                    action(source, 'ha-check-connect')
+                    fenced(target, vm)
+                    action(target, 'ha-snapshot-beta')
+
+                receipt = query(target, cmd)
+                require(receipt == dict(isolated, phase='completed', step='owned') and
+                        receipt == query(target, operation), receipt)
+                if vm == 'beta':
+                    # Replay a lost owner receipt with only the runner ahead.
+                    action(target, 'ha-rollback-beta')
+                    require(after_restart(target, operation) == interrupted, request)
+                    fenced(target, vm)
+                    require(query(target, cmd) == receipt, receipt)
+                peer = query(source, operation)
+                require(peer == dict(receipt, step='standby'), peer)
+                owner = owned(target, vm, current)
+                standby = query(source, 'ha status ' + vm)
+                require(standby['phase'] == 'standby' and standby['generation'] == current and
+                        standby['owner'] == target and standby['resource_id'] == resources[vm], standby)
+
+                # A fresh ID on this same maintenance boot must not reserve
+                # either journal, even if the runner would reject it later.
+                fresh = str(uuid4())
+                ssh(target, prefix + fresh, fail=True)
+                for host, status, op in ((target, owner, receipt), (source, standby, peer)):
+                    require(status['operation_id'] == request and query(host, 'ha status ' + vm) == status, status)
+                    require(query(host, operation) == op, op)
+                    require('no rows' in ssh(host, 'ha operation ' + fresh, fail=True), fresh)
+                require(query(target, cmd) == receipt, receipt)
+
+            action(source, 'ha-resume')
+            after_restart(source, 'list')
+            fenced(source, 'alpha')
+            action(source, 'ha-rollback-alpha')
+            stale_owner = after_restart(source, 'ha status alpha')
+            require(stale_owner['phase'] == 'owned' and stale_owner['generation'] == generation, stale_owner)
+            fenced(source, 'alpha')
+            action(source, 'ha-current-db')
+            require(after_restart(source, 'ha status alpha')['phase'] == 'standby', source)
+            placement({'alpha': target, 'beta': target})
+            stale = ssh(target, f'ha switch alpha --to {source} --generation {generation} --request-id {uuid4()}',
+                        fail=True)
+            require('generation' in stale or 'HA binding' in stale, stale)
+            change(target, 'alpha', f'switch alpha --to {source} --generation {generation + 1}', generation + 2)
+            owned(source, 'alpha', generation + 2)
+            fenced(target, 'alpha')
+            placement({'alpha': source, 'beta': target})
+            for host, vm in ((source, 'alpha'), (target, 'beta')):
+                ssh(host, 'start ' + vm)
+                proof(host, vm)
+
         def lose_owner(source, target, name, generation):
             request = str(uuid4())
             cmd = 'ha takeover ' + name
@@ -298,6 +452,8 @@ def run(base, guest, args, archive):
             check_restore(target)
             ssh(target, 'start ' + name)
             proof(target, name)
+            ssh(target, 'stop ' + name)
+            rejoin(source, target, generation)
             print('PASS ha-cluster takeover', takeover, flush=True)
 
         # Enable A first so B's allocator must respect A's reserved /30.
@@ -344,6 +500,7 @@ def run(base, guest, args, archive):
             proof(peer, name)
         placement({'alpha': 'b', 'beta': 'a'})
         if takeover == 'b-a':
+            ssh('a', 'stop beta')
             return lose_owner('b', 'a', 'alpha', 2)
         for name, host, peer in pairs:
             ssh(peer, 'stop ' + name)

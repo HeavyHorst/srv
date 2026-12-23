@@ -275,9 +275,10 @@ func (s *Store) UpdateInstanceRuntime(ctx context.Context, observed, updated mod
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE instances SET state = ?, tailscale_name = ?, tailscale_ip = ?, last_error = ?, updated_at = ?, tailnet_node_id = ?, firecracker_pid = ?
 		WHERE id = ? AND name = ? AND state = ? AND firecracker_pid = ?
-		AND updated_at = ? AND tailscale_name = ? AND tailscale_ip = ? AND start_request_id = ? AND deleted_at IS NULL
+		AND updated_at = ? AND tailscale_name = ? AND tailscale_ip = ? AND start_request_id = ?
+		AND start_boot_id = ? AND stop_save_state = ? AND deleted_at IS NULL
 	`, updated.State, updated.TailscaleName, updated.TailscaleIP, updated.LastError, timeString(updated.UpdatedAt), updated.TailnetNodeID, updated.FirecrackerPID, observed.ID, observed.Name,
-		observed.State, observed.FirecrackerPID, timeString(observed.UpdatedAt), observed.TailscaleName, observed.TailscaleIP, observed.StartRequestID)
+		observed.State, observed.FirecrackerPID, timeString(observed.UpdatedAt), observed.TailscaleName, observed.TailscaleIP, observed.StartRequestID, observed.StartBootID, observed.StopSaveState)
 	if err != nil {
 		return fmt.Errorf("complete tailnet readiness: %w", err)
 	}

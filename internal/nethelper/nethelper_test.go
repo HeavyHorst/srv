@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +15,32 @@ import (
 	"testing"
 	"time"
 )
+
+func TestHAMaintenanceNetwork(t *testing.T) {
+	withoutExistingRules(t)
+	deleted := false
+	s := NewServerWithRunner(nil, "srv", func(_ context.Context, name string, args ...string) error {
+		if name == "ip" && strings.Join(args, " ") == "tuntap del dev tap-demo mode tap" {
+			deleted = true
+		}
+		return nil
+	})
+	s.stateDir = t.TempDir()
+	h := s.handler(true)
+	for _, path := range []string{"setup", "setup-v2", "setup-external-v1", "reapply-external-v1", "verify-external-v1", "finalize-v1", "cleanup", "cleanup-proof-v1"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/network/"+path, nil))
+		if w.Code != http.StatusNotFound {
+			t.Errorf("%s still exposed: %d", path, w.Code)
+		}
+	}
+	w := httptest.NewRecorder()
+	body := `{"instance_id":"c646031e-e134-46a6-be4d-66a561740db8","tap_device":"tap-demo","network_cidr":"10.0.0.0/30"}`
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/network/cleanup-v2", strings.NewReader(body)))
+	if w.Code != http.StatusNoContent || !deleted {
+		t.Fatalf("maintenance cleanup: %d %s, TAP deleted: %v", w.Code, w.Body.String(), deleted)
+	}
+}
 
 func TestRequestsValidate(t *testing.T) {
 	if err := (SetupRequest{

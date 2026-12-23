@@ -42,12 +42,13 @@ if [ "$1" = store ]; then
         cat >/run/probe <<'EOF'
 #!/bin/sh
 set -eu
-test "$1" = "$OFF_ASSET"
+test "$1" = "$PROBE_ASSET"
 sleep 1
 observed=$(date +%s)
 sleep 3
 echo "$1" >>"$PROBE_LOG"
-printf '{"asset":"%s","power":"off","restart_inhibited":true,"observed_unix":%s}' "$1" "$observed"
+printf '{"asset":"%s","power":"%s","restart_inhibited":true,"replication_paths_blocked":%s,"observed_unix":%s}' \
+    "$1" "${PROBE_POWER:-off}" "${PROBE_BLOCKED:-false}" "$observed"
 EOF
         chmod 700 /run/probe
         exec /front.test -test.v -test.run '^TestHAClient$' -test.timeout="$timeout"
@@ -68,6 +69,39 @@ if [ "$1" = front ]; then
     done
     exit 1
 fi
+# Enforce isolation outside the returning kernel, on both surviving peers.
+# Use actual DRBD endpoints: the three allocated ports need not be equal.
+ha_filter() {
+    case "$3" in
+        a) peer=192.0.2.4 ;;
+        b) peer=192.0.2.5 ;;
+        *) exit 1 ;;
+    esac
+    drbdsetup events2 --now "$2" >/run/paths
+    ports=$(awk -v peer="$peer" '
+        /^exists path / {
+            for (i=1; i<=NF; i++) {
+                if ($i ~ /^local:/) split($i,l,":")
+                if ($i ~ /^peer:/) split($i,p,":")
+            }
+            if (p[3] == peer && / established:no( |$)/) print l[4], p[4]
+        }' /run/paths)
+    op=$1
+    set -- $ports
+    test "$#" = 2
+    iptables "$op" INPUT -s "$peer" -p tcp --dport "$1" -j DROP
+    iptables "$op" OUTPUT -d "$peer" -p tcp --dport "$2" -j DROP
+}
+ha_boot_receipt() {
+    record=/disk/data/jailer/.ha-v1/$2/record.json
+    if [ "$1" = ha-stale-boot ]; then
+        cp "$record" /run/good-receipt
+        sed -i "s/\"BootID\":\"$(cat /proc/sys/kernel/random/boot_id)\"/\"BootID\":\"$(cat /proc/sys/kernel/random/uuid)\"/" "$record"
+        ! cmp -s "$record" /run/good-receipt
+    else
+        mv /run/good-receipt "$record"
+    fi
+}
 if [ -f /ha.template ]; then
     hostname "$1"
     export SRV_HOSTNAME=$1 SRV_DATA_DIR=/disk/data SRV_VM_RUNNER_SOCKET=/run/runner.sock
@@ -82,7 +116,7 @@ if [ -f /ha.template ]; then
         cp "/$1" /disk/data/state/host_key
     fi
     /front.test -test.v -test.run '^TestHAEnroll$' -test.timeout=45s
-    read -r a b witness
+    read -r a b witness maintenance
     export SRV_HA_FILE=/run/ha.json
     manager=${source:?}
     test "$manager" != "$trusted"
@@ -90,12 +124,15 @@ if [ -f /ha.template ]; then
     trusted=
     chmod 600 "$SRV_HA_FILE"
     if [ "$1" = witness ]; then
+        for module in $(cat /drivers); do modprobe "$module"; done
         /runner -client-group root &
         timeout 8 sh -c 'until [ -S /run/runner.sock ]; do sleep .1; done'
         /srv -allowed-users "$login" -admin-users "$login" &
         while read -r action; do
             case "$action" in
                 ha-sync) sync ;;
+                ha-filter\ *) ha_filter ${action#* } ;;
+                ha-stale-boot\ *|ha-good-boot\ *) ha_boot_receipt $action ;;
                 backup-clock\ *) date -u -s "@${action#backup-clock }" ;;
                 *) exit 1 ;;
             esac
@@ -172,7 +209,13 @@ if [ ! -d /disk/data/instances ]; then
     (cd /disk/data/images && cp /new /new.img . && sha256sum new.img new >manifest.txt)
 fi
 mkdir -p /var/lib/srv-net-helper /var/run
+if [ "${maintenance:-}" = maintenance ]; then
+    (umask 077; : >/etc/srv/ha-maintenance)
+fi
+# Reconciliation still needs the cleanup RPC for the old boot's dead VM.
+# The helper alone creates no guest interfaces.
 /srv-net-helper -client-group root &
+nethelper=$!
 chmod 755 /receive
 ln -s /receive /run/btrfs
 if [ -f /benchmark ]; then
@@ -212,6 +255,63 @@ origin_lv() {
 while read -r action; do
     case "$action" in
         ha-sync) sync ;;
+        ha-filter\ *) ha_filter ${action#* } ;;
+        ha-stale-boot\ *|ha-good-boot\ *) ha_boot_receipt $action ;;
+        ha-diverge\ *|ha-repair\ *)
+            # Only the disconnected, disposable standby's data LV. Never
+            # change the DRBD generation or bitmap to manufacture a match.
+            resource=${action#* }
+            lv=/dev/vg/srv-ha-$resource-0
+            test -f /etc/srv/ha-maintenance && test -b "$lv" || exit 1
+            if [ "${action%% *}" = ha-diverge ]; then
+                drbdsetup events2 --now >/run/before-divergence
+                if grep -q "name:srv-$resource " /run/before-divergence; then exit 1; fi
+                dd if="$lv" of=/run/original bs=4096 count=1
+                dd if=/dev/urandom of=/run/changed bs=4096 count=1
+                dd if=/run/changed of="$lv" bs=4096 conv=fsync
+            else
+                drbdsetup events2 --now "srv-$resource" >/run/isolated
+                test "$(grep -c ' connection:StandAlone ' /run/isolated)" = 2
+                grep -q '"Step":"isolated"' "/disk/data/jailer/.ha-v1/$resource/record.json"
+                drbdsetup down "srv-$resource"
+                dd if="$lv" of=/run/after bs=4096 count=1
+                cmp /run/changed /run/after
+                dd if=/run/original of="$lv" bs=4096 conv=fsync
+            fi ;;
+        ha-cut-connect)
+            cat >/run/drbdsetup <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$1" = connect ]; then
+    echo "$3" >>/run/connects
+    if [ "$3" = 2 ]; then exit 1; fi
+fi
+exec /sbin/drbdsetup "$@"
+EOF
+            chmod 700 /run/drbdsetup ;;
+        ha-check-connect)
+            test "$(wc -l </run/connects)" = 2
+            test "$(tail -1 /run/connects)" = 2
+            rm /run/drbdsetup ;;
+        ha-isolated)
+            test "$(stat -c '%u:%g:%a:%s' /etc/srv/ha-maintenance)" = 0:0:600:0
+            test "$(echo /sys/class/net/*)" = '/sys/class/net/eth0 /sys/class/net/lo'
+            drbdsetup events2 --now >/run/paths
+            test "$(cat /run/paths)" = 'exists -' ;;
+        ha-resume)
+            test "$(echo /sys/class/net/*)" = '/sys/class/net/eth0 /sys/class/net/lo'
+            kill "$daemon"
+            wait "$daemon" || :
+            kill "$runner"
+            wait "$runner" || :
+            kill "$nethelper"
+            wait "$nethelper" || :
+            rm -f /run/runner.sock /run/net.sock
+            rm /etc/srv/ha-maintenance
+            /srv-net-helper -client-group root &
+            nethelper=$!
+            start_runner
+            start_srv "$1" ;;
         ha-block-target) mkdir /disk/data/instances/alpha ;;
         ha-unblock-target) rmdir /disk/data/instances/alpha ;;
         ha-cut-before\ *|ha-cut-after\ *)
@@ -250,16 +350,47 @@ EOF
             grep -q "\"operation_id\":\"${action#* }\"" "$record"
             drbdsetup events2 --now "$resource" | grep -q "^exists resource .* role:$role " ;;
         ha-no-repromotion) test "$(cat /run/ha-attempts)" = ha-cut-after ;;
-        ha-snapshot)
-            # Atomic SQLite snapshot including the WAL, not a copy of a live DB.
-            btrfs subvolume snapshot -r /disk/data /disk/pre-enable ;;
-        ha-old-db|ha-current-db)
-            kill "$daemon"
+        ha-cut-standby\ *)
+            # The first show after connect belongs to rejoin-finish. Stop
+            # only srv: the runner still checks the real resync and commits.
+            echo "srv-${action#* } $daemon" >/run/ha-return
+            cat >/run/drbdsetup <<'EOF'
+#!/bin/sh
+set -eu
+read -r resource daemon </run/ha-return
+if [ "${2:-}" = "$resource" ]; then
+    case "$1" in
+        connect) touch /run/ha-connecting ;;
+        show) if [ -f /run/ha-connecting ]; then kill -STOP "$daemon"; fi ;;
+    esac
+fi
+exec /sbin/drbdsetup "$@"
+EOF
+            chmod 700 /run/drbdsetup ;;
+        ha-check-standby\ *)
+            read -r resource pid </run/ha-return
+            record=/disk/data/jailer/.ha-v1/${resource#srv-}/record.json
+            timeout 60 sh -ec 'until grep -q "$2" "$1" && grep -q "$3" "$1"; do sleep .05; done' \
+                sh "$record" "\"operation_id\":\"${action#* }\"" '"Step":"standby","Pending":""'
+            grep -q '^State:.*T (stopped)' "/proc/$pid/status"
+            rm /run/drbdsetup ;;
+        # Atomic SQLite snapshots including the WAL, not copies of a live DB.
+        ha-snapshot) btrfs subvolume snapshot -r /disk/data /disk/pre-enable ;;
+        ha-snapshot-alpha|ha-snapshot-beta) btrfs subvolume snapshot -r /disk/data "/disk/${action#ha-snapshot-}" ;;
+        ha-old-db|ha-current-db|ha-rollback-alpha|ha-rollback-beta)
+            if [ "${action#ha-rollback-}" != "$action" ]; then
+                snapshot=/disk/${action#ha-rollback-}
+                kill -9 "$daemon"
+            else
+                snapshot=/disk/pre-enable
+                kill "$daemon"
+            fi
             wait "$daemon" || :
-            if [ "$action" = ha-old-db ]; then
-                mkdir /disk/current-db
+            if [ "$action" != ha-current-db ]; then
+                mkdir -p /disk/current-db
+                rm -f /disk/current-db/app.db*
                 mv /disk/data/state/app.db* /disk/current-db/
-                cp -p /disk/pre-enable/state/app.db* /disk/data/state/
+                cp -p "$snapshot"/state/app.db* /disk/data/state/
             else
                 rm /disk/data/state/app.db*
                 mv /disk/current-db/app.db* /disk/data/state/

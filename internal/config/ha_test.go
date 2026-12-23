@@ -11,6 +11,44 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func TestHAMaintenanceMarker(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ha-maintenance")
+	uid := uint32(os.Getuid())
+	check := func(want, wantErr bool) {
+		t.Helper()
+		if got, err := haMaintenance(path, uid); got != want || (err != nil) != wantErr {
+			t.Fatalf("maintenance = %v, %v; want %v, error=%v", got, err, want, wantErr)
+		}
+	}
+	check(false, false)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(true, false)
+	if _, err := haMaintenance(path, uid+1); err == nil {
+		t.Fatal("accepted untrusted owner")
+	}
+	if err := os.Chmod(path, 0o620); err != nil {
+		t.Fatal(err)
+	}
+	check(true, true)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing", path); err != nil {
+		t.Fatal(err)
+	}
+	check(true, true)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	check(true, true)
+}
+
 func testHA(t *testing.T) HA {
 	node := func(name, ip, pool string) HANode {
 		pub, _, err := ed25519.GenerateKey(nil)

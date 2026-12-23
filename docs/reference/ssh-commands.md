@@ -540,6 +540,62 @@ preserve both replicas.
 These local observations are diagnostic only. Until rejoin, keep A fenced.
 Do not attempt a normal handoff, reboot recovery or conversion to local disks.
 
+### Return the old host as a standby
+
+Use a maintenance window. B stays Primary, but the VM must be stopped while
+srv checks the disks and waits for resync. Use a direct admin connection to B.
+The management commands below run on the independent management node. They
+check your external controls. They do not install firewall rules, power on A
+or send an authorization to srv.
+
+1. While A is still off, run `ssh b -- --json ha rejoin --inventory`. Compare
+   the list with your host inventory, including VMs B already owned. Resolve
+   missing entries and unfinished operations before proceeding. Each active VM
+   must have a confirmed owner on B. Skip `completed (retired)` entries: these
+   fence old local disks even after purge. Keep automatic power-on disabled.
+2. Block all A's DRBD paths at the network boundary, including the witness.
+   Require `srv-fence -blocked check-off rack-a < fence.json` to succeed.
+   Arrange an isolated boot with no guest network or external DRBD autostart.
+   Set `/etc/srv/ha-maintenance` on A **before** any srv service starts. Use
+   an empty root-owned regular file, mode 0600, in a root-owned directory
+   with no group or world write permission. If isolation is uncertain, keep A off.
+3. Boot A into maintenance. Require `srv-fence -blocked check-on rack-a < fence.json`
+   and verify A has no active guests, guest interfaces or DRBD connections.
+   Keep management connectivity. The runner, network helper and srv read the
+   marker at startup. Only HA inspection, rejoin and cleanup of an old runtime
+   are available. Removing the marker while they run does not change their mode.
+4. For each VM, use its current generation on B and a separate request ID.
+   Stop the VM if running. Save the ID before issuing the command.
+
+   ```bash
+   id=$(uuidgen)
+   ssh b ha rejoin pg --generation 8 --request-id "$id"
+   ssh b ha operation "$id"
+   ```
+
+   If the first reply is lost, query `ha operation` on B before retrying.
+   At `reserved`, keep paths blocked and repeat with the same ID. Wait for
+   `running (isolated)` or, after a controller restart on the same boot,
+   `recovery_required (isolated)`. The next invocation can connect. Do not
+   repeat it just to recover the reply. Both journals now block starts. A has
+   attached its disks as Secondary without connecting. For each changed
+   volume srv requires a direct DRBD bitmap relationship from B to A.
+   If the generation IDs match or B reports zero out-of-sync blocks, srv
+   compares the full contents. Allow for repeated full disk reads during
+   both steps. A conflict leaves both copies intact.
+5. Open only this resource's replication paths to B and the witness. Repeat
+   the **same command with the same ID**. A checks the direction again before
+   connecting. If sync takes longer than the wait window or a reply is lost,
+   check `ha operation` and repeat with that ID on the same boots. Never use
+   force or discard. On conflicting history, changed boots or a partial attach,
+   keep the host isolated and investigate before any manual repair.
+6. Require `completed (owned)` on B and `standby` on A for every active resource.
+   Stop all three srv services on A, remove the marker, then restart the
+   network helper, VM runner and srv on the same boot. The runner checks
+   the saved inventory and synchronized volumes before enabling guest APIs.
+   Only then release host-wide restrictions. Start guests explicitly on B.
+   A later move to A requires a separate `ha switch`.
+
 ## Admin and host commands
 
 | Command | Description |

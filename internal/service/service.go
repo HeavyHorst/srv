@@ -50,6 +50,7 @@ import (
 
 type App struct {
 	cfg                config.Config
+	haMaintenance      bool
 	log                *slog.Logger
 	store              *store.Store
 	provisioner        *provision.Provisioner
@@ -455,6 +456,14 @@ func (a *App) inspectPayload(inst model.Instance, poolName string, integrations 
 }
 
 func New(cfg config.Config, logger *slog.Logger) (*App, error) {
+	maintenance, err := config.HAMaintenance()
+	if err != nil {
+		return nil, err
+	}
+	if maintenance && cfg.HA == nil {
+		return nil, errors.New("HA maintenance requires an HA configuration")
+	}
+	a := &App{cfg: cfg, log: logger, haMaintenance: maintenance}
 	if cfg.HA != nil {
 		if err := cfg.Validate(); err != nil {
 			return nil, err
@@ -463,7 +472,7 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 			if err := os.MkdirAll(cfg.TSNetDir(), 0o700); err != nil {
 				return nil, fmt.Errorf("create witness state: %w", err)
 			}
-			return &App{cfg: cfg, log: logger}, nil
+			return a, nil
 		}
 	}
 	// Validate before touching state. Legacy file layouts on btrfs migrate at
@@ -474,48 +483,52 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	if _, err := storage.InspectSubvolume(context.Background(), cfg.DataDirAbs()); err != nil {
 		return nil, fmt.Errorf("btrfs-only storage requires a prepared data subvolume; see the storage migration runbook: %w", err)
 	}
+	if !maintenance {
+		if err := a.prepareGuestServices(); err != nil {
+			return nil, err
+		}
+	}
+	a.store, err = store.Open(cfg.DatabasePath())
+	if err != nil {
+		return nil, err
+	}
+	a.provisioner, err = provision.New(cfg, logger, a.store)
+	if err != nil {
+		_ = a.store.Close()
+		return nil, err
+	}
+	return a, nil
+}
+
+func (a *App) prepareGuestServices() error {
+	cfg := a.cfg
 	for _, dir := range []string{cfg.DataDirAbs(), cfg.StateDir(), cfg.ImagesDir(), cfg.InstancesDir(), cfg.BackupsDir(), cfg.TSNetDir()} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("create %s: %w", dir, err)
+			return fmt.Errorf("create %s: %w", dir, err)
 		}
 	}
 	if err := os.Chmod(cfg.InstancesDir(), 0o770); err != nil {
-		return nil, fmt.Errorf("set instances dir permissions: %w", err)
+		return fmt.Errorf("set instances dir permissions: %w", err)
 	}
 	if err := os.Chmod(cfg.BackupsDir(), 0o770); err != nil {
-		return nil, fmt.Errorf("set backups dir permissions: %w", err)
+		return fmt.Errorf("set backups dir permissions: %w", err)
 	}
 
-	zenGateway, err := newZenGatewayManager(cfg, logger)
+	var err error
+	a.zenGateway, err = newZenGatewayManager(cfg, a.log)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	deepseekGateway, err := newDeepseekGatewayManager(cfg, logger)
+	a.deepseekGateway, err = newDeepseekGatewayManager(cfg, a.log)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	integrationGateway, err := newIntegrationGatewayManager(cfg, logger)
+	a.integrationGateway, err = newIntegrationGatewayManager(cfg, a.log)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	ampConnectGateway := newAmpConnectGatewayManager(cfg, logger)
-
-	st, err := store.Open(cfg.DatabasePath())
-	if err != nil {
-		return nil, err
-	}
-
-	prov, err := provision.New(cfg, logger, st)
-	if err != nil {
-		_ = st.Close()
-		return nil, err
-	}
-
-	return &App{
-		cfg: cfg, log: logger, store: st, provisioner: prov,
-		zenGateway: zenGateway, deepseekGateway: deepseekGateway,
-		integrationGateway: integrationGateway, ampConnectGateway: ampConnectGateway,
-	}, nil
+	a.ampConnectGateway = newAmpConnectGatewayManager(cfg, a.log)
+	return nil
 }
 
 func (a *App) lockInstance(name string) func() {
@@ -556,17 +569,20 @@ func (a *App) acquireInstance(name string, wait bool) func() {
 
 func (a *App) Run(ctx context.Context) error {
 	witness := a.cfg.IsWitness()
+	guests := !witness && !a.haMaintenance
 	if !witness {
 		defer func() {
 			if err := a.store.Close(); err != nil {
 				a.log.Error("close store", "err", err)
 			}
 		}()
-		if err := a.store.InterruptLifecycleRequests(ctx); err != nil {
-			return fmt.Errorf("fence interrupted lifecycle requests: %w", err)
-		}
 		if err := a.store.InterruptHA(ctx); err != nil {
 			return fmt.Errorf("fence interrupted HA operations: %w", err)
+		}
+	}
+	if guests {
+		if err := a.store.InterruptLifecycleRequests(ctx); err != nil {
+			return fmt.Errorf("fence interrupted lifecycle requests: %w", err)
 		}
 		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 		budget, err := vmrunner.NewClient(a.cfg.VMRunnerSocketPath).TransferBudget(probe, &a.cfg.Transfers)
@@ -627,14 +643,14 @@ func (a *App) Run(ctx context.Context) error {
 	if status.Self != nil {
 		a.log.Info("migration source identity", "node_id", status.Self.ID)
 	}
-	if !witness {
+	if guests {
 		a.provisioner.SetCleanup(a.backendID, a.closeInstanceGateways)
 		a.provisioner.SetLocalClient(a.localAPI)
 		if err := a.enableWazuhMonitoring(ctx); err != nil {
 			return fmt.Errorf("wazuh monitoring: %w", err)
 		}
 	}
-	if !witness && a.cfg.MigrationHostsFile != "" {
+	if guests && a.cfg.MigrationHostsFile != "" {
 		stop, err := a.startMigrations(ctx, string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
 		if err != nil {
 			return fmt.Errorf("configure migrations: %w", err)
@@ -673,7 +689,7 @@ func (a *App) Run(ctx context.Context) error {
 		_ = listener.Close() // Cancellation may precede Serve registering its listener.
 		return nil
 	})
-	if witness {
+	if !guests {
 		return g.Wait()
 	}
 	if a.cfg.MetricsAddr != "" {
@@ -890,7 +906,7 @@ func (a *App) handleSession(sess gssh.Session) {
 		a.handleHAInventory(sess, rawArgs)
 		return
 	}
-	if len(rawArgs) == 5 && command == "ha" && rawArgs[1] == "takeover" {
+	if !a.haMaintenance && len(rawArgs) == 5 && command == "ha" && rawArgs[1] == "takeover" {
 		switch rawArgs[3] {
 		case "--challenge", "--confirm", "--takeover-challenge", "--takeover-confirm":
 			a.handleHAFence(sess, rawArgs)
@@ -899,7 +915,7 @@ func (a *App) handleSession(sess gssh.Session) {
 	}
 	// Data only: the already-authorized receiving command owns the
 	// operation and supplies all metadata, never this connection.
-	if command == "migration-stream" && len(rawArgs) == 1 {
+	if !a.haMaintenance && command == "migration-stream" && len(rawArgs) == 1 {
 		a.acceptMigrationStream(sess)
 		return
 	}
@@ -955,6 +971,9 @@ func (a *App) handleSession(sess gssh.Session) {
 	audit.Command = command
 
 	allowed, reason := a.authorize(actor, command)
+	if a.haMaintenance && !a.maintenanceRead(actor, req.args) {
+		allowed, reason = false, "HA maintenance permits only administrator HA status and operation queries"
+	}
 	if command == "ha" && haAdminOnly(req.args) && !a.isAdmin(actor) {
 		allowed, reason = false, "HA planning and host inventory require admin access"
 	}
@@ -1106,7 +1125,7 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 	switch args[0] {
 	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "migrate", "project-template":
 	case "ha":
-		if len(args) < 2 || (args[1] != "enable" && args[1] != "disable" && args[1] != "purge" && args[1] != "switch" && args[1] != "recover" && args[1] != "takeover") {
+		if len(args) < 2 || (args[1] != "enable" && args[1] != "disable" && args[1] != "purge" && args[1] != "switch" && args[1] != "recover" && args[1] != "takeover" && args[1] != "rejoin") {
 			return func() {}
 		}
 	case "orb":
@@ -1143,7 +1162,15 @@ func (a *App) transferContext(ctx context.Context) context.Context {
 	return a.transfers.Context(ctx, "")
 }
 
+func (a *App) maintenanceRead(actor model.Actor, args []string) bool {
+	return a.isAdmin(actor) && len(args) >= 2 && args[0] == "ha" &&
+		(args[1] == "status" && len(args) <= 3 || args[1] == "operation" && len(args) == 3)
+}
+
 func (a *App) dispatch(ctx context.Context, actor model.Actor, req commandRequest) (commandResult, error) {
+	if a.haMaintenance && !a.maintenanceRead(actor, req.args) {
+		return commandFailure(1, errors.New("command disabled during HA maintenance"))
+	}
 	ctx = a.transferContext(ctx)
 	switch req.args[0] {
 	case "cleanup-receipt":
@@ -3041,6 +3068,8 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"ha enable NAME --to HOST --request-id ID", "Back up a stopped VM and provision synchronized DRBD replicas."},
 				{"ha switch NAME --to HOST --generation N --request-id ID", "Release a synchronized VM to its peer, preserving its running or stopped state."},
 				{"ha recover NAME --generation N --request-id ID", "Reconcile a stopped HA owner with its standby and witness after reboot."},
+				{"ha rejoin --inventory", "List every local HA binding before powering on a fenced host."},
+				{"ha rejoin NAME --generation N --request-id ID", "Check an isolated standby. Repeat after opening only this resource's replication paths."},
 				{"ha takeover NAME --prepare --generation N --request-id ID", "Reserve a standby and report the impact of fencing its owner. No shutdown or promotion."},
 				{"ha takeover NAME --cancel ID", "Release the local preparation only. Never powers on a host or clears a fence."},
 				{"ha takeover NAME --reconcile ID", "Confirm a completed emergency promotion on this boot without retrying it or starting the VM."},

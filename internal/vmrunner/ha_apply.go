@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -25,6 +26,11 @@ func (s *Server) ServeHAWitness(ctx context.Context, path, group string) error {
 	if s.config.HA == nil || s.config.HAHost != s.config.HA.Witness.Name {
 		return errors.New("not a witness")
 	}
+	maintenance, err := config.HAMaintenance()
+	if err != nil {
+		return err
+	}
+	s.haMaintenance = maintenance
 	l, err := listenUnixSocket(path, group)
 	if err != nil {
 		return err
@@ -535,6 +541,10 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 	if err != nil {
 		return HAResult{}, err
 	}
+	rejoin := strings.HasPrefix(q.Action, "rejoin-")
+	if rejoin != (q.Rejoin != nil) || s.haMaintenance && !rejoin {
+		return HAResult{}, errors.New("invalid maintenance action")
+	}
 	if err := q.validate(s.config.HA, node); err != nil {
 		return HAResult{}, err
 	}
@@ -551,6 +561,9 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 	r, err := readHARecord(dir)
 	if err != nil {
 		return HAResult{}, err
+	}
+	if rejoin {
+		return s.rejoinHA(ctx, node, q, r, dir)
 	}
 	replay := r.replayPhase(q, node)
 	var next string

@@ -24,23 +24,32 @@ type HADisk struct {
 }
 
 type HARequest struct {
-	Action       string   `json:"action"`
-	Set          HASet    `json:"set"`
-	Name         string   `json:"name,omitempty"`
-	InstanceID   string   `json:"instance_id,omitempty"`
-	Disks        []HADisk `json:"disks,omitempty"`
-	OperationID  string   `json:"operation_id"`
-	Generation   int64    `json:"generation"`
-	TakeoverBoot string   `json:"takeover_boot,omitempty"`
+	Action       string    `json:"action"`
+	Set          HASet     `json:"set"`
+	Name         string    `json:"name,omitempty"`
+	InstanceID   string    `json:"instance_id,omitempty"`
+	Disks        []HADisk  `json:"disks,omitempty"`
+	OperationID  string    `json:"operation_id"`
+	Generation   int64     `json:"generation"`
+	TakeoverBoot string    `json:"takeover_boot,omitempty"`
+	Rejoin       *HARejoin `json:"rejoin,omitempty"`
+}
+
+// Transient evidence, never part of the new boot binding.
+type HARejoin struct {
+	Previous  string         `json:"previous"`
+	Resources []string       `json:"resources"`
+	Owner     []HAGeneration `json:"owner,omitempty"`
 }
 
 type HAResult struct {
-	Set         HASet  `json:"set"`
-	Step        string `json:"step"`
-	Previous    string `json:"previous_operation,omitempty"`
-	Digest      string `json:"digest,omitempty"`
-	BootID      string `json:"boot_id,omitempty"`
-	OwnerAbsent bool   `json:"owner_absent,omitempty"`
+	Set         HASet          `json:"set"`
+	Step        string         `json:"step"`
+	Previous    string         `json:"previous_operation,omitempty"`
+	Digest      string         `json:"digest,omitempty"`
+	BootID      string         `json:"boot_id,omitempty"`
+	OwnerAbsent bool           `json:"owner_absent,omitempty"`
+	Lineage     []HAGeneration `json:"lineage,omitempty"`
 }
 
 type haLV struct {

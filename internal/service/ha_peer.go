@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	gssh "github.com/gliderlabs/ssh"
@@ -24,7 +25,7 @@ func (a *App) callHA(ctx context.Context, node int, b haBinding) (vmrunner.HARes
 	peer := h.Witness
 	b.Backup = ""
 	if node == 2 {
-		b = haBinding{Request: vmrunner.HARequest{Action: b.Request.Action, Set: b.Request.Set, OperationID: b.Request.OperationID, Generation: b.Request.Generation}}
+		b = haBinding{Request: vmrunner.HARequest{Action: b.Request.Action, Set: b.Request.Set, OperationID: b.Request.OperationID, Generation: b.Request.Generation, Rejoin: b.Request.Rejoin}}
 	} else {
 		peer = h.Data[node]
 		if len(b.Request.Disks) != len(b.Request.Set.Sizes) {
@@ -101,7 +102,15 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	h := a.cfg.HA
 	source := h.Data[q.Set.Source]
 	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
+	rejoin := strings.HasPrefix(q.Action, "rejoin-")
+	if rejoin != (q.Rejoin != nil) || !a.cfg.IsWitness() && a.haMaintenance != rejoin {
+		return res, errors.New("HA peer maintenance mode mismatch")
+	}
 	switch q.Action {
+	case "rejoin-preflight", "rejoin-isolate", "rejoin-resume", "rejoin-connect", "rejoin-finish":
+		if h.ManagementNodeID == "" {
+			return res, errors.New("rejoin requires fencing")
+		}
 	case "takeover-check":
 		if !a.cfg.IsWitness() || h.ManagementNodeID == "" {
 			return res, errors.New("takeover requires a configured witness")
@@ -144,6 +153,9 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	}
 	defer unlock()
 	actor := "node:" + source.NodeID
+	if rejoin {
+		return a.peerRejoin(ctx, b, actor)
+	}
 	var op store.HAOperation
 	switch q.Action {
 	case "standby-preflight", "switch-preflight", "switch-check", "disable-reserve", "recover-reserve", "acquire", "recover-up", "recover-check", "recover-standby":

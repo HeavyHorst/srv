@@ -275,6 +275,18 @@ needs neither root nor KVM. QEMU has no external NIC.
   resume the same operation. Both cases leave the old owner off, check the
   new generation and backup series, and compare both disks with the ledger
   on an isolated restore and again after explicitly starting the VM.
+  After stopping the guests, the harness blocks both resources on the
+  surviving node and the witness. It checks the simulated power probe before
+  and after a maintenance boot, opens one resource at a time, and checks a
+  planned switch back and both guests' ledgers. The second VM keeps its owner
+  and generation through the rejoin. The driver interrupts the second DRBD
+  connection and checks that stale boot receipts on either surviving node
+  prevent further connection attempts. It rolls back SQLite with the runner
+  at `connecting`, `standby` and `owned`, then retries the same request.
+  A new request ID must leave both completed bindings intact. After maintenance,
+  even the displaced owner's old database must not permit a start. A → B also
+  changes one disconnected block and checks that srv refuses to connect and
+  leaves the altered bytes intact before the test restores the original block.
   Use the same kernel, DRBD modules and Firecracker arguments as `drbd-vm`,
   plus the OpenSSH tools from `cluster`.
 

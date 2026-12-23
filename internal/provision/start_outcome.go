@@ -38,6 +38,22 @@ func (p *Provisioner) startResult(ctx context.Context, inst model.Instance) (vmr
 	})
 }
 
+// CleanupHARejoinStop requires the exact attempt to be absent even when a
+// previous reconciliation already cleared the PID. The maintenance caller
+// commits the stop only after incarnation-fenced network cleanup succeeds.
+func (p *Provisioner) CleanupHARejoinStop(ctx context.Context, inst model.Instance) error {
+	if inst.ID == "" || p.networkHelper == nil {
+		return errors.New("fenced network cleanup unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	result, err := p.startResult(ctx, inst)
+	if err != nil || result.Outcome != vmrunner.StartAbsent || result.PID != 0 {
+		return errors.Join(errStartUncertain, err)
+	}
+	return p.cleanupNetworking(ctx, inst)
+}
+
 // Called under the service's instance lock, before any PID-based lifecycle
 // decision. Unknown outcomes are never converted into permission to clean up.
 func (p *Provisioner) resolveRuntime(ctx context.Context, inst *model.Instance) error {

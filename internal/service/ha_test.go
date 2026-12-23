@@ -29,6 +29,47 @@ import (
 	"srv/internal/vmrunner"
 )
 
+func TestHARejoinRetainedStandby(t *testing.T) {
+	active := store.HAOperation{ResourceID: "active", Phase: "completed", Step: "owned"}
+	active.Source, active.Topology = "b", "pair"
+	retired := store.HAOperation{ResourceID: "old", Action: "disable", Phase: "completed", Step: "retired"}
+	for _, host := range []string{"a", "b"} {
+		ops := []store.HAOperation{retired, active}
+		ids, err := activeRejoinResources(ops, "pair", host, host == "a")
+		if err != nil || !slices.Equal(ids, []string{"active"}) {
+			t.Fatalf("%s: got %v, %v", host, ids, err)
+		}
+		ops[0].Phase = "recovery_required"
+		if _, err := activeRejoinResources(ops, "pair", host, host == "a"); err == nil {
+			t.Fatal("ignored incomplete retirement")
+		}
+	}
+}
+
+func TestHAMaintenanceCommands(t *testing.T) {
+	a := App{haMaintenance: true, cfg: config.Config{AdminUsers: []string{"admin"}}, store: newServiceTestStore(t)}
+	admin := model.Actor{UserLogin: "admin"}
+	inst := serviceTestInstance("db", model.StateStopped, time.Now().UTC())
+	if err := a.store.CreateInstance(t.Context(), inst); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"ha status", "ha status db", "ha operation id"} {
+		args := strings.Fields(command)
+		if !a.maintenanceRead(admin, args) || a.maintenanceRead(model.Actor{UserLogin: inst.CreatedByUser}, args) {
+			t.Fatal(command, "must be admin-only")
+		}
+	}
+	if res, err := a.dispatch(t.Context(), admin, commandRequest{args: strings.Fields("ha status db")}); err != nil || res.exitCode != 0 {
+		t.Fatal(res, err)
+	}
+	for _, command := range []string{"list", "start db", "new db", "backup schedule", "ha plan db --to b", "ha takeover db --prepare", "ha recover db", "ha status db extra"} {
+		res, err := a.dispatch(t.Context(), admin, commandRequest{args: strings.Fields(command)})
+		if err == nil || res.exitCode == 0 || !strings.Contains(res.stderr, "maintenance") {
+			t.Fatal(command, res, err)
+		}
+	}
+}
+
 func TestHAPermissions(t *testing.T) {
 	a := App{store: newServiceTestStore(t)}
 	inst := serviceTestInstance("db", model.StateStopped, time.Now().UTC())
@@ -36,7 +77,7 @@ func TestHAPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner := model.Actor{UserLogin: inst.CreatedByUser}
-	for _, command := range []string{"ha status", "ha plan db --to b", "ha enable db --to b", "ha status db --all", "ha-inventory-v1"} {
+	for _, command := range []string{"ha status", "ha plan db --to b", "ha enable db --to b", "ha rejoin --inventory", "ha rejoin db --generation 1 --request-id id", "ha status db --all", "ha-inventory-v1"} {
 		res, err := a.dispatch(t.Context(), owner, commandRequest{args: strings.Fields(command)})
 		if err == nil || res.exitCode == 0 || res.stdout != "" {
 			t.Fatal(command, res, err)
@@ -51,7 +92,7 @@ func TestHAPermissions(t *testing.T) {
 	}
 	res, err := a.cmdHelp(owner, []string{"ha"}, outputFormatJSON)
 	var help struct{ Commands []commandHelp }
-	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 12 {
+	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 14 {
 		t.Fatal(res, err)
 	}
 	for _, entry := range help.Commands {

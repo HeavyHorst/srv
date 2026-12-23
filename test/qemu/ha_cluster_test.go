@@ -67,6 +67,11 @@ func TestHAClient(t *testing.T) {
 		args := strings.Fields(command)
 		switch args[0] {
 		case "fence":
+			if args[1] == "-blocked" {
+				// Read-only admin check on the management machine, no SSH relay.
+				return invokeFence(ctx, args[1:], map[string]string{"asset": args[3], "fence_probe": "/run/probe"},
+					"PROBE_POWER="+strings.TrimPrefix(args[2], "check-"), "PROBE_BLOCKED=true")
+			}
 			return runFence(ctx, manager, addr, string(pub), args[1:])
 		case "ready-off", "replay-off":
 			node, user = manager, "srv-fence"
@@ -205,7 +210,12 @@ func runFence(ctx context.Context, manager *tsnet.Server, addr, pin string, args
 		}()
 		io.Copy(local, remote)
 	}()
-	config, err := json.Marshal(map[string]string{"asset": args[1], "fence_probe": "/run/probe", "host_key": pin, "address": listener.Addr().String()})
+	return invokeFence(ctx, args, map[string]string{"asset": args[1], "fence_probe": "/run/probe", "host_key": pin, "address": listener.Addr().String()})
+}
+
+func invokeFence(ctx context.Context, args []string, settings map[string]string, env ...string) ([]byte, error) {
+	asset := settings["asset"]
+	config, err := json.Marshal(settings)
 	if err != nil {
 		return nil, err
 	}
@@ -217,12 +227,13 @@ func runFence(ctx context.Context, manager *tsnet.Server, addr, pin string, args
 	}
 	defer os.RemoveAll(dir)
 	cmd := exec.CommandContext(ctx, "/srv-fence", args...)
-	cmd.Env = append(os.Environ(), "OFF_ASSET="+args[1], "PROBE_LOG="+dir+"/observed")
+	cmd.Env = append(os.Environ(), "PROBE_ASSET="+asset, "PROBE_LOG="+dir+"/observed")
+	cmd.Env = append(cmd.Env, env...)
 	cmd.Stdin = strings.NewReader(string(config))
 	out, err := cmd.CombinedOutput()
 	observed, readErr := os.ReadFile(dir + "/observed")
-	if readErr != nil || string(observed) != args[1]+"\n" {
-		return out, fmt.Errorf("expected one fresh probe for %s", args[1])
+	if readErr != nil || string(observed) != asset+"\n" {
+		return out, fmt.Errorf("expected one fresh probe for %s", asset)
 	}
 	return out, err
 }

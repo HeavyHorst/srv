@@ -163,7 +163,7 @@ func (d haDRBD) configure(ctx context.Context) error {
 	if err := d.publish(); err != nil {
 		return err
 	}
-	return d.attach(ctx, true)
+	return d.attach(ctx, true, d.up)
 }
 
 func (d haDRBD) recoverUp(ctx context.Context) error {
@@ -181,13 +181,15 @@ func (d haDRBD) recoverUp(ctx context.Context) error {
 	if err := d.checkConfig(); err != nil {
 		return err
 	}
-	if err := d.attach(ctx, false); err != nil {
+	if err := d.attach(ctx, false, d.up); err != nil {
 		return err
 	}
 	return d.inspect(ctx, "attached")
 }
 
-func (d haDRBD) attach(ctx context.Context, initialize bool) error {
+func (d haDRBD) up(ctx context.Context) error { return d.adm(ctx, "up") }
+
+func (d haDRBD) attach(ctx context.Context, initialize bool, activate func(context.Context) error) error {
 	if err := d.adm(ctx, "-d", "up"); err != nil {
 		return err
 	}
@@ -223,7 +225,7 @@ func (d haDRBD) attach(ctx context.Context, initialize bool) error {
 			return errors.New("DRBD backing changed before attach")
 		}
 	}
-	return d.adm(ctx, "up")
+	return activate(ctx)
 }
 
 // drbdadm spawns drbdmeta, which opens the disk itself. Use the runner's

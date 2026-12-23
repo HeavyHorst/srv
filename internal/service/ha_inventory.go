@@ -17,6 +17,7 @@ import (
 
 type haObservation struct {
 	Host           string                `json:"host"`
+	Maintenance    bool                  `json:"maintenance,omitempty"`
 	ObservedAt     time.Time             `json:"observed_at"`
 	Version        string                `json:"drbd_version"`
 	Pool           string                `json:"pool,omitempty"`
@@ -82,7 +83,7 @@ func (a *App) handleHAInventory(s gssh.Session, args []string) {
 
 func (a *App) localHAInventory(ctx context.Context, name string) haObservation {
 	h := a.cfg.HA
-	o := haObservation{Host: a.cfg.Hostname}
+	o := haObservation{Host: a.cfg.Hostname, Maintenance: a.haMaintenance}
 	var inv vmrunner.HAInventory
 	var err error
 	if a.cfg.IsWitness() {

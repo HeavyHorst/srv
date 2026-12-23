@@ -231,6 +231,8 @@ def initramfs(args, base, mode):
         if args.mode == 'drbd-vm':
             from drbd_vm import prepare
             binaries['ip'] = tool('ip')
+            if args.live_rejoin is not None:
+                copy(REPO / 'test/qemu/drbd-live.sh', root / 'drbd-live.sh')
             prepare(args, base, root, libraries)
     if mode_front:
         binaries['btrfs'] = tool('btrfs')
@@ -403,6 +405,8 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
            '-nic', 'none', '-nodefaults', '-display', 'none', '-monitor', 'none',
            '-serial', 'stdio', '-no-reboot', '-kernel', str(args.kernel),
            '-initrd', str(archive), '-append', cmdline]
+    if cut == 'live' and mode == 'quorum-witness':
+        cmd.remove('-no-reboot')  # Reboot the witness without removing the virtual switch.
     if disk or nbd:
         source = str(disk) if disk else f'nbd:unix:{nbd}'
         cmd += ['-drive', f'if=virtio,format=raw,cache=writeback,file={source}']
@@ -410,6 +414,8 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
         cmd += ['-drive', f'if=virtio,format=raw,file={remote}']
     for path in extra_disks:
         sparse = ',discard=unmap,detect-zeroes=unmap' if args.migration_large == '102400' else ''
+        if cut in ('live', 'live-return'):
+            sparse = ',discard=unmap'
         cmd += ['-drive', f'if=none,id={path.name},format=raw{sparse},file={path}',
                 '-device', f'virtio-blk-pci,drive={path.name},serial=srv-test-{path.name}']
     if mode.startswith('cluster-'):
@@ -435,7 +441,11 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
                     raise RuntimeError('offsite guest exited before crash')
                 return
             crash_target = 'quorum-a' if args.mode == 'drbd-vm' else 'quorum-b'
-            if not mode.startswith('cluster-') and mode not in ('record', 'drbd-a', crash_target) and p.wait(timeout=15) != 0:
+            if cut == 'live-return' or cut == 'live':
+                # The live matrix reaps either data host to simulate a power cut.
+                if p.wait(timeout=15) not in (0, -signal.SIGKILL):
+                    raise RuntimeError(f'live host exited with {p.returncode}')
+            elif not mode.startswith('cluster-') and mode not in ('record', 'drbd-a', crash_target) and p.wait(timeout=15) != 0:
                 raise RuntimeError(f'QEMU exited with {p.returncode}')
         finally:
             if p.poll() is None:
@@ -817,6 +827,7 @@ def main():
     parser.add_argument('--busybox', required=True, type=Path, help='static x86-64 BusyBox')
     parser.add_argument('--nft', type=Path, help='use this nft binary instead of PATH lookup')
     parser.add_argument('--logs', type=Path, help='copy serial logs to this directory (also on failure)')
+    parser.add_argument('--live-rejoin', type=int, metavar='REPEATS', help='drbd-vm: live fault matrix plus N benchmark rounds (0 for faults only)')
     parser.add_argument('--series-root', choices=('btrfs', 'thin'),
                         help='cluster: root storage for the offsite migration and recovery series (default btrfs)')
     parser.add_argument('--migration-bench', type=int, nargs=2, metavar=('REPEATS', 'WRITE_MS'),
@@ -826,6 +837,8 @@ def main():
     parser.add_argument('--block-verify', choices=('full', 'shadow', 'incremental', 'alternate'),
                         help='migration benchmark: verification mode (default full); alternate runs full then incremental per case and repeat')
     args = parser.parse_args()
+    if args.live_rejoin is not None and (args.mode != 'drbd-vm' or args.live_rejoin < 0):
+        parser.error('--live-rejoin requires drbd-vm and nonnegative repeats')
     if args.series_root and (args.mode != 'cluster' or args.migration_bench):
         parser.error('--series-root requires cluster without --migration-bench')
     if (args.migration_large or args.block_verify) and not args.migration_bench:
@@ -873,6 +886,10 @@ def main():
                     if not args.upgrade_kernel:
                         parser.error('lifecycle needs --upgrade-kernel')
                 archive = initramfs(args, base, mode)
+                if args.live_rejoin is not None:
+                    from drbd_live import run_live
+                    run_live(base, guest, args, archive)
+                    return
                 if args.mode == 'drbd-vm':
                     drbd_runner(args, archive, base)
                 run(base, guest, args, archive)

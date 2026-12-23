@@ -3,11 +3,30 @@ set -eu
 bb=/bin/busybox
 if [ "${1:-}" = stop ]; then
     echo "HA-STOP $($bb cat /proc/sys/kernel/random/boot_id)"
+    if [ -f /writing ]; then
+        $bb touch /stop-writer
+        $bb timeout 5 /bin/busybox sh -c 'until [ -f /writer-done ]; do /bin/busybox sleep .02; done'
+        $bb rm /writing /stop-writer /writer-done
+    fi
+    $bb rm -f /unclean
     # Give the independent SSH start a window inside the running switch.
     $bb sleep 2
     $bb sync
     $bb reboot -f
 fi
+write_load() {
+    n=0
+    while [ ! -f /stop-writer ]; do
+        n=$((n+1))
+        for file in /transactions /db/transactions; do
+            echo "$boot $n" | $bb dd of="$file" oflag=append conv=notrunc,fsync 2>/dev/null
+        done
+        echo "HA-TX $boot $n committed"
+        $bb sleep .25
+    done
+    echo "HA-DRAIN $boot $n committed"
+    $bb touch /writer-done
+}
 $bb mount -t proc proc /proc
 $bb mount -t sysfs sysfs /sys
 $bb ip route add 169.254.169.254/32 dev eth0
@@ -24,11 +43,24 @@ if [ -b /dev/vdb ]; then
     fi
     # The driver retains each boot ID outside the cluster. Never repair a
     # missing ledger by copying it from the other volume.
+    # Only the takeover boot follows a hard power cut. Read back its files
+    # on the next clean boot, before reporting readiness.
+    if [ -f /unclean ]; then
+        $bb touch /writing
+    elif [ -f /transactions ] || [ -f /db/transactions ]; then
+        root=$($bb sha256sum /transactions)
+        db=$($bb sha256sum /db/transactions)
+        echo "HA-READBACK $boot ${root%% *} ${db%% *}"
+    fi
+    $bb touch /unclean
     echo "$boot" >>/ledger
     echo "$boot" >>/db/ledger
     $bb sync
     root=$($bb sha256sum /ledger)
     db=$($bb sha256sum /db/ledger)
     echo "HA-ACK $boot $mac ${root%% *} ${db%% *}"
+    if [ -f /writing ]; then
+        write_load &
+    fi
 fi
 echo "srv-boot: {\"nonce\":\"$nonce\"}"

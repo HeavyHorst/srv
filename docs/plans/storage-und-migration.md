@@ -736,6 +736,101 @@ Der erste Aufruf mit neuer ID reserviert die gestoppte VM. `isolated` erlaubt de
 2. `ssh srv-b ha rejoin pg --generation 8 --request-id ID` gleicht beide Journale und die Geräteidentitäten ab. A entzieht alte Startrechte dauerhaft, auch gegenüber einer zurückgespielten SQLite-Datenbank, und bestätigt Generation 8 als Secondary. B bleibt Besitzer. Hostweite Sperren erst lockern, wenn alle betroffenen Ressourcen gesichert sind. Wo möglich nur die geprüfte Ressource verbinden.
 3. Vor dem ersten möglichen Überschreiben die Richtung B nach A nachweisen. Bei unklarer Abstammung, divergierenden Daten oder falscher Richtung beide Kopien getrennt erhalten. Kein automatisches Verwerfen. Erst nach vollständigem Resync und Prüfung aller Volumes auf beiden Hosts den Normalbetrieb freigeben. Ein Rückwechsel erfordert einen neuen `ha switch`.
 
+#### 6.3d.4a: Live-Rejoin ohne zweiten Gaststopp (Plan)
+
+**Ziel:** Nach der Notübernahme bedient dieselbe Firecracker-Instanz auf B weiter Anfragen, während A als Secondary zurückkehrt. Nur A bootet in Wartung. B bleibt Primary und behält die Besitzgeneration. Es gibt weder eine zweite Promotion noch einen automatischen Rückwechsel. „Live“ bedeutet hier: srv stoppt, pausiert und startet den Gast nicht. DRBD kann einzelne Schreibzugriffe verzögern oder bei Quorumverlust das I/O anhalten.
+
+**Vorschlag für die erste Freigabe:** `ha rejoin … --live` nur für eine bereits laufende VM und einen eindeutig belegten Disk-Satz. Der bisherige Befehl bleibt für gestoppte Gäste unverändert. Keine automatische Umschaltung auf einen Gaststopp. Erst die Ausfalltests entscheiden, ob der Live-Pfad später Standard werden kann. Kein neuer Dienst, kein `srv-front`, keine RAM-Kopie und keine LVM-Snapshots unter einem schreibenden DRBD-Gerät.
+
+##### Was der Treiber übernimmt und was srv nachweisen muss
+
+| DRBD 9.2.21 | Konsequenz für srv |
+| --- | --- |
+| [Überlappende Anwendungs- und Resync-Zugriffe](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_receiver.c#L2947-L2983) können aufeinander warten. [Der Treiber stellt zurückgestellte Anfragen erneut zu](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_req.c#L2392-L2417). | B schreibt ausschließlich über die bereits geöffneten DRBD-Geräte. Die laufende Replikation und die Reihenfolge der Schreibzugriffe bleiben Aufgabe des Kernels. Latenz unter Last messen. |
+| [Der Handshake](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_receiver.c#L6152-L6204) kann bei geänderten UUIDs erneut verbinden. [Die direkte Bitmap-Beziehung](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_receiver.c#L6323-L6346) liefert eine Richtung, aber die endgültige Strategie hängt auch vom Disk-Zustand ab. | `get-gi` ist keine atomare Connect-Freigabe. Vor dem ersten Connect müssen alle Volumes die Vorprüfung bestehen. Im Pilot die tatsächliche Kernelentscheidung einschließlich der Zeit zwischen letzter Beobachtung und Connect prüfen. Nachträgliches Polling kann kein Überschreiben verhindern. |
+| [Gleiche UUIDs](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_receiver.c#L6234-L6273) beweisen keine gleichen Daten. [Der Schutz eines Primary vor der Zielrolle](https://github.com/LINBIT/drbd/blob/drbd-9.2.21/drbd/drbd_receiver.c#L7329-L7364) greift nur unter bestimmten Bedingungen. | Weder die Rolle noch Quorum allein genügen. Effektive Optionen auf allen Verbindungen prüfen: Protokoll C, Single-Primary, kein Auto-Promote, `rr-conflict disconnect`, alle `after-sb-*` auf `disconnect`, keine automatische Konfliktauflösung. Keine Force-, Invalidate- oder Discard-Befehle. Fehlt der Nachweis, bleibt A isoliert. |
+
+##### Zulassung pro Volume, Entscheidung pro VM
+
+Die bisherige [Abstammungsprüfung](../../internal/vmrunner/ha_lineage.go) aufteilen: Identität und Topologie, Generationen, optionaler Inhaltsvergleich. Erst Metadaten beider Seiten lesen, dann nur die erforderlichen Volumes vergleichen. Heute liest A bei leerer eigener Bitmap auch dann die komplette Disk, wenn B eine eindeutige Änderung meldet. Die Optimierung darf nie den Gleichheitsnachweis ersetzen.
+
+1. A bleibt ohne Verbindungen, ohne Gast und ohne offene Nutzdatenzugriffe. Erlaubt sind nur die bisherigen Secondary-Zustände und eine leere Bitmap-UUID Richtung B. B muss lokal auf **jedem** Volume `UpToDate`, mit Quorum, `Primary`, nicht suspendiert und mit dem erwarteten diskless Witness verbunden sein. Beide Seiten prüfen Zuordnung, Größe, Minor, LV-UUID, Konfiguration und GI-Flags. Auch abgehängte Volumes zählen.
+2. **Direktes Delta:** Die aktuellen UUIDs unterscheiden sich, Bs Bitmap-UUID für A entspricht As aktueller UUID und B meldet geänderte Blöcke. Die UUIDs ohne Rollenbit vergleichen. Auf B dürfen Schreibzähler und die Anzahl geänderter Blöcke fortschreiten. Keine ruhende Disk verlangen. Vor Connect erneut lesen und auf dieselbe Abstammung prüfen. Keine gemeinsame History als Ersatz. Keine Richtung aus einer einzelnen Zählerprobe ableiten.
+3. **Gleichheit:** Gleiche aktuelle UUIDs mit leeren Bitmap-UUIDs oder direkte Abstammung ohne geänderte Blöcke erfordern weiterhin den vollständigen Inhaltsvergleich. Im Pilot nur dann live zulassen, wenn sich ein unverändertes Leseintervall auf B zuverlässig nachweisen lässt. Über das aktive DRBD-Gerät lesen, niemals über das beschriebene Backing-LV. Vorher und nachher Geräteidentität, Generation, ausstehendes I/O, Schreib- und Discard-Aktivität prüfen. Zähler allein reichen ohne Nachweis ihrer Semantik nicht. Bei nicht belegbarer Stabilität, etwa bei laufenden Discards oder fehlendem Lesezugriff, vor der Reservierung `needs_stopped_rejoin` melden. Kein unbegrenztes Wiederholen. Ohne positiven Pilotbefund bleibt dieser Fall ausschließlich im gestoppten Pfad.
+4. **Konflikt:** Abweichende Hashes, Gegenrichtung, fremde Geräte oder ungeklärte Historie sperren den gesamten Satz. Auch ein späteres Dirty-Bit darf einen erkannten Datenkonflikt nicht heilen. Den Konflikt außerhalb von SQLite festhalten. Beide Kopien erhalten, Ports geschlossen lassen und manuell untersuchen. Ein Gaststopp beseitigt keinen Datenkonflikt.
+
+##### SSH-API und persistente Schritte
+
+Geplante Befehle auf B, nach denselben externen Abschalt-, Isolations- und Einschaltprüfungen wie in 6.3d.4:
+
+```text
+ssh srv-b ha rejoin --inventory
+ssh srv-b ha rejoin pg --generation 8 --request-id ID --live
+ssh srv-b ha operation ID
+# Erst bei isolated die Ports dieser Ressource zu B und Witness öffnen.
+ssh srv-b ha rejoin pg --generation 8 --request-id ID --live --connect
+```
+
+`--live` bindet den Modus an den Auftrag. Die erste Form darf auch bei verlorener Antwort niemals verbinden. Nur `--connect` mit derselben ID setzt einen bestätigten Live-Auftrag fort. Bei unbekannten Optionen oder älteren Peers vor dem ersten schreibenden Schritt ablehnen. `ha status` zeigt B weiterhin als Besitzer, getrennt davon Schritt, blockierendes Volume, Grund und verbleibende KiB pro Volume. Fehlende Messwerte sind unbekannt, nicht null. Nur aktuelle Runner-Belege erlauben einen Übergang.
+
+| Schritt | Dauerhafte Wirkung und Verhalten nach Abbruch |
+| --- | --- |
+| Vorprüfung | Alle drei Knoten bestätigen Modus, Inventar, Vorgänger und Boot. B bestätigt den laufenden Startversuch. A darf für die Prüfung bereits isoliert als Secondary angehängt werden, aber erst nach Entzug alter Startrechte unter der Wartungssperre. Dazu die heutige Kopplung von Attach und Besitzerreservierung lösen. B behält bis zur Zulassung seinen bisherigen Beleg. Bei Abbruch vor Reservierung muss der gestoppte Weg denselben isolierten Zustand übernehmen können. |
+| `reserved` | B bindet Auftrag, Vorgänger, Generation, Topologie, Disk-Satz, drei Boot-IDs und Startversuch. SQLite und Runner sperren neue Starts und konkurrierende Änderungen. Der bestehende Prozess bleibt unberührt. Bei Teilfortschritt nur denselben Auftrag vervollständigen. |
+| `isolated` | Alle Richtungsnachweise liegen vor. Der Betreiber darf nur die Ports dieser Ressource öffnen. `--connect` prüft alles erneut. Ändert sich der Fall vor dem Connect, keine alte Freigabe verwenden. |
+| `connecting` | A speichert die Freigabe vor dem ersten Connect. Jeder Wiederanlauf prüft alle drei Boots und die gebundene Ressource, auch zwischen Daten- und Witness-Verbindung. Nur fehlende Pfade verbinden. Kein erneutes isoliertes Attach und keine Gegenrichtung zulassen. |
+| `syncing` | Aus `connecting` und dem aktuellen DRBD-Status abgeleitet, kein zweites Fortschrittsjournal. B darf Quelle, A Ziel sein. Bereits fertige Volumes dürfen `Established` melden. Die Instanzsperre nicht über den gesamten Resync halten. Nach begrenzter Wartezeit Fortschritt zurückgeben. Wiederholung oder Dienstneustart setzt denselben Auftrag fort. |
+| `owned` / `standby` | Erst nach vollständiger Synchronisierung aller Volumes auf A und B, `Established`, beidseitig `UpToDate`, Quorum und bestätigtem Witness in der Reihenfolge A, Witness, B abschließen. Kein globales Warten auf leere Gast-I/O-Queues. Ein verlorener Abschluss lässt sich aus passenden Runner-Belegen nachtragen. Erst alle Standbys zusammen erlauben A den normalen Dienststart. |
+
+##### Umsetzung in kleinen, prüfbaren Schritten
+
+1. **6.3d.4a.1 – Machbarkeit ohne Produktänderung.** In [DRBD-QEMU](../../test/qemu/drbd_vm.py) und [HA-Cluster](../../test/qemu/ha_cluster.py) laufende Schreiblast über Root und Datenvolume erzeugen. Erkunden, ob normale Verbindung bei direkter Abstammung unter allen zugelassenen Zuständen nur B → A zulässt. Kernel-Strategie, Rollen, erste Schreibzugriffe und extern bestätigte Transaktionen erfassen. UUID-Wechsel im Handshake erzwingen. Gleichheitsfall separat prüfen. Wenn die Richtung vor dem ersten Schreibzugriff nicht gesichert ist, diesen Fall nicht freigeben.
+2. **6.3d.4a.2 – Runner.** [Rejoin](../../internal/vmrunner/ha_rejoin.go), [DRBD-Prüfung](../../internal/vmrunner/ha_drbd_check.go) und [Geräteprüfung](../../internal/vmrunner/block_linux.go) um den exakt belegten laufenden Besitzer ergänzen. Statt `storageIdleLocked` nur auf B für diesen Auftrag die Startquittung, Boot-ID, Prozessidentität und offenen Geräte des konkreten Firecracker-Prozesses prüfen. Fremde Öffner, vertauschte Minors oder unklare PID ablehnen. Keine pauschale Ausnahme für offene Geräte. Vorhandene Prüfungen für A, den Witness und gestoppte VMs beibehalten.
+3. **6.3d.4a.3 – Journal und Koordinator.** [Store](../../internal/store/ha_rejoin.go), [Service](../../internal/service/ha_rejoin.go), Peer-RPC und Status gemeinsam erweitern. Modus und Laufzeitbeleg im versionierten Auftragsinhalt speichern. Altaufträge bleiben gestoppt. Die laufende VM darf die Sperre überleben, der Beleg darf keinen neuen Start erlauben. `switch`, `disable`, `purge`, `recover`, zweite Übernahme, konkurrierende Backups und automatische Neustarts ablehnen. Backup-Reihe und fällige Jobs erhalten. Statusabfragen und einen expliziten Gaststopp ermöglichen. Kein neuer Scheduler.
+4. **6.3d.4a.4 – Fehler und Rückweg.** Vor `connecting` mit nachgewiesen geschlossenen Pfaden und unveränderten Boots denselben Auftrag nach explizitem Gaststopp kontrolliert auf die strengere Prüfung aus 6.3d.4 umstellen. Keine alten Startrechte auf A wiederherstellen. Ab `connecting` niemals zurückrollen: bei Gastende ohne Neustart fertig synchronisieren, bei Linkverlust die vorhandene Richtung erneut prüfen. Bei Bootwechsel, unklarer Richtung oder Verlust von B keine automatische Übernahme auf A. DRBD entscheidet über laufendes I/O. Neue Starts bleiben bis zur manuellen Klärung gesperrt. Für ein Software-Downgrade zuerst alle Live-Aufträge abschließen.
+
+##### Abnahme vor der Freigabe
+
+- Beide Ausfallrichtungen mit zwei VMs, gemischten Volumes, unverändertem Volume und bewusst gedrosseltem Resync testen. Die externe Prüfinstanz muss erfolgreiche Gasttransaktionen **während** `SyncSource`/`SyncTarget` sehen. Vorher und nachher dieselbe Gast-Boot-ID, derselbe Startversuch und Firecracker-Prozess. Kein Pause-, Stop- oder Start-RPC durch den Rejoin. Anschließend geplant zurückwechseln und jedes bestätigte `fsync` auf beiden Disks gegen das externe Journal prüfen.
+- Dieselben Blöcke während des Resyncs überschreiben, verwerfen und erneut schreiben. Ersten Schreibzugriff zwischen beiden Prüfungen, leeres Delta, falsche Bitmap, abweichende Nutzdaten und ein einziges falsches Volume prüfen. Vor Freigabe null Connect-Aufrufe bei Ablehnung. Beide Kopien im Konfliktfall unverändert erhalten.
+- Antwortverlust und Prozessabbruch an jeder Journalgrenze, getrennte Daten- und Witness-Links, Neustart jedes Knotens, Gastende, veraltetes SQLite und zweite Request-ID abdecken. Zweimalige Recovery, nie zwei Startrechte. Die Tests aus 6.3d.4 unverändert als Kontrollgruppe behalten. Hegel um laufende Instanz versus neues Startrecht erweitern. Mutationen für fehlende Boot-, Öffner-, Richtungs- und Modusprüfungen ergänzen.
+- Baseline ohne Rejoin, gestoppten Rejoin und Live-Rejoin unter derselben Last vergleichen. Je fünf Läufe mit kleinen und großen Deltas. Längste Antwortlücke, p99 der Gast-`fsync`-Latenz, Dauer bis zur Redundanz, lokale Lesebytes und Netzbytes ausweisen. Im direkten Deltafall darf srv keine vollständige Disk lesen. Keine Latenzgarantie vor den Messungen. Vor Freigabe zwei unabhängige Reviews zu Datenrichtung und Recovery.
+
+##### 6.3d.4a.1: Messung am laufenden Gast
+
+Der [Pilot](../../test/qemu/drbd_live.py) läuft außerhalb des produktiven Rejoin-Pfads. Zwei QEMU-Datenhosts mit je zwei 128-MiB-Disks und ein diskless Witness verwenden DRBD 9.2.21, Protokoll C und einen auf 4 MiB/s pro Volume gedrosselten Empfänger. Der Firecracker-Gast schreibt alle 40 ms, soweit das I/O es zulässt. Er bestätigt eine Sequenznummer und einen zufälligen Wert erst nach `fsync` auf Root und Datenvolume. Nach dem Rollenwechsel liest ein neuer Gast beide Journale und prüft sie gegen die extern erfassten Bestätigungen.
+
+Je fünf Läufe pro Zeile, abwechselnd A und B als Quelle. Der Benchmark hängt den Standby sauber aus und isoliert wieder an. Er misst damit den Rejoin ohne die Zeit für Fencing, Notübernahme oder Wartungsboot. Zum vorgegebenen Delta je Disk kommen ext4-Metadaten und Gastschreibzugriffe hinzu. Bei der kleinen Last fällt insbesondere der erste Mount ins Gewicht.
+
+| Delta je Disk | Gast | Connect bis redundant | Größte ACK-Lücke bzw. Stopp bis erstes ACK | p99 `fsync` | Lokal gelesen | Netzwerk TX |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 MiB | live | 7,19 s | 0,46 s | 124,7 ms | 16,3 MiB | 20,5 MiB |
+| 4 MiB | gestoppt | 2,29 s | 8,31 s | 28,0 ms | 9,2 MiB | 9,8 MiB |
+| 40 MiB | live | 50,00 s | 1,89 s | 112,5 ms | 87,0 MiB | 124,1 MiB |
+| 40 MiB | gestoppt | 11,66 s | 25,87 s | 25,3 ms | 81,2 MiB | 85,8 MiB |
+
+Die Lückenspalte zeigt Maxima. Live misst die monotone Gastuhr den Abstand zweier ACKs. Beim Stopp misst der Treiber ab Stoppanforderung bis zum ersten beobachteten ACK nach Neustart, inklusive serieller Testausgaben und Journalprüfung. Alle anderen Spalten zeigen Mediane der fünf Messwerte. Das p99 nimmt pro Transaktion den langsameren der beiden `fsync`-Aufrufe, beim gestoppten Gast erst nach dem Neustart. In den 20 Vorläufen ohne Rejoin lag der Median der p99 bei 17,4 ms, die längste Lücke bei 0,34 s. Die Zähler der Quelle umfassen beide virtuellen Backing-Disks bzw. das gesamte ausgehende virtuelle Netz einschließlich Protokollverkehr. Der spätere Kontrollstart zählt nicht mit.
+
+**Abwägung:** Der laufende Gast verkürzt die Unterbrechung, verlängert aber das Zeitfenster mit nur einer aktuellen Kopie. Bei 40 MiB dauerte es im Median gut viermal so lange bis zur Redundanz. Die Messwerte aus verschachtelter Virtualisierung sind keine Latenzgarantie. Der direkte Pfad prüft Metadaten ohne Vollscan. Bei leerem Delta oder ungeklärter Richtung bleibt die bisherige Sperre erforderlich.
+
+##### 6.3d.4a.1: Was die Ausfälle belegen
+
+Bei harter Abschaltung in beiden Richtungen entschied DRBD für beide Volumes `source-use-bitmap` auf dem neuen Besitzer und `target-use-bitmap` auf dem Rückkehrer. Die vollständigen Geräte-Hashes stimmten nach dem Rückwechsel jeweils überein. Bei zwei Durchläufen der Ausfallmatrix lasen die Gäste insgesamt 7.304 Transaktionen zurück (1.759 und 1.795 im ersten, 1.845 und 1.905 im zweiten Durchlauf). Darunter waren alle extern bestätigten Einträge. Zwischen der letzten Abfrage und der Abschaltung können weitere Transaktionen auf beiden Disks angekommen sein.
+
+| Versuch | Beobachtung |
+| --- | --- |
+| Datenpfad während des Resyncs getrennt und erneut verbunden | Beide Volumes behielten ihre Richtung. Die Gast-Boot-ID und die Firecracker-PID blieben gleich. |
+| Witness-Link des Rückkehrers getrennt, danach Witness neu gestartet | Der Gast lief weiter. Erst nach Rückkehr des Witness und vollständigem Resync zählte der Test den Satz als redundant. |
+| Überschreiben, Discard und erneutes Schreiben | Auf beiden Disks lag die Testregion außerhalb des Dateisystems. Der Vergleich nach dem Resync schloss diese Blöcke ein. |
+| Gastende während des Resyncs | DRBD synchronisierte ohne Neustart fertig. Erst nach dem geplanten Wechsel startete der Prüfgast. |
+| Erneuter Ausfall eines Datenhosts | Nach Verlust des Besitzers blieb das unvollständige Ziel Secondary. Nach Verlust des Ziels schrieb der Besitzer weiter. Beide Neustartversuche hängten die alten Disks ohne Verbindung an. Der Test erteilte keine neue Startfreigabe. |
+| Erste 4 KiB während des UUID-Austauschs | Der Versuchsaufbau verzögerte die UUID-Nachricht des Peers. Die Besitzer-UUID wechselte, der alte Wert wurde Bitmap-UUID. DRBD synchronisierte das geänderte Volume vom Besitzer und meldete `no-sync` für das andere. Beide Gerätepaare waren danach gleich. Das belegt keine generelle Wiederholung des Handshakes. |
+| Gleichheit ohne Digest, danach nur ein geändertes Volume | `CheckHALineage` wies den Satz zuerst wegen Volume 0, dann wegen Volume 1 zurück. Der Handshake-Versuch mit anfangs identischen Testdisks ist eine getrennte Negativkontrolle. Falsche Bitmaps, vertauschte Volumes und leere direkte Deltas prüft der Go-Adapter mit synthetischen Eingaben. |
+
+Im [srv-Cluster](../../test/qemu/ha_cluster.py) lief die Last während der isolierten Rückkehr. Die SSH-API lehnte den Rejoin vor der Reservierung ab. Nach dem regulären Stopp, Rejoin und Rückwechsel stimmten 79 bzw. 93 Einträge auf beiden Disks mit dem externen Sollwert überein. Der Cluster prüft auch manipulierte Nutzdaten bei gleicher Generation, verlorene Antworten, zurückgespielte SQLite-Stände, alte Boot-Belege und neue Request-IDs. Diese Prüfungen betreffen weiterhin den **gestoppten** Pfad.
+
+**Entscheidung für den nächsten Schritt:** Nur direkte Abstammung mit positivem Delta auf jedem Volume als Kandidaten für 6.3d.4a.2 behandeln. Die Versuche liefern keinen stabilen Inhaltsnachweis unter konkurrierenden Schreibzugriffen. Ein unverändertes Volume erfordert daher weiterhin den gestoppten Weg. Die Tests für Startversuch, Modusbindung und Wiederaufnahme des Live-Auftrags folgen erst mit dem Runner und dem Journal. Der Pilot erteilt keine produktive Freigabe.
+
 #### 6.3d.5: Abnahme im bestehenden Cluster
 
 Den [HA-Cluster](../../test/qemu/ha_cluster.py) ohne `srv-front` in beiden Richtungen testen. Neben 6.9 gelten folgende Kontrollen:

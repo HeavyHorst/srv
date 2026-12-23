@@ -22,6 +22,42 @@ python3 test/qemu/run.py drbd-vm --kernel "$QEMU_KERNEL" --modules "$MODULE_DIR"
   --guest-kernel "$VMLINUX_A" --logs /tmp/srv-drbd-vm-logs
 ```
 
+## Live rejoin pilot
+
+Append `--live-rejoin 0` to the command above to run the isolated fault
+matrix instead of the regular suite. Use `--live-rejoin 5` to follow it with
+five rounds of four measurements each. Keep the serial logs. The pilot needs
+DRBD 9.2.21 and a static BusyBox with `blkdiscard`. It does not change the
+production runner's requirement to stop the guest before rejoin.
+
+The driver kills and reaps the original QEMU owner before normal promotion
+in both directions. The old host reuses its two disks with no connections.
+The driver checks effective conflict options and feeds real `get-gi` output
+and dirty counts into `CheckHALineage`. A guest commits a random token to
+both ext4 journals, overwrites hot blocks and reports each commit after two
+`fsync` calls. The observer checks progress between samples of `SyncSource`
+and `SyncTarget`, then compares the two devices by SHA-256 after guest stop
+and boots the other replica to verify the journal. The pre-crash observation
+is a prefix: commits can land after the last serial read.
+
+The two takeover runs also cover discard and rewrite outside the filesystems,
+a broken data link, a broken witness link and witness reboot. Separate runs
+stop the guest or kill either data host mid-sync. A rebooted host attaches
+in isolation, with no automatic promotion. Another control delays the peer's
+UUID packet on the private QEMU link until the first 4 KiB write changes the
+owner generation. This deliberate kernel experiment starts with identical
+disks. It does not authorize a live connection for unverified equal generations.
+Wrong bitmaps and swapped volumes are synthetic inputs to the Go checker.
+
+Each `RESULT` line compares a clean standby detach and reattach against a
+4.3-second baseline on the same owner. `size` is MiB written per disk before
+the trial. `delta_kib` also includes filesystem activity. `read` and `tx`
+are byte deltas on the owner's backing devices and network interface.
+`resync_s` starts at connect. `restart_s` includes the harness and journal
+replay until the first new ACK. `gap_ms` uses the guest's monotonic clock
+within one boot. `p99_ms` uses the slower `fsync` of each transaction. For
+a stopped trial `load` measures the new boot, not the outage.
+
 ## Runner round trip
 
 The three-node test drives the production runner's HTTP handlers in process.

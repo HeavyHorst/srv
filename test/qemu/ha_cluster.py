@@ -124,6 +124,7 @@ def run(base, guest, args, archive):
             digest = ledger_digest(name)
             require(root == db == digest, (host, name, ledger, acks))
             print('HA-LEDGER', host, name, ledger, digest, flush=True)
+            return logs
 
         def change(host, name, cmd, generation, race=False):
             request = str(uuid4())
@@ -213,6 +214,18 @@ def run(base, guest, args, archive):
                 require(obs['asset'] == asset and obs['power'] == power and obs['replication_paths_blocked'] and
                         (power == 'on' or obs['restart_inhibited']), obs)
 
+            writer = ledgers['alpha'][-1]
+            pid = inspect(target, 'alpha', 'ready')['firecracker_pid']
+
+            def progress(previous):
+                action(target, f'ha-marker alpha HA-TX {writer} {previous + 1} committed')
+                logs = ssh(target, 'logs alpha serial')
+                counts = re.findall(rf'HA-TX {writer} (\d+) committed', logs)
+                require(counts and int(counts[-1]) > previous, logs)
+                require(inspect(target, 'alpha', 'ready')['firecracker_pid'] == pid, pid)
+                print('HA-TX', target, writer, pid, counts[-1], flush=True)
+                return int(counts[-1])
+
             inventory = query(target, 'ha rejoin --inventory')
             require(len(inventory) == len(generations) and
                     {op['name']: op['generation'] for op in inventory} == generations, inventory)
@@ -220,11 +233,14 @@ def run(base, guest, args, archive):
                 vm = op['name']
                 require(op['source'] == target and op['target'] == source and op['resource_id'] == resources[vm] and
                         op['phase'] == 'completed' and op['step'] == 'owned', op)
-                inspect(target, vm, 'stopped')
+                if vm != 'alpha':
+                    inspect(target, vm, 'stopped')
                 paths('-I', vm)
             check_power('off')
+            before = progress(0)
             node = boot(source, 2)
             node.until('WAIT-CONTROL')
+            during = progress(before)
             node.advance(control)
             enrolled = node.until('ENROLLED ').split()[1]
             require(enrolled == ids[hosts.index(source)], enrolled)
@@ -235,6 +251,28 @@ def run(base, guest, args, archive):
             check_power('on')
             error = ssh(source, 'start alpha', fail=True)
             require('HA maintenance' in error, error)
+            # The live owner must refuse even a current generation, before
+            # reserving either journal or reconnecting the returning host.
+            live = str(uuid4())
+            error = ssh(target, f'ha rejoin alpha --generation {generation + 1} --request-id {live}', fail=True)
+            require('stop the HA owner before rejoin' in error, error)
+            for host in (target, source):
+                require('no rows' in ssh(host, 'ha operation ' + live, fail=True), live)
+            action(source, 'ha-isolated')
+            paths('-C', 'alpha')
+            confirmed = progress(during)
+            ssh(target, 'stop alpha')
+            inspect(target, 'alpha', 'stopped')
+            logs = ssh(target, 'logs alpha serial')
+            drained = re.findall(rf'HA-DRAIN {writer} (\d+) committed', logs)
+            require(len(drained) == 1 and int(drained[0]) >= confirmed, logs)
+            # Each cumulative ACK covers exactly the boot-bound prefix 1..n.
+            digest = hashlib.sha256()
+            for seq in range(1, int(drained[0]) + 1):
+                digest.update(f'{writer} {seq}\n'.encode())
+            expected = digest.hexdigest()
+            print('HA-DRAIN', target, writer, drained[0], expected, flush=True)
+
             stale = ssh(target, f'ha rejoin alpha --generation {generation} --request-id {uuid4()}', fail=True)
             require('stale' in stale or 'generation' in stale, stale)
             owned(target, 'alpha', generation + 1)
@@ -350,7 +388,11 @@ def run(base, guest, args, archive):
             placement({'alpha': source, 'beta': target})
             for host, vm in ((source, 'alpha'), (target, 'beta')):
                 ssh(host, 'start ' + vm)
-                proof(host, vm)
+                logs = proof(host, vm)
+                if vm == 'alpha':
+                    marker = f'HA-READBACK {ledgers[vm][-1]} {expected} {expected}'
+                    require(marker in logs, logs)
+                    print(marker, flush=True)
 
         def lose_owner(source, target, name, generation):
             request = str(uuid4())
@@ -452,7 +494,6 @@ def run(base, guest, args, archive):
             check_restore(target)
             ssh(target, 'start ' + name)
             proof(target, name)
-            ssh(target, 'stop ' + name)
             rejoin(source, target, generation)
             print('PASS ha-cluster takeover', takeover, flush=True)
 

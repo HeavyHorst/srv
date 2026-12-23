@@ -548,6 +548,14 @@ and compares both replicas byte for byte. Cases include an outstanding write,
 one-way network loss and a paused standby. Two cases repeat the promotion
 request after rebooting B and the witness.
 
+For the separate [live rejoin pilot](../../test/qemu/drbd-vm.md#live-rejoin-pilot),
+append `--live-rejoin 0` to the `drbd-vm` command for the fault matrix or
+`--live-rejoin 5` for the matrix and 20 benchmark runs. Use a separate log
+directory and run one cluster at a time. The pilot drives DRBD directly.
+The `ha-cluster` takeover runs exercise the current SSH API instead: the
+owner must keep writing during the isolated return and reject rejoin until
+the operator stops the guest.
+
 ### Orb cold storage across host restarts
 
 Use the same nested KVM setup with one guest kernel that supports virtio-vsock.

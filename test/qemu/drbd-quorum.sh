@@ -13,6 +13,7 @@ mkdir -p /var/lib/drbd /var/lock /var/run/drbd
 [ ! -e /etc/drbd.conf ]
 if [ ! -f /fc ]; then /ha-inventory "$node" empty; fi
 cp /drbd-ha.conf /etc/drbd.conf
+if [ -f /drbd-live.sh ]; then exec /bin/sh /drbd-live.sh "$node" "${peer:-}"; fi
 if [ ! -f /fc ]; then
     # Only the foreign resource is active; pilot is still just a config file.
     drbdsetup new-resource foreign 0

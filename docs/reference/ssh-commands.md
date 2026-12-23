@@ -542,8 +542,10 @@ Do not attempt a normal handoff, reboot recovery or conversion to local disks.
 
 ### Return the old host as a standby
 
-Use a maintenance window. B stays Primary, but the VM must be stopped while
-srv checks the disks and waits for resync. Use a direct admin connection to B.
+Use a direct admin connection to B. By default the VM must be stopped while
+srv checks the disks and waits for resync. To keep an eligible guest running,
+follow the same host isolation steps and use [live rejoin](#live-rejoin)
+instead of steps 4 and 5 for that guest. B stays Primary in both modes.
 The management commands below run on the independent management node. They
 check your external controls. They do not install firewall rules, power on A
 or send an authorization to srv.
@@ -593,8 +595,51 @@ or send an authorization to srv.
    Stop all three srv services on A, remove the marker, then restart the
    network helper, VM runner and srv on the same boot. The runner checks
    the saved inventory and synchronized volumes before enabling guest APIs.
-   Only then release host-wide restrictions. Start guests explicitly on B.
+   Only then release host-wide restrictions. Start stopped guests explicitly on B.
    A later move to A requires a separate `ha switch`.
+
+### Live rejoin
+
+Keep A in maintenance and its replication ports blocked as described above.
+Use the same srv and runner version on both data hosts and the witness. Save
+one request ID per VM. For a running guest on B:
+
+```bash
+id=$(uuidgen)
+ssh b ha rejoin pg --generation 8 --request-id "$id" --live
+ssh b ha operation "$id"
+```
+
+Only `isolated` authorizes opening this resource's paths to B and the witness.
+Repeating `--live` alone never connects. At `reserved`, repeat it with the
+same ID. If `needs_stopped_rejoin` occurs **before reservation**, confirm
+there is no operation for that ID, keep A isolated and use the stopped
+procedure with a new ID. Every disk, including detached disks, needs a direct
+bitmap relationship and a positive delta. A conflicting history requires
+manual investigation, even if the guest is stopped.
+
+After opening only the approved paths, run:
+
+```bash
+ssh b ha rejoin pg --generation 8 --request-id "$id" --live --connect
+ssh b -- --json ha status pg
+```
+
+While the journal says `connecting`, repeat the command with `--connect`
+until it returns `completed (owned)`. A status of `syncing` describes the
+current DRBD direction. `remaining_kib` is per volume; `unknown` is not zero.
+Status does not advance the operation. On A the journal stays at `isolated`
+while `rejoin_status` can already show `syncing` with `SyncTarget`.
+After a service restart use the same ID, mode, administrator and host boots.
+If B lost its reservation or reverted to `reserved`, repeat `--live` without
+`--connect` first. It can recover an existing authorization from the runner
+receipts. If it reports `connecting`, resume with `--live --connect`.
+Finish with step 6 above.
+
+The running guest keeps its disks. A plain `stop` remains possible, but if
+the guest exits before completion the operation stays fenced. This version
+cannot resume with a different process or convert a reserved live operation
+to stopped mode. Do not reboot, downgrade or force a promotion to clear it.
 
 ## Admin and host commands
 

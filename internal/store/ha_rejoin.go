@@ -6,7 +6,57 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 )
+
+type liveRejoin struct {
+	Version int `json:"version"`
+	Owner   struct {
+		RequestID string `json:"request_id"`
+		BootID    string `json:"boot_id"`
+		PID       int    `json:"pid"`
+		Ticks     uint64 `json:"ticks"`
+	} `json:"owner"`
+	Boots []string `json:"boots"`
+}
+
+func parseLiveRejoin(payload string) (*liveRejoin, error) {
+	var binding struct {
+		Live json.RawMessage `json:"live_rejoin"`
+	}
+	if err := json.Unmarshal([]byte(payload), &binding); err != nil {
+		return nil, err
+	}
+	if binding.Live == nil {
+		return nil, nil
+	}
+	var live liveRejoin
+	if err := json.Unmarshal(binding.Live, &live); err != nil {
+		return nil, err
+	}
+	o := live.Owner
+	if live.Version != 1 || o.RequestID == "" || o.PID <= 1 || o.Ticks == 0 ||
+		len(live.Boots) != 3 || slices.Contains(live.Boots, "") || !slices.Contains(live.Boots[:2], o.BootID) {
+		return nil, errors.New("invalid live HA rejoin identity")
+	}
+	return &live, nil
+}
+
+// The runner verifies process ticks. SQLite binds the same ready start attempt.
+func (live *liveRejoin) checkOwner(ctx context.Context, tx *sql.Tx, op HAOperation) error {
+	var matches bool
+	o := live.Owner
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM instances WHERE id=? AND name=?
+		AND kind='vm' AND state='ready' AND deleted_at IS NULL AND start_request_id=? AND start_boot_id=? AND firecracker_pid=?)`,
+		op.InstanceID, op.Name, o.RequestID, o.BootID, o.PID).Scan(&matches)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return errors.New("live HA rejoin owner start changed")
+	}
+	return nil
+}
 
 // Only the displaced owner missed the generation change during takeover.
 func (previous HAOperation) rejoinResult(owner string) (HAOperation, error) {
@@ -34,6 +84,12 @@ func (s *Store) BeginHARejoin(ctx context.Context, previous HAOperation, id, act
 	if err != nil {
 		return HAOperation{}, err
 	}
+	live, err := parseLiveRejoin(payload)
+	if err != nil {
+		return HAOperation{}, err
+	}
+	localOwner := op.Step == "owned"
+	op.LiveRejoin = live != nil
 	op.ID, op.Actor, op.Payload = id, actor, payload
 	op.Action, op.Phase, op.Step = "rejoin", "running", "reserved"
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -50,6 +106,11 @@ func (s *Store) BeginHARejoin(ctx context.Context, previous HAOperation, id, act
 	current, err := readHA(tx.QueryRowContext(ctx, selectHA+`WHERE id=(SELECT operation_id FROM ha_bindings WHERE resource_id=? AND name=? AND instance_id=?)`, op.ResourceID, op.Name, op.InstanceID))
 	if err != nil || current != previous {
 		return HAOperation{}, errors.Join(err, errors.New("stale HA rejoin predecessor"))
+	}
+	if live != nil && localOwner {
+		if err := live.checkOwner(ctx, tx, op); err != nil {
+			return HAOperation{}, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE ha_bindings SET operation_id=? WHERE operation_id=?`, id, previous.ID); err != nil {
 		return HAOperation{}, err
@@ -68,17 +129,45 @@ func (s *Store) MarkHAIsolated(ctx context.Context, op HAOperation) (HAOperation
 	return s.advanceHA(ctx, op, "isolated", "running", op.Payload, true)
 }
 
+// RestoreHAConnecting repairs a rolled-back owner journal after all three
+// runners confirm the peer already consumed the connect authorization.
+func (s *Store) RestoreHAConnecting(ctx context.Context, op HAOperation) (HAOperation, error) {
+	if op.Action != "rejoin" || !op.LiveRejoin || op.Step != "reserved" || (op.Phase != "running" && op.Phase != "recovery_required") {
+		return HAOperation{}, errors.New("no reserved live HA rejoin")
+	}
+	return s.advanceHA(ctx, op, "connecting", "running", op.Payload, true)
+}
+
+// MarkHAConnecting records the owner's explicit authorization to connect.
+func (s *Store) MarkHAConnecting(ctx context.Context, op HAOperation) (HAOperation, error) {
+	if op.Action != "rejoin" || !op.LiveRejoin || op.Step != "isolated" || (op.Phase != "running" && op.Phase != "recovery_required") {
+		return HAOperation{}, errors.New("no isolated live HA rejoin")
+	}
+	return s.advanceHA(ctx, op, "connecting", "running", op.Payload, true)
+}
+
 // CompleteHARejoin records a verified resync without changing the owner.
 func (s *Store) CompleteHARejoin(ctx context.Context, op HAOperation, step string) (HAOperation, error) {
-	if op.Action != "rejoin" || op.Step != "isolated" || (op.Phase != "running" && op.Phase != "recovery_required") {
-		return HAOperation{}, errors.New("no isolated HA rejoin")
+	from := "isolated"
+	if op.LiveRejoin && step == "owned" {
+		from = "connecting"
+	}
+	if op.Action != "rejoin" || op.Step != from || (op.Phase != "running" && op.Phase != "recovery_required") {
+		return HAOperation{}, errors.New("HA rejoin not ready for completion")
 	}
 	return s.advanceHA(ctx, op, step, "completed", op.Payload, true)
 }
 
 // Both hosts can have an owned predecessor. Derive the local role from
 // the bound predecessor and the surviving owner, not from VM presence.
-func checkHARejoin(ctx context.Context, tx *sql.Tx, next HAOperation, local bool) error {
+func checkHARejoin(ctx context.Context, tx *sql.Tx, op, next HAOperation, local bool) error {
+	live, err := parseLiveRejoin(op.Payload)
+	if err != nil || (live != nil) != op.LiveRejoin {
+		return errors.New("invalid HA rejoin mode")
+	}
+	if next.Phase == "recovery_required" || live == nil && next.Phase != "completed" {
+		return nil
+	}
 	prior, err := readHA(tx.QueryRowContext(ctx, selectHA+`WHERE id=(SELECT previous_id FROM ha_operations WHERE id=?)`, next.ID))
 	if err != nil {
 		return err
@@ -86,6 +175,17 @@ func checkHARejoin(ctx context.Context, tx *sql.Tx, next HAOperation, local bool
 	want, err := prior.rejoinResult(next.Source)
 	if err != nil {
 		return err
+	}
+	if live != nil && want.Step == "owned" {
+		if err := live.checkOwner(ctx, tx, op); err != nil {
+			return err
+		}
+	}
+	if next.Phase != "completed" {
+		if next.Step == "connecting" && want.Step != "owned" {
+			return errors.New("only the live HA owner can authorize connection")
+		}
+		return nil
 	}
 	if next.Step != want.Step || next.Generation != want.Generation || next.Target != want.Target {
 		return errors.New("invalid HA rejoin completion")

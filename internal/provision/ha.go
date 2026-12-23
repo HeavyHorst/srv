@@ -337,6 +337,12 @@ func (p *Provisioner) checkHATarget(ctx context.Context, data []byte, verifyStor
 }
 
 func (p *Provisioner) localHA(ctx context.Context, inst model.Instance) (store.HAOperation, error) {
+	return p.localHABinding(ctx, inst, false)
+}
+
+// A pending live rejoin covers only observation and plain shutdown of the
+// original attempt. Never use that exception for starts or disk access.
+func (p *Provisioner) localHABinding(ctx context.Context, inst model.Instance, existingRuntime bool) (store.HAOperation, error) {
 	op, err := p.store.HAForName(ctx, inst.Name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.HAOperation{}, nil
@@ -344,10 +350,36 @@ func (p *Provisioner) localHA(ctx context.Context, inst model.Instance) (store.H
 	if err != nil {
 		return op, err
 	}
-	if op.Step != "owned" || op.Phase != "completed" || op.InstanceID != inst.ID || op.Name != inst.Name || op.Source != p.cfg.Hostname || op.ResourceID == "" || op.Generation < 1 {
+	owned := op.Step == "owned" && op.Phase == "completed"
+	if op.InstanceID != inst.ID || op.Name != inst.Name || op.Source != p.cfg.Hostname || op.ResourceID == "" || op.Generation < 1 ||
+		!owned && !(existingRuntime && liveRejoinRuntime(op, inst)) {
 		return op, fmt.Errorf("HA operation %s does not grant local ownership", op.ID)
 	}
 	return op, nil
+}
+
+func liveRejoinRuntime(op store.HAOperation, inst model.Instance) bool {
+	if op.Action != "rejoin" || !op.LiveRejoin || (op.Phase != "running" && op.Phase != "recovery_required") ||
+		(op.Step != "reserved" && op.Step != "isolated" && op.Step != "connecting") || inst.KindName() != model.KindVM || inst.StopSaveState {
+		return false
+	}
+	var b struct {
+		Live struct {
+			Owner vmrunner.HALiveOwner `json:"owner"`
+		} `json:"live_rejoin"`
+	}
+	if json.Unmarshal([]byte(op.Payload), &b) != nil || b.Live.Owner.RequestID != inst.StartRequestID || b.Live.Owner.BootID != inst.StartBootID {
+		return false
+	}
+	switch inst.State {
+	case model.StateReady:
+		return inst.FirecrackerPID == b.Live.Owner.PID
+	case model.StateStopping:
+		return inst.FirecrackerPID == b.Live.Owner.PID || inst.FirecrackerPID == 0
+	case model.StateStopped:
+		return inst.FirecrackerPID == 0
+	}
+	return false
 }
 
 type haEnvelope struct {

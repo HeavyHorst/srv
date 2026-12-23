@@ -56,14 +56,7 @@ func (d haDRBD) connectRejoin(ctx context.Context) error {
 	if d.node < 0 || d.node > 1 || d.set.Source != 1-d.node {
 		return errors.New("only the returning data node may reconnect")
 	}
-	if err := d.inspect(ctx, "attached"); err != nil {
-		return err
-	}
-	out, err := blockCommand(ctx, "drbdsetup", "events2", "--now", d.name())
-	if err != nil {
-		return err
-	}
-	peers, err := d.rejoinPeers(out)
+	peers, err := d.missingRejoinPeers(ctx)
 	if err != nil {
 		return err
 	}
@@ -73,6 +66,25 @@ func (d haDRBD) connectRejoin(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (d haDRBD) missingRejoinPeers(ctx context.Context) ([]int, error) {
+	if err := d.inspect(ctx, "attached"); err != nil {
+		return nil, err
+	}
+	out, err := blockCommand(ctx, "drbdsetup", "events2", "--now", d.name())
+	if err != nil {
+		return nil, err
+	}
+	return d.rejoinPeers(out)
+}
+
+func targetReplication(state string) bool {
+	switch state {
+	case "StartingSyncT", "WFBitMapT", "WFSyncUUID", "SyncTarget":
+		return true
+	}
+	return false
 }
 
 func (d haDRBD) rejoinPeers(out string) ([]int, error) {
@@ -85,9 +97,8 @@ func (d haDRBD) rejoinPeers(out string) ([]int, error) {
 	}
 	r := inv.Resources[0]
 	for _, v := range r.Volumes {
-		switch v.Peers[d.set.Source].Replication {
-		case "Off", "Established", "StartingSyncT", "WFBitMapT", "WFSyncUUID", "SyncTarget", "PausedSyncT":
-		default:
+		state := v.Peers[d.set.Source].Replication
+		if state != "Off" && state != "Established" && !targetReplication(state) {
 			return nil, fmt.Errorf("unexpected DRBD rejoin direction for volume %d", v.Number)
 		}
 	}

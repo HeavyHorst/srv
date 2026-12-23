@@ -77,6 +77,24 @@ func TestHAEvents(t *testing.T) {
 	}
 }
 
+func TestHAEventsRemainingKiB(t *testing.T) {
+	events := strings.NewReplacer(
+		"volume:1 replication:Off", "volume:1 replication:SyncTarget out-of-sync:4096",
+		"volume:0 replication:Off", "volume:0 replication:Established out-of-sync:0",
+		"volume:0 replication:Established", "volume:0 replication:Established out-of-sync:-1",
+	).Replace(haEvents)
+	inv, err := parseDRBDEvents(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []uint64{0, 4096} {
+		stats := inv.Resources[0].Volumes[i].OutOfSyncKiB
+		if got, ok := stats[1]; !ok || got != want || len(stats) != 1 {
+			t.Fatalf("volume %d: got %v, want only peer 1 with %d KiB", i, stats, want)
+		}
+	}
+}
+
 func TestHAPaths(t *testing.T) {
 	const extra = "exists path name:pilot peer-node-id:1 local:ipv6:[2001:0DB8::1]:65535 peer:ipv6:[2001:db8:0::2]:1 established:yes\n"
 	inv, err := parseDRBDEvents(strings.Replace(haEvents, "exists -", extra+"exists -", 1))

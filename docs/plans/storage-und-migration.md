@@ -736,7 +736,7 @@ Der erste Aufruf mit neuer ID reserviert die gestoppte VM. `isolated` erlaubt de
 2. `ssh srv-b ha rejoin pg --generation 8 --request-id ID` gleicht beide Journale und die Geräteidentitäten ab. A entzieht alte Startrechte dauerhaft, auch gegenüber einer zurückgespielten SQLite-Datenbank, und bestätigt Generation 8 als Secondary. B bleibt Besitzer. Hostweite Sperren erst lockern, wenn alle betroffenen Ressourcen gesichert sind. Wo möglich nur die geprüfte Ressource verbinden.
 3. Vor dem ersten möglichen Überschreiben die Richtung B nach A nachweisen. Bei unklarer Abstammung, divergierenden Daten oder falscher Richtung beide Kopien getrennt erhalten. Kein automatisches Verwerfen. Erst nach vollständigem Resync und Prüfung aller Volumes auf beiden Hosts den Normalbetrieb freigeben. Ein Rückwechsel erfordert einen neuen `ha switch`.
 
-#### 6.3d.4a: Live-Rejoin ohne zweiten Gaststopp (Plan)
+#### 6.3d.4a: Live-Rejoin ohne zweiten Gaststopp
 
 **Ziel:** Nach der Notübernahme bedient dieselbe Firecracker-Instanz auf B weiter Anfragen, während A als Secondary zurückkehrt. Nur A bootet in Wartung. B bleibt Primary und behält die Besitzgeneration. Es gibt weder eine zweite Promotion noch einen automatischen Rückwechsel. „Live“ bedeutet hier: srv stoppt, pausiert und startet den Gast nicht. DRBD kann einzelne Schreibzugriffe verzögern oder bei Quorumverlust das I/O anhalten.
 
@@ -761,7 +761,7 @@ Die bisherige [Abstammungsprüfung](../../internal/vmrunner/ha_lineage.go) aufte
 
 ##### SSH-API und persistente Schritte
 
-Geplante Befehle auf B, nach denselben externen Abschalt-, Isolations- und Einschaltprüfungen wie in 6.3d.4:
+Befehle auf B, nach denselben externen Abschalt-, Isolations- und Einschaltprüfungen wie in 6.3d.4:
 
 ```text
 ssh srv-b ha rejoin --inventory
@@ -839,7 +839,17 @@ Die erste Abfrage auf B liefert nur eine Beobachtung. B prüft die Abstammung er
 
 Nur ein direktes, positives Delta auf **jedem** Volume genügt, auch auf abgehängten Disks. Bei gleicher Generation oder leerem Delta meldet der Runner `needs_stopped_rejoin`. Er liest auf dem Live-Pfad keine Disk zum Inhaltsvergleich und stoppt den Gast nicht automatisch. Widersprüche sperren den Satz auch dann, wenn ein anderes Volume lediglich einen Inhaltsvergleich braucht.
 
-Das Runner-Journal bindet den Auftrag an den Vorgänger und den laufenden Startversuch. Eine Wiederholung kann weder den Modus noch den Prozess wechseln. Der Abschluss prüft den aktuellen DRBD-Zustand einmal pro Aufruf, damit die Namenssperre zwischen den Versuchen frei bleibt. Der [Dreiknotentest](../../test/qemu/ha_runner.go) steuert die Runner direkt. Die SSH-API verlangt bis zur Integration des Koordinators in 6.3d.4a.3 weiterhin einen gestoppten Gast. Der kontrollierte Rückweg und die Behandlung eines Gastendes folgen in 6.3d.4a.4.
+Das Runner-Journal bindet den Auftrag an den Vorgänger und den laufenden Startversuch. Eine Wiederholung kann weder den Modus noch den Prozess wechseln. Der [Dreiknotentest](../../test/qemu/ha_runner.go) steuert die Runner direkt.
+
+##### 6.3d.4a.3: Der Koordinator trennt Prüfung und Verbindungsfreigabe
+
+Der [SSH-Befehl](../reference/ssh-commands.md#live-rejoin) verlangt direkten Adminzugriff auf B. Alle drei Runner prüfen zuerst den Vorgänger auf ihrem jeweiligen Boot. A darf anschließend im Wartungsmodus die Geräte getrennt anhängen. Sein alter Startbeleg ist auf diesem Boot ungültig. Bis B die Richtung bestätigt, behalten beide Datenbanken ihre bisherigen Bindungen. Bei `needs_stopped_rejoin` vor der Reservierung kann der Betreiber daher den gestoppten Weg wählen.
+
+Bs Runner sperrt neue Starts, bevor das [SQLite-Journal](../../internal/store/ha_rejoin.go) `reserved` meldet. Der Beleg bindet den Auftrag an den Administrator, die drei Boot-IDs und den laufenden Startversuch. Fehlt der SQLite-Eintrag nach einem Abbruch, kann derselbe Administrator ihn mit derselben ID aus dem Runner-Beleg wiederherstellen. Ohne Live-Bindung gilt der bisherige gestoppte Ablauf.
+
+Der [Koordinator](../../internal/service/ha_rejoin.go) prüft vor dem ersten Connect die Abstammung erneut. Nur `--live --connect` mit derselben ID darf die Verbindung freigeben. Hat A diese Freigabe bereits dauerhaft vermerkt und steht B nach einer Datenbankwiederherstellung wieder auf `reserved`, prüft `--live` die Belege aller drei Runner und trägt `connecting` ohne Verbindungsaufruf nach. Während der Synchronisierung gibt der Befehl den Zwischenstand zurück und löst die VM-Sperre. `ha status` zeigt die verbleibenden KiB und die aktuelle Datenrichtung auf beiden Hosts. Kein Messwert ersetzt die Abschlussprüfung der Runner.
+
+Ein einfacher Gaststopp bleibt möglich. Endet der Gast vor dem Abschluss, blockiert der Auftrag weitere Starts. Der kontrollierte Rückweg und die Behandlung eines Gastendes folgen in 6.3d.4a.4.
 
 #### 6.3d.5: Abnahme im bestehenden Cluster
 

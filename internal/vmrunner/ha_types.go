@@ -52,24 +52,36 @@ type HALiveGrant struct {
 	Lineage     []HAGeneration `json:"lineage"`
 }
 
+// The coordinator can reconstruct a lost SQLite reservation only on the
+// original boots and for the administrator who requested it.
+type HALiveReservation struct {
+	Actor string    `json:"actor"`
+	Boots [3]string `json:"boots"`
+}
+
 type HARejoin struct {
-	Previous  string         `json:"previous"`
-	Resources []string       `json:"resources"`
-	Owner     []HAGeneration `json:"owner,omitempty"`
-	Returning []HAGeneration `json:"returning,omitempty"`
-	Live      *HALiveOwner   `json:"live,omitempty"`
-	Grant     *HALiveGrant   `json:"grant,omitempty"`
+	Reservation  *HALiveReservation `json:"reservation,omitempty"`
+	Version      int                `json:"version,omitempty"`
+	ExpectedBoot string             `json:"expected_boot,omitempty"`
+	Previous     string             `json:"previous"`
+	Resources    []string           `json:"resources"`
+	Owner        []HAGeneration     `json:"owner,omitempty"`
+	Returning    []HAGeneration     `json:"returning,omitempty"`
+	Live         *HALiveOwner       `json:"live,omitempty"`
+	Grant        *HALiveGrant       `json:"grant,omitempty"`
 }
 
 type HAResult struct {
-	Set         HASet          `json:"set"`
-	Step        string         `json:"step"`
-	Previous    string         `json:"previous_operation,omitempty"`
-	Digest      string         `json:"digest,omitempty"`
-	BootID      string         `json:"boot_id,omitempty"`
-	OwnerAbsent bool           `json:"owner_absent,omitempty"`
-	Lineage     []HAGeneration `json:"lineage,omitempty"`
-	Grant       *HALiveGrant   `json:"grant,omitempty"`
+	RejoinVersion int                `json:"rejoin_version,omitempty"`
+	Reservation   *HALiveReservation `json:"reservation,omitempty"`
+	Set           HASet              `json:"set"`
+	Step          string             `json:"step"`
+	Previous      string             `json:"previous_operation,omitempty"`
+	Digest        string             `json:"digest,omitempty"`
+	BootID        string             `json:"boot_id,omitempty"`
+	OwnerAbsent   bool               `json:"owner_absent,omitempty"`
+	Lineage       []HAGeneration     `json:"lineage,omitempty"`
+	Grant         *HALiveGrant       `json:"grant,omitempty"`
 }
 
 type haLV struct {

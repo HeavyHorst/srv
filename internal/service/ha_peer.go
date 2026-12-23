@@ -25,7 +25,7 @@ func (a *App) callHA(ctx context.Context, node int, b haBinding) (vmrunner.HARes
 	peer := h.Witness
 	b.Backup = ""
 	if node == 2 {
-		b = haBinding{Request: vmrunner.HARequest{Action: b.Request.Action, Set: b.Request.Set, OperationID: b.Request.OperationID, Generation: b.Request.Generation, Rejoin: b.Request.Rejoin}}
+		b = haBinding{LiveRejoin: b.LiveRejoin, Request: vmrunner.HARequest{Action: b.Request.Action, Set: b.Request.Set, OperationID: b.Request.OperationID, Generation: b.Request.Generation, Rejoin: b.Request.Rejoin}}
 	} else {
 		peer = h.Data[node]
 		if len(b.Request.Disks) != len(b.Request.Set.Sizes) {
@@ -103,14 +103,14 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	source := h.Data[q.Set.Source]
 	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
 	rejoin := strings.HasPrefix(q.Action, "rejoin-")
-	if q.Rejoin != nil && (q.Rejoin.Live != nil || q.Rejoin.Returning != nil || q.Rejoin.Grant != nil) {
-		return res, errors.New("live rejoin requires coordinator support")
+	if q.Rejoin != nil && !b.validPeerRejoin(a.cfg.IsWitness()) {
+		return res, errors.New("invalid peer rejoin proof")
 	}
 	if rejoin != (q.Rejoin != nil) || !a.cfg.IsWitness() && a.haMaintenance != rejoin {
 		return res, errors.New("HA peer maintenance mode mismatch")
 	}
 	switch q.Action {
-	case "rejoin-preflight", "rejoin-isolate", "rejoin-resume", "rejoin-connect", "rejoin-finish":
+	case "rejoin-preflight", "rejoin-probe", "rejoin-isolate", "rejoin-resume", "rejoin-connect", "rejoin-finish":
 		if h.ManagementNodeID == "" {
 			return res, errors.New("rejoin requires fencing")
 		}

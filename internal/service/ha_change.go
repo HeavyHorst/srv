@@ -21,13 +21,14 @@ import (
 )
 
 type haBinding struct {
-	Request  vmrunner.HARequest `json:"request"`
-	Config   json.RawMessage    `json:"config,omitempty"`
-	Backup   string             `json:"backup,omitempty"`
-	Digest   string             `json:"digest,omitempty"`
-	Running  bool               `json:"running,omitempty"`
-	Release  string             `json:"release_boot,omitempty"`
-	Previous string             `json:"previous_operation,omitempty"`
+	LiveRejoin *liveRejoin        `json:"live_rejoin,omitempty"`
+	Request    vmrunner.HARequest `json:"request"`
+	Config     json.RawMessage    `json:"config,omitempty"`
+	Backup     string             `json:"backup,omitempty"`
+	Digest     string             `json:"digest,omitempty"`
+	Running    bool               `json:"running,omitempty"`
+	Release    string             `json:"release_boot,omitempty"`
+	Previous   string             `json:"previous_operation,omitempty"`
 }
 
 func haOperationResult(req commandRequest, op store.HAOperation) (commandResult, error) {
@@ -38,7 +39,11 @@ func haOperationResult(req commandRequest, op store.HAOperation) (commandResult,
 	if op.Action == "switch" || op.Action == "takeover" && (op.Step == "promoting" || op.Step == "owned") {
 		from, to = to, from
 	}
-	return commandResult{stdout: fmt.Sprintf("%s: %s %s %s -> %s, resource %s generation %d: %s (%s)\n", op.ID, op.Action, op.Name, from, to, op.ResourceID, op.Generation, op.Phase, op.Step)}, nil
+	action := op.Action
+	if op.LiveRejoin {
+		action = "live rejoin"
+	}
+	return commandResult{stdout: fmt.Sprintf("%s: %s %s %s -> %s, resource %s generation %d: %s (%s)\n", op.ID, action, op.Name, from, to, op.ResourceID, op.Generation, op.Phase, op.Step)}, nil
 }
 
 func (a *App) changeHA(ctx context.Context, actor string, args []string) (op store.HAOperation, err error) {
@@ -123,6 +128,7 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 			return op, errors.New("HA binding unavailable or changed")
 		}
 	}
+	b.LiveRejoin = nil
 	if action == "switch" || action == "recover" {
 		return a.transitionHA(ctx, inst, previous, b, id, actor, action)
 	}

@@ -54,6 +54,8 @@ def prepare_cluster(base, root, bench, large, *, ha=False):
                        env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'})
     if ha:
         shutil.copy2(Path(__file__).with_name('ha-guest.sh'), inner / 'boot')
+        if os.environ.get('SRV_HA_LIVE') == '1':
+            (inner / 'ha-live').touch()
     else:
         shutil.copy2(Path(__file__).with_name('cluster-guest.sh'), inner / 'boot')
         # Incompressible shared extents make resending a base measurable on the wire.

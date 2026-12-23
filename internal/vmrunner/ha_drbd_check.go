@@ -119,6 +119,8 @@ func (d haDRBD) checkShow(out string) error {
 
 var errAlreadyPrimary = errors.New("DRBD owner already primary")
 var errOwnerAbsent = errors.New("DRBD owner disconnected")
+var errRejoinSyncing = errors.New("DRBD rejoin target synchronizing")
+var errRejoinNegotiating = errors.New("DRBD rejoin connections negotiating")
 
 func (d haDRBD) checkEvents(out, phase string) error {
 	inv, err := parseDRBDEvents(out)
@@ -135,6 +137,17 @@ func (d haDRBD) checkEvents(out, phase string) error {
 	// name the new owner and require the old owner to remain disconnected.
 	absent := -1
 	switch phase {
+	case "live-target":
+		if d.node != 1-d.set.Source || r.Role != "Secondary" {
+			return errors.New("expected returning DRBD secondary")
+		}
+		// connect is asynchronous; the isolated Secondary may still lack
+		// quorum. Wait for a strict snapshot, never report this as progress.
+		for _, state := range r.Connections {
+			if state == "Connecting" || state == "Unconnected" {
+				return errRejoinNegotiating
+			}
+		}
 	case "live-source":
 		if d.node != d.set.Source || d.node == 2 {
 			return errors.New("expected live DRBD owner")
@@ -181,13 +194,26 @@ func (d haDRBD) checkEvents(out, phase string) error {
 			return fmt.Errorf("unexpected DRBD peer %d state", peer)
 		}
 	}
+	syncing := false
 	for i, v := range r.Volumes {
-		if v.Number != i || v.Minor != d.set.Nodes[d.node].Minors[i] || strict && (v.Quorum != "yes" || v.Disk != disk(d.node)) || (v.Disk == "Diskless") != (d.node == 2) {
+		target := phase == "live-target" && targetReplication(v.Peers[d.set.Source].Replication)
+		localDisk := disk(d.node)
+		if target {
+			localDisk = "Inconsistent"
+			// During bitmap exchange DRBD can still show the old disk state.
+			if v.Peers[d.set.Source].Replication != "SyncTarget" && (v.Disk == "Consistent" || v.Disk == "Outdated") {
+				localDisk = v.Disk
+			}
+			syncing = true
+		}
+		if v.Number != i || v.Minor != d.set.Nodes[d.node].Minors[i] || strict && (v.Quorum != "yes" || v.Disk != localDisk) || (v.Disk == "Diskless") != (d.node == 2) {
 			return fmt.Errorf("unexpected DRBD volume %d state", i)
 		}
 		for peer, p := range v.Peers {
 			replication, state := "Established", disk(peer)
-			if peer == absent {
+			if target && peer == d.set.Source {
+				replication = p.Replication
+			} else if peer == absent {
 				replication, state = "Off", "DUnknown"
 			} else if phase == "live-source" && peer == 1-d.node && p.Disk == "Inconsistent" {
 				switch p.Replication {
@@ -232,10 +258,18 @@ func (d haDRBD) checkEvents(out, phase string) error {
 				return errors.New("unexpected DRBD client")
 			}
 		case "peer-device":
-			if strict && (fields["peer-client"] != drbdClient(peer) || fields["resync-suspended"] != "no") {
-				return errors.New("unexpected DRBD peer device")
+			// DRBD marks the diskless witness dependent while this volume
+			// receives data from its only diskful peer.
+			volume, err := strconv.Atoi(fields["volume"])
+			dependent := syncing && peer == 2 && fields["resync-suspended"] == "dependency" &&
+				err == nil && volume >= 0 && volume < len(r.Volumes) && targetReplication(r.Volumes[volume].Peers[d.set.Source].Replication)
+			if strict && (fields["peer-client"] != drbdClient(peer) || fields["resync-suspended"] != "no" && !dependent) {
+				return fmt.Errorf("unexpected DRBD peer %d volume %d client or resync suspension: %s", peer, volume, fields["resync-suspended"])
 			}
 		}
+	}
+	if syncing {
+		return errRejoinSyncing
 	}
 	if phase == "recover-owner" && r.Role == "Primary" {
 		return errAlreadyPrimary

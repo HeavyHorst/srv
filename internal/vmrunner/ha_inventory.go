@@ -50,6 +50,8 @@ type HAVolume struct {
 	Disk   string               `json:"disk"`
 	Quorum string               `json:"quorum"`
 	Peers  map[int]HAPeerVolume `json:"peers"`
+	// Optional statistics by peer. A missing measurement is not zero.
+	OutOfSyncKiB map[int]uint64 `json:"out_of_sync_kib,omitempty"`
 }
 
 type HAPeerVolume struct {
@@ -170,7 +172,7 @@ func ReadHAInventory(ctx context.Context) (HAInventory, error) {
 	if err != nil {
 		return HAInventory{}, err
 	}
-	out, err := exec.CommandContext(ctx, "drbdsetup", "events2", "--now").Output()
+	out, err := exec.CommandContext(ctx, "drbdsetup", "events2", "--now", "--statistics").Output()
 	if err != nil {
 		return HAInventory{}, fmt.Errorf("drbdsetup events2: %w", err)
 	}
@@ -323,6 +325,12 @@ func parseDRBDEvents(out string) (HAInventory, error) {
 				return HAInventory{}, errors.New("invalid DRBD peer device")
 			}
 			v.Peers[peer] = HAPeerVolume{Disk: fields["peer-disk"], Replication: fields["replication"]}
+			if kib, err := strconv.ParseUint(fields["out-of-sync"], 10, 64); err == nil {
+				if v.OutOfSyncKiB == nil {
+					v.OutOfSyncKiB = make(map[int]uint64)
+				}
+				v.OutOfSyncKiB[peer] = kib
+			}
 		case "path":
 			local, err := drbdEndpoint(fields["local"])
 			if err != nil {

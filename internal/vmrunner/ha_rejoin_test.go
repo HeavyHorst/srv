@@ -9,6 +9,41 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestHARejoinProtocol(t *testing.T) {
+	boot := uuid.NewString()
+	live := &HALiveOwner{BootID: uuid.NewString()}
+	for _, action := range []string{"rejoin-preflight", "rejoin-probe", "rejoin-isolate", "rejoin-resume", "rejoin-connect", "rejoin-finish"} {
+		t.Run(action, func(t *testing.T) {
+			p := HARejoin{Live: live, Version: 1, ExpectedBoot: boot}
+			if !p.validProtocol(action, boot) || p.validProtocol(action, live.BootID) {
+				t.Fatal("expected the local boot, not the owner's boot")
+			}
+			p.ExpectedBoot = ""
+			if p.validProtocol(action, boot) != (action == "rejoin-preflight") {
+				t.Fatal("only boot discovery may omit the local boot")
+			}
+			p.Returning = []HAGeneration{{}}
+			if p.validProtocol(action, boot) {
+				t.Fatal("accepted unbound direction check")
+			}
+			for _, version := range []int{0, 2} {
+				p = HARejoin{Live: live, Version: version}
+				if p.validProtocol(action, boot) {
+					t.Fatalf("accepted live protocol %d", version)
+				}
+			}
+			if (HARejoin{}).validProtocol(action, boot) != (action != "rejoin-probe") {
+				t.Fatal("wrong stopped protocol decision")
+			}
+			for _, p := range []HARejoin{{Version: 1}, {ExpectedBoot: boot}, {Grant: &HALiveGrant{}}, {Reservation: &HALiveReservation{}}, {Returning: []HAGeneration{{}}}} {
+				if p.validProtocol(action, boot) {
+					t.Fatal("accepted mixed stopped and live protocol")
+				}
+			}
+		})
+	}
+}
+
 func TestHALiveRejoinIdentity(t *testing.T) {
 	q := HARequest{Name: "demo", InstanceID: uuid.NewString(), Set: testDRBD(t, 1).set, Generation: 8, OperationID: uuid.NewString(), Action: "recover-owner"}
 	live := HALiveOwner{BootID: uuid.NewString(), RequestID: uuid.NewString(), PID: 101, Ticks: 99}

@@ -1,8 +1,11 @@
 package store
 
 import (
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -92,6 +95,9 @@ func TestHARejoin(t *testing.T) {
 					}
 				}
 			}
+			if _, err := s.MarkHAConnecting(ctx, op); err == nil {
+				t.Fatal("connected a stopped rejoin")
+			}
 			if _, err := s.CompleteHARejoin(ctx, op, tc.wrong); err == nil {
 				t.Fatal("wrong role", tc.wrong)
 			}
@@ -111,6 +117,131 @@ func TestHARejoin(t *testing.T) {
 				t.Fatal("duplicate completion")
 			}
 		}
+	}
+}
+
+const livePayload = `{"live_rejoin":{"version":1,"owner":{"request_id":"start","boot_id":"boot","pid":42,"ticks":77},"boots":["boot","peer","witness"]}}`
+
+func TestHARejoinLiveOwner(t *testing.T) {
+	ctx := t.Context()
+	s := newTestStore(t)
+	prev := advanceTestHA(t, s, beginTestHA(t, s), "reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
+	id := uuid.NewString()
+	set := func(fields string) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, `UPDATE instances SET `+fields+` WHERE id=?`, prev.InstanceID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(`start_request_id='start', start_boot_id='boot', firecracker_pid=42`)
+	if _, err := s.BeginHARejoin(ctx, prev, id, "ops", prev.Source, livePayload); err == nil {
+		t.Fatal("reserved non-ready owner")
+	}
+	set(`state='ready'`)
+	for _, payload := range []string{
+		`{"live_rejoin":null}`,
+		strings.Replace(livePayload, `"version":1`, `"version":2`, 1),
+		strings.Replace(livePayload, `,"witness"`, "", 1),
+		strings.Replace(livePayload, `"ticks":77`, `"ticks":0`, 1),
+	} {
+		if _, err := s.BeginHARejoin(ctx, prev, id, "ops", prev.Source, payload); err == nil {
+			t.Fatal("accepted invalid live binding", payload)
+		}
+	}
+	op, err := s.BeginHARejoin(ctx, prev, id, "ops", prev.Source, livePayload)
+	if err != nil || !op.LiveRejoin {
+		t.Fatal(op, err)
+	}
+	set(`start_request_id='other'`)
+	if _, err := s.RestoreHAConnecting(ctx, op); err == nil {
+		t.Fatal("restored authorization for a new start")
+	}
+	if _, err := s.MarkHAIsolated(ctx, op); err == nil {
+		t.Fatal("isolated changed start")
+	}
+	set(`start_request_id='start'`)
+	op, err = s.MarkHAIsolated(ctx, op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, live := range []bool{true, false} {
+		forged := op
+		forged.LiveRejoin = live
+		if _, err := s.CompleteHARejoin(ctx, forged, "owned"); err == nil {
+			t.Fatal("skipped connecting")
+		}
+	}
+	set(`start_boot_id='other'`)
+	if _, err := s.MarkHAConnecting(ctx, op); err == nil {
+		t.Fatal("connected changed boot")
+	}
+	set(`start_boot_id='boot'`)
+	op, err = s.AdvanceHA(ctx, op, op.Step, "recovery_required", op.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err = s.MarkHAConnecting(ctx, op)
+	if err != nil || op.Step != "connecting" || op.Phase != "running" {
+		t.Fatal(op, err)
+	}
+	if err := s.InterruptHA(ctx); err != nil {
+		t.Fatal(err)
+	}
+	op.Phase = "recovery_required"
+	if got, err := s.HAForName(ctx, prev.Name); err != nil || got != op {
+		t.Fatal(got, err)
+	}
+	set(`firecracker_pid=43`)
+	if _, err := s.CompleteHARejoin(ctx, op, "owned"); err == nil {
+		t.Fatal("completed changed PID")
+	}
+	set(`state='stopped', firecracker_pid=0, restart_policy='always', restart_due=100`)
+	if ok, err := s.BeginRestart(ctx, op.InstanceID, time.Unix(100, 0)); err != nil || ok {
+		t.Fatal("automatic start during live rejoin", ok, err)
+	}
+	if p, err := s.VMPolicy(ctx, op.InstanceID); err != nil || p.RestartDue != 100 {
+		t.Fatal("fenced restart changed deadline", p, err)
+	}
+	set(`state='ready', firecracker_pid=42`)
+	op, err = s.CompleteHARejoin(ctx, op, "owned")
+	if err != nil || !op.LiveRejoin || op.Payload != livePayload {
+		t.Fatal(op, err)
+	}
+	data, err := json.Marshal(op)
+	var replay HAOperation
+	if err != nil || json.Unmarshal(data, &replay) != nil || !replay.LiveRejoin || replay.Payload != "" {
+		t.Fatal(string(data), err)
+	}
+	set(`state='stopped', firecracker_pid=0, restart_due=100`)
+	if ok, err := s.BeginRestart(ctx, op.InstanceID, time.Unix(100, 0)); err != nil || !ok {
+		t.Fatal("blocked due restart after completion", ok, err)
+	}
+}
+
+func TestHARejoinLiveDisplacedOwner(t *testing.T) {
+	ctx := t.Context()
+	s := newTestStore(t)
+	prev := advanceTestHA(t, s, beginTestHA(t, s), "reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
+	op, err := s.BeginHARejoin(ctx, prev, uuid.NewString(), "ops", prev.Target, livePayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.BeginHATransition(ctx, prev, uuid.NewString(), "ops", "recover"); err == nil {
+		t.Fatal("recovery during rejoin")
+	}
+	if _, err := s.RestoreHAConnecting(ctx, op); err == nil {
+		t.Fatal("displaced owner restored authorization")
+	}
+	op, err = s.MarkHAIsolated(ctx, op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkHAConnecting(ctx, op); err == nil {
+		t.Fatal("displaced owner authorized connection")
+	}
+	op, err = s.CompleteHARejoin(ctx, op, "standby")
+	if err != nil || !op.LiveRejoin || op.Generation != prev.Generation+1 {
+		t.Fatal(op, err)
 	}
 }
 

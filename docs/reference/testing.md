@@ -79,7 +79,7 @@ Five storage models check generated operations against expected data or ownershi
 | `TestVolumeStateMachine` | Volume changes respect the pre-copy fence across reopens, revoke migration start grants and preserve data and runner claims across release failures. |
 | `TestMigrationStateMachine` | At most one host can start the guest. Live rounds preserve the confirmed parent across lost acknowledgements and database reopens. A stale commit cannot override an abort or a failed budget check. |
 | `TestBackupGCStateMachine` | Purging one VM or expiring a generation keeps every referenced object readable. A successful sweep removes unreachable objects. |
-| `TestHAStateMachine` | Interrupt a sequence of switches and recoveries at a journal boundary. Reopen both databases twice. At most one host owns the VM, both block local starts and stale writes fail. |
+| `TestHAStateMachine` | Interrupt switches, recoveries and live rejoins at journal boundaries on both hosts. Reopen both databases twice. At most one host owns the VM. A pending live rejoin preserves the original process but blocks a restart after guest exit. |
 
 The models use small local files, SQLite and a simulated block runner. They
 exercise operation order. QEMU covers real device access, process death and
@@ -563,9 +563,14 @@ For the separate [live rejoin pilot](../../test/qemu/drbd-vm.md#live-rejoin-pilo
 append `--live-rejoin 0` to the `drbd-vm` command for the fault matrix or
 `--live-rejoin 5` for the matrix and 20 benchmark runs. Use a separate log
 directory and run one cluster at a time. The pilot drives DRBD directly.
-The `ha-cluster` takeover runs exercise the current SSH API instead: the
-owner must keep writing during the isolated return and reject rejoin until
-the operator stops the guest.
+The `ha-cluster` takeover runs exercise the SSH API. Run each direction
+(`SRV_HA_TAKEOVER=a-b` and `b-a`) both with the default stopped rejoin and
+with `SRV_HA_LIVE=1`. The live cases require new guest acknowledgements
+during a throttled resync. They restore the owner's pre-reservation database,
+then restore `reserved` during sync and after completion. Each replay checks
+the original start receipt and rejects a stale witness boot. `--live` alone
+must not call `drbdsetup connect`. The test compares both disks with the
+guest ledger after switching back. The second VM uses stopped rejoin.
 
 ### Orb cold storage across host restarts
 

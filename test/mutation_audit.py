@@ -21,6 +21,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTANTS = [
     {
+        "name": "ha-live-rejoin-legacy-protocol",
+        "file": "internal/vmrunner/ha_rejoin.go",
+        "old": "return p.Version == 1 && boot !=",
+        "new": "return p.Version == 0 || p.Version == 1 && boot !=",
+        "package": "./internal/vmrunner",
+        "test": "TestHARejoinProtocol/rejoin-connect",
+        "assertion": "accepted live protocol 0",
+    },
+    {
+        "name": "ha-live-rejoin-wrong-node-boot",
+        "file": "internal/service/ha_rejoin.go",
+        "old": "p.ExpectedBoot == live.Boots[node]",
+        "new": "live.Boots[node] != \"\"",
+        "package": "./internal/service",
+        "test": "TestHALivePeerBootBinding",
+        "assertion": "accepted returning boot on witness",
+    },
+    {
         "name": "ha-live-rejoin-foreign-grant",
         "file": "internal/vmrunner/ha_rejoin.go",
         "old": "g.OperationID != r.Request.OperationID || ",

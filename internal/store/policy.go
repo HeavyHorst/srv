@@ -88,7 +88,9 @@ func (s *Store) BeginRestart(ctx context.Context, id string, now time.Time) (boo
 		restart_due=? + CASE WHEN restart_last <= ?-600 THEN 30 ELSE min(300, 30 << restart_attempts) END,
 		restart_attempts=CASE WHEN restart_last <= ?-600 THEN 1 ELSE min(5, restart_attempts+1) END, restart_last=?
 		WHERE id=? AND restart_due BETWEEN 1 AND ? AND state='stopped' AND firecracker_pid=0
-		AND restart_policy IN ('always','on-failure') AND deleted_at IS NULL`, now.Unix(), now.Unix(), now.Unix(), now.Unix(), id, now.Unix())
+		AND restart_policy IN ('always','on-failure') AND deleted_at IS NULL
+		AND NOT EXISTS (SELECT 1 FROM ha_bindings b JOIN ha_operations o ON o.id=b.operation_id
+			WHERE b.instance_id=instances.id AND (o.phase<>'completed' OR o.step<>'owned'))`, now.Unix(), now.Unix(), now.Unix(), now.Unix(), id, now.Unix())
 	if err != nil {
 		return false, err
 	}

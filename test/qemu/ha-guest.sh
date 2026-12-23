@@ -15,6 +15,10 @@ if [ "${1:-}" = stop ]; then
     $bb reboot -f
 fi
 write_load() {
+    # Give the throttled root resync a measurable window even on fast hosts.
+    if [ -f /ha-live ]; then
+        $bb dd if=/dev/zero of=/delta bs=1M count=8 conv=fsync
+    fi
     n=0
     while [ ! -f /stop-writer ]; do
         n=$((n+1))

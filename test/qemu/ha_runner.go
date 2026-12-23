@@ -98,7 +98,7 @@ func livePreflight(handler http.Handler, q vmrunner.HARequest, req vmrunner.Star
 	must(err)
 	live := vmrunner.HALiveOwner{RequestID: req.RequestID, BootID: req.HostBootID, PID: pid, Ticks: ticks}
 	previous := q.OperationID
-	q.Rejoin = &vmrunner.HARejoin{Previous: previous, Resources: []string{q.Set.ResourceID}, Live: &live}
+	q.Rejoin = &vmrunner.HARejoin{Version: 1, Previous: previous, Resources: []string{q.Set.ResourceID}, Live: &live}
 	disconnected := q.TakeoverBoot != ""
 	q.Action, q.OperationID, q.TakeoverBoot = "rejoin-preflight", startRequest(q).RequestID, ""
 	if !disconnected {
@@ -117,8 +117,11 @@ func livePreflight(handler http.Handler, q vmrunner.HARequest, req vmrunner.Star
 			log.Fatalf("unexpected live owner lineage for volume %d: %+v", i, g)
 		}
 	}
+	q.Rejoin.Version = 0
+	post(handler, applyPath, q, 409, "unexpected rejoin protocol or boot")
 	q.Rejoin.Live = nil
 	post(handler, applyPath, q, 409, "another attempt occupies name")
+	q.Rejoin.Version, q.Rejoin.ExpectedBoot = 1, result.BootID
 	for _, change := range []func(*vmrunner.HALiveOwner){
 		func(l *vmrunner.HALiveOwner) { l.RequestID = q.OperationID },
 		func(l *vmrunner.HALiveOwner) { l.BootID = q.OperationID },
@@ -245,7 +248,7 @@ func liveSteps(input *bufio.Scanner, node string, handler http.Handler, cfg vmru
 			log.Fatal("missing live attempt")
 		}
 		id, raw, _ := strings.Cut(input.Text(), " ")
-		q.Rejoin = &vmrunner.HARejoin{Previous: q.OperationID, Resources: []string{q.Set.ResourceID}}
+		q.Rejoin = &vmrunner.HARejoin{Version: 1, Previous: q.OperationID, Resources: []string{q.Set.ResourceID}}
 		must(json.Unmarshal([]byte(raw), &q.Rejoin.Live))
 		q.OperationID, q.Set.Source = id, 1
 		q.Generation++
@@ -288,6 +291,11 @@ func liveSteps(input *bufio.Scanner, node string, handler http.Handler, cfg vmru
 			}
 			if action == "connect" {
 				bad := *q.Rejoin
+				bad.ExpectedBoot = ""
+				reject(bad, "unexpected rejoin protocol or boot")
+				bad.ExpectedBoot = q.Rejoin.Live.BootID
+				reject(bad, "unexpected rejoin protocol or boot")
+				bad = *q.Rejoin
 				grant := *bad.Grant
 				bad.Grant = &grant
 				grant.OperationID = disableID
@@ -298,7 +306,7 @@ func liveSteps(input *bufio.Scanner, node string, handler http.Handler, cfg vmru
 				reject(bad, "needs_stopped_rejoin")
 				bad = *q.Rejoin
 				bad.Live = nil
-				reject(bad, "changed rejoin request")
+				reject(bad, "unexpected rejoin protocol or boot")
 				inv, err := vmrunner.ReadHAInventory(ctx)
 				must(err)
 				if len(inv.Resources) != 1 || inv.Resources[0].Connections[1] != "StandAlone" || inv.Resources[0].Connections[2] != "StandAlone" {
@@ -311,8 +319,8 @@ func liveSteps(input *bufio.Scanner, node string, handler http.Handler, cfg vmru
 			for {
 				var err error
 				result, err = client.ApplyHA(ctx, q)
-				if err == nil || action != "finish" || !strings.Contains(err.Error(), "resync not confirmed") {
-					must(err)
+				must(err)
+				if action != "finish" || result.Step != "connecting" {
 					break
 				}
 				time.Sleep(250 * time.Millisecond)
@@ -326,6 +334,8 @@ func liveSteps(input *bufio.Scanner, node string, handler http.Handler, cfg vmru
 		} else {
 			must(json.Unmarshal(post(handler, applyPath, q, 200, ""), &result))
 			if node == "b" && action == "isolate" {
+				dir := filepath.Join(cfg.JailerBaseDir, ".ha-v1", q.Set.ResourceID)
+				must(os.Link(filepath.Join(dir, "record.json"), filepath.Join(dir, "isolated.json")))
 				handler = vmrunner.NewServer(nil, cfg).Handler()
 				wrong := q
 				wrong.Action, wrong.OperationID, wrong.Rejoin = "release", disableID, nil
@@ -340,6 +350,12 @@ func liveSteps(input *bufio.Scanner, node string, handler http.Handler, cfg vmru
 			if action == "finish" {
 				post(handler, applyPath, q, 200, `"step":"`+result.Step+`"`)
 			}
+		}
+		if action == "preflight" && q.Rejoin.ExpectedBoot == "" {
+			if result.BootID == "" {
+				log.Fatal("missing local rejoin boot")
+			}
+			q.Rejoin.ExpectedBoot = result.BootID
 		}
 		var proof any = result.Lineage
 		if node == "b" && action == "isolate" {
@@ -405,6 +421,15 @@ func bootGuest(handler http.Handler, cfg vmrunner.ServerConfig, q vmrunner.HAReq
 				RequestID: req.RequestID, HostBootID: req.HostBootID, PID: result.PID}, 204, "")
 			if q.TakeoverBoot != "" {
 				post(handler, applyPath, proof, 409, "live HA start receipt mismatch")
+				// Replay the reservation after guest exit. With no active PID
+				// left, only the durable runner fence can reject the old owner.
+				dir := filepath.Join(cfg.JailerBaseDir, ".ha-v1", q.Set.ResourceID)
+				record := filepath.Join(dir, "record.json")
+				completed := filepath.Join(dir, "completed.json")
+				must(os.Rename(record, completed))
+				must(os.Rename(filepath.Join(dir, "isolated.json"), record))
+				rejectHAStart(vmrunner.NewServer(nil, cfg).Handler(), q)
+				must(os.Rename(completed, record))
 			}
 			return string(match[1])
 		}

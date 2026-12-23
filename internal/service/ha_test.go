@@ -29,12 +29,52 @@ import (
 	"srv/internal/vmrunner"
 )
 
-func TestHARejoinPeerRejectsLiveUntilCoordinated(t *testing.T) {
+func TestHARejoinPeerRejectsUnboundLiveProof(t *testing.T) {
 	a := App{haMaintenance: true, cfg: config.Config{HA: &config.HA{ManagementNodeID: "manager"}}}
 	for _, proof := range []vmrunner.HARejoin{{Live: &vmrunner.HALiveOwner{}}, {Returning: []vmrunner.HAGeneration{{}}}, {Grant: &vmrunner.HALiveGrant{}}} {
 		b := haBinding{Request: vmrunner.HARequest{Action: "rejoin-isolate", Rejoin: &proof}}
-		if _, err := a.applyPeerHA(t.Context(), b); err == nil || !strings.Contains(err.Error(), "requires coordinator support") {
+		if _, err := a.applyPeerHA(t.Context(), b); err == nil || !strings.Contains(err.Error(), "invalid peer rejoin proof") {
 			t.Fatalf("unexpected peer response: %v", err)
+		}
+	}
+}
+
+func TestHALivePeerBootBinding(t *testing.T) {
+	boots := [3]string{uuid.NewString(), uuid.NewString(), uuid.NewString()}
+	owner := vmrunner.HALiveOwner{BootID: boots[1], PID: 42, Ticks: 123, RequestID: uuid.NewString()}
+	proof := vmrunner.HARejoin{Version: 1, Live: &owner, ExpectedBoot: boots[0]}
+	b := haBinding{LiveRejoin: &liveRejoin{Version: 1, Boots: boots, Owner: owner}, Request: vmrunner.HARequest{
+		Set: vmrunner.HASet{Source: 1}, Action: "rejoin-isolate", Rejoin: &proof,
+	}}
+	if !b.validPeerRejoin(false) {
+		t.Fatal("rejected returning boot")
+	}
+	if b.validPeerRejoin(true) {
+		t.Fatal("accepted returning boot on witness")
+	}
+	proof.ExpectedBoot = boots[2]
+	if !b.validPeerRejoin(true) || b.validPeerRejoin(false) {
+		t.Fatal("wrong witness boot decision")
+	}
+	proof.ExpectedBoot = ""
+	if b.validPeerRejoin(true) {
+		t.Fatal("missing witness boot")
+	}
+	b.Request.Action = "rejoin-preflight"
+	if !b.validPeerRejoin(true) {
+		t.Fatal("preflight must discover the witness boot")
+	}
+	owner.Ticks++
+	if b.validPeerRejoin(true) {
+		t.Fatal("accepted different owner process")
+	}
+}
+
+func TestHARejoinRejectsInvalidOptions(t *testing.T) {
+	for _, suffix := range []string{"--connect", "--live --live", "--live --force", "--connect --live", "--live --connect --connect"} {
+		args := strings.Fields("ha rejoin db --generation 3 --request-id " + uuid.NewString() + " " + suffix)
+		if result, err := (&App{}).cmdHARejoin(t.Context(), "admin", commandRequest{args: args}); err == nil || result.exitCode != 2 {
+			t.Fatalf("unexpected result for %s: %v, %v", suffix, result, err)
 		}
 	}
 }
@@ -102,7 +142,7 @@ func TestHAPermissions(t *testing.T) {
 	}
 	res, err := a.cmdHelp(owner, []string{"ha"}, outputFormatJSON)
 	var help struct{ Commands []commandHelp }
-	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 14 {
+	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 15 {
 		t.Fatal(res, err)
 	}
 	for _, entry := range help.Commands {

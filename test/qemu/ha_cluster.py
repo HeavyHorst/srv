@@ -16,6 +16,8 @@ def run(base, guest, args, archive):
     # Separate takeover cases: only return the lost owner under isolation.
     takeover = os.environ.get('SRV_HA_TAKEOVER', '')
     require(takeover in ('', 'a-b', 'b-a'), 'SRV_HA_TAKEOVER must be a-b or b-a')
+    live_rejoin = os.environ.get('SRV_HA_LIVE') == '1'
+    require(not live_rejoin or takeover, 'SRV_HA_LIVE=1 requires SRV_HA_TAKEOVER')
     with ExitStack() as stack:
         nodes = {}
         logs = {}
@@ -253,29 +255,62 @@ def run(base, guest, args, archive):
             check_power('on')
             error = ssh(source, 'start alpha', fail=True)
             require('HA maintenance' in error, error)
-            # The live owner must refuse even a current generation, before
-            # reserving either journal or reconnecting the returning host.
-            live = str(uuid4())
-            error = ssh(target, f'ha rejoin alpha --generation {generation + 1} --request-id {live}', fail=True)
+            # Stopped mode must still refuse a running owner before reservation.
+            stopped = str(uuid4())
+            error = ssh(target, f'ha rejoin alpha --generation {generation + 1} --request-id {stopped}', fail=True)
             require('stop the HA owner before rejoin' in error, error)
             for host in (target, source):
-                require('no rows' in ssh(host, 'ha operation ' + live, fail=True), live)
+                require('no rows' in ssh(host, 'ha operation ' + stopped, fail=True), stopped)
             action(source, 'ha-isolated')
             paths('-C', 'alpha')
             confirmed = progress(during)
-            ssh(target, 'stop alpha')
-            inspect(target, 'alpha', 'stopped')
-            logs = ssh(target, 'logs alpha serial')
-            drained = re.findall(rf'HA-DRAIN {writer} (\d+) committed', logs)
-            require(len(drained) == 1 and int(drained[0]) >= confirmed, logs)
-            # Each cumulative ACK covers exactly the boot-bound prefix 1..n.
-            digest = hashlib.sha256()
-            for seq in range(1, int(drained[0]) + 1):
-                digest.update(f'{writer} {seq}\n'.encode())
-            expected = digest.hexdigest()
-            print('HA-DRAIN', target, writer, drained[0], expected, flush=True)
 
-            stale = ssh(target, f'ha rejoin alpha --generation {generation} --request-id {uuid4()}', fail=True)
+            def drain(confirmed):
+                ssh(target, 'stop alpha')
+                inspect(target, 'alpha', 'stopped')
+                logs = ssh(target, 'logs alpha serial')
+                drained = re.findall(rf'HA-DRAIN {writer} (\d+) committed', logs)
+                require(len(drained) == 1 and int(drained[0]) >= confirmed, logs)
+                # Each cumulative ACK covers exactly the boot-bound prefix 1..n.
+                digest = hashlib.sha256()
+                for seq in range(1, int(drained[0]) + 1):
+                    digest.update(f'{writer} {seq}\n'.encode())
+                print('HA-DRAIN', target, writer, drained[0], digest.hexdigest(), flush=True)
+                return digest.hexdigest()
+
+            def live_status(host, request, step, replication=None):
+                status = query(host, 'ha status alpha')
+                require(status['owner'] == target and status['operation_id'] == request and
+                        status['live_rejoin'] is True and status['step'] == step and
+                        status['generation'] == generations['alpha'], status)
+                if replication:
+                    require(status['rejoin_status'] == 'syncing' and len(status['volumes']) == 2 and
+                            status['volumes'][0]['replication'] == replication, status)
+
+            def replay_reserved(live_cmd, checkpoint):
+                # Roll back only the owner DB. The returning runner is already
+                # connecting or standby; neither state authorizes a new connect.
+                action(source, 'ha-watch-connect')
+                action(target, 'ha-rollback-reserved')
+                reserved = after_restart(target, operation)
+                require(reserved == dict(checkpoint, phase='recovery_required', step='reserved'), reserved)
+                action('witness', 'ha-stale-boot ' + resources['alpha'])
+                error = ssh(target, live_cmd, fail=True)
+                require('unconfirmed rejoin boot' in error, error)
+                require(query(target, operation) == reserved, reserved)
+                action('witness', 'ha-good-boot ' + resources['alpha'])
+                replay = query(target, live_cmd)
+                require(replay['phase'] in phases and replay == dict(checkpoint, phase=replay['phase']), replay)
+                require(query(target, operation) == replay and query(target, live_cmd) == replay, replay)
+                action(source, 'ha-no-connect')
+                action(target, f'ha-live-identity {pid}')
+
+            if not live_rejoin:
+                expected = drain(confirmed)
+            else:
+                action(source, 'ha-watch-connect')
+            mode = ' --live' if live_rejoin else ''
+            stale = ssh(target, f'ha rejoin alpha --generation {generation} --request-id {uuid4()}{mode}', fail=True)
             require('stale' in stale or 'generation' in stale, stale)
             owned(target, 'alpha', generation + 1)
 
@@ -285,7 +320,8 @@ def run(base, guest, args, archive):
                 action(source, 'ha-snapshot-' + vm)
                 request = str(uuid4())
                 prefix = f'ha rejoin {vm} --generation {current} --request-id '
-                cmd = prefix + request
+                running = live_rejoin and vm == 'alpha'
+                cmd = prefix + request + (' --live' if running else '')
                 operation = 'ha operation ' + request
                 if vm == 'beta':
                     if takeover == 'a-b':
@@ -298,18 +334,57 @@ def run(base, guest, args, archive):
                     require(ssh(target, 'lose --json ' + cmd) == 'reply lost', cmd)
                     isolated = query(target, operation)
                 else:
+                    if running:
+                        action(target, 'ha-live-snapshot ' + resources[vm])
                     isolated = query(target, cmd)
                     require(isolated == query(target, operation), isolated)
-                require(isolated['phase'] == 'running' and isolated['step'] == 'isolated' and
+                phases = ('running', 'recovery_required') if running else ('running',)
+                require(isolated['phase'] in phases and isolated['step'] == 'isolated' and
+                        isolated.get('live_rejoin', False) is running and
                         isolated['operation_id'] == request and isolated['action'] == 'rejoin' and
                         isolated['name'] == vm and isolated['instance_id'] == identities[vm][0] and
                         isolated['generation'] == current and isolated['resource_id'] == resources[vm], isolated)
                 require(query(source, operation) == isolated, isolated)
-                fenced(target, vm)
+                if not running:
+                    fenced(target, vm)
                 error = ssh(source, 'start ' + vm, fail=True)
                 require('HA maintenance' in error, error)
                 paths('-C', vm)
-                if vm == 'alpha':
+                checkpoint = isolated
+                if running:
+                    # Lose even the reservation row, keeping the runner fence.
+                    action(target, 'ha-rollback-pre-live')
+                    require(after_restart(target, 'ha status alpha')['phase'] == 'owned', request)
+                    require('no rows' in ssh(target, operation, fail=True), request)
+                    require(query(target, cmd) == isolated, isolated)
+                    action(target, f'ha-live-identity {pid}')
+                    live_status(target, request, 'isolated')
+                    fresh = str(uuid4())
+                    ssh(target, prefix + request, fail=True)
+                    ssh(target, prefix + fresh + ' --live', fail=True)
+                    for host in (target, source):
+                        require('no rows' in ssh(host, 'ha operation ' + fresh, fail=True), fresh)
+                    # Replay with ports open. Only explicit --connect may leave StandAlone.
+                    paths('-D', vm)
+                    require(query(target, cmd) == isolated, isolated)
+                    resource = 'srv-' + resources[vm]
+                    action(source, f'ha-live-ready {resource} {hosts.index(target)}')
+                    live_cmd = cmd
+                    cmd += ' --connect'
+                    checkpoint = query(target, cmd)
+                    require(checkpoint['phase'] in phases and
+                            checkpoint == dict(isolated, phase=checkpoint['phase'], step='connecting'), checkpoint)
+                    action(source, f'ha-syncing {resource} SyncTarget')
+                    action(target, f'ha-syncing {resource} SyncSource')
+                    live_status(target, request, 'connecting', 'SyncSource')
+                    live_status(source, request, 'isolated', 'SyncTarget')
+                    confirmed = progress(confirmed)
+                    replay_reserved(live_cmd, checkpoint)
+                    confirmed = progress(confirmed)
+                    action(target, f'ha-syncing {resource} SyncSource')
+                    action(source, f'ha-syncing {resource} SyncTarget')
+                    paths('-C', 'beta')
+                elif vm == 'alpha':
                     # Lose the returning runner's standby reply before either
                     # controller can commit it. Keep DRBD and runner state live.
                     action(source, 'ha-cut-standby ' + resources[vm])
@@ -319,9 +394,18 @@ def run(base, guest, args, archive):
                 action(target, 'kill-source')
                 action(target, 'restart-source')
                 interrupted = after_restart(target, operation)
-                require(interrupted == dict(isolated, phase='recovery_required'), interrupted)
-                fenced(target, vm)
-                if vm == 'alpha':
+                require(interrupted == dict(checkpoint, phase='recovery_required'), interrupted)
+                if not running:
+                    fenced(target, vm)
+                if running:
+                    confirmed = progress(confirmed)
+                    ssh(target, prefix + request, fail=True)
+                    ssh(target, prefix + fresh + ' --live --connect', fail=True)
+                    require(query(target, operation) == interrupted, interrupted)
+                    # Bitmap recovery can cover much more than the guest's 8 MiB.
+                    # Only throttle until we have observed concurrent writes.
+                    action(source, f'ha-live-unthrottle {resource} {hosts.index(target)}')
+                elif vm == 'alpha':
                     action(source, 'ha-rollback-alpha')
                     restored = after_restart(source, 'ha status alpha')
                     require(restored == previous, restored)
@@ -346,8 +430,23 @@ def run(base, guest, args, archive):
                     action(target, 'ha-snapshot-beta')
 
                 receipt = query(target, cmd)
+                if running:
+                    deadline = time.monotonic() + 90
+                    while receipt['phase'] in phases:
+                        require(receipt == dict(checkpoint, phase=receipt['phase']) and
+                                time.monotonic() < deadline, receipt)
+                        time.sleep(.5)
+                        receipt = query(target, cmd)
                 require(receipt == dict(isolated, phase='completed', step='owned') and
                         receipt == query(target, operation), receipt)
+                if running:
+                    require(query(source, operation) == dict(receipt, step='standby'), receipt)
+                    replay_reserved(live_cmd, checkpoint)
+                    require(query(target, cmd) == receipt and query(target, operation) == receipt, receipt)
+                    action(target, f'ha-live-identity {pid}')
+                    expected = drain(progress(confirmed))
+                    # Once stopped, the guest's state can no longer mask a mode mismatch.
+                    ssh(target, prefix + request, fail=True)
                 if vm == 'beta':
                     # Replay a lost owner receipt with only the runner ahead.
                     action(target, 'ha-rollback-beta')

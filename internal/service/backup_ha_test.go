@@ -52,11 +52,28 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	var captures, probes atomic.Int32
+	var stopped atomic.Bool
 	host := func(name string) *App {
 		a := &App{store: newServiceTestStore(t), cfg: loadServiceTestConfig(t, nil), log: slog.Default()}
 		t.Cleanup(a.backupJobs.shutdown)
 		a.cfg.Hostname, a.cfg.HA = name, &config.HA{}
 		a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/vm/start-result":
+				result := vmrunner.StartResponse{Outcome: vmrunner.StartRunning, PID: os.Getpid()}
+				if stopped.Load() {
+					result = vmrunner.StartResponse{Outcome: vmrunner.StartAbsent}
+				}
+				_ = json.NewEncoder(w).Encode(result)
+				return
+			case "/vm/stop":
+				stopped.Store(true)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			case "/network/cleanup-v2":
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			var b struct {
 				Nonce string
 				Probe bool
@@ -77,6 +94,7 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 			}
 			_, _ = io.WriteString(w, b.Nonce)
 		})
+		a.cfg.NetHelperSocketPath = a.cfg.VMRunnerSocketPath
 		a.provisioner, err = provision.New(a.cfg, a.log, a.store)
 		if err != nil {
 			t.Fatal(err)
@@ -126,25 +144,87 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 	}
 	peer := advance(b, op, "reserved", "allocated", "configured", "ready", "standby")
 	op = advance(a, op, "reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
-	for _, state := range []string{model.StateReady, model.StateStopped} {
-		vm.State = state
-		if err := a.store.UpdateInstance(ctx, vm); err != nil {
+	slot := p.Slot(time.Now())
+	var published string
+	// Repeat with the same slot already published. Pending ticks evict the
+	// local schedule, so only the shared store can prevent a second capture.
+	for cycle := range 2 {
+		running := vm
+		running.State, running.FirecrackerPID = model.StateReady, os.Getpid()
+		running.StartRequestID, running.StartBootID = uuid.NewString(), uuid.NewString()
+		stopped.Store(false)
+		if err := a.store.UpdateInstance(ctx, running); err != nil {
 			t.Fatal(err)
+		}
+		before, jobs := probes.Load(), len(a.backupJobs.jobs)
+		checkDeferred := func() {
+			t.Helper()
+			if err := a.backupTick(ctx, path); err != nil {
+				t.Fatal(err)
+			}
+			if len(a.backupJobs.jobs) != jobs || probes.Load() != before || captures.Load() != int32(cycle) || a.backupSchedule.get(vm.ID) != (scheduledRun{}) {
+				t.Fatal("scheduled running owner", op.Step, op.Phase, captures.Load(), probes.Load())
+			}
+			if history, err := s.List(ctx, vm.Name); err != nil || len(history) != cycle || cycle == 1 && history[0].ID != published {
+				t.Fatal("changed published slot", op.Step, op.Phase, history, err)
+			}
+			rows := status(a)
+			if op.Phase != "completed" {
+				if len(rows) != 0 {
+					t.Fatal("pending owner visible", op.Step, op.Phase, rows)
+				}
+			} else if len(rows) != 1 || strings.Contains(rows[0].Problem, "maintenance window") != (cycle == 0) {
+				t.Fatal(rows)
+			}
+		}
+		checkDeferred()
+		q.OperationID = uuid.NewString()
+		payload, err := json.Marshal(haBinding{Config: c, Request: q, LiveRejoin: &liveRejoin{
+			Version: 1, Owner: vmrunner.HALiveOwner{RequestID: running.StartRequestID, BootID: running.StartBootID, PID: running.FirecrackerPID, Ticks: 99},
+			Boots: [3]string{running.StartBootID, uuid.NewString(), uuid.NewString()},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, err = a.store.BeginHARejoin(ctx, op, q.OperationID, "admin", "a", string(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkDeferred()
+		op, err = a.store.MarkHAIsolated(ctx, op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkDeferred()
+		op, err = a.store.MarkHAConnecting(ctx, op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkDeferred()
+		if err := a.store.InterruptHA(ctx); err != nil {
+			t.Fatal(err)
+		}
+		op.Phase = "recovery_required"
+		checkDeferred()
+		op, err = a.store.CompleteHARejoin(ctx, op, "owned")
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkDeferred()
+		if got, err := a.provisioner.Stop(ctx, vm.Name); err != nil || got.State != model.StateStopped || !stopped.Load() {
+			t.Fatal("explicit stop", got.State, err)
 		}
 		if err := a.backupTick(ctx, path); err != nil {
 			t.Fatal(err)
 		}
-		if state == model.StateReady && (len(a.backupJobs.jobs) != 0 || probes.Load() != 0) {
-			t.Fatal("scheduled a running owner")
+		if run := a.backupSchedule.get(vm.ID); run.problem != "" || run.slot != slot || captures.Load() != 1 || probes.Load()-before < 2 {
+			t.Fatal(run, captures.Load(), probes.Load())
 		}
-		if state == model.StateReady {
-			if rows := status(a); len(rows) != 1 || !strings.Contains(rows[0].Problem, "maintenance window") {
-				t.Fatal(rows)
-			}
+		history, err := s.List(ctx, vm.Name)
+		if err != nil || len(history) != 1 || history[0].Slot != slot || cycle == 1 && history[0].ID != published {
+			t.Fatal("expected one publication of due slot", slot, history, err)
 		}
-	}
-	if run := a.backupSchedule.get(vm.ID); run.problem != "" || run.slot == 0 || captures.Load() != 1 || probes.Load() < 2 {
-		t.Fatal(run, captures.Load(), probes.Load())
+		published = history[0].ID
 	}
 	if _, last, err := s.SeriesStatus(ctx, vm.ID); err != nil || last.IsZero() {
 		t.Fatal(last, err)

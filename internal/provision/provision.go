@@ -653,7 +653,7 @@ func (p *Provisioner) RestoreInstance(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if op, err := p.localHA(ctx, inst); err != nil {
+	if op, err := p.localHABinding(ctx, inst, true); err != nil {
 		return err
 	} else if op.ResourceID != "" {
 		// Runtime observation only: never recover original disks or autostart.
@@ -781,7 +781,7 @@ func (p *Provisioner) ReconcileInstanceForSweep(ctx context.Context, name string
 	if err != nil {
 		return inst, false, err
 	}
-	if op, err := p.localHA(ctx, inst); err != nil {
+	if op, err := p.localHABinding(ctx, inst, true); err != nil {
 		return inst, false, err
 	} else if op.ResourceID != "" {
 		inst, err = p.ReconcileInstanceRuntime(ctx, name)
@@ -945,8 +945,10 @@ func (p *Provisioner) Stop(ctx context.Context, name string) (model.Instance, er
 // RAM cache admits it, and otherwise stops the instance normally.
 type StopOptions struct {
 	SaveState, CacheState bool
-	reconciling           bool
-	migrationToken        string
+	// ForRestart requires start authority before stopping a running guest.
+	ForRestart     bool
+	reconciling    bool
+	migrationToken string
 	// CacheStopID binds the stop to this exact managed start attempt.
 	CacheStopID string
 }
@@ -956,7 +958,7 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	if err != nil {
 		return model.Instance{}, err
 	}
-	if op, err := p.localHA(ctx, inst); err != nil {
+	if op, err := p.localHABinding(ctx, inst, opts == (StopOptions{})); err != nil {
 		return inst, err
 	} else if op.ResourceID != "" && (opts.SaveState || opts.CacheState || opts.CacheStopID != "") {
 		return inst, errors.New("HA forbids RAM snapshots and cache stops")

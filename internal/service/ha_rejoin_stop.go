@@ -11,7 +11,7 @@ import (
 	"srv/internal/model"
 )
 
-// Called under the instance lock for a reserved peer rejoin only. Never
+// Called under the instance lock for an isolated probe or reservation. Never
 // replay a stop RPC against a PID from another boot.
 func (a *App) finishHARejoinStop(ctx context.Context, inst model.Instance) (model.Instance, error) {
 	if !a.haMaintenance || inst.KindName() != model.KindVM || inst.State != model.StateStopping || inst.StopSaveState || inst.ID == "" || inst.StartRequestID == "" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"srv/internal/store"
 	"srv/internal/vmrunner"
@@ -11,10 +12,17 @@ import (
 
 func (a *App) haBindingStatus(ctx context.Context, req commandRequest, op store.HAOperation, state string) (commandResult, error) {
 	phase, owner := op.Phase, "unknown"
+	var progress *liveRejoinProgress
 	if phase == "completed" {
 		phase = op.Step
 		if phase == "owned" || phase == "standby" {
 			owner = op.Source
+		}
+	} else if op.Action == "rejoin" {
+		var b haBinding
+		if json.Unmarshal([]byte(op.Payload), &b) == nil && b.LiveRejoin != nil {
+			owner = op.Source
+			progress = a.liveRejoinStatus(ctx, op, b.Request.Set)
 		}
 	}
 	reason := ""
@@ -31,12 +39,130 @@ func (a *App) haBindingStatus(ctx context.Context, req commandRequest, op store.
 		if reason != "" {
 			out["takeover_status"] = reason
 		}
+		if progress != nil {
+			out["live_rejoin"], out["rejoin_status"], out["volumes"] = true, progress.status, progress.volumes
+			if progress.reason != "" {
+				out["reason"] = progress.reason
+			}
+			if progress.blocking >= 0 {
+				out["blocking_volume"] = progress.blocking
+			}
+		}
 		return jsonResult(out)
 	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "%s: %s (%s), owner %s, generation %d, guest %s, operation %s", op.Name, phase, op.Step, owner, op.Generation, state, op.ID)
 	if reason != "" {
-		reason = ", " + reason
+		fmt.Fprintf(&out, ", %s", reason)
 	}
-	return commandResult{stdout: fmt.Sprintf("%s: %s (%s), owner %s, generation %d, guest %s, operation %s%s\n", op.Name, phase, op.Step, owner, op.Generation, state, op.ID, reason)}, nil
+	if progress != nil {
+		fmt.Fprintf(&out, ", live_rejoin: true, rejoin_status: %s", progress.status)
+		if progress.reason != "" {
+			fmt.Fprintf(&out, ", reason: %s", progress.reason)
+		}
+		if progress.blocking >= 0 {
+			fmt.Fprintf(&out, ", blocking_volume: %d", progress.blocking)
+		}
+		for _, v := range progress.volumes {
+			fmt.Fprintf(&out, "\n  volume %d: %s, remaining_kib: %v", v.Number, v.Replication, v.RemainingKiB)
+		}
+	}
+	out.WriteByte('\n')
+	return commandResult{stdout: out.String()}, nil
+}
+
+type liveRejoinProgress struct {
+	status, reason string
+	blocking       int
+	volumes        []rejoinVolume
+}
+
+type rejoinVolume struct {
+	Number       int    `json:"number"`
+	Replication  string `json:"replication"`
+	RemainingKiB any    `json:"remaining_kib"`
+}
+
+// Show the local data link, never the witness bitmap. Only the runner can
+// confirm completion, even if every observed volume is already Established.
+func (a *App) liveRejoinStatus(ctx context.Context, op store.HAOperation, set vmrunner.HASet) *liveRejoinProgress {
+	p := &liveRejoinProgress{status: op.Step, blocking: -1, volumes: make([]rejoinVolume, len(set.Sizes))}
+	for i := range p.volumes {
+		p.volumes[i] = rejoinVolume{Number: i, Replication: "unknown", RemainingKiB: "unknown"}
+	}
+	h := a.cfg.HA
+	if h == nil || h.Digest() != op.Topology || set.ResourceID != op.ResourceID || set.Source < 0 || set.Source > 1 || len(set.Sizes) == 0 {
+		p.reason = "history_missing"
+		return p
+	}
+	peer, expected := 1-set.Source, "SyncSource"
+	if a.cfg.Hostname == op.Target {
+		peer, expected = set.Source, "SyncTarget"
+	}
+	inv := a.localHAInventory(ctx, "")
+	if inv.Error != "" {
+		p.reason = inv.Error
+		return p
+	}
+	for _, r := range inv.Resources {
+		if r.Name != "srv-"+op.ResourceID {
+			continue
+		}
+		observed := make([]*vmrunner.HAVolume, len(p.volumes))
+		for i := range r.Volumes {
+			v := &r.Volumes[i]
+			if v.Number < 0 || v.Number >= len(p.volumes) {
+				continue
+			}
+			observed[v.Number] = v
+			vol := &p.volumes[v.Number]
+			if pv, ok := v.Peers[peer]; ok {
+				vol.Replication = pv.Replication
+			}
+			if kib, ok := v.OutOfSyncKiB[peer]; ok {
+				vol.RemainingKiB = kib
+			}
+		}
+		// Only the owner journals connecting. The returning runner may
+		// already be resyncing while its service still records isolated.
+		connectedTarget := op.Step == "isolated" && a.cfg.Hostname == op.Target && r.Connections[peer] == "Connected"
+		if op.Step != "connecting" && !connectedTarget {
+			return p
+		}
+		syncing := -1
+		for i, v := range observed {
+			vol := p.volumes[i]
+			if vol.Replication == expected && syncing < 0 {
+				syncing = i
+				p.status = "syncing"
+			}
+			if p.blocking >= 0 {
+				continue
+			}
+			switch {
+			case v == nil:
+				p.reason = "volume_missing"
+			case v.Quorum != "yes":
+				p.reason = "no_quorum"
+			case vol.Replication == expected:
+				continue
+			case vol.Replication != "Established":
+				p.reason = vol.Replication
+			case v.Disk != "UpToDate" || v.Peers[peer].Disk != "UpToDate":
+				p.reason = "stale_disk"
+			default:
+				continue
+			}
+			p.blocking = i
+		}
+		// Report a stalled volume before one making normal progress.
+		if p.blocking < 0 && syncing >= 0 {
+			p.reason, p.blocking = "resync_in_progress", syncing
+		}
+		return p
+	}
+	p.reason = "resource_missing"
+	return p
 }
 
 // Local diagnostics only. These observations never grant a promotion.

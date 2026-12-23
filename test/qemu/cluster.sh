@@ -278,6 +278,56 @@ while read -r action; do
                 cmp /run/changed /run/after
                 dd if=/run/original of="$lv" bs=4096 conv=fsync
             fi ;;
+        ha-live-snapshot\ *)
+            btrfs subvolume snapshot -r /disk/data /disk/pre-live
+            echo "${action#* }" >/run/live-resource
+            # The second owner check reads lineage after SQLite reserved,
+            # but before the coordinator can commit isolated. Keep stdout clean.
+            cat >/run/drbdsetup <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$1" = get-gi ] && [ ! -d /disk/reserved ]; then
+    read -r resource </run/live-resource
+    if [ "$2" = "srv-$resource" ] && grep -q '"Step":"isolated","Pending":""' "/disk/data/jailer/.ha-v1/$resource/record.json"; then
+        /sbin/btrfs subvolume snapshot -r /disk/data /disk/reserved >/dev/null
+    fi
+fi
+exec /sbin/drbdsetup "$@"
+EOF
+            chmod 700 /run/drbdsetup ;;
+        ha-live-identity\ *)
+            pid=${action#* }
+            ticks=$(awk '{print $22}' "/proc/$pid/stat")
+            boot=$(cat /proc/sys/kernel/random/boot_id)
+            dir=jailer/.start-receipts/$(printf alpha | sha256sum | cut -d' ' -f1)
+            receipt=$(grep -l '"State":"started"' /disk/data/"$dir"/*.json)
+            grep -q "\"request_id\":\"[^\"]\\+\",\"host_boot_id\":\"$boot\"" "$receipt"
+            grep -q "\"PID\":$pid,\"Ticks\":$ticks," "$receipt"
+            cmp "$receipt" "/disk/pre-live/$dir/${receipt##*/}" ;;
+        ha-watch-connect)
+            cat >/run/drbdsetup <<'EOF'
+#!/bin/sh
+if [ "$1" = connect ]; then touch /run/early-connect; fi
+exec /sbin/drbdsetup "$@"
+EOF
+            chmod 700 /run/drbdsetup ;;
+        ha-no-connect)
+            test ! -e /run/early-connect
+            rm /run/drbdsetup ;;
+        ha-live-ready\ *)
+            args=${action#* }
+            resource=${args% *}
+            test ! -e /run/early-connect
+            drbdsetup events2 --now "$resource" >/run/isolated
+            test "$(grep -c ' connection:StandAlone ' /run/isolated)" = 2
+            rm /run/drbdsetup
+            drbdsetup peer-device-options "$resource" "${args#* }" 0 --c-plan-ahead=0 --resync-rate=512K ;;
+        ha-live-unthrottle\ *)
+            args=${action#* }
+            drbdsetup peer-device-options "${args% *}" "${args#* }" 0 --resync-rate=32M ;;
+        ha-syncing\ *)
+            args=${action#* }
+            timeout 15 sh -ec 'until drbdsetup events2 --now "$1" | grep " volume:0 .*replication:$2 "; do sleep .05; done' sh "${args% *}" "${args#* }" ;;
         ha-cut-connect)
             cat >/run/drbdsetup <<'EOF'
 #!/bin/sh
@@ -377,9 +427,13 @@ EOF
         # Atomic SQLite snapshots including the WAL, not copies of a live DB.
         ha-snapshot) btrfs subvolume snapshot -r /disk/data /disk/pre-enable ;;
         ha-snapshot-alpha|ha-snapshot-beta) btrfs subvolume snapshot -r /disk/data "/disk/${action#ha-snapshot-}" ;;
-        ha-old-db|ha-current-db|ha-rollback-alpha|ha-rollback-beta)
+        ha-old-db|ha-current-db|ha-rollback-alpha|ha-rollback-beta|ha-rollback-pre-live|ha-rollback-reserved)
             if [ "${action#ha-rollback-}" != "$action" ]; then
                 snapshot=/disk/${action#ha-rollback-}
+                if [ "$action" = ha-rollback-pre-live ]; then
+                    test -d /disk/reserved
+                    rm /run/drbdsetup
+                fi
                 kill -9 "$daemon"
             else
                 snapshot=/disk/pre-enable

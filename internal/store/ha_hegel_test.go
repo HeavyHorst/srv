@@ -3,6 +3,7 @@ package store
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"hegel.dev/go/hegel"
@@ -66,6 +67,10 @@ func TestHAStateMachine(t *testing.T) {
 				action = "takeover"
 				writes = []write{{peer, "reserve"}, {peer, "promote"}, {peer, "materialize"}}
 			}
+			if round == rounds && hegel.Draw(t, hegel.Integers(0, 3)) == 0 {
+				action = "live"
+				writes = []write{{owner, "reserved"}, {peer, "peer-reserved"}, {peer, "peer-isolated"}, {owner, "isolated"}, {owner, "connecting"}, {peer, "peer-standby"}}
+			}
 			cut := len(writes) - 1
 			if round == rounds {
 				cut = hegel.Draw(t, hegel.Integers(0, cut))
@@ -73,6 +78,19 @@ func TestHAStateMachine(t *testing.T) {
 			for _, w := range writes[:cut+1] {
 				i := w.host
 				switch w.step {
+				case "reserved":
+					if _, err := hosts[i].db.ExecContext(ctx, `UPDATE instances SET state='ready', start_request_id='start', start_boot_id='boot', firecracker_pid=42 WHERE id=?`, inst.ID); err != nil {
+						t.Fatal(err)
+					}
+					ops[i], err = hosts[i].BeginHARejoin(ctx, ops[i], id, "ops", ops[i].Source, livePayload)
+				case "peer-reserved":
+					ops[i], err = hosts[i].BeginHARejoin(ctx, ops[i], id, "node", ops[owner].Source, livePayload)
+				case "peer-standby":
+					ops[i], err = hosts[i].CompleteHARejoin(ctx, ops[i], "standby")
+				case "isolated", "peer-isolated":
+					ops[i], err = hosts[i].MarkHAIsolated(ctx, ops[i])
+				case "connecting":
+					ops[i], err = hosts[i].MarkHAConnecting(ctx, ops[i])
 				case "begin":
 					ops[i] = transitionTestHA(t, hosts[i], ops[i], id, action)
 				case "reserve":
@@ -92,6 +110,9 @@ func TestHAStateMachine(t *testing.T) {
 				default:
 					ops[i] = advanceTestHA(t, hosts[i], ops[i], w.step)
 				}
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			if round != rounds {
 				if action == "switch" {
@@ -100,7 +121,7 @@ func TestHAStateMachine(t *testing.T) {
 				continue
 			}
 			t.Event("ha-cut/" + action + "/" + writes[cut].step)
-			for range 2 {
+			for recovery := range 2 {
 				owners := 0
 				for i, s := range hosts {
 					if err := s.Close(); err != nil {
@@ -121,6 +142,26 @@ func TestHAStateMachine(t *testing.T) {
 					}
 					if got.Phase == "completed" && got.Step == "owned" {
 						owners++
+					}
+					if action == "live" {
+						steps := [][2]string{{"reserved", "standby"}, {"reserved", "reserved"}, {"reserved", "isolated"}, {"isolated", "isolated"}, {"connecting", "isolated"}, {"connecting", "standby"}}
+						if got.Step != steps[cut][i^owner] || got.Source != ops[owner].Source {
+							t.Fatal("unexpected live rejoin checkpoint", cut, i, got)
+						}
+					}
+					if action == "live" && i == owner {
+						if recovery == 0 {
+							running, err := s.GetInstance(ctx, inst.Name)
+							if err != nil || running.FirecrackerPID != 42 || running.StartRequestID != "start" || !got.LiveRejoin {
+								t.Fatal("lost running guest", err)
+							}
+							if _, err := s.db.ExecContext(ctx, `UPDATE instances SET state='stopped', firecracker_pid=0, restart_policy='always', restart_due=100 WHERE id=?`, inst.ID); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if ok, err := s.BeginRestart(ctx, inst.ID, time.Unix(100, 0)); err != nil || ok {
+							t.Fatal("rejoin allowed a new start", err)
+						}
 					}
 					if _, err := s.AdvanceHA(ctx, ops[i], ops[i].Step, "running", "{}"); err == nil {
 						t.Fatal("replayed interrupted HA write")

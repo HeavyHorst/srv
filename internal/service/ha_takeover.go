@@ -112,6 +112,7 @@ func (a *App) checkTakeover(ctx context.Context, op store.HAOperation, requireAb
 	if err := json.Unmarshal([]byte(op.Payload), &b); err != nil {
 		return b, c, errors.New("invalid standby payload")
 	}
+	b.LiveRejoin = nil
 	q := b.Request
 	intent := op
 	if op.Phase == "recovery_required" {

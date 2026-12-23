@@ -52,7 +52,7 @@ jobs:
       options: --device=/dev/kvm
       volumes:
         - /opt/srv-ci:/opt/srv-ci:ro
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.suite == 'ha-cluster' && 75 || 45 }}
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -82,9 +82,11 @@ jobs:
             --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141 "${extra[@]}"
           if [[ '${{ matrix.suite }}' == ha-cluster ]]; then
             for direction in a-b b-a; do
-              SRV_HA_TAKEOVER="$direction" python3 test/qemu/run.py ha-cluster --kernel "$kernel" \
-                --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs "logs/$direction" \
-                --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141
+              for live in 0 1; do
+                SRV_HA_TAKEOVER="$direction" SRV_HA_LIVE="$live" python3 test/qemu/run.py ha-cluster --kernel "$kernel" \
+                  --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs "logs/$direction-live-$live" \
+                  --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141
+              done
             done
           fi
 

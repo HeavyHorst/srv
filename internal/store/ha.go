@@ -30,6 +30,7 @@ type HAOperation struct {
 	Step       string `json:"step"`
 	Action     string `json:"action"`
 	Payload    string `json:"-"`
+	LiveRejoin bool   `json:"live_rejoin,omitempty"`
 }
 
 const selectHA = `SELECT id,actor,instance_id,name,source,target,topology,resource_id,generation,phase,step,action,payload FROM ha_operations `
@@ -37,6 +38,10 @@ const selectHA = `SELECT id,actor,instance_id,name,source,target,topology,resour
 func readHA(row interface{ Scan(...any) error }) (HAOperation, error) {
 	var op HAOperation
 	err := row.Scan(&op.ID, &op.Actor, &op.InstanceID, &op.Name, &op.Source, &op.Target, &op.Topology, &op.ResourceID, &op.Generation, &op.Phase, &op.Step, &op.Action, &op.Payload)
+	if err == nil && op.Action == "rejoin" {
+		live, parseErr := parseLiveRejoin(op.Payload)
+		op.LiveRejoin, err = live != nil, parseErr
+	}
 	return op, err
 }
 
@@ -357,8 +362,8 @@ func (s *Store) advanceHA(ctx context.Context, op HAOperation, step, phase, payl
 	if !confirm && !op.canAdvance(source, step, phase, payload) {
 		return HAOperation{}, fmt.Errorf("invalid HA %s transition %s/%s -> %s/%s", op.Action, op.Step, op.Phase, step, phase)
 	}
-	if op.Action == "rejoin" && phase == "completed" {
-		if err := checkHARejoin(ctx, tx, next, local); err != nil {
+	if op.Action == "rejoin" {
+		if err := checkHARejoin(ctx, tx, op, next, local); err != nil {
 			return HAOperation{}, err
 		}
 	}

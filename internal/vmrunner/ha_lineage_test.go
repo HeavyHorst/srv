@@ -256,7 +256,55 @@ func TestHALineageReconnect(t *testing.T) {
 			t.Fatalf("rejoin peers: got %v %v, want %v", peers, err, want)
 		}
 	}
-	if _, err := d.rejoinPeers(strings.Replace(syncing, "SyncTarget", "SyncSource", 1)); err == nil {
-		t.Fatal("accepted reverse resync on retry")
+	for _, state := range []string{"SyncSource", "PausedSyncT"} {
+		if _, err := d.rejoinPeers(strings.Replace(syncing, "SyncTarget", state, 1)); err == nil {
+			t.Fatalf("accepted %s on retry", state)
+		}
+	}
+}
+
+func TestHALiveRejoinTarget(t *testing.T) {
+	d := testDRBD(t, 0)
+	d.set.Source, d.live = 1, true
+	syncing := strings.NewReplacer("pilot", d.name(), "minor:5", "minor:1", ".3:7790", ".3:7791",
+		"ipv6:[::1]:7791", "ipv4:192.0.2.1:7789", "ipv6:[::2]:7792", "ipv4:192.0.2.2:7790",
+		"suspended:quorum", "suspended:no", "quorum:no", "quorum:yes", "established:no", "established:yes",
+		"Connecting role:Unknown", "Connected role:Primary",
+		"volume:1 replication:Off peer-disk:DUnknown", "volume:1 replication:SyncTarget peer-disk:UpToDate",
+		"volume:0 replication:Off peer-disk:DUnknown", "volume:0 replication:Established peer-disk:UpToDate").Replace(haEvents)
+	dependency := strings.Replace(syncing, "volume:1 replication:Established peer-disk:Diskless peer-client:yes resync-suspended:no", "volume:1 replication:Established peer-disk:Diskless peer-client:yes resync-suspended:dependency", 1)
+	if dependency == syncing || d.checkEvents(dependency, "live-target") != errRejoinSyncing {
+		t.Fatal("rejected diskless witness during target sync")
+	}
+	for _, state := range []string{"StartingSyncT", "WFBitMapT", "WFSyncUUID", "SyncTarget"} {
+		events := strings.Replace(syncing, "SyncTarget", state, 1)
+		if err := d.checkEvents(events, "live-target"); err != errRejoinSyncing || d.checkEvents(events, "rejoin") == nil {
+			t.Fatalf("expected progress, not completion for %s: %v", state, err)
+		}
+	}
+	if err := d.checkEvents(strings.Replace(syncing, "Connected role:Primary", "Connecting role:Unknown", 1), "live-target"); err != errRejoinNegotiating {
+		t.Fatalf("expected connection negotiation, got %v", err)
+	}
+	synced := strings.NewReplacer("Inconsistent", "UpToDate", "SyncTarget", "Established").Replace(syncing)
+	if err := d.checkEvents(synced, "live-target"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		strings.Replace(syncing, "SyncTarget", "SyncSource", 1),
+		strings.ReplaceAll(dependency, "peer-client:yes resync-suspended:no", "peer-client:yes resync-suspended:dependency"),
+		strings.Replace(dependency, "suspended:dependency", "suspended:user,dependency", 1),
+		strings.Replace(syncing, "SyncTarget", "PausedSyncT", 1),
+		strings.Replace(syncing, "SyncTarget", "Established", 1),
+		strings.Replace(syncing, "suspended:no", "suspended:quorum", 1),
+		strings.Replace(syncing, "peer-client:no resync-suspended:no", "peer-client:no resync-suspended:user", 1),
+		strings.Replace(syncing, "peer-disk:UpToDate", "peer-disk:Inconsistent", 1),
+		strings.Replace(syncing, "peer-disk:Diskless", "peer-disk:UpToDate", 1),
+		strings.Replace(syncing, "established:yes", "established:no", 1),
+		strings.Replace(synced, "force-io-failures:no", "force-io-failures:yes", 1),
+		strings.Replace(synced, "quorum:yes", "quorum:no", 1),
+	} {
+		if err := d.checkEvents(bad, "live-target"); err == nil || err == errRejoinSyncing || err == errRejoinNegotiating {
+			t.Fatalf("expected strict failure, got %v for %s", err, bad)
+		}
 	}
 }

@@ -829,7 +829,17 @@ Bei harter Abschaltung in beiden Richtungen entschied DRBD für beide Volumes `s
 
 Im [srv-Cluster](../../test/qemu/ha_cluster.py) lief die Last während der isolierten Rückkehr. Die SSH-API lehnte den Rejoin vor der Reservierung ab. Nach dem regulären Stopp, Rejoin und Rückwechsel stimmten 79 bzw. 93 Einträge auf beiden Disks mit dem externen Sollwert überein. Der Cluster prüft auch manipulierte Nutzdaten bei gleicher Generation, verlorene Antworten, zurückgespielte SQLite-Stände, alte Boot-Belege und neue Request-IDs. Diese Prüfungen betreffen weiterhin den **gestoppten** Pfad.
 
-**Entscheidung für den nächsten Schritt:** Nur direkte Abstammung mit positivem Delta auf jedem Volume als Kandidaten für 6.3d.4a.2 behandeln. Die Versuche liefern keinen stabilen Inhaltsnachweis unter konkurrierenden Schreibzugriffen. Ein unverändertes Volume erfordert daher weiterhin den gestoppten Weg. Die Tests für Startversuch, Modusbindung und Wiederaufnahme des Live-Auftrags folgen erst mit dem Runner und dem Journal. Der Pilot erteilt keine produktive Freigabe.
+##### 6.3d.4a.2: Der Runner prüft den laufenden Besitzer
+
+Der [Runner](../../internal/vmrunner/ha_rejoin.go) lässt den Gast auf B nur weiterlaufen, wenn seine Startquittung zur VM, Ressource und Besitzgeneration gehört. Er gleicht den Startversuch und den Host-Boot mit der Anfrage ab und prüft über den Firecracker-Socket die PID und den Prozessstart. Die [Geräteprüfung](../../internal/vmrunner/ha_live_devices.go) vergleicht die offenen Deskriptoren mit den Laufwerken im Jail, den zugewiesenen Minors, Größen und den beim Start gespeicherten Disk-Sequenznummern. Fremde Öffner sperren den Satz. Ältere Startquittungen reichen für den Live-Pfad nicht aus.
+
+Auf B prüft der Runner zusätzlich jedes DRBD-Gerät mit einem kurzen exklusiven Öffnungsversuch. Das erkennt auch ein auf dem Host eingehängtes Dateisystem ohne offenen Benutzerprozess. Die effektive DRBD-Konfiguration muss bei Konflikten die Verbindung trennen und `always-asbp` ausdrücklich deaktivieren.
+
+Die erste Abfrage auf B liefert nur eine Beobachtung. B prüft die Abstammung erneut mit den Daten von A und stellt erst nach dauerhafter Reservierung eine Freigabe aus. Vor dem Verbinden gleicht A Auftrag, Besitzgeneration und Firecracker-Startversuch mit seinem Journal ab und prüft die Abstammung gegen seine lokalen Generationen. Die Freigabe setzt einen vertrauenswürdigen Koordinator voraus.
+
+Nur ein direktes, positives Delta auf **jedem** Volume genügt, auch auf abgehängten Disks. Bei gleicher Generation oder leerem Delta meldet der Runner `needs_stopped_rejoin`. Er liest auf dem Live-Pfad keine Disk zum Inhaltsvergleich und stoppt den Gast nicht automatisch. Widersprüche sperren den Satz auch dann, wenn ein anderes Volume lediglich einen Inhaltsvergleich braucht.
+
+Das Runner-Journal bindet den Auftrag an den Vorgänger und den laufenden Startversuch. Eine Wiederholung kann weder den Modus noch den Prozess wechseln. Der Abschluss prüft den aktuellen DRBD-Zustand einmal pro Aufruf, damit die Namenssperre zwischen den Versuchen frei bleibt. Der [Dreiknotentest](../../test/qemu/ha_runner.go) steuert die Runner direkt. Die SSH-API verlangt bis zur Integration des Koordinators in 6.3d.4a.3 weiterhin einen gestoppten Gast. Der kontrollierte Rückweg und die Behandlung eines Gastendes folgen in 6.3d.4a.4.
 
 #### 6.3d.5: Abnahme im bestehenden Cluster
 

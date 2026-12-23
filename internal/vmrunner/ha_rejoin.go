@@ -149,10 +149,36 @@ func (r haRecord) acceptsRejoin(q HARequest, node int, boot, previous string) bo
 	return reflect.DeepEqual(old, q)
 }
 
+func (l HALiveOwner) matches(a *startReceipt, q HARequest, boot string) bool {
+	return a != nil && a.State == "started" && a.Name == q.Name && a.InstanceID == q.InstanceID &&
+		a.HAResource == q.Set.ResourceID && a.HAGeneration == q.Generation &&
+		a.HostBootID == boot && l.BootID == boot && a.RequestID == l.RequestID && a.PID == l.PID && a.Ticks == l.Ticks
+}
+
+func (r haRecord) matchesRejoin(q HARequest, proof *HARejoin, boot string) bool {
+	return reflect.DeepEqual(q, r.Request) && boot == r.BootID && r.Pending == "" &&
+		reflect.DeepEqual(proof.Live, r.LiveOwner) && (proof.Live == nil || proof.Previous == r.LivePrevious)
+}
+
+func (r haRecord) checkDirection(proof *HARejoin, local []HAGeneration) error {
+	if r.LiveOwner == nil {
+		return CheckHALineage(proof.Owner, local)
+	}
+	g := proof.Grant
+	if g == nil || proof.Owner != nil || g.OperationID != r.Request.OperationID || g.Generation != r.Request.Generation || g.Owner != *r.LiveOwner {
+		return errors.New("invalid live rejoin grant")
+	}
+	return CheckHALiveLineage(g.Lineage, local)
+}
+
 func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord, dir string) (HAResult, error) {
 	var zero HAResult
 	proof, action := q.Rejoin, q.Action
 	returning := node == 1-q.Set.Source
+	live := proof.Live
+	if live != nil && (!canonicalColdUUID(live.BootID) || live.RequestID == "" || live.PID <= 0 || live.Ticks == 0) {
+		return zero, errors.New("incomplete live HA owner identity")
+	}
 	if returning != s.haMaintenance || s.config.HA.ManagementNodeID == "" {
 		return zero, errors.New("rejoin requires an isolated maintenance boot on the returning peer")
 	}
@@ -168,12 +194,13 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 	if node == q.Set.Source {
 		q.Action, final = "recover-owner", "owned"
 	}
-	if action == "rejoin-preflight" {
-		if !returning || !r.acceptsRejoin(q, node, boot, proof.Previous) {
+	if action == "rejoin-preflight" && returning {
+		if !r.acceptsRejoin(q, node, boot, proof.Previous) {
 			return zero, errors.New("wrong rejoin predecessor or boot")
 		}
 		return HAResult{Set: q.Set, Step: "eligible", BootID: boot}, nil
 	}
+	d := haDRBD{h: s.config.HA, node: node, set: q.Set, lvs: r.LVs, dir: dir, live: live != nil}
 	if node != 2 {
 		var unlock func()
 		ctx, unlock, err = s.lockNameInherited(ctx, q.Name)
@@ -184,29 +211,73 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 		if err := s.matchHAFence(q); err != nil {
 			return zero, err
 		}
-		if err := s.storageIdleLocked(q.Name); err != nil {
+		if d.live && node == q.Set.Source {
+			d.guest, err = s.activeReceipt(q.Name)
+			if err != nil || !live.matches(d.guest, q, boot) {
+				return zero, errors.Join(err, errors.New("live HA start receipt mismatch"))
+			}
+			if err := s.validateRuntime(*d.guest); err != nil {
+				return zero, err
+			}
+			d.drives, err = haBootDrives(StartRequest{InstanceID: q.InstanceID, Volumes: d.guest.Volumes}, q)
+			if err != nil {
+				return zero, err
+			}
+		} else if err := s.storageIdleLocked(q.Name); err != nil {
 			return zero, err
 		}
 	}
-	d := haDRBD{h: s.config.HA, node: node, set: q.Set, lvs: r.LVs, dir: dir}
 	if err := r.verifyLVs(ctx, d); err != nil {
 		return zero, err
 	}
 	if err := d.checkConfig(); err != nil {
 		return zero, err
 	}
-	if r.Request.OperationID != q.OperationID {
-		if action != "rejoin-isolate" || !r.acceptsRejoin(q, node, boot, proof.Previous) {
+	first := r.Request.OperationID != q.OperationID
+	if first {
+		if action != "rejoin-isolate" && !(d.live && action == "rejoin-preflight") || !r.acceptsRejoin(q, node, boot, proof.Previous) {
 			return zero, errors.New("wrong rejoin predecessor or boot")
 		}
+	} else if !r.matchesRejoin(q, proof, boot) || action == "rejoin-preflight" {
+		return zero, errors.New("changed rejoin request")
+	}
+	if proof.Grant != nil && (!d.live || !returning || action != "rejoin-connect") {
+		return zero, errors.New("unexpected live rejoin grant")
+	}
+	// The first owner check must not revoke the running guest's ownership.
+	// Repeat the observation against the isolated peer before reserving.
+	var owner []HAGeneration
+	if d.guest != nil && (action == "rejoin-preflight" || action == "rejoin-isolate" && (first || r.Step == "isolated")) {
+		owner, err = d.lineage(ctx)
+		if err != nil {
+			return zero, err
+		}
+		if err := s.validateRuntime(*d.guest); err != nil {
+			return zero, err
+		}
+		if action == "rejoin-isolate" || proof.Returning != nil {
+			if err := CheckHALiveLineage(owner, proof.Returning); err != nil {
+				return zero, err
+			}
+		}
+	}
+	if action == "rejoin-preflight" {
+		if node == 2 {
+			err = d.inspect(ctx, "recover-up")
+		}
+		return HAResult{Set: q.Set, Step: "eligible", BootID: boot, Lineage: owner}, err
+	}
+	if first {
 		// Revoke the old grant before attaching any devices, even if srv's
 		// SQLite database is later rolled back to the previous generation.
 		r.Request, r.Step, r.BootID, r.StandbyOperation, r.TakeoverRechecked = q, "isolated", boot, "", false
+		r.LiveOwner, r.LivePrevious = live, ""
+		if live != nil {
+			r.LivePrevious = proof.Previous
+		}
 		if err := r.write(dir); err != nil {
 			return zero, err
 		}
-	} else if !reflect.DeepEqual(q, r.Request) || boot != r.BootID || r.Pending != "" {
-		return zero, errors.New("changed rejoin request")
 	}
 	if err := syncDirectory(dir); err != nil {
 		return zero, err
@@ -224,6 +295,12 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 		if returning {
 			return zero, errors.New("expected owner or witness rejoin receipt")
 		}
+		if d.guest != nil {
+			return r.result(), d.inspect(ctx, "live-source")
+		}
+		if d.live {
+			return r.result(), d.inspect(ctx, "recover-up")
+		}
 		return r.result(), nil
 	case "rejoin-isolate":
 		if r.Step == "connecting" {
@@ -238,6 +315,10 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 			}
 		}
 		out := r.result()
+		if d.guest != nil {
+			out.Grant = &HALiveGrant{OperationID: r.Request.OperationID, Generation: r.Request.Generation, Owner: *r.LiveOwner, Lineage: owner}
+			return out, nil
+		}
 		out.Lineage, err = d.lineage(ctx)
 		return out, err
 	case "rejoin-connect":
@@ -249,7 +330,7 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 			if err != nil {
 				return zero, err
 			}
-			if err := CheckHALineage(proof.Owner, local); err != nil {
+			if err := r.checkDirection(proof, local); err != nil {
 				return zero, err
 			}
 			r.Step = "connecting"
@@ -262,7 +343,16 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 		if returning && r.Step != "connecting" {
 			return zero, errors.New("missing rejoin direction proof")
 		}
-		if err := haWait(ctx, 30*time.Second, func(ctx context.Context) error { return d.inspect(ctx, "rejoin") }); err != nil {
+		check := func(ctx context.Context) error { return d.inspect(ctx, "rejoin") }
+		if d.live {
+			err = check(ctx)
+			if err == nil && d.guest != nil {
+				err = s.validateRuntime(*d.guest)
+			}
+		} else {
+			err = haWait(ctx, 30*time.Second, check)
+		}
+		if err != nil {
 			return zero, fmt.Errorf("resync not confirmed: %w", err)
 		}
 		r.Step = final

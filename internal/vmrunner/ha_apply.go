@@ -79,8 +79,10 @@ type haRecord struct {
 	Step, Pending, BootID, Digest string
 	LVs                           []haLV
 	RetainedLocal                 bool
-	StandbyOperation              string `json:",omitempty"`
-	TakeoverRechecked             bool   `json:",omitempty"`
+	StandbyOperation              string       `json:",omitempty"`
+	TakeoverRechecked             bool         `json:",omitempty"`
+	LiveOwner                     *HALiveOwner `json:",omitempty"`
+	LivePrevious                  string       `json:",omitempty"`
 }
 
 func (r haRecord) result() HAResult {
@@ -565,6 +567,10 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 	if rejoin {
 		return s.rejoinHA(ctx, node, q, r, dir)
 	}
+	if r.LiveOwner != nil && (r.Step == "isolated" || r.Step == "connecting") {
+		return HAResult{}, errors.New("live rejoin in progress")
+	}
+	r.LiveOwner, r.LivePrevious = nil, ""
 	replay := r.replayPhase(q, node)
 	var next string
 	if replay == "" {

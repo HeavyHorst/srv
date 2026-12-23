@@ -27,6 +27,18 @@ case "$args" in
         printf 'data:%s' "$token" >/dev/vdb
         printf 'thin:%s' "$token" >/dev/vdc
         $bb sync
+        case "$args" in *drbd.live=1*)
+            echo "VM-WRITE $token"
+            seq=0
+            while :; do
+                seq=$((seq+1))
+                marker="$token:$seq"
+                echo "$marker" | $bb dd of=/live-sequence oflag=append conv=notrunc,fsync status=none
+                echo "$marker" | $bb dd of=/dev/vdb bs=4096 seek="$seq" conv=notrunc,fsync status=none
+                echo "VM-ACK $marker"
+                $bb sleep .1
+            done;;
+        esac
         $bb mount -o remount,ro /dev/vda /
         echo "VM-WRITE $token"
         while :; do $bb sleep 1; done;;

@@ -16,8 +16,8 @@ import (
 	"srv/internal/diskhash"
 )
 
-// Source is the new owner. The caller holds both start fences and keeps
-// replication blocked until the complete set passes CheckHALineage.
+// Source is the new owner. The caller keeps replication blocked until
+// the complete set passes the lineage check for this rejoin mode.
 func (d haDRBD) attachIsolated(ctx context.Context) error {
 	if d.node < 0 || d.node > 1 || d.set.Source != 1-d.node {
 		return errors.New("only the returning data node may attach isolated")
@@ -146,6 +146,16 @@ func (g HAGeneration) uuids() (current, bitmap uint64, err error) {
 // Different generations require a direct data-peer bitmap match. Without
 // a delta to replay, the two payloads must also match in full.
 func CheckHALineage(owner, returning []HAGeneration) error {
+	return checkHALineage(owner, returning, false)
+}
+
+// CheckHALiveLineage requires a direct, positive owner delta on every volume.
+// A running guest precludes a stable payload comparison.
+func CheckHALiveLineage(owner, returning []HAGeneration) error {
+	return checkHALineage(owner, returning, true)
+}
+
+func checkHALineage(owner, returning []HAGeneration, live bool) error {
 	if len(owner) == 0 || len(owner) != len(returning) {
 		return errors.New("incomplete DRBD generation set")
 	}
@@ -153,8 +163,12 @@ func CheckHALineage(owner, returning []HAGeneration) error {
 	if !canonicalColdUUID(first.ResourceID) || !canonicalColdUUID(first.RequestID) || first.Node < 0 || first.Node > 1 {
 		return errors.New("invalid DRBD generation binding")
 	}
+	var needsStopped error
 	for i, b := range owner {
 		a := returning[i]
+		if live && (b.Digest != "" || a.Digest != "") {
+			return fmt.Errorf("unexpected digest for live DRBD volume %d", i)
+		}
 		if b.Role != "Primary" || a.Role != "Secondary" || b.Node != first.Node || a.Node != 1-b.Node ||
 			b.ResourceID != first.ResourceID || a.ResourceID != b.ResourceID || b.RequestID != first.RequestID || a.RequestID != b.RequestID ||
 			b.Count != len(owner) || a.Count != b.Count || a.Volume != i || b.Volume != i || b.Size <= 0 || b.Size%512 != 0 || a.Size != b.Size {
@@ -176,12 +190,15 @@ func CheckHALineage(owner, returning []HAGeneration) error {
 		case bc != ac && ba != ac:
 			return fmt.Errorf("DRBD volume %d has no direct owner-to-returning lineage (owner %016X, bitmap %016X, returning %016X, out-of-sync %d KiB)", i, bc, ba, ac, b.OutOfSync)
 		case bc == ac || b.OutOfSync == 0:
-			if !haLineageDigest.MatchString(b.Digest) || b.Digest != a.Digest {
+			if live {
+				// A later conflict must not be reported as a safe fallback.
+				needsStopped = fmt.Errorf("needs_stopped_rejoin: DRBD volume %d requires content comparison", i)
+			} else if !haLineageDigest.MatchString(b.Digest) || b.Digest != a.Digest {
 				return fmt.Errorf("DRBD volume %d equality not proven", i)
 			}
 		}
 	}
-	return nil
+	return needsStopped
 }
 
 type haLineageStat struct {
@@ -240,6 +257,7 @@ func (d haDRBD) parseLineageStatus(out string) ([]haLineageStat, error) {
 	}
 	r := resources[0]
 	owner := d.node == d.set.Source
+	allowIO := d.live && owner
 	if r.Node == nil || *r.Node != d.node || len(r.Devices) != len(d.set.Sizes) || len(r.Connections) != 2 ||
 		owner && r.Role != "Primary" || !owner && r.Role != "Secondary" {
 		return nil, errors.New("unexpected DRBD lineage topology or role")
@@ -248,7 +266,7 @@ func (d haDRBD) parseLineageStatus(out string) ([]haLineageStat, error) {
 	for _, v := range r.Devices {
 		if v.Volume == nil || *v.Volume < 0 || *v.Volume >= len(stats) || stats[*v.Volume].disk != "" ||
 			v.Minor == nil || *v.Minor != d.set.Nodes[d.node].Minors[*v.Volume] || v.Written == nil ||
-			v.Upper == nil || *v.Upper != 0 || v.Lower == nil || *v.Lower != 0 ||
+			v.Upper == nil || v.Lower == nil || !allowIO && (*v.Upper != 0 || *v.Lower != 0) ||
 			v.Disk != "UpToDate" && (owner || v.Disk != "Consistent" && v.Disk != "Outdated") {
 			return nil, errors.New("unexpected or busy DRBD lineage device")
 		}
@@ -273,8 +291,8 @@ func (d haDRBD) parseLineageStatus(out string) ([]haLineageStat, error) {
 		volumes := make([]bool, len(stats))
 		for _, v := range c.Volumes {
 			if v.Volume == nil || *v.Volume < 0 || *v.Volume >= len(stats) || volumes[*v.Volume] ||
-				v.Replication != replication || v.Disk != disk || v.Pending == nil || *v.Pending != 0 ||
-				v.Unacked == nil || *v.Unacked != 0 || v.Dirty == nil {
+				v.Replication != replication || v.Disk != disk || v.Pending == nil || v.Unacked == nil ||
+				!allowIO && (*v.Pending != 0 || *v.Unacked != 0) || v.Dirty == nil {
 				return nil, fmt.Errorf("unexpected DRBD lineage peer %d volume", peer)
 			}
 			volumes[*v.Volume] = true
@@ -294,6 +312,28 @@ func (d haDRBD) lineage(ctx context.Context) ([]HAGeneration, error) {
 	if err != nil {
 		return nil, err
 	}
+	gens, err := d.readGenerations(ctx, before)
+	if err != nil {
+		return nil, err
+	}
+	after, err := d.lineageStatus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.EqualFunc(before, after, d.stableLineageStat) {
+		return nil, errors.New("DRBD state changed during lineage check")
+	}
+	return gens, nil
+}
+
+func (d haDRBD) stableLineageStat(before, after haLineageStat) bool {
+	if d.live && d.node == d.set.Source {
+		return before.disk == after.disk && before.written <= after.written && before.dirty <= after.dirty
+	}
+	return before == after
+}
+
+func (d haDRBD) readGenerations(ctx context.Context, before []haLineageStat) ([]HAGeneration, error) {
 	role := "Secondary"
 	if d.node == d.set.Source {
 		role = "Primary"
@@ -313,7 +353,7 @@ func (d haDRBD) lineage(ctx context.Context) ([]HAGeneration, error) {
 		if err != nil {
 			return nil, fmt.Errorf("DRBD volume %d: %w", i, err)
 		}
-		if bitmap == 0 || s.dirty == 0 {
+		if !d.live && (bitmap == 0 || s.dirty == 0) {
 			g.Digest, err = d.lineageDigest(ctx, i)
 			if err != nil {
 				return nil, fmt.Errorf("DRBD volume %d digest: %w", i, err)
@@ -329,13 +369,6 @@ func (d haDRBD) lineage(ctx context.Context) ([]HAGeneration, error) {
 		if gi != g.GI {
 			return nil, fmt.Errorf("DRBD volume %d generation changed", i)
 		}
-	}
-	after, err := d.lineageStatus(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if !slices.Equal(before, after) {
-		return nil, errors.New("DRBD state changed during lineage check")
 	}
 	return gens, nil
 }

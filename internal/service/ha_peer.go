@@ -103,6 +103,9 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	source := h.Data[q.Set.Source]
 	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
 	rejoin := strings.HasPrefix(q.Action, "rejoin-")
+	if q.Rejoin != nil && (q.Rejoin.Live != nil || q.Rejoin.Returning != nil || q.Rejoin.Grant != nil) {
+		return res, errors.New("live rejoin requires coordinator support")
+	}
 	if rejoin != (q.Rejoin != nil) || !a.cfg.IsWitness() && a.haMaintenance != rejoin {
 		return res, errors.New("HA peer maintenance mode mismatch")
 	}

@@ -40,8 +40,13 @@ type drbdShow struct {
 			Remote string `json:"_remote_host"`
 		} `json:"path"`
 		Net struct {
-			Protocol string `json:"protocol"`
-			Dual     *bool  `json:"allow-two-primaries"`
+			Protocol   string `json:"protocol"`
+			Dual       *bool  `json:"allow-two-primaries"`
+			AlwaysASBP *bool  `json:"always-asbp"`
+			Conflict   string `json:"rr-conflict"`
+			SB0        string `json:"after-sb-0pri"`
+			SB1        string `json:"after-sb-1pri"`
+			SB2        string `json:"after-sb-2pri"`
 		} `json:"net"`
 		Volumes []struct {
 			Number *int `json:"volume_nr"`
@@ -96,6 +101,10 @@ func (d haDRBD) checkShow(out string) error {
 			c.Net.Protocol != "C" || c.Net.Dual == nil || *c.Net.Dual || len(c.Volumes) != len(d.set.Sizes) {
 			return errors.New("unexpected DRBD connection or protocol")
 		}
+		if c.Net.AlwaysASBP == nil || *c.Net.AlwaysASBP || c.Net.Conflict != "disconnect" ||
+			c.Net.SB0 != "disconnect" || c.Net.SB1 != "disconnect" || c.Net.SB2 != "disconnect" {
+			return errors.New("unsafe DRBD conflict policy")
+		}
 		peers[*c.ID] = true
 		clear(seen)
 		for _, v := range c.Volumes {
@@ -126,6 +135,13 @@ func (d haDRBD) checkEvents(out, phase string) error {
 	// name the new owner and require the old owner to remain disconnected.
 	absent := -1
 	switch phase {
+	case "live-source":
+		if d.node != d.set.Source || d.node == 2 {
+			return errors.New("expected live DRBD owner")
+		}
+		if r.Connections[1-d.node] == "Connecting" {
+			absent = 1 - d.node
+		}
 	case "takeover-check":
 		if d.node == d.set.Source {
 			return errors.New("cannot check takeover on DRBD owner")
@@ -173,6 +189,11 @@ func (d haDRBD) checkEvents(out, phase string) error {
 			replication, state := "Established", disk(peer)
 			if peer == absent {
 				replication, state = "Off", "DUnknown"
+			} else if phase == "live-source" && peer == 1-d.node && p.Disk == "Inconsistent" {
+				switch p.Replication {
+				case "StartingSyncS", "WFBitMapS", "SyncSource":
+					continue
+				}
 			}
 			if strict && (p.Replication != replication || p.Disk != state) {
 				return fmt.Errorf("unexpected DRBD volume %d peer %d state", i, peer)
@@ -275,6 +296,11 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 		if st.Mode&unix.S_IFMT != unix.S_IFBLK || st.Rdev != dev {
 			return errors.New("unexpected DRBD device node")
 		}
+		if d.live && d.node == d.set.Source {
+			if err := probeLiveClaim(minor, d.set.Sizes[i]); err != nil {
+				return fmt.Errorf("live DRBD claim on minor %d: %w", minor, err)
+			}
+		}
 		root := fmt.Sprintf("/sys/dev/block/147:%d/", minor)
 		// A disconnected diskless witness may not know the size yet.
 		if phase != "down" && !(d.node == 2 && (phase == "attached" || phase == "recover-up")) {
@@ -308,6 +334,10 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 			if err := d.lvs[i].checkUUID(slave); err != nil {
 				return err
 			}
+			if d.live {
+				// A userspace writer below DRBD would bypass its bitmap.
+				devices[st.Rdev] = true
+			}
 		}
 		if phase != "synced" {
 			holders, err := os.ReadDir(root + "holders")
@@ -316,7 +346,14 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 			}
 		}
 	}
-	if phase != "synced" && phase != "takeover-pinned" {
+	if d.live && d.node == d.set.Source {
+		if d.guest == nil {
+			return errors.New("missing live HA start receipt")
+		}
+		if err := checkLiveHADevices(devices, *d.guest, d.drives); err != nil {
+			return err
+		}
+	} else if phase != "synced" && phase != "takeover-pinned" {
 		if err := checkBlockOpeners(devices, -1, 0); err != nil {
 			return err
 		}

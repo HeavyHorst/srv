@@ -18,6 +18,7 @@ def run(base, guest, args, archive):
     require(takeover in ('', 'a-b', 'b-a'), 'SRV_HA_TAKEOVER must be a-b or b-a')
     with ExitStack() as stack:
         nodes = {}
+        logs = {}
         hosts = ('a', 'b', 'witness')
 
         def boot(host, epoch):
@@ -31,6 +32,7 @@ def run(base, guest, args, archive):
                         f.truncate((512 if host == 'witness' else 4096 if path == disk else 1024) << 20)
                 subprocess.run(['mkfs.btrfs', '-q', disk], check=True)
             log = base / f'ha-{host}-{epoch}.log'
+            logs[host] = log
             nodes[host] = stack.enter_context(guest(args, archive, log, 'cluster-' + host,
                                                     extra_disks=disks, link=base))
             return nodes[host]
@@ -672,19 +674,22 @@ def run(base, guest, args, archive):
 
         def scheduled(host, slot):
             deadline = time.monotonic() + 180
-            while time.monotonic() < deadline:
-                rows = query(host, 'backup schedule')['instances']
-                row = next(r for r in rows if r['name'] == 'alpha')
-                if row.get('job_id') and 'last_restore_test' in row and 'problem' not in row:
-                    backups = query(host, 'backup list alpha --store shared')['backups']
-                    matches = [r for r in backups if r.get('slot') == slot]
-                    if matches:
-                        result = backup_id(ssh(host, 'backup watch ' + row['job_id']))
-                        require(len(matches) == 1 and matches[0]['id'] == result and
-                                matches[0]['series_id'] == identities['alpha'][0], matches)
-                        return result
-                time.sleep(2)
-            raise RuntimeError(row)
+            # Even read-only schedule queries take the exclusive SSH store
+            # lock. Polling during capture can block the subsequent drill.
+            marker = f'msg="HA backup maintenance completed" instance=alpha slot={slot}'
+            while marker not in logs[host].read_text(errors='replace'):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f'{host} did not report {marker}')
+                time.sleep(1)
+            rows = query(host, 'backup schedule')['instances']
+            row = next(r for r in rows if r['name'] == 'alpha')
+            require(row.get('job_id') and 'last_restore_test' in row and 'problem' not in row, row)
+            result = backup_id(ssh(host, 'backup watch ' + row['job_id']))
+            backups = query(host, 'backup list alpha --store shared')['backups']
+            matches = [r for r in backups if r.get('slot') == slot]
+            require(len(matches) == 1 and matches[0]['id'] == result and
+                    matches[0]['series_id'] == identities['alpha'][0], matches)
+            return result
 
         slot = (int(time.time()) // 3600 + 1) * 3600
         for host in hosts:

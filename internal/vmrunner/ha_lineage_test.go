@@ -81,6 +81,89 @@ func TestHALineage(t *testing.T) {
 	}
 }
 
+func TestHALiveLineage(t *testing.T) {
+	d := testDRBD(t, 0)
+	d.live = true
+	d.lvs = nil // Neither side may access a backing LV, even for zero delta.
+	t.Setenv("PATH", d.dir)
+	const setup = `#!/bin/sh
+[ "$1" = get-gi ] || exit 1
+if [ "$3" = 1 ]; then
+    ids=FFFFFFFFFFFFFFFF:8000000000000011
+else
+    ids=8000000000000010:0000000000000000
+fi
+if [ -n "$CHANGE" ] && [ "$4" = 1 ]; then
+    if [ -f "$CHANGE" ]; then ids=8000000000000012:0000000000000000; fi
+    : > "$CHANGE"
+fi
+echo "$ids:8000000000000010:0000000000000000:1:1:1:1:0:0:0:0:0:0:0:1"
+`
+	if err := os.WriteFile(d.dir+"/drbdsetup", []byte(setup), 0700); err != nil {
+		t.Fatal(err)
+	}
+	stats := []haLineageStat{{dirty: 4}, {}}
+	owner, err := d.readGenerations(t.Context(), stats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.node = 1
+	returning, err := d.readGenerations(t.Context(), stats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckHALiveLineage(owner, returning); err == nil || !strings.Contains(err.Error(), "needs_stopped_rejoin") {
+		t.Fatalf("zero delta: %v", err)
+	}
+	owner[1].OutOfSync = 4
+	if err := CheckHALiveLineage(owner, returning); err != nil {
+		t.Fatal(err)
+	}
+	live := HALiveOwner{RequestID: "start", BootID: "boot", PID: 12, Ticks: 99}
+	r := haRecord{Request: HARequest{OperationID: "op", Generation: 3}, LiveOwner: &live}
+	grant := HALiveGrant{OperationID: "op", Generation: 3, Owner: live, Lineage: owner}
+	if err := r.checkDirection(&HARejoin{Grant: &grant}, returning); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*HARejoin){
+		"preflight":        func(p *HARejoin) { p.Owner, p.Grant = owner, nil },
+		"mixed proofs":     func(p *HARejoin) { p.Owner = owner },
+		"wrong operation":  func(p *HARejoin) { p.Grant.OperationID = "other" },
+		"wrong generation": func(p *HARejoin) { p.Grant.Generation++ },
+		"other process":    func(p *HARejoin) { p.Grant.Owner.Ticks++ },
+		"missing lineage":  func(p *HARejoin) { p.Grant.Lineage = nil },
+	} {
+		g := grant
+		proof := HARejoin{Grant: &g}
+		change(&proof)
+		if r.checkDirection(&proof, returning) == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+	for _, side := range [][]HAGeneration{owner, returning} {
+		side[1].Digest = strings.Repeat("a", 64)
+		if CheckHALiveLineage(owner, returning) == nil {
+			t.Fatal("accepted live digest")
+		}
+		side[1].Digest = ""
+	}
+	owner[0].GI = returning[0].GI
+	if err := CheckHALiveLineage(owner, returning); err == nil || !strings.Contains(err.Error(), "needs_stopped_rejoin") {
+		t.Fatalf("equal generation despite dirty blocks: %v", err)
+	}
+	returning[1].GI = owner[1].GI
+	if err := CheckHALiveLineage(owner, returning); err == nil || strings.Contains(err.Error(), "needs_stopped_rejoin") {
+		t.Fatalf("divergent bitmap after equal volume: %v", err)
+	}
+	for node := range 2 {
+		d.node = node
+		t.Setenv("CHANGE", fmt.Sprintf("%s/change%d", d.dir, node))
+		if _, err := d.readGenerations(t.Context(), stats); err == nil || !strings.Contains(err.Error(), "generation changed") {
+			t.Fatalf("node %d UUID change: %v", node, err)
+		}
+	}
+}
+
 func TestHALineageStatus(t *testing.T) {
 	d := testDRBD(t, 0)
 	d.set.Source = 1
@@ -108,6 +191,29 @@ func TestHALineageStatus(t *testing.T) {
 	}
 	if _, err := d.parseLineageStatus(strings.Replace(owner, "Connected", "Connecting", 1)); err == nil {
 		t.Fatal("accepted disconnected witness")
+	}
+	for _, tc := range []struct {
+		status string
+		source int
+		live   bool
+		busy   bool
+	}{{owner, 0, true, true}, {owner, 0, false, false}, {isolated, 1, true, false}} {
+		d.set.Source, d.live = tc.source, tc.live
+		for _, key := range []string{"upper-pending", "lower-pending", "pending", "unacked"} {
+			field := fmt.Sprintf(`"%s":`, key)
+			if _, err := d.parseLineageStatus(strings.Replace(tc.status, field+"0", field+"1", 1)); (err == nil) != tc.busy {
+				t.Errorf("live=%t source=%d %s: %v", d.live, tc.source, key, err)
+			}
+			if _, err := d.parseLineageStatus(strings.Replace(tc.status, field, `"missing":`, 1)); err == nil {
+				t.Errorf("accepted missing %s", key)
+			}
+		}
+		before := haLineageStat{written: 8, dirty: 4, disk: "UpToDate"}
+		for _, after := range []haLineageStat{{12, 4, "UpToDate"}, {8, 8, "UpToDate"}} {
+			if d.stableLineageStat(before, after) != tc.busy || d.stableLineageStat(after, before) {
+				t.Errorf("live=%t source=%d unexpected counter policy: %+v", d.live, tc.source, after)
+			}
+		}
 	}
 }
 

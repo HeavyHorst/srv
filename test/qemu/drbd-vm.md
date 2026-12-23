@@ -27,8 +27,9 @@ python3 test/qemu/run.py drbd-vm --kernel "$QEMU_KERNEL" --modules "$MODULE_DIR"
 Append `--live-rejoin 0` to the command above to run the isolated fault
 matrix instead of the regular suite. Use `--live-rejoin 5` to follow it with
 five rounds of four measurements each. Keep the serial logs. The pilot needs
-DRBD 9.2.21 and a static BusyBox with `blkdiscard`. It does not change the
-production runner's requirement to stop the guest before rejoin.
+DRBD 9.2.21 and a static BusyBox with `blkdiscard`. The regular suite
+exercises live rejoin through the runner API in `live-owner`. The SSH
+command still requires a stopped guest.
 
 The driver kills and reaps the original QEMU owner before normal promotion
 in both directions. The old host reuses its two disks with no connections.

@@ -158,15 +158,28 @@ func TestHADRBDDryRun(t *testing.T) {
 
 func TestHADRBDShow(t *testing.T) {
 	d := testDRBD(t, 0)
+	const policy = `"always-asbp":false,"rr-conflict":"disconnect","after-sb-0pri":"disconnect","after-sb-1pri":"disconnect","after-sb-2pri":"disconnect"`
 	show := `[{"resource":"` + d.name() + `","options":{"auto-promote":false,"quorum":"majority","on-no-quorum":"suspend-io","on-no-data-accessible":"suspend-io"},
 	"_this_host":{"node-id":0,"volumes":[
 	{"volume_nr":0,"device_minor":0,"backing-disk":"/dev/vg0/lv0","meta-disk":"internal","disk":{"size":"131072s","disk-flushes":true,"md-flushes":true}},
 	{"volume_nr":1,"device_minor":1,"backing-disk":"/dev/vg0/lv1","meta-disk":"internal","disk":{"size":"262144s","disk-flushes":true,"md-flushes":true}}]},
 	"connections":[
-	{"_peer_node_id":1,"path":{"_this_host":"ipv4 192.0.2.1:7789","_remote_host":"ipv4 192.0.2.2:7790"},"net":{"protocol":"C","allow-two-primaries":false},"volumes":[{"volume_nr":0,"disk":{"bitmap":true}},{"volume_nr":1,"disk":{"bitmap":true}}]},
-	{"_peer_node_id":2,"path":{"_this_host":"ipv4 192.0.2.1:7789","_remote_host":"ipv4 192.0.2.3:7791"},"net":{"protocol":"C","allow-two-primaries":false},"volumes":[{"volume_nr":0,"disk":{"bitmap":false}},{"volume_nr":1,"disk":{"bitmap":false}}]}]}]`
+	{"_peer_node_id":1,"path":{"_this_host":"ipv4 192.0.2.1:7789","_remote_host":"ipv4 192.0.2.2:7790"},"net":{"protocol":"C","allow-two-primaries":false,` + policy + `},"volumes":[{"volume_nr":0,"disk":{"bitmap":true}},{"volume_nr":1,"disk":{"bitmap":true}}]},
+	{"_peer_node_id":2,"path":{"_this_host":"ipv4 192.0.2.1:7789","_remote_host":"ipv4 192.0.2.3:7791"},"net":{"protocol":"C","allow-two-primaries":false,` + policy + `},"volumes":[{"volume_nr":0,"disk":{"bitmap":false}},{"volume_nr":1,"disk":{"bitmap":false}}]}]}]`
 	if err := d.checkShow(show); err != nil {
 		t.Fatal(err)
+	}
+	for _, replacement := range []string{"", `"always-asbp":true,`} {
+		if d.checkShow(strings.Replace(show, `"always-asbp":false,`, replacement, 1)) == nil {
+			t.Errorf("accepted missing or enabled always-asbp: %s", replacement)
+		}
+	}
+	for _, key := range []string{"rr-conflict", "after-sb-0pri", "after-sb-1pri", "after-sb-2pri"} {
+		for _, value := range []string{"ignored", "discard-secondary"} {
+			if d.checkShow(strings.Replace(show, key+`":"disconnect`, key+`":"`+value, 1)) == nil {
+				t.Errorf("accepted %s=%s", key, value)
+			}
+		}
 	}
 	for from, to := range map[string]string{`"auto-promote":false`: `"auto-promote":true`, `"allow-two-primaries":false`: `"allow-two-primaries":true`, `"node-id":0,`: "", `"device_minor":0,`: "", "majority": "off", "suspend-io": "io-error", "262144s": "262143s", "/dev/vg0/lv1": "/dev/vg0/lv0", "7791": "7792", `"C"`: `"A"`, `"bitmap":false`: `"bitmap":true`, `"volume_nr":1`: `"volume_nr":0`} {
 		if d.checkShow(strings.Replace(show, from, to, 1)) == nil {
@@ -254,6 +267,13 @@ func TestHADRBDStates(t *testing.T) {
 	synced := strings.Replace(strings.ReplaceAll(initial, "Inconsistent", "UpToDate"), "role:Secondary", "role:Primary", 1)
 	if err := d.checkEvents(synced, "synced"); err != nil {
 		t.Fatal(err)
+	}
+	syncing := strings.Replace(synced, "replication:Established peer-disk:UpToDate", "replication:SyncSource peer-disk:Inconsistent", 1)
+	if err := d.checkEvents(syncing, "live-source"); err != nil {
+		t.Fatal(err)
+	}
+	if d.checkEvents(syncing, "rejoin") == nil || d.checkEvents(strings.Replace(syncing, "SyncSource", "SyncTarget", 1), "live-source") == nil {
+		t.Fatal("accepted incomplete resync as final or owner as target")
 	}
 	if d.checkEvents(synced, "down") == nil || d.checkEvents(synced, "initial") == nil || d.checkEvents(initial, "synced") == nil {
 		t.Fatal("accepted wrong phase")

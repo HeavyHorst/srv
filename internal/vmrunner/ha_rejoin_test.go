@@ -9,6 +9,61 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestHALiveRejoinIdentity(t *testing.T) {
+	q := HARequest{Name: "demo", InstanceID: uuid.NewString(), Set: testDRBD(t, 1).set, Generation: 8, OperationID: uuid.NewString(), Action: "recover-owner"}
+	live := HALiveOwner{BootID: uuid.NewString(), RequestID: uuid.NewString(), PID: 101, Ticks: 99}
+	a := startReceipt{StartResultRequest: StartResultRequest{Name: q.Name, InstanceID: q.InstanceID, HostBootID: live.BootID, RequestID: live.RequestID},
+		State: "started", HAResource: q.Set.ResourceID, HAGeneration: q.Generation, PID: live.PID, Ticks: live.Ticks}
+	if !live.matches(&a, q, live.BootID) || live.matches(nil, q, live.BootID) || live.matches(&a, q, uuid.NewString()) {
+		t.Fatal("wrong active receipt or boot decision")
+	}
+	for name, change := range map[string]func(*startReceipt){
+		"boot":        func(a *startReceipt) { a.HostBootID = uuid.NewString() },
+		"state":       func(a *startReceipt) { a.State = "accepted" },
+		"name":        func(a *startReceipt) { a.Name = "other" },
+		"incarnation": func(a *startReceipt) { a.InstanceID = uuid.NewString() },
+		"resource":    func(a *startReceipt) { a.HAResource = uuid.NewString() },
+		"generation":  func(a *startReceipt) { a.HAGeneration = 0 },
+		"attempt":     func(a *startReceipt) { a.RequestID = uuid.NewString() },
+		"pid":         func(a *startReceipt) { a.PID++ },
+		"ticks":       func(a *startReceipt) { a.Ticks++ },
+	} {
+		bad := a
+		change(&bad)
+		if live.matches(&bad, q, live.BootID) {
+			t.Errorf("accepted wrong %s", name)
+		}
+	}
+	r := haRecord{Request: q, Step: "isolated", BootID: live.BootID, LiveOwner: &live, LivePrevious: uuid.NewString()}
+	dir := filepath.Join(t.TempDir(), q.Set.ResourceID)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.write(dir); err != nil {
+		t.Fatal(err)
+	}
+	r, err := readHARecord(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := HARejoin{Previous: r.LivePrevious, Live: &live}
+	if !r.matchesRejoin(q, &proof, live.BootID) || r.matchesRejoin(q, &proof, uuid.NewString()) {
+		t.Fatal("wrong live replay decision")
+	}
+	if r.matchesRejoin(q, &HARejoin{Previous: proof.Previous}, live.BootID) {
+		t.Fatal("accepted live to stopped replay")
+	}
+	proof.Previous = uuid.NewString()
+	if r.matchesRejoin(q, &proof, live.BootID) {
+		t.Fatal("accepted changed predecessor")
+	}
+	proof.Previous = r.LivePrevious
+	live.Ticks++
+	if r.matchesRejoin(q, &proof, live.BootID) {
+		t.Fatal("accepted new process on replay")
+	}
+}
+
 func TestHARejoinPredecessors(t *testing.T) {
 	for owner := range 2 {
 		q := HARequest{Set: testDRBD(t, owner).set, Generation: 8, OperationID: uuid.NewString(), Action: "recover-standby"}

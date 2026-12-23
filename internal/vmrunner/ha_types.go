@@ -35,11 +35,30 @@ type HARequest struct {
 	Rejoin       *HARejoin `json:"rejoin,omitempty"`
 }
 
-// Transient evidence, never part of the new boot binding.
+// The runner persists the start identity, never a sample of DRBD state.
+type HALiveOwner struct {
+	RequestID string `json:"request_id"`
+	BootID    string `json:"boot_id"`
+	PID       int    `json:"pid"`
+	Ticks     uint64 `json:"ticks"`
+}
+
+// Only an isolated owner returns a grant. Preflight observations cannot
+// authorize a connection, even when the disk generations still match.
+type HALiveGrant struct {
+	OperationID string         `json:"operation_id"`
+	Generation  int64          `json:"generation"`
+	Owner       HALiveOwner    `json:"owner"`
+	Lineage     []HAGeneration `json:"lineage"`
+}
+
 type HARejoin struct {
 	Previous  string         `json:"previous"`
 	Resources []string       `json:"resources"`
 	Owner     []HAGeneration `json:"owner,omitempty"`
+	Returning []HAGeneration `json:"returning,omitempty"`
+	Live      *HALiveOwner   `json:"live,omitempty"`
+	Grant     *HALiveGrant   `json:"grant,omitempty"`
 }
 
 type HAResult struct {
@@ -50,6 +69,7 @@ type HAResult struct {
 	BootID      string         `json:"boot_id,omitempty"`
 	OwnerAbsent bool           `json:"owner_absent,omitempty"`
 	Lineage     []HAGeneration `json:"lineage,omitempty"`
+	Grant       *HALiveGrant   `json:"grant,omitempty"`
 }
 
 type haLV struct {

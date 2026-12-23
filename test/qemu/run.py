@@ -231,6 +231,7 @@ def initramfs(args, base, mode):
         if args.mode == 'drbd-vm':
             from drbd_vm import prepare
             binaries['ip'] = tool('ip')
+            binaries['mkfs.ext4'] = tool('mkfs.ext4')
             if args.live_rejoin is not None:
                 copy(REPO / 'test/qemu/drbd-live.sh', root / 'drbd-live.sh')
             prepare(args, base, root, libraries)
@@ -278,7 +279,7 @@ def initramfs(args, base, mode):
     if ha_runner:
         drivers += ('dm_mod', 'dm_thin_pool')
     if args.mode == 'drbd-vm':
-        drivers += ('tun',)
+        drivers += ('tun', 'ext4')
     if mode == 'drbd':
         drivers += ('virtio_net', 'drbd_transport_tcp', 'crc32c_generic')
     if mode_front or mode == 'lifecycle':
@@ -441,6 +442,8 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
                     raise RuntimeError('offsite guest exited before crash')
                 return
             crash_target = 'quorum-a' if args.mode == 'drbd-vm' else 'quorum-b'
+            if cut == 'live-owner' and boot == 1:
+                crash_target = 'runner-a'
             if cut == 'live-return' or cut == 'live':
                 # The live matrix reaps either data host to simulate a power cut.
                 if p.wait(timeout=15) not in (0, -signal.SIGKILL):
@@ -545,6 +548,8 @@ def btrfs(args, archive, base):
 def drbd_runner(args, archive, base):
     for case in ('roundtrip', 'partial', 'switch'):
         drbd_runner_case(args, archive, base, case)
+    if args.mode == 'drbd-vm':
+        drbd_runner_case(args, archive, base, 'live-owner')
 
 
 def drbd_runner_case(args, archive, base, case):
@@ -599,7 +604,45 @@ def drbd_runner_case(args, archive, base, case):
         apply('copy', ('a',))
         apply('standby', ('b', 'witness'))
         apply('owned', ('a',))
-        if case == 'partial':
+        if case == 'live-owner':
+            apply('save', ('a',))
+            hosts['a'].proc.kill()
+            if hosts['a'].proc.wait(timeout=10) != -signal.SIGKILL:
+                raise RuntimeError('former owner did not crash')
+            apply('takeover', ('b',), ' ' + str(uuid.uuid4()))
+            hosts['b'].advance('boot')
+            attempt = hosts['b'].until('SRV-ATTEMPT ').removeprefix('SRV-ATTEMPT ')
+            hosts['a'] = stack.enter_context(guest(args, archive, base / 'runner-a-return.log',
+                'runner-a', extra_disks=[work / 'a-pv', work / 'a-images'], link=work / '1', cut=case, boot=2))
+            hosts['a'].until('SRV-LINK a')
+            hosts['witness'].advance('live-witness')
+            for node in ('a', 'witness'):
+                hosts[node].advance(attempt)
+
+            def step(node, action, expected, proof=''):
+                hosts[node].advance(action + (' ' + proof if proof else ''))
+                marker = f'SRV-STEP {node} {expected} '
+                return hosts[node].until(marker).removeprefix(marker)
+
+            for node in ('a', 'witness'):
+                step(node, 'preflight', 'eligible')
+            returning = step('a', 'isolate', 'isolated')
+            sample = step('b', 'preflight', 'eligible', returning)
+            step('a', 'sample', 'rejected', sample)
+            step('witness', 'isolate', 'isolated')
+            grant = step('b', 'isolate', 'isolated', returning)
+            step('b', 'resume', 'isolated')
+            step('a', 'connect', 'connecting', grant)
+            ack = step('b', 'sync', 'isolated')
+            step('a', 'finish', 'standby')
+            step('witness', 'finish', 'standby')
+            step('b', 'finish', 'owned')
+            hosts['b'].until('SRV-HA b boot ')
+            hosts['a'].advance(ack)
+            hosts['a'].until('SRV-VERIFIED ' + ack)
+            hosts['witness'].advance('done')
+            apply('checkpoint', ('b',))
+        elif case == 'partial':
             apply('partial')
         else:
             if case == 'switch':

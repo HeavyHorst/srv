@@ -29,6 +29,16 @@ import (
 	"srv/internal/vmrunner"
 )
 
+func TestHARejoinPeerRejectsLiveUntilCoordinated(t *testing.T) {
+	a := App{haMaintenance: true, cfg: config.Config{HA: &config.HA{ManagementNodeID: "manager"}}}
+	for _, proof := range []vmrunner.HARejoin{{Live: &vmrunner.HALiveOwner{}}, {Returning: []vmrunner.HAGeneration{{}}}, {Grant: &vmrunner.HALiveGrant{}}} {
+		b := haBinding{Request: vmrunner.HARequest{Action: "rejoin-isolate", Rejoin: &proof}}
+		if _, err := a.applyPeerHA(t.Context(), b); err == nil || !strings.Contains(err.Error(), "requires coordinator support") {
+			t.Fatalf("unexpected peer response: %v", err)
+		}
+	}
+}
+
 func TestHARejoinRetainedStandby(t *testing.T) {
 	active := store.HAOperation{ResourceID: "active", Phase: "completed", Step: "owned"}
 	active.Source, active.Topology = "b", "pair"

@@ -76,6 +76,8 @@ type startReceipt struct {
 	PID          int
 	Ticks        uint64
 	HAResource   string       `json:",omitempty"`
+	HAGeneration int64        `json:",omitempty"`
+	HADiskSeq    []uint64     `json:",omitempty"`
 	ResumeConfig string       `json:",omitempty"`
 	Volumes      []string     `json:",omitempty"`
 	RootLV       bool         `json:",omitempty"`
@@ -654,6 +656,10 @@ func (s *Server) receiptStart(ctx context.Context, req StartRequest) (StartRespo
 	}
 	r.State = "accepted"
 	r.HAResource = req.HAResource
+	r.HAGeneration = req.HAGeneration
+	for i := range len(req.haPins) {
+		r.HADiskSeq = append(r.HADiskSeq, req.haPins[i].seq)
+	}
 	if req.HAResource == "" {
 		r.ResumeConfig = resumeConfig(req)
 	}

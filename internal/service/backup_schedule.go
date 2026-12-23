@@ -392,6 +392,9 @@ func (a *App) maintainScheduled(ctx context.Context, path string, batch []schedu
 		}
 		vm.run.next = next
 		a.recordSchedule(ctx, vm.inst, vm.run, problem)
+		if haLocked && problem == nil {
+			a.log.Info("HA backup maintenance completed", "instance", vm.inst.Name, "slot", vm.run.slot)
+		}
 	}
 }
 

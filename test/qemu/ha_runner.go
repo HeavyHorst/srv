@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,9 +86,292 @@ func rejectHAStart(handler http.Handler, q vmrunner.HARequest) {
 	}
 }
 
-func bootGuest(handler http.Handler, q vmrunner.HARequest, previous string) string {
+func livePreflight(handler http.Handler, q vmrunner.HARequest, req vmrunner.StartRequest, pid int) vmrunner.HARequest {
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	must(err)
+	// Field 22, after the parenthesized command (which can contain spaces).
+	fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:]))
+	if len(fields) < 20 {
+		log.Fatalf("short process stat for PID %d", pid)
+	}
+	ticks, err := strconv.ParseUint(fields[19], 10, 64)
+	must(err)
+	live := vmrunner.HALiveOwner{RequestID: req.RequestID, BootID: req.HostBootID, PID: pid, Ticks: ticks}
+	previous := q.OperationID
+	q.Rejoin = &vmrunner.HARejoin{Previous: previous, Resources: []string{q.Set.ResourceID}, Live: &live}
+	disconnected := q.TakeoverBoot != ""
+	q.Action, q.OperationID, q.TakeoverBoot = "rejoin-preflight", startRequest(q).RequestID, ""
+	if !disconnected {
+		post(handler, applyPath, q, 409, "DRBD takeover requires a disconnected former owner")
+		return q
+	}
+
+	// Change one fact at a time on a request that must otherwise succeed.
+	var result vmrunner.HAResult
+	must(json.Unmarshal(post(handler, applyPath, q, 200, ""), &result))
+	if result.Step != "eligible" || result.BootID != live.BootID || len(result.Lineage) != len(q.Disks) || result.Grant != nil {
+		log.Fatalf("unexpected live preflight: %+v", result)
+	}
+	for i, g := range result.Lineage {
+		if g.ResourceID != q.Set.ResourceID || g.Node != q.Set.Source || g.Role != "Primary" || g.Volume != i || g.OutOfSync == 0 || g.Digest != "" {
+			log.Fatalf("unexpected live owner lineage for volume %d: %+v", i, g)
+		}
+	}
+	q.Rejoin.Live = nil
+	post(handler, applyPath, q, 409, "another attempt occupies name")
+	for _, change := range []func(*vmrunner.HALiveOwner){
+		func(l *vmrunner.HALiveOwner) { l.RequestID = q.OperationID },
+		func(l *vmrunner.HALiveOwner) { l.BootID = q.OperationID },
+		func(l *vmrunner.HALiveOwner) { l.PID = os.Getpid() },
+		func(l *vmrunner.HALiveOwner) { l.Ticks++ },
+	} {
+		wrong := live
+		change(&wrong)
+		q.Rejoin.Live = &wrong
+		post(handler, applyPath, q, 409, "live HA start receipt mismatch")
+	}
+	q.Rejoin.Live = &live
+	q.Rejoin.Previous = q.Set.RequestID
+	post(handler, applyPath, q, 409, "wrong rejoin predecessor or boot")
+	q.Rejoin.Previous = previous
+	minors := q.Set.Nodes[q.Set.Source].Minors
+	minors[0], minors[1] = minors[1], minors[0]
+	post(handler, applyPath, q, 409, "")
+	minors[0], minors[1] = minors[1], minors[0]
+	paths := []string{"/dev/vg/srv-ha-" + q.Set.ResourceID + "-0"}
+	for _, minor := range minors { // includes the detached disk
+		paths = append(paths, fmt.Sprintf("/dev/drbd%d", minor))
+	}
+	for _, path := range paths {
+		foreign, err := os.Open(path)
+		must(err)
+		post(handler, applyPath, q, 409, fmt.Sprintf("block device is in use by pid %d", os.Getpid()))
+		must(foreign.Close())
+	}
+	// A mount holds a block claim even after the mounting process exits.
+	// Restore the full detached payload afterwards to make a sizable delta.
+	detached := fmt.Sprintf("/dev/drbd%d", minors[3])
+	saved, err := os.ReadFile(detached)
+	must(err)
+	must(exec.Command("/sbin/modprobe", "ext4").Run())
+	must(exec.Command("/sbin/mkfs.ext4", "-q", "-F", detached).Run())
+	must(os.Mkdir("/claim", 0700))
+	must(unix.Mount(detached, "/claim", "ext4", 0, ""))
+	post(handler, applyPath, q, 409, "live DRBD claim")
+	must(unix.Unmount("/claim", 0))
+	f, err := os.OpenFile(detached, os.O_WRONLY, 0)
+	must(err)
+	_, err = f.Write(saved)
+	must(err)
+	must(f.Sync())
+	must(f.Close())
+	post(handler, applyPath, q, 200, `"step":"eligible"`)
+	fmt.Println("SRV-LIVE owner proof accepted; rejected wrong identity, receipt, minors, foreign openers and mount")
+	return q
+}
+
+func drbd(q vmrunner.HARequest, action string, args ...string) {
+	args = append([]string{action, "srv-" + q.Set.ResourceID}, args...)
+	if out, err := exec.Command("/sbin/drbdsetup", args...).CombinedOutput(); err != nil {
+		log.Fatalf("drbdsetup %v: %v: %s", args, err, out)
+	}
+}
+
+func resumeDuringSync(handler http.Handler, q vmrunner.HARequest) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	syncing := func() bool {
+		inv, err := vmrunner.ReadHAInventory(ctx)
+		must(err)
+		return inv.Resources[0].Volumes[3].Peers[0].Replication == "SyncSource"
+	}
+	for !syncing() {
+		time.Sleep(50 * time.Millisecond)
+	}
+	path := filepath.Join(instances, q.Name, "serial.log")
+	before, err := os.Stat(path)
+	must(err)
+	q.Action = "rejoin-resume"
+	post(handler, applyPath, q, 200, `"step":"isolated"`)
+	ack := regexp.MustCompile(`(?m)^VM-ACK ([a-f0-9-]{36}:[1-9][0-9]*)\r?\n`)
+	for {
+		serial, err := os.ReadFile(path)
+		must(err)
+		if !syncing() {
+			log.Fatal("guest ACK or resume missed SyncSource")
+		}
+		if match := ack.FindSubmatch(serial[before.Size():]); match != nil {
+			return string(match[1])
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// The driver supplies the ACK only after B stopped Firecracker and demoted.
+func verifyLive(q vmrunner.HARequest, ack string) {
+	token, raw, _ := strings.Cut(ack, ":")
+	last, err := strconv.Atoi(raw)
+	must(err)
+	drbd(q, "primary")
+	minors := q.Set.Nodes[0].Minors
+	must(exec.Command("/sbin/modprobe", "ext4").Run())
+	must(os.Mkdir("/verify", 0700))
+	must(unix.Mount(fmt.Sprintf("/dev/drbd%d", minors[0]), "/verify", "ext4", unix.MS_RDONLY, ""))
+	root, err := os.ReadFile("/verify/live-sequence")
+	must(err)
+	must(unix.Unmount("/verify", 0))
+	data, err := os.ReadFile(fmt.Sprintf("/dev/drbd%d", minors[1]))
+	must(err)
+	for i := 1; i <= last; i++ {
+		marker := []byte(fmt.Sprintf("%s:%d\n", token, i))
+		if !bytes.HasPrefix(root, marker) || !bytes.HasPrefix(data[i*4096:], marker) {
+			log.Fatalf("missing acknowledged marker on A: %s", marker)
+		}
+		root = root[len(marker):]
+	}
+	drbd(q, "secondary")
+	fmt.Println("SRV-VERIFIED", ack)
+}
+
+// The host driver relays the live attempt, observations, grant and guest ACK.
+// Each runner keeps its own placement, predecessor and local disk claims.
+func liveSteps(input *bufio.Scanner, node string, handler http.Handler, cfg vmrunner.ServerConfig, q vmrunner.HARequest) {
+	if node == "b" {
+		live, err := json.Marshal(q.Rejoin.Live)
+		must(err)
+		fmt.Println("SRV-ATTEMPT", q.OperationID, string(live))
+	} else {
+		if !input.Scan() {
+			log.Fatal("missing live attempt")
+		}
+		id, raw, _ := strings.Cut(input.Text(), " ")
+		q.Rejoin = &vmrunner.HARejoin{Previous: q.OperationID, Resources: []string{q.Set.ResourceID}}
+		must(json.Unmarshal([]byte(raw), &q.Rejoin.Live))
+		q.OperationID, q.Set.Source = id, 1
+		q.Generation++
+	}
+	for input.Scan() {
+		action, raw, _ := strings.Cut(input.Text(), " ")
+		if action == "sync" {
+			fmt.Println("SRV-STEP b isolated", resumeDuringSync(handler, q))
+			continue
+		}
+		q.Action = "rejoin-" + action
+		q.Rejoin.Owner, q.Rejoin.Returning, q.Rejoin.Grant = nil, nil, nil
+		if raw != "" {
+			switch action {
+			case "sample":
+				q.Action = "rejoin-connect"
+				must(json.Unmarshal([]byte(raw), &q.Rejoin.Owner))
+			case "connect":
+				must(json.Unmarshal([]byte(raw), &q.Rejoin.Grant))
+			default:
+				must(json.Unmarshal([]byte(raw), &q.Rejoin.Returning))
+			}
+		}
+		var result vmrunner.HAResult
+		if node == "a" {
+			client := vmrunner.NewClient("/run/return.sock")
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			reject := func(bad vmrunner.HARejoin, reason string) {
+				wrong := q
+				wrong.Rejoin = &bad
+				if _, err := client.ApplyHA(ctx, wrong); err == nil || !strings.Contains(err.Error(), reason) {
+					log.Fatalf("expected %q, got %v", reason, err)
+				}
+			}
+			if action == "sample" {
+				reject(*q.Rejoin, "invalid live rejoin grant")
+				cancel()
+				fmt.Println("SRV-STEP a rejected sample")
+				continue
+			}
+			if action == "connect" {
+				bad := *q.Rejoin
+				grant := *bad.Grant
+				bad.Grant = &grant
+				grant.OperationID = disableID
+				reject(bad, "invalid live rejoin grant")
+				grant.OperationID = q.OperationID
+				grant.Lineage = slices.Clone(grant.Lineage)
+				grant.Lineage[3].OutOfSync = 0
+				reject(bad, "needs_stopped_rejoin")
+				bad = *q.Rejoin
+				bad.Live = nil
+				reject(bad, "changed rejoin request")
+				inv, err := vmrunner.ReadHAInventory(ctx)
+				must(err)
+				if len(inv.Resources) != 1 || inv.Resources[0].Connections[1] != "StandAlone" || inv.Resources[0].Connections[2] != "StandAlone" {
+					log.Fatal("rejected connect opened a DRBD path")
+				}
+				drbd(q, "peer-device-options", "1", "3", "--c-plan-ahead=0", "--resync-rate=1M")
+				_, err = client.ApplyHA(ctx, q) // lose the reply and replay below
+				must(err)
+			}
+			for {
+				var err error
+				result, err = client.ApplyHA(ctx, q)
+				if err == nil || action != "finish" || !strings.Contains(err.Error(), "resync not confirmed") {
+					must(err)
+					break
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
+			if action == "finish" {
+				var err error
+				result, err = client.ApplyHA(ctx, q)
+				must(err)
+			}
+			cancel()
+		} else {
+			must(json.Unmarshal(post(handler, applyPath, q, 200, ""), &result))
+			if node == "b" && action == "isolate" {
+				handler = vmrunner.NewServer(nil, cfg).Handler()
+				wrong := q
+				wrong.Action, wrong.OperationID, wrong.Rejoin = "release", disableID, nil
+				post(handler, applyPath, wrong, 409, "live rejoin in progress")
+				wrong = q
+				wrong.Action, wrong.OperationID = "rejoin-resume", disableID
+				post(handler, applyPath, wrong, 409, "wrong rejoin predecessor or boot")
+				wrong.OperationID = q.OperationID
+				wrong.Rejoin = &vmrunner.HARejoin{Previous: q.Rejoin.Previous, Resources: q.Rejoin.Resources}
+				post(handler, applyPath, wrong, 409, "another attempt occupies name")
+			}
+			if action == "finish" {
+				post(handler, applyPath, q, 200, `"step":"`+result.Step+`"`)
+			}
+		}
+		var proof any = result.Lineage
+		if node == "b" && action == "isolate" {
+			if result.Grant == nil || len(result.Grant.Lineage) != len(q.Disks) || result.Lineage != nil {
+				log.Fatalf("unexpected isolation grant: %+v", result)
+			}
+			proof = result.Grant
+		} else if node == "b" && action == "preflight" && (len(result.Lineage) != len(q.Disks) || result.Grant != nil) {
+			log.Fatalf("unexpected preflight observation: %+v", result)
+		}
+		data, err := json.Marshal(proof)
+		must(err)
+		fmt.Println("SRV-STEP", node, result.Step, string(data))
+		if action == "finish" {
+			if node != "b" && !input.Scan() {
+				log.Fatal("peer left before owner confirmation")
+			}
+			if node == "a" {
+				verifyLive(q, input.Text())
+			}
+			return
+		}
+	}
+	log.Fatal("live test interrupted")
+}
+
+func bootGuest(handler http.Handler, cfg vmrunner.ServerConfig, q vmrunner.HARequest, previous string, input *bufio.Scanner) string {
 	req := startRequest(q)
 	req.HAResource, req.HAGeneration = q.Set.ResourceID, q.Generation
+	if q.TakeoverBoot != "" {
+		req.KernelArgs += " drbd.live=1"
+	}
 	if previous != "" {
 		req.KernelArgs += " drbd.previous=" + previous
 	}
@@ -110,10 +394,18 @@ func bootGuest(handler http.Handler, q vmrunner.HARequest, previous string) stri
 		serial, err := os.ReadFile(path)
 		must(err)
 		if match := marker.FindSubmatch(serial[offset:]); match != nil {
-			q.Action, q.OperationID = "restore", disableID
-			post(handler, applyPath, q, 409, "another attempt occupies name")
+			proof := livePreflight(handler, q, req, result.PID)
+			if q.TakeoverBoot == "" {
+				q.Action, q.OperationID = "restore", disableID
+				post(handler, applyPath, q, 409, "another attempt occupies name")
+			} else {
+				liveSteps(input, "b", handler, cfg, proof)
+			}
 			post(handler, "/vm/stop", vmrunner.StopRequest{Name: q.Name, InstanceID: q.InstanceID,
 				RequestID: req.RequestID, HostBootID: req.HostBootID, PID: result.PID}, 204, "")
+			if q.TakeoverBoot != "" {
+				post(handler, applyPath, proof, 409, "live HA start receipt mismatch")
+			}
 			return string(match[1])
 		}
 		if time.Now().After(deadline) {
@@ -196,9 +488,10 @@ func main() {
 		log.Fatal("not a disposable runner guest")
 	}
 	h := &config.HA{
+		ManagementNodeID: "id-manager",
 		Data: [2]config.HANode{
-			{Name: "a", ReplicationIP: "192.0.2.1", Pool: "fast"},
-			{Name: "b", ReplicationIP: "192.0.2.2", Pool: "thin"},
+			{Name: "a", ReplicationIP: "192.0.2.1", Pool: "fast", Asset: "host-a"},
+			{Name: "b", ReplicationIP: "192.0.2.2", Pool: "thin", Asset: "host-b"},
 		},
 		Witness: config.HANode{Name: "witness", ReplicationIP: "192.0.2.3"},
 		PortMin: 7789, PortMax: 7799, MinorMin: 0, MinorMax: 15,
@@ -223,11 +516,26 @@ func main() {
 	}}
 	q.OperationID = q.Set.RequestID
 	const checkpoint = "/disk/request.json"
+	input := bufio.NewScanner(os.Stdin)
+	live := slices.Contains(strings.Fields(string(cmdline)), "srv.cut=live-owner")
 	if slices.Contains(strings.Fields(string(cmdline)), "srv.boot=2") {
 		// Reopen only this host's controller request, never edit runner journals.
 		data, err := os.ReadFile(checkpoint)
 		must(err)
 		must(json.Unmarshal(data, &q))
+		if live {
+			must(os.WriteFile("/etc/srv/ha-maintenance", nil, 0600))
+			go func() { must(vmrunner.NewServer(nil, cfg).ServeUnix(context.Background(), "/run/return.sock", "")) }()
+			for {
+				if _, err := os.Stat("/run/return.sock"); err == nil {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			fmt.Println("SRV-LINK", node)
+			liveSteps(input, node, nil, cfg, q)
+			return
+		}
 		if node != "witness" {
 			staleStart(handler, q)
 			rejectHAStart(handler, q)
@@ -247,21 +555,49 @@ func main() {
 		}
 	}
 	fmt.Println("SRV-LINK", node)
-	input := bufio.NewScanner(os.Stdin)
 	for input.Scan() {
 		action, payload, _ := strings.Cut(input.Text(), " ")
 		q.Action = action
 		switch action {
 		case "allocate":
 			must(json.Unmarshal([]byte(payload), &q.Set.Nodes))
-		case "checkpoint":
+		case "live-witness":
+			liveSteps(input, node, handler, cfg, q)
+			return
+		case "checkpoint", "save":
 			data, err := json.Marshal(q)
 			must(err)
 			must(os.WriteFile(checkpoint, data, 0600))
+			unix.Sync()
 			fmt.Println("SRV-HA", node, action, "saved")
+			if action == "save" {
+				continue
+			}
 			return
 		case "switch-check", "release", "recover-up", "recover-check", "recover-owner", "recover-standby":
 			q.OperationID = payload
+		case "takeover":
+			// The driver has killed and reaped A. Wait for DRBD to notice
+			// before submitting the same standby check used by the service.
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			for {
+				inv, err := vmrunner.ReadHAInventory(ctx)
+				must(err)
+				if len(inv.Resources) == 1 && inv.Resources[0].Connections[0] == "Connecting" {
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			cancel()
+			check := q
+			check.Action = "takeover-check"
+			var standby vmrunner.HAResult
+			must(json.Unmarshal(post(handler, applyPath, check, 200, ""), &standby))
+			if !standby.OwnerAbsent || standby.BootID == "" {
+				log.Fatalf("owner loss not confirmed: %+v", standby)
+			}
+			q.TakeoverBoot = standby.BootID
+			fallthrough
 		case "switch-standby", "acquire":
 			q.OperationID = payload
 			q.Set.Source = 1 - q.Set.Source
@@ -290,7 +626,7 @@ func main() {
 				}
 			}
 			if root != nil {
-				token = bootGuest(handler, q, previous)
+				token = bootGuest(handler, cfg, q, previous, input)
 			} else {
 				token = startRequest(q).RequestID
 				checkImages(q, "write", root, token)
@@ -299,6 +635,9 @@ func main() {
 				log.Fatal("repeated write token")
 			}
 			checkImages(q, "stopped", root, token)
+			if q.TakeoverBoot != "" {
+				drbd(q, "secondary")
+			}
 			fmt.Printf("SRV-HA %s %s %s %x\n", node, action, token, sha256.Sum256(root))
 			continue
 		case "restore", "demote", "down", "retire":
@@ -316,6 +655,15 @@ func main() {
 		}
 		message := result.Step
 		switch action {
+		case "takeover":
+			// The guest dirties only the three attached disks. Give the
+			// detached replica a real delta too, before starting Firecracker.
+			f, err := os.OpenFile(fmt.Sprintf("/dev/drbd%d", q.Set.Nodes[index].Minors[3]), os.O_WRONLY, 0)
+			must(err)
+			_, err = f.WriteString("detached")
+			must(err)
+			must(f.Sync())
+			must(f.Close())
 		case "reserve":
 			placement, err := json.Marshal(result.Set.Nodes[index])
 			must(err)
@@ -394,6 +742,8 @@ func checkImages(q vmrunner.HARequest, phase string, root []byte, token string) 
 		}
 		if token != "" && (i != 0 || root == nil) && disk.Attached {
 			copy(want, disk.ID+":"+token)
+		} else if q.TakeoverBoot != "" && !disk.Attached {
+			copy(want, "detached")
 		} else if phase != "owned" && root == nil {
 			want[0] = 0xff
 		}
@@ -410,6 +760,13 @@ func checkImages(q vmrunner.HARequest, phase string, root []byte, token string) 
 		}
 		got, err := os.ReadFile(path)
 		must(err)
+		if q.TakeoverBoot != "" && i == 1 {
+			// Extra commits after the observed ACK are allowed, but the rest
+			// of the raw data image must remain unchanged.
+			for n := 1; n*4096 < len(got) && got[n*4096] != 2; n++ {
+				copy(want[n*4096:], fmt.Sprintf("%s:%d\n", token, n))
+			}
+		}
 		if (phase == "stopped" || phase == "received") && i == 0 && root != nil {
 			// The ext4 mount changes metadata. Require the guest marker, then
 			// keep the entire stopped root as the reference for restore.

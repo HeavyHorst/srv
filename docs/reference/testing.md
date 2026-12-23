@@ -254,6 +254,17 @@ needs neither root nor KVM. QEMU has no external NIC.
   the reverse copy after one block and checks both start paths after reload.
   `drbd-vm` runs the round trip with a Firecracker guest through the HA runner
   start and stop endpoints and checks the guest write after reverse copy.
+  Its `live-owner` case kills A, starts the guest on B after takeover and
+  boots A in maintenance. The test relays live evidence between runners
+  and requires A and the witness to confirm standby before B finishes with
+  the original process. It checks a host mount, foreign openers, stale start
+  evidence, a mode change and an empty delta on the detached disk. Neither
+  a preflight sample nor another operation's grant may open either path on A.
+  The test recreates B's handler after reservation, rejects a concurrent
+  release and repeats connect and finish. While the detached disk is in
+  `SyncSource`, B must resume the operation and the guest must acknowledge
+  a new write. After B stops the guest and demotes, A reads every sequence
+  through that acknowledgement from both the root and data disks.
   Both tests switch to B, reboot all three kernels, recover B and switch
   back to A. Neither test uses a tailnet.
 

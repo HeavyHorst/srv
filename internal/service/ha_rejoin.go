@@ -22,6 +22,7 @@ type liveRejoin struct {
 	Version int                  `json:"version"`
 	Owner   vmrunner.HALiveOwner `json:"owner"`
 	Boots   [3]string            `json:"boots"`
+	Stopped bool                 `json:"stopped,omitempty"`
 }
 
 func (l liveRejoin) valid(owner int) bool {
@@ -53,10 +54,22 @@ func (a *App) cmdHARejoin(ctx context.Context, actor string, req commandRequest)
 		}
 		return commandResult{stdout: out.String()}, nil
 	}
-	live := len(args) >= 8 && args[7] == "--live"
-	connect := live && len(args) == 9 && args[8] == "--connect"
-	if len(args) != 7 && !(live && len(args) == 8 || connect) || args[3] != "--generation" || args[5] != "--request-id" {
-		return commandFailure(2, errors.New("usage: ha rejoin NAME --generation N --request-id ID [--live [--connect]]"))
+	if len(args) < 7 || args[3] != "--generation" || args[5] != "--request-id" {
+		return commandFailure(2, errors.New("usage: ha rejoin NAME --generation N --request-id ID [--live [--stopped] [--connect]]"))
+	}
+	var mode rejoinMode
+	options := args[7:]
+	if len(options) > 0 && options[0] == "--live" {
+		mode.live, options = true, options[1:]
+		if len(options) > 0 && options[0] == "--stopped" {
+			mode.stopped, options = true, options[1:]
+		}
+		if len(options) > 0 && options[0] == "--connect" {
+			mode.connect, options = true, options[1:]
+		}
+	}
+	if len(options) > 0 {
+		return commandFailure(2, errors.New("expected [--live [--stopped] [--connect]]"))
 	}
 	gen, err := strconv.ParseInt(args[4], 10, 64)
 	id, e := uuid.Parse(args[6])
@@ -68,7 +81,7 @@ func (a *App) cmdHARejoin(ctx context.Context, actor string, req commandRequest)
 		return commandFailure(1, errors.New("instance_busy"))
 	}
 	defer unlock()
-	op, err := a.rejoin(ctx, args[2], gen, args[6], actor, live, connect)
+	op, err := a.rejoin(ctx, args[2], gen, args[6], actor, mode)
 	if err != nil {
 		return commandFailure(1, err)
 	}
@@ -118,7 +131,10 @@ func (a *App) beginRejoin(ctx context.Context, op store.HAOperation, b haBinding
 	return a.store.BeginHARejoin(ctx, op, id, actor, a.cfg.HA.Data[b.Request.Set.Source].Name, string(payload))
 }
 
-func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor string, live, connect bool) (store.HAOperation, error) {
+type rejoinMode struct{ live, stopped, connect bool }
+
+func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor string, mode rejoinMode) (store.HAOperation, error) {
+	live, connect := mode.live, mode.connect
 	op, err := a.store.HAForName(ctx, name)
 	var b haBinding
 	h := a.cfg.HA
@@ -135,7 +151,13 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 		if op.Action != "rejoin" || op.Actor != actor || live != (b.LiveRejoin != nil) || live && !b.LiveRejoin.valid(owner) {
 			return op, errors.New("rejoin request ID already bound")
 		}
-		if op.Phase == "completed" || live && !connect && op.Step != "reserved" {
+		if mode.stopped && !connect && op.Step == "connecting" {
+			return op, errors.New("already connecting; resume with --live --connect")
+		}
+		if mode.stopped && connect && !b.LiveRejoin.Stopped {
+			return op, errors.New("first confirm isolation with --live --stopped")
+		}
+		if op.Phase == "completed" || live && !mode.stopped && !connect && op.Step != "reserved" {
 			return op, nil
 		}
 	} else if op.Step != "owned" || op.Phase != "completed" {
@@ -154,7 +176,13 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 	if err != nil || inst.ID != op.InstanceID {
 		return op, errors.New("missing HA owner instance")
 	}
-	if live {
+	// Before connect the operator must explicitly choose a stopped check.
+	// Once authorized, a guest exit can only continue the original direction.
+	stopped := mode.stopped || live && op.ID == id && op.Step == "connecting" && inst.State == model.StateStopped
+	if live && !stopped {
+		if b.LiveRejoin != nil && b.LiveRejoin.Stopped {
+			return op, errors.New("rejoin requires the stopped owner")
+		}
 		if inst.State != model.StateReady || inst.FirecrackerPID <= 1 || inst.StartBootID == "" || inst.StartRequestID == "" {
 			return op, errors.New("live rejoin requires a running HA owner")
 		}
@@ -165,7 +193,7 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 		if b.LiveRejoin == nil {
 			b.LiveRejoin = &liveRejoin{Version: 1, Owner: observed}
 		}
-	} else if inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
+	} else if inst.State != model.StateStopped || inst.FirecrackerPID != 0 || inst.StopSaveState {
 		return op, errors.New("stop the HA owner before rejoin")
 	}
 	config, err := a.provisioner.HAConfig(ctx, inst, false)
@@ -192,20 +220,28 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 		remoteID = before.Previous
 	}
 	b.Request.OperationID, b.Request.TakeoverBoot = id, ""
+	markStopped := stopped && b.LiveRejoin != nil && !b.LiveRejoin.Stopped
+	if markStopped {
+		b.LiveRejoin.Stopped = true
+	}
 	var grant *vmrunner.HALiveGrant
 	call := func(node int, action string, lineage []vmrunner.HAGeneration) (vmrunner.HAResult, error) {
 		proof := &vmrunner.HARejoin{Previous: remoteID, Resources: ids}
 		if node == owner {
 			proof.Previous = prev.ID
 		}
-		if live {
-			proof.Live, proof.Version, proof.ExpectedBoot = &b.LiveRejoin.Owner, 1, b.LiveRejoin.Boots[node]
+		if live && b.LiveRejoin == nil {
+			// Only the owner can recover a reservation lost with SQLite.
+			proof.Stopped, proof.Version = true, 2
+		} else if live {
+			proof.Live, proof.Version, proof.ExpectedBoot = &b.LiveRejoin.Owner, b.LiveRejoin.protocol(), b.LiveRejoin.Boots[node]
+			proof.Stopped = stopped
 			if node == owner {
 				proof.Returning = lineage
 				if action != "rejoin-preflight" {
 					proof.Reservation = &vmrunner.HALiveReservation{Actor: actor, Boots: b.LiveRejoin.Boots}
 				}
-			} else if action == "rejoin-connect" {
+			} else if action == "rejoin-link" {
 				proof.Grant = grant
 			}
 		} else {
@@ -234,11 +270,17 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 				if r.Reservation.Actor != actor || r.Step != "isolated" && r.Step != "owned" {
 					return op, errors.New("conflicting live rejoin reservation")
 				}
+				if stopped {
+					if r.ReservedOwner == nil || r.ReservedOwner.BootID != r.BootID {
+						return op, errors.New("missing stopped rejoin owner receipt")
+					}
+					b.LiveRejoin = &liveRejoin{Version: 1, Owner: *r.ReservedOwner, Stopped: true}
+				}
 				b.LiveRejoin.Boots = r.Reservation.Boots
 				restored = true
 				break
 			}
-			if err != nil || r.Step != "eligible" {
+			if err != nil || r.Step != "eligible" || stopped {
 				return op, errors.Join(err, errors.New("host not eligible for rejoin"))
 			}
 			if live {
@@ -284,36 +326,59 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 		}
 		if live {
 			grant = local.Grant
-			if grant == nil || grant.OperationID != id || grant.Generation != gen || grant.Owner != b.LiveRejoin.Owner || len(grant.Lineage) != len(q.Set.Sizes) {
+			if grant == nil || grant.Stopped != stopped || grant.OperationID != id || grant.Generation != gen || grant.Owner != b.LiveRejoin.Owner || len(grant.Lineage) != len(q.Set.Sizes) {
 				return op, errors.New("invalid owner reservation")
 			}
-			err = vmrunner.CheckHALiveLineage(grant.Lineage, returning)
+			if stopped {
+				err = vmrunner.CheckHALineage(grant.Lineage, returning)
+			} else {
+				err = vmrunner.CheckHALiveLineage(grant.Lineage, returning)
+			}
 		} else {
 			err = vmrunner.CheckHALineage(local.Lineage, remote.Lineage)
 		}
 		if err != nil {
 			return op, err
 		}
-		if op.Step == "reserved" {
-			return a.store.MarkHAIsolated(ctx, op)
-		}
 		lineage = local.Lineage
 	}
 	// A lost reply may leave the peer already connecting or synchronized.
 	// Only its durable direction check permits continuation in those states.
-	if remote.Step == "connecting" || live && remote.Step == "standby" && op.Step == "reserved" {
+	ahead := live && (remote.Step == "connecting" || remote.Step == "standby") && op.Step != "connecting"
+	confirmResume := func() error {
 		for _, node := range []int{2, owner} {
 			r, err := call(node, "rejoin-resume", nil)
 			finished := remote.Step == "standby" && (node == 2 && r.Step == "standby" || node == owner && r.Step == "owned")
 			if err != nil || r.Step != "isolated" && !finished {
-				return op, errors.Join(err, errors.New("unconfirmed rejoin boot"))
+				return errors.Join(err, errors.New("unconfirmed rejoin boot"))
 			}
 		}
-		if live && op.Step == "reserved" {
-			// The peer already recorded authorization. Repair only the
-			// owner's journal; --live alone must never issue a connect.
+		return nil
+	}
+	if remote.Step == "connecting" || live && remote.Step == "standby" {
+		if err := confirmResume(); err != nil {
+			return op, err
+		}
+	} else if remote.Step != "isolated" && remote.Step != "standby" {
+		return op, errors.New("unexpected rejoin phase")
+	}
+	if markStopped {
+		op, err = a.store.MarkHARejoinStopped(ctx, op)
+		if err != nil {
+			return op, err
+		}
+	}
+	if op.Step == "reserved" {
+		if ahead {
 			return a.store.RestoreHAConnecting(ctx, op)
 		}
+		return a.store.MarkHAIsolated(ctx, op)
+	}
+	if live && !connect {
+		if ahead {
+			return a.store.MarkHAConnecting(ctx, op)
+		}
+		return op, nil
 	}
 	if live && connect && op.Step == "isolated" {
 		op, err = a.store.MarkHAConnecting(ctx, op)
@@ -321,15 +386,28 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 			return op, err
 		}
 	}
-	if live && (!connect || op.Step != "connecting") || !live && op.Step != "isolated" {
+	if live && op.Step != "connecting" || !live && op.Step != "isolated" {
 		return op, errors.New("missing isolated rejoin checkpoint")
 	}
-	if remote.Step == "isolated" || remote.Step == "connecting" {
+	if live {
+		// Each link needs fresh boot receipts from the other two nodes.
+		r, err := call(peer, "rejoin-link", nil)
+		if err != nil {
+			return op, err
+		}
+		if r.MoreLinks {
+			grant = nil
+			if err := confirmResume(); err != nil {
+				return op, err
+			}
+			if r, err := call(peer, "rejoin-link", nil); err != nil || r.MoreLinks {
+				return op, err
+			}
+		}
+	} else if remote.Step == "isolated" || remote.Step == "connecting" {
 		if _, err := call(peer, "rejoin-connect", lineage); err != nil {
 			return op, err
 		}
-	} else if remote.Step != "standby" {
-		return op, errors.New("unexpected rejoin phase")
 	}
 	for _, node := range []int{peer, 2, owner} {
 		r, err := call(node, "rejoin-finish", nil)
@@ -346,16 +424,26 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 	return a.store.CompleteHARejoin(ctx, op, "owned")
 }
 
+func (l liveRejoin) protocol() int {
+	if l.Stopped {
+		return 2
+	}
+	return 1
+}
+
 func (b haBinding) validPeerRejoin(witness bool) bool {
 	q, live := b.Request, b.LiveRejoin
 	p := q.Rejoin
-	if p.Reservation != nil || p.Returning != nil || witness && (q.Action == "rejoin-connect" || q.Action == "rejoin-probe") {
+	if p.Reservation != nil || p.Returning != nil || witness && (q.Action == "rejoin-connect" || q.Action == "rejoin-link" || q.Action == "rejoin-probe") {
 		return false
 	}
 	if live == nil {
-		return p.Version == 0 && p.ExpectedBoot == "" && p.Live == nil && p.Grant == nil && q.Action != "rejoin-probe"
+		return !p.Stopped && p.Version == 0 && p.ExpectedBoot == "" && p.Live == nil && p.Grant == nil && q.Action != "rejoin-probe" && q.Action != "rejoin-link"
 	}
-	if p.Version != 1 || live.Version != 1 || p.Live == nil || *p.Live != live.Owner || p.Owner != nil || p.Grant != nil && q.Action != "rejoin-connect" {
+	if q.Action == "rejoin-connect" || p.Stopped != live.Stopped || p.Version != live.protocol() || live.Version != 1 || p.Live == nil || *p.Live != live.Owner || p.Owner != nil || p.Grant != nil && q.Action != "rejoin-link" {
+		return false
+	}
+	if p.Stopped && (q.Action == "rejoin-preflight" || q.Action == "rejoin-probe") {
 		return false
 	}
 	if q.Action == "rejoin-preflight" {
@@ -387,6 +475,15 @@ func (a *App) peerRejoin(ctx context.Context, b haBinding, actor string) (vmrunn
 	}
 	q.Disks = local.Request.Disks
 	owner := a.cfg.HA.Data[q.Set.Source].Name
+	// A stopped retry may tighten an existing reservation, but may never
+	// substitute a start attempt or return to the running protocol.
+	stopPeer := op.ID == q.OperationID && local.LiveRejoin != nil && !local.LiveRejoin.Stopped && q.Rejoin.Stopped
+	if stopPeer {
+		if q.Action != "rejoin-isolate" && op.Phase != "completed" {
+			return zero, errors.New("missing stopped peer check")
+		}
+		local.LiveRejoin.Stopped = true
+	}
 	if op.ID != q.OperationID {
 		before := q.Set
 		generation := q.Generation
@@ -402,6 +499,13 @@ func (a *App) peerRejoin(ctx context.Context, b haBinding, actor string) (vmrunn
 		}
 		if q.Action == "rejoin-isolate" {
 			local.Request, local.LiveRejoin = q, b.LiveRejoin
+			if q.Rejoin.Stopped {
+				// A restored peer database can still describe the old boot's
+				// process. Reserve first, then reconcile and confirm the stop.
+				original := *b.LiveRejoin
+				original.Stopped = false
+				local.LiveRejoin, stopPeer = &original, true
+			}
 			op, err = a.beginRejoin(ctx, op, local, q.OperationID, actor)
 			if err != nil {
 				return zero, err
@@ -436,8 +540,14 @@ func (a *App) peerRejoin(ctx context.Context, b haBinding, actor string) (vmrunn
 		}
 	}
 	r, err := vmrunner.NewClient(a.cfg.VMRunnerSocketPath).ApplyHA(ctx, q)
-	if err != nil || r.BootID == "" || !reflect.DeepEqual(r.Set, q.Set) {
+	if err != nil || r.BootID == "" || r.RejoinVersion != q.Rejoin.Version || q.Rejoin.ExpectedBoot != "" && r.BootID != q.Rejoin.ExpectedBoot || !reflect.DeepEqual(r.Set, q.Set) {
 		return zero, errors.Join(err, errors.New("unconfirmed returning runner"))
+	}
+	if stopPeer && op.Phase != "completed" {
+		op, err = a.store.MarkHARejoinStopped(ctx, op)
+		if err != nil {
+			return zero, err
+		}
 	}
 	// SQLite may be older than the matching same-boot runner journal.
 	if op.Step == "reserved" && (r.Step == "isolated" || r.Step == "connecting" || r.Step == "standby") {
@@ -446,7 +556,7 @@ func (a *App) peerRejoin(ctx context.Context, b haBinding, actor string) (vmrunn
 			return zero, err
 		}
 	}
-	if op.Step == "isolated" && r.Step == "standby" {
+	if op.Step == "isolated" && r.Step == "standby" && (b.LiveRejoin == nil || q.Action == "rejoin-finish") {
 		_, err = a.store.CompleteHARejoin(ctx, op, "standby")
 	}
 	return r, err

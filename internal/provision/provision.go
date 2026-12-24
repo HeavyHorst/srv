@@ -949,6 +949,7 @@ type StopOptions struct {
 	ForRestart     bool
 	reconciling    bool
 	migrationToken string
+	liveRejoin     *store.HAOperation
 	// CacheStopID binds the stop to this exact managed start attempt.
 	CacheStopID string
 }
@@ -962,6 +963,8 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 		return inst, err
 	} else if op.ResourceID != "" && (opts.SaveState || opts.CacheState || opts.CacheStopID != "") {
 		return inst, errors.New("HA forbids RAM snapshots and cache stops")
+	} else if op.LiveRejoin && op.Step != "owned" {
+		opts.liveRejoin = &op
 	}
 	return p.stopInstance(ctx, inst, opts)
 }
@@ -1053,6 +1056,16 @@ func (p *Provisioner) stopInstance(ctx context.Context, inst model.Instance, opt
 	p.recordEvent(inst.ID, "stop", "stop requested", nil)
 	if err := p.resolveRuntime(ctx, &inst); err != nil {
 		return inst, err
+	}
+	if opts.liveRejoin != nil {
+		// Only the original owner may be stopped. A lost stop reply can
+		// leave stopping persisted even after the runner confirms absence.
+		if !liveRejoinRuntime(*opts.liveRejoin, inst) {
+			return inst, errors.New("HA live rejoin owner changed")
+		}
+		if inst.FirecrackerPID == 0 {
+			return p.finishStoppedInstance(context.WithoutCancel(ctx), inst)
+		}
 	}
 	if err := p.stopFirecrackerWithState(ctx, inst, opts); err != nil {
 		return inst, err

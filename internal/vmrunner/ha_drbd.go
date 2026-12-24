@@ -19,14 +19,15 @@ import (
 // The journal caller holds the resource lock and supplies a validated set
 // and local allocation receipts. No path comes from the remote request.
 type haDRBD struct {
-	h      *config.HA
-	node   int
-	set    HASet
-	lvs    []haLV
-	dir    string
-	live   bool
-	guest  *startReceipt
-	drives ramDrives
+	h       *config.HA
+	node    int
+	set     HASet
+	lvs     []haLV
+	dir     string
+	live    bool
+	stopped bool
+	guest   *startReceipt
+	drives  ramDrives
 }
 
 func (d haDRBD) name() string { return "srv-" + d.set.ResourceID }

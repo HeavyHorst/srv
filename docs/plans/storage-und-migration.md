@@ -849,7 +849,17 @@ Bs Runner sperrt neue Starts, bevor das [SQLite-Journal](../../internal/store/ha
 
 Der [Koordinator](../../internal/service/ha_rejoin.go) prüft vor dem ersten Connect die Abstammung erneut. Nur `--live --connect` mit derselben ID darf die Verbindung freigeben. Hat A diese Freigabe bereits dauerhaft vermerkt und steht B nach einer Datenbankwiederherstellung wieder auf `reserved`, prüft `--live` die Belege aller drei Runner und trägt `connecting` ohne Verbindungsaufruf nach. Während der Synchronisierung gibt der Befehl den Zwischenstand zurück und löst die VM-Sperre. `ha status` zeigt die verbleibenden KiB und die aktuelle Datenrichtung auf beiden Hosts. Kein Messwert ersetzt die Abschlussprüfung der Runner.
 
-Ein einfacher Gaststopp bleibt möglich. Endet der Gast vor dem Abschluss, blockiert der Auftrag weitere Starts. Der kontrollierte Rückweg und die Behandlung eines Gastendes folgen in 6.3d.4a.4.
+##### 6.3d.4a.4: Gastende ändert die Prüfung, nicht den Besitzer
+
+Vor `connecting` kann der Administrator den Gast stoppen und mit [`--live --stopped`](../reference/ssh-commands.md#if-the-guest-stops-during-live-rejoin) denselben Auftrag erneut prüfen. A muss beide Pfade im Zustand `StandAlone` melden. B muss weiterhin Primary mit Quorum sein. Für Volumes ohne eindeutiges Delta vergleichen die Runner die Inhalte wie beim gestoppten Rejoin. Erst nach erfolgreicher Prüfung darf der Betreiber die Ports öffnen und `--connect` ergänzen.
+
+Die Startidentität bleibt im Auftrag. Der Zusatz `stopped` verlangt Protokoll 2 und eine ruhende VM. Bei Verlust der SQLite-Reservierung liefert Bs Runner den ursprünglichen Startversuch mit den drei Boot-IDs nur zum passenden Auftrag zurück. Der Koordinator prüft den Administrator. Ein anderer Gastprozess kann den Auftrag nicht fortsetzen.
+
+Ab `connecting` bleibt die Freigabe bestehen. Bei Gastende setzt `--live --connect` den Resync ohne Gaststart fort. B prüft auch bei gestopptem Gast, dass kein anderer Kernel-Nutzer ein DRBD-Gerät belegt. Vor jedem einzelnen Verbindungsaufbau bestätigt der Koordinator die Boot-IDs von B und Witness. A prüft den eigenen Boot und die Replikationsrichtung. Der Live-Auftrag verwendet dafür `rejoin-link`. Ältere Peers dürfen nicht beide Pfade mit einem Aufruf öffnen.
+
+Hat A bereits `standby` bestätigt, B den Abschluss aber noch nicht gespeichert, kann A fehlende Pfade nach erneuter Prüfung öffnen. Bei `StandAlone` auf B muss der Betreiber die Ursache auf B klären und den Datenpfad dort wiederherstellen. Ein Bootwechsel oder ungeklärte Rollen blockieren den Abschluss. Kein Schritt überträgt das Startrecht zurück an A.
+
+Im [Clustertest](../../test/qemu/ha_cluster.py) mit DRBD 9.2.21 blieben nach Gaststopp und Rücksetzen beider SQLite-Datenbanken 160 bestätigte Transaktionen erhalten. Im Gegenlauf stoppte der Gast während des Resyncs. Nach Trennung des Datenlinks meldete der Primary für das Ziel je nach Volume `Off/Inconsistent` oder `Off/Outdated`. Diese Zustände erlauben nur die Fortsetzung in der belegten Richtung, niemals den Abschluss. Nach dem Rückwechsel stimmten die Prüfsummen aller 227 bestätigten Transaktionen auf Root- und Datenvolume mit dem externen Journal überein.
 
 #### 6.3d.5: Abnahme im bestehenden Cluster
 

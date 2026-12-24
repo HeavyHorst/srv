@@ -572,6 +572,16 @@ the original start receipt and rejects a stale witness boot. `--live` alone
 must not call `drbdsetup connect`. The test compares both disks with the
 guest ledger after switching back. The second VM uses stopped rejoin.
 
+With `SRV_HA_LIVE=1`, set `SRV_HA_LIVE_EXIT=isolated` to stop the guest
+before connecting. The test rejects an early connect and a stale witness,
+restores both databases and repeats the stopped check with the original ID.
+It also claims a DRBD device through device-mapper and invalidates the
+witness boot receipt between the two connects. Neither may go unnoticed.
+Set `SRV_HA_LIVE_EXIT=syncing` to stop the guest during `SyncTarget`.
+The test restores `reserved`, disconnects each side of the data link and
+replays `connecting` after the returning host reached `standby`. CI runs both
+cases in both directions and compares both disks with the guest ledger.
+
 ### Orb cold storage across host restarts
 
 Use the same nested KVM setup with one guest kernel that supports virtio-vsock.

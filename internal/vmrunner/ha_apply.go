@@ -84,6 +84,7 @@ type haRecord struct {
 	LiveOwner                     *HALiveOwner       `json:",omitempty"`
 	LivePrevious                  string             `json:",omitempty"`
 	LiveReservation               *HALiveReservation `json:",omitempty"`
+	LiveStopped                   bool               `json:",omitempty"`
 }
 
 func (r haRecord) result() HAResult {
@@ -567,15 +568,15 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 	}
 	if rejoin {
 		result, err := s.rejoinHA(ctx, node, q, r, dir)
-		if err == nil && q.Rejoin.Live != nil {
-			result.RejoinVersion = 1
+		if err == nil {
+			result.RejoinVersion = q.Rejoin.Version
 		}
 		return result, err
 	}
 	if r.LiveOwner != nil && (r.Step == "isolated" || r.Step == "connecting") {
 		return HAResult{}, errors.New("live rejoin in progress")
 	}
-	r.LiveOwner, r.LivePrevious, r.LiveReservation = nil, "", nil
+	r.LiveOwner, r.LivePrevious, r.LiveReservation, r.LiveStopped = nil, "", nil, false
 	replay := r.replayPhase(q, node)
 	var next string
 	if replay == "" {

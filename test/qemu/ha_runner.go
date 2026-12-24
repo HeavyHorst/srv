@@ -264,9 +264,10 @@ func liveSteps(input *bufio.Scanner, node string, handler http.Handler, cfg vmru
 		if raw != "" {
 			switch action {
 			case "sample":
-				q.Action = "rejoin-connect"
+				q.Action = "rejoin-link"
 				must(json.Unmarshal([]byte(raw), &q.Rejoin.Owner))
 			case "connect":
+				q.Action = "rejoin-link"
 				must(json.Unmarshal([]byte(raw), &q.Rejoin.Grant))
 			default:
 				must(json.Unmarshal([]byte(raw), &q.Rejoin.Returning))

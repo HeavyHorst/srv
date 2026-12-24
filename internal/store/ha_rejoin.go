@@ -17,7 +17,8 @@ type liveRejoin struct {
 		PID       int    `json:"pid"`
 		Ticks     uint64 `json:"ticks"`
 	} `json:"owner"`
-	Boots []string `json:"boots"`
+	Boots   []string `json:"boots"`
+	Stopped bool     `json:"stopped,omitempty"`
 }
 
 func parseLiveRejoin(payload string) (*liveRejoin, error) {
@@ -42,9 +43,27 @@ func parseLiveRejoin(payload string) (*liveRejoin, error) {
 	return &live, nil
 }
 
-// The runner verifies process ticks. SQLite binds the same ready start attempt.
-func (live *liveRejoin) checkOwner(ctx context.Context, tx *sql.Tx, op HAOperation) error {
+// The runner verifies process ticks. After a stop, the original attempt stays
+// in the journal but can no longer satisfy the local runtime check.
+func (live *liveRejoin) checkRuntime(ctx context.Context, tx *sql.Tx, op HAOperation, owner bool) error {
 	var matches bool
+	if live.Stopped {
+		err := tx.QueryRowContext(ctx, `SELECT name=? AND kind='vm' AND state='stopped' AND firecracker_pid=0 AND deleted_at IS NULL
+			FROM instances WHERE id=?`, op.Name, op.InstanceID).Scan(&matches)
+		if !owner && errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !matches {
+			return errors.New("live HA rejoin requires a stopped VM")
+		}
+		return nil
+	}
+	if !owner {
+		return nil
+	}
 	o := live.Owner
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM instances WHERE id=? AND name=?
 		AND kind='vm' AND state='ready' AND deleted_at IS NULL AND start_request_id=? AND start_boot_id=? AND firecracker_pid=?)`,
@@ -107,8 +126,8 @@ func (s *Store) BeginHARejoin(ctx context.Context, previous HAOperation, id, act
 	if err != nil || current != previous {
 		return HAOperation{}, errors.Join(err, errors.New("stale HA rejoin predecessor"))
 	}
-	if live != nil && localOwner {
-		if err := live.checkOwner(ctx, tx, op); err != nil {
+	if live != nil {
+		if err := live.checkRuntime(ctx, tx, op, localOwner); err != nil {
 			return HAOperation{}, err
 		}
 	}
@@ -119,6 +138,20 @@ func (s *Store) BeginHARejoin(ctx context.Context, previous HAOperation, id, act
 		return HAOperation{}, err
 	}
 	return op, nil
+}
+
+// MarkHARejoinStopped records guest exit without changing the authorized step.
+// Patch only the bit; advanceHA compares the entire old receipt in its write.
+func (s *Store) MarkHARejoinStopped(ctx context.Context, op HAOperation) (HAOperation, error) {
+	if op.Action != "rejoin" || !op.LiveRejoin || (op.Step != "reserved" && op.Step != "isolated" && op.Step != "connecting") ||
+		(op.Phase != "running" && op.Phase != "recovery_required") {
+		return HAOperation{}, errors.New("no pending live HA rejoin")
+	}
+	var payload string
+	if err := s.db.QueryRowContext(ctx, `SELECT json_set(?, '$.live_rejoin.stopped', json('true'))`, op.Payload).Scan(&payload); err != nil {
+		return HAOperation{}, err
+	}
+	return s.advanceHA(ctx, op, op.Step, op.Phase, payload, true)
 }
 
 // MarkHAIsolated requires fresh runner checks, including after interruption.
@@ -161,11 +194,13 @@ func (s *Store) CompleteHARejoin(ctx context.Context, op HAOperation, step strin
 // Both hosts can have an owned predecessor. Derive the local role from
 // the bound predecessor and the surviving owner, not from VM presence.
 func checkHARejoin(ctx context.Context, tx *sql.Tx, op, next HAOperation, local bool) error {
-	live, err := parseLiveRejoin(op.Payload)
-	if err != nil || (live != nil) != op.LiveRejoin {
+	live, err := parseLiveRejoin(next.Payload)
+	if err != nil || (live != nil) != op.LiveRejoin || next.Payload != op.Payload && (live == nil || !live.Stopped) {
 		return errors.New("invalid HA rejoin mode")
 	}
-	if next.Phase == "recovery_required" || live == nil && next.Phase != "completed" {
+	// Interrupting an operation must remain possible even after runtime drift.
+	// Marking a stop on an already interrupted operation still needs validation.
+	if op.Phase == "running" && next.Phase == "recovery_required" || live == nil && next.Phase != "completed" {
 		return nil
 	}
 	prior, err := readHA(tx.QueryRowContext(ctx, selectHA+`WHERE id=(SELECT previous_id FROM ha_operations WHERE id=?)`, next.ID))
@@ -176,8 +211,8 @@ func checkHARejoin(ctx context.Context, tx *sql.Tx, op, next HAOperation, local 
 	if err != nil {
 		return err
 	}
-	if live != nil && want.Step == "owned" {
-		if err := live.checkOwner(ctx, tx, op); err != nil {
+	if live != nil {
+		if err := live.checkRuntime(ctx, tx, op, want.Step == "owned"); err != nil {
 			return err
 		}
 	}

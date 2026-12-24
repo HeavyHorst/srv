@@ -52,10 +52,35 @@ func TestHALivePeerBootBinding(t *testing.T) {
 	if b.validPeerRejoin(true) {
 		t.Fatal("accepted returning boot on witness")
 	}
+	b.Request.Action = "rejoin-connect"
+	if b.validPeerRejoin(false) {
+		t.Fatal("accepted legacy multi-link connect for live rejoin")
+	}
+	b.Request.Action = "rejoin-link"
+	if !b.validPeerRejoin(false) {
+		t.Fatal("rejected single-link connect")
+	}
 	proof.ExpectedBoot = boots[2]
+	if b.validPeerRejoin(true) {
+		t.Fatal("witness may not initiate a connection")
+	}
+	b.Request.Action = "rejoin-isolate"
 	if !b.validPeerRejoin(true) || b.validPeerRejoin(false) {
 		t.Fatal("wrong witness boot decision")
 	}
+	b.LiveRejoin.Stopped = true
+	if b.validPeerRejoin(true) {
+		t.Fatal("accepted running proof after stop")
+	}
+	proof.Stopped = true
+	if b.validPeerRejoin(true) {
+		t.Fatal("accepted stopped proof with live protocol")
+	}
+	proof.Version = 2
+	if !b.validPeerRejoin(true) || b.validPeerRejoin(false) {
+		t.Fatal("stopped proof lost witness binding")
+	}
+	b.LiveRejoin.Stopped, proof.Stopped, proof.Version = false, false, 1
 	proof.ExpectedBoot = ""
 	if b.validPeerRejoin(true) {
 		t.Fatal("missing witness boot")
@@ -71,7 +96,7 @@ func TestHALivePeerBootBinding(t *testing.T) {
 }
 
 func TestHARejoinRejectsInvalidOptions(t *testing.T) {
-	for _, suffix := range []string{"--connect", "--live --live", "--live --force", "--connect --live", "--live --connect --connect"} {
+	for _, suffix := range []string{"--connect", "--live --live", "--live --force", "--connect --live", "--live --connect --connect", "--stopped", "--live --stopped --stopped", "--live --connect --stopped"} {
 		args := strings.Fields("ha rejoin db --generation 3 --request-id " + uuid.NewString() + " " + suffix)
 		if result, err := (&App{}).cmdHARejoin(t.Context(), "admin", commandRequest{args: args}); err == nil || result.exitCode != 2 {
 			t.Fatalf("unexpected result for %s: %v, %v", suffix, result, err)
@@ -142,7 +167,7 @@ func TestHAPermissions(t *testing.T) {
 	}
 	res, err := a.cmdHelp(owner, []string{"ha"}, outputFormatJSON)
 	var help struct{ Commands []commandHelp }
-	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 15 {
+	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 16 {
 		t.Fatal(res, err)
 	}
 	for _, entry := range help.Commands {

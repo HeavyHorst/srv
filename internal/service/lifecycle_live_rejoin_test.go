@@ -20,8 +20,15 @@ import (
 )
 
 func TestPendingLiveRejoinLifecycle(t *testing.T) {
-	for _, step := range []string{"reserved", "isolated", "connecting", "guest exit"} {
-		t.Run(step, func(t *testing.T) {
+	for _, tc := range []struct {
+		step, scenario string
+	}{
+		{"reserved", "stop"}, {"isolated", "stop"}, {"connecting", "stop"}, {"connecting", "guest exit"},
+		{"isolated", "lost reply"}, {"isolated", "pid cleared"},
+		{"connecting", "lost reply"}, {"connecting", "pid cleared"},
+	} {
+		t.Run(tc.step+"/"+tc.scenario, func(t *testing.T) {
+			interrupted := tc.scenario == "lost reply" || tc.scenario == "pid cleared"
 			ctx := t.Context()
 			st := newServiceTestStore(t)
 			cfg := loadServiceTestConfig(t, nil)
@@ -55,10 +62,10 @@ func TestPendingLiveRejoinLifecycle(t *testing.T) {
 			}
 			payload := fmt.Sprintf(`{"live_rejoin":{"version":1,"owner":{"request_id":%q,"boot_id":%q,"pid":%d,"ticks":99},"boots":[%q,%q,%q]}}`, vm.StartRequestID, vm.StartBootID, vm.FirecrackerPID, vm.StartBootID, uuid.NewString(), uuid.NewString())
 			op, err = st.BeginHARejoin(ctx, op, uuid.NewString(), "ops", cfg.Hostname, payload)
-			if err == nil && step != "reserved" {
+			if err == nil && tc.step != "reserved" {
 				op, err = st.MarkHAIsolated(ctx, op)
 			}
-			if err == nil && (step == "connecting" || step == "guest exit") {
+			if err == nil && tc.step == "connecting" {
 				op, err = st.MarkHAConnecting(ctx, op)
 			}
 			if err != nil {
@@ -66,7 +73,7 @@ func TestPendingLiveRejoinLifecycle(t *testing.T) {
 			}
 
 			var absent atomic.Bool
-			var stops, observations atomic.Int32
+			var stops, observations, cleanups atomic.Int32
 			cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/vm/start-result":
@@ -87,29 +94,39 @@ func TestPendingLiveRejoinLifecycle(t *testing.T) {
 					}
 					stops.Add(1)
 					absent.Store(true)
+					if interrupted {
+						http.Error(w, "lost stop reply", http.StatusBadGateway)
+						return
+					}
 					w.WriteHeader(204)
 				case "/network/cleanup-v2":
 					if !absent.Load() {
 						t.Error("cleaned up running guest")
 					}
+					cleanups.Add(1)
 					w.WriteHeader(204)
 				default:
 					t.Errorf("unexpected RPC %s", r.URL.Path)
 				}
 			})
 			cfg.NetHelperSocketPath = cfg.VMRunnerSocketPath
-			a := &App{cfg: cfg, store: st, log: slog.Default()}
-			a.provisioner, err = provision.New(cfg, a.log, st)
-			if err != nil {
-				t.Fatal(err)
+			newApp := func() *App {
+				p, err := provision.New(cfg, slog.Default(), st)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return &App{cfg: cfg, store: st, log: slog.Default(), provisioner: p}
 			}
+			a := newApp()
 			if _, err := a.provisioner.ReconcileInstance(ctx, vm.Name); err != nil {
 				t.Fatal(err)
 			}
-			if err := st.InterruptHA(ctx); err != nil {
-				t.Fatal(err)
+			if !interrupted {
+				if err := st.InterruptHA(ctx); err != nil {
+					t.Fatal(err)
+				}
+				op.Phase = "recovery_required"
 			}
-			op.Phase = "recovery_required"
 			a.restoreInstances(ctx)
 			a.reconcileInstances(ctx)
 			if observations.Load() != 3 || stops.Load() != 0 {
@@ -141,14 +158,46 @@ func TestPendingLiveRejoinLifecycle(t *testing.T) {
 			if err := st.UpdateInstance(ctx, vm); err != nil {
 				t.Fatal(err)
 			}
-			if step == "guest exit" {
+			if interrupted {
+				if err := command("stop", vm.Name); err == nil || stops.Load() != 1 {
+					t.Fatalf("expected interrupted stop: %v stops=%d", err, stops.Load())
+				}
+				wantPID := vm.FirecrackerPID
+				if tc.scenario == "pid cleared" {
+					a.reconcileInstances(ctx)
+					wantPID = 0
+				}
+				if got, err := st.GetInstance(ctx, vm.Name); err != nil || got.State != model.StateStopping || got.FirecrackerPID != wantPID || got.LastError == "" {
+					t.Fatalf("lost stop intent: %+v %v", got, err)
+				}
+				a = newApp()
+				if err := st.InterruptHA(ctx); err != nil {
+					t.Fatal(err)
+				}
+				op.Phase = "recovery_required"
+				a.restoreInstances(ctx)
+				a.reconcileInstances(ctx)
+				if got, err := st.GetInstance(ctx, vm.Name); err != nil || got.State != model.StateStopping || got.FirecrackerPID != 0 || stops.Load() != 1 {
+					t.Fatalf("startup changed stop intent: %+v %v stops=%d", got, err, stops.Load())
+				}
+				if policy, err := st.VMPolicy(ctx, vm.ID); err != nil || policy.RestartDue != 0 {
+					t.Fatal("restart queued before retry", policy, err)
+				}
+				if err := command("restart", vm.Name); err == nil || !strings.Contains(err.Error(), "HA") {
+					t.Fatal("interrupted stop not fenced", err)
+				}
+				before, cleaned := observations.Load(), cleanups.Load()
+				if err := command("stop", vm.Name); err != nil || stops.Load() != 1 || observations.Load() <= before || cleanups.Load() <= cleaned {
+					t.Fatalf("retry: %v stops=%d observations=%d cleanups=%d", err, stops.Load(), observations.Load()-before, cleanups.Load()-cleaned)
+				}
+			} else if tc.scenario == "guest exit" {
 				absent.Store(true)
 			} else if err := command("stop", vm.Name); err != nil || stops.Load() != 1 {
 				t.Fatalf("explicit stop: %v stops=%d", err, stops.Load())
 			}
 			a.restoreInstances(ctx)
 			got, err := a.provisioner.ReconcileInstance(ctx, vm.Name)
-			if err != nil || got.State != model.StateStopped || got.FirecrackerPID != 0 || got.BackupSeries() != vm.BackupSeries() {
+			if err != nil || got.State != model.StateStopped || got.FirecrackerPID != 0 || got.LastError != "" || got.StartRequestID != vm.StartRequestID || got.StartBootID != vm.StartBootID || got.BackupSeries() != vm.BackupSeries() {
 				t.Fatalf("stopped owner: %+v %v", got, err)
 			}
 			if policy, err := st.VMPolicy(ctx, vm.ID); err != nil || policy.RestartDue != 0 {

@@ -52,20 +52,34 @@ func (d haDRBD) upIsolated(ctx context.Context) error {
 
 // Called only after durable authorization for this rejoin. A retry may
 // find one or both connections already negotiating or resynchronizing.
-func (d haDRBD) connectRejoin(ctx context.Context) error {
+func (d haDRBD) connectRejoin(ctx context.Context) (bool, error) {
 	if d.node < 0 || d.node > 1 || d.set.Source != 1-d.node {
-		return errors.New("only the returning data node may reconnect")
+		return false, errors.New("only the returning data node may reconnect")
 	}
 	peers, err := d.missingRejoinPeers(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
-	for _, peer := range peers {
+	for i, peer := range peers {
+		if i > 0 {
+			// Only the coordinator can revalidate the two remote boots.
+			if d.live || d.stopped {
+				return true, nil
+			}
+			// The data link may have negotiated while connect returned.
+			current, err := d.missingRejoinPeers(ctx)
+			if err != nil {
+				return false, err
+			}
+			if !slices.Contains(current, peer) {
+				continue
+			}
+		}
 		if _, err := blockCommand(ctx, "drbdsetup", "connect", d.name(), strconv.Itoa(peer)); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func (d haDRBD) missingRejoinPeers(ctx context.Context) ([]int, error) {
@@ -88,7 +102,7 @@ func targetReplication(state string) bool {
 }
 
 func (d haDRBD) rejoinPeers(out string) ([]int, error) {
-	if err := d.checkEvents(out, "attached"); err != nil {
+	if err := d.checkEvents(out, "rejoin-link"); err != nil {
 		return nil, err
 	}
 	inv, err := parseDRBDEvents(out)
@@ -97,9 +111,18 @@ func (d haDRBD) rejoinPeers(out string) ([]int, error) {
 	}
 	r := inv.Resources[0]
 	for _, v := range r.Volumes {
-		state := v.Peers[d.set.Source].Replication
-		if state != "Off" && state != "Established" && !targetReplication(state) {
-			return nil, fmt.Errorf("unexpected DRBD rejoin direction for volume %d", v.Number)
+		for peer, p := range v.Peers {
+			if r.Connections[peer] != "Connected" {
+				if p.Replication != "Off" || p.Disk != "DUnknown" {
+					return nil, fmt.Errorf("unexpected disconnected DRBD peer %d volume %d", peer, v.Number)
+				}
+			} else if peer == 2 {
+				if p.Replication != "Established" || p.Disk != "Diskless" {
+					return nil, fmt.Errorf("unexpected DRBD witness volume %d", v.Number)
+				}
+			} else if p.Disk != "UpToDate" || p.Replication != "Established" && !targetReplication(p.Replication) {
+				return nil, fmt.Errorf("unexpected DRBD rejoin direction for volume %d", v.Number)
+			}
 		}
 	}
 	var peers []int

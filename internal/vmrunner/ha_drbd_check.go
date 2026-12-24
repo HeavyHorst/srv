@@ -131,7 +131,7 @@ func (d haDRBD) checkEvents(out, phase string) error {
 		return errors.New("missing DRBD resource")
 	}
 	r := inv.Resources[0]
-	attaching := phase == "recover-up" || phase == "attached"
+	attaching := phase == "recover-up" || phase == "attached" || phase == "rejoin-link"
 	strict := phase != "down" && !attaching
 	// The preflight still names the old owner. Promotion and its receipt
 	// name the new owner and require the old owner to remain disconnected.
@@ -152,7 +152,10 @@ func (d haDRBD) checkEvents(out, phase string) error {
 		if d.node != d.set.Source || d.node == 2 {
 			return errors.New("expected live DRBD owner")
 		}
-		if r.Connections[1-d.node] == "Connecting" {
+		switch r.Connections[1-d.node] {
+		case "StandAlone":
+			return errors.New("owner data path StandAlone: manual recovery required on owner before retry")
+		case "Connecting", "Unconnected":
 			absent = 1 - d.node
 		}
 	case "takeover-check":
@@ -169,6 +172,12 @@ func (d haDRBD) checkEvents(out, phase string) error {
 		absent = 1 - d.node
 	}
 	roleOK := func(id int, role string) bool {
+		if phase == "rejoin-link" && id != d.node {
+			if r.Connections[id] != "Connected" {
+				return role == "Unknown"
+			}
+			return id == d.set.Source && role == "Primary" || id == 2 && role == "Secondary"
+		}
 		if id == absent {
 			return role == "Unknown"
 		}
@@ -215,6 +224,11 @@ func (d haDRBD) checkEvents(out, phase string) error {
 				replication = p.Replication
 			} else if peer == absent {
 				replication, state = "Off", "DUnknown"
+				// DRBD retains stale target states across a disconnect
+				// (sanitize_state). Only a forward resume may accept them.
+				if phase == "live-source" && (p.Disk == "Inconsistent" || p.Disk == "Outdated") {
+					state = p.Disk
+				}
 			} else if phase == "live-source" && peer == 1-d.node && p.Disk == "Inconsistent" {
 				switch p.Replication {
 				case "StartingSyncS", "WFBitMapS", "SyncSource":
@@ -222,7 +236,7 @@ func (d haDRBD) checkEvents(out, phase string) error {
 				}
 			}
 			if strict && (p.Replication != replication || p.Disk != state) {
-				return fmt.Errorf("unexpected DRBD volume %d peer %d state", i, peer)
+				return fmt.Errorf("unexpected DRBD volume %d peer %d state: %s/%s", i, peer, p.Replication, p.Disk)
 			}
 		}
 	}
@@ -330,7 +344,7 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 		if st.Mode&unix.S_IFMT != unix.S_IFBLK || st.Rdev != dev {
 			return errors.New("unexpected DRBD device node")
 		}
-		if d.live && d.node == d.set.Source {
+		if (d.live || d.stopped) && d.node == d.set.Source {
 			if err := probeLiveClaim(minor, d.set.Sizes[i]); err != nil {
 				return fmt.Errorf("live DRBD claim on minor %d: %w", minor, err)
 			}
@@ -368,7 +382,7 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 			if err := d.lvs[i].checkUUID(slave); err != nil {
 				return err
 			}
-			if d.live {
+			if d.live || d.stopped {
 				// A userspace writer below DRBD would bypass its bitmap.
 				devices[st.Rdev] = true
 			}

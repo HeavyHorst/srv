@@ -158,6 +158,12 @@ func TestHAStateMachine(t *testing.T) {
 							if _, err := s.db.ExecContext(ctx, `UPDATE instances SET state='stopped', firecracker_pid=0, restart_policy='always', restart_due=100 WHERE id=?`, inst.ID); err != nil {
 								t.Fatal(err)
 							}
+							ops[i], err = s.MarkHARejoinStopped(ctx, got)
+							if err != nil || ops[i].Step != got.Step || ops[i].Phase != got.Phase {
+								t.Fatal("stop changed checkpoint", ops[i], err)
+							}
+						} else if live, err := parseLiveRejoin(got.Payload); err != nil || live == nil || !live.Stopped {
+							t.Fatal("lost guest stop", got, err)
 						}
 						if ok, err := s.BeginRestart(ctx, inst.ID, time.Unix(100, 0)); err != nil || ok {
 							t.Fatal("rejoin allowed a new start", err)

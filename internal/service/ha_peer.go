@@ -110,7 +110,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		return res, errors.New("HA peer maintenance mode mismatch")
 	}
 	switch q.Action {
-	case "rejoin-preflight", "rejoin-probe", "rejoin-isolate", "rejoin-resume", "rejoin-connect", "rejoin-finish":
+	case "rejoin-preflight", "rejoin-probe", "rejoin-isolate", "rejoin-resume", "rejoin-connect", "rejoin-link", "rejoin-finish":
 		if h.ManagementNodeID == "" {
 			return res, errors.New("rejoin requires fencing")
 		}

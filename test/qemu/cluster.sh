@@ -314,14 +314,56 @@ EOF
         ha-no-connect)
             test ! -e /run/early-connect
             rm /run/drbdsetup ;;
+        ha-claim-data\ *)
+            # The cluster initramfs lacks ext4. Like a mount, a read-only
+            # mapping keeps a kernel claim after the creating process exits.
+            minor=$(drbdsetup events2 --now "${action#* }" | awk '
+                /^exists device .* volume:1 / {for (i=1;i<=NF;i++) if ($i ~ /^minor:/) print substr($i,7)}')
+            test -b "/dev/drbd$minor"
+            dmsetup create ha-claim --readonly --noudevsync --table "0 8 linear /dev/drbd$minor 0"
+            test -d /sys/block/drbd"$minor"/holders/dm-* ;;
+        ha-release-data) dmsetup remove --noudevsync ha-claim ;;
+        ha-trace-connect|ha-pause-data)
+            : >/run/live-connects
+            if [ "$action" = ha-pause-data ]; then touch /run/pause-data; fi
+            cat >/run/drbdsetup <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$1" = connect ]; then
+    echo "$2 $3" >>/run/live-connects
+    if [ "$3" != 2 ] && [ -f /run/pause-data ]; then
+        /sbin/drbdsetup "$@"
+        touch /run/data-connected
+        timeout 15 sh -ec 'while [ -f /run/pause-data ]; do sleep .05; done'
+        exit 0
+    fi
+fi
+exec /sbin/drbdsetup "$@"
+EOF
+            chmod 700 /run/drbdsetup ;;
+        ha-wait-data) timeout 15 sh -ec 'until [ -f /run/data-connected ]; do sleep .05; done' ;;
+        ha-release-connect) rm /run/pause-data ;;
+        ha-only-connect\ *)
+            test "$(cat /run/live-connects)" = "${action#* }"
+            rm /run/drbdsetup ;;
         ha-live-ready\ *)
             args=${action#* }
-            resource=${args% *}
+            resource=${args%% *}
+            args=${args#* }
             test ! -e /run/early-connect
             drbdsetup events2 --now "$resource" >/run/isolated
             test "$(grep -c ' connection:StandAlone ' /run/isolated)" = 2
             rm /run/drbdsetup
-            drbdsetup peer-device-options "$resource" "${args#* }" 0 --c-plan-ahead=0 --resync-rate=512K ;;
+            drbdsetup peer-device-options "$resource" "${args% *}" 0 --c-plan-ahead=0 --resync-rate="${args#* }" ;;
+        ha-live-disconnect\ *)
+            args=${action#* }
+            drbdsetup disconnect "${args% *}" "${args#* }"
+            drbdsetup events2 --now "${args% *}" >/run/disconnected
+            grep -q " peer-node-id:${args#* } .*connection:StandAlone " /run/disconnected
+            test "$(grep -c '^exists connection .* connection:Connected ' /run/disconnected)" = 1 ;;
+        ha-manual-connect\ *)
+            args=${action#* }
+            drbdsetup connect "${args% *}" "${args#* }" ;;
         ha-live-unthrottle\ *)
             args=${action#* }
             drbdsetup peer-device-options "${args% *}" "${args#* }" 0 --resync-rate=32M ;;
@@ -401,8 +443,8 @@ EOF
             drbdsetup events2 --now "$resource" | grep -q "^exists resource .* role:$role " ;;
         ha-no-repromotion) test "$(cat /run/ha-attempts)" = ha-cut-after ;;
         ha-cut-standby\ *)
-            # The first show after connect belongs to rejoin-finish. Stop
-            # only srv: the runner still checks the real resync and commits.
+            # The runner checks the data path again before connecting the
+            # witness. Cut the reply only after both connect calls.
             echo "srv-${action#* } $daemon" >/run/ha-return
             cat >/run/drbdsetup <<'EOF'
 #!/bin/sh
@@ -410,7 +452,7 @@ set -eu
 read -r resource daemon </run/ha-return
 if [ "${2:-}" = "$resource" ]; then
     case "$1" in
-        connect) touch /run/ha-connecting ;;
+        connect) if [ "$3" = 2 ]; then touch /run/ha-connecting; fi ;;
         show) if [ -f /run/ha-connecting ]; then kill -STOP "$daemon"; fi ;;
     esac
 fi
@@ -426,13 +468,14 @@ EOF
             rm /run/drbdsetup ;;
         # Atomic SQLite snapshots including the WAL, not copies of a live DB.
         ha-snapshot) btrfs subvolume snapshot -r /disk/data /disk/pre-enable ;;
-        ha-snapshot-alpha|ha-snapshot-beta) btrfs subvolume snapshot -r /disk/data "/disk/${action#ha-snapshot-}" ;;
-        ha-old-db|ha-current-db|ha-rollback-alpha|ha-rollback-beta|ha-rollback-pre-live|ha-rollback-reserved)
+        ha-snapshot-alpha|ha-snapshot-beta|ha-snapshot-connecting)
+            btrfs subvolume snapshot -r /disk/data "/disk/${action#ha-snapshot-}" ;;
+        ha-old-db|ha-current-db|ha-rollback-alpha|ha-rollback-beta|ha-rollback-pre-live|ha-rollback-reserved|ha-rollback-connecting)
             if [ "${action#ha-rollback-}" != "$action" ]; then
                 snapshot=/disk/${action#ha-rollback-}
                 if [ "$action" = ha-rollback-pre-live ]; then
                     test -d /disk/reserved
-                    rm /run/drbdsetup
+                    rm -f /run/drbdsetup
                 fi
                 kill -9 "$daemon"
             else

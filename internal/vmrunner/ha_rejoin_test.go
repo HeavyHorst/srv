@@ -12,7 +12,10 @@ import (
 func TestHARejoinProtocol(t *testing.T) {
 	boot := uuid.NewString()
 	live := &HALiveOwner{BootID: uuid.NewString()}
-	for _, action := range []string{"rejoin-preflight", "rejoin-probe", "rejoin-isolate", "rejoin-resume", "rejoin-connect", "rejoin-finish"} {
+	if (HARejoin{Live: live, Version: 1, ExpectedBoot: boot}).validProtocol("rejoin-connect", boot) {
+		t.Fatal("accepted live request for both paths")
+	}
+	for _, action := range []string{"rejoin-preflight", "rejoin-probe", "rejoin-isolate", "rejoin-resume", "rejoin-link", "rejoin-finish"} {
 		t.Run(action, func(t *testing.T) {
 			p := HARejoin{Live: live, Version: 1, ExpectedBoot: boot}
 			if !p.validProtocol(action, boot) || p.validProtocol(action, live.BootID) {
@@ -32,7 +35,7 @@ func TestHARejoinProtocol(t *testing.T) {
 					t.Fatalf("accepted live protocol %d", version)
 				}
 			}
-			if (HARejoin{}).validProtocol(action, boot) != (action != "rejoin-probe") {
+			if (HARejoin{}).validProtocol(action, boot) != (action != "rejoin-probe" && action != "rejoin-link") {
 				t.Fatal("wrong stopped protocol decision")
 			}
 			for _, p := range []HARejoin{{Version: 1}, {ExpectedBoot: boot}, {Grant: &HALiveGrant{}}, {Reservation: &HALiveReservation{}}, {Returning: []HAGeneration{{}}}} {
@@ -41,6 +44,84 @@ func TestHARejoinProtocol(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHARejoinStoppedProtocol(t *testing.T) {
+	boot := uuid.NewString()
+	p := HARejoin{Stopped: true, Version: 2}
+	if !p.validProtocol("rejoin-preflight", boot) {
+		t.Fatal("cannot discover lost reservation")
+	}
+	for _, action := range []string{"rejoin-isolate", "rejoin-resume", "rejoin-link", "rejoin-finish"} {
+		if p.validProtocol(action, boot) {
+			t.Fatal("missing live identity", action)
+		}
+		bound := p
+		bound.Live, bound.ExpectedBoot = &HALiveOwner{BootID: boot}, boot
+		if !bound.validProtocol(action, boot) || bound.validProtocol(action, uuid.NewString()) || bound.validProtocol("rejoin-probe", boot) {
+			t.Fatal("unexpected boot or probe decision", action)
+		}
+		for _, version := range []int{0, 1, 3} {
+			bound.Version = version
+			if bound.validProtocol(action, boot) {
+				t.Fatalf("accepted stopped %s with version %d", action, version)
+			}
+		}
+	}
+}
+
+func TestHARejoinStoppedReservation(t *testing.T) {
+	q := HARequest{Action: "recover-owner", OperationID: uuid.NewString(), Set: testDRBD(t, 0).set, Generation: 8}
+	boot := uuid.NewString()
+	live := HALiveOwner{BootID: boot, RequestID: uuid.NewString(), PID: 101, Ticks: 99}
+	reservation := HALiveReservation{Actor: "admin", Boots: [3]string{boot, uuid.NewString(), uuid.NewString()}}
+	r := haRecord{Request: q, Step: "isolated", BootID: boot, LiveOwner: &live, LivePrevious: uuid.NewString(), LiveReservation: &reservation, LiveStopped: true}
+	dir := filepath.Join(t.TempDir(), q.Set.ResourceID)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.write(dir); err != nil {
+		t.Fatal(err)
+	}
+	r, err := readHARecord(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := HARejoin{Previous: r.LivePrevious, Version: 2, Stopped: true}
+	for _, step := range []string{"isolated", "owned"} {
+		r.Step = step
+		if !r.stoppedOwner(q, p, boot, true) || r.stoppedOwner(q, p, boot, false) {
+			t.Fatal("only preflight may recover identity", step)
+		}
+	}
+	for _, change := range []func(*haRecord){
+		func(r *haRecord) { r.Step = "connecting" },
+		func(r *haRecord) { r.LiveOwner = nil },
+		func(r *haRecord) { r.LiveReservation = nil },
+		func(r *haRecord) { r.LivePrevious = uuid.NewString() },
+		func(r *haRecord) { r.Request.OperationID = uuid.NewString() },
+		func(r *haRecord) { r.Request.Generation++ },
+		func(r *haRecord) { r.BootID = uuid.NewString() },
+	} {
+		bad := r
+		change(&bad)
+		if bad.stoppedOwner(q, p, boot, true) {
+			t.Fatal("recovered a different reservation")
+		}
+	}
+	p.Live, p.Reservation = &live, &reservation
+	if !r.stoppedOwner(q, p, boot, false) {
+		t.Fatal("cannot resume original reservation")
+	}
+	p.Stopped = false
+	if r.matchesRejoin(q, &p, boot) {
+		t.Fatal("lost stopped-only fence on restart")
+	}
+	p.Stopped = true
+	reservation.Boots[2] = uuid.NewString()
+	if r.stoppedOwner(q, p, boot, false) {
+		t.Fatal("accepted substituted witness")
 	}
 }
 

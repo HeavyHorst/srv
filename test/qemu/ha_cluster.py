@@ -18,6 +18,9 @@ def run(base, guest, args, archive):
     require(takeover in ('', 'a-b', 'b-a'), 'SRV_HA_TAKEOVER must be a-b or b-a')
     live_rejoin = os.environ.get('SRV_HA_LIVE') == '1'
     require(not live_rejoin or takeover, 'SRV_HA_LIVE=1 requires SRV_HA_TAKEOVER')
+    live_exit = os.environ.get('SRV_HA_LIVE_EXIT', '')
+    require(live_exit in ('', 'isolated', 'syncing'), 'SRV_HA_LIVE_EXIT must be isolated or syncing')
+    require(not live_exit or live_rejoin, 'SRV_HA_LIVE_EXIT requires SRV_HA_LIVE=1')
     with ExitStack() as stack:
         nodes = {}
         logs = {}
@@ -52,6 +55,9 @@ def run(base, guest, args, archive):
 
         def ssh(host, cmd, fail=False):
             send(host, cmd)
+            return admin_result(fail)
+
+        def admin_result(fail):
             _, received, payload = client.until('RESULT ', timeout=200).split(' ', 2)
             require(received == 'admin', (received, payload))
             error, text = json.loads(payload)
@@ -352,6 +358,9 @@ def run(base, guest, args, archive):
                 paths('-C', vm)
                 checkpoint = isolated
                 if running:
+                    require(set(isolated) == {'operation_id', 'instance_id', 'name', 'source', 'target',
+                                              'resource_id', 'generation', 'phase', 'step', 'action', 'live_rejoin'},
+                            isolated)
                     # Lose even the reservation row, keeping the runner fence.
                     action(target, 'ha-rollback-pre-live')
                     require(after_restart(target, 'ha status alpha')['phase'] == 'owned', request)
@@ -364,13 +373,46 @@ def run(base, guest, args, archive):
                     ssh(target, prefix + fresh + ' --live', fail=True)
                     for host in (target, source):
                         require('no rows' in ssh(host, 'ha operation ' + fresh, fail=True), fresh)
+                    if live_exit == 'isolated':
+                        expected = drain(progress(confirmed))
+                        fenced(target, vm)
+                        error = ssh(target, cmd + ' --connect', fail=True)
+                        require('running HA owner' in error or '--live --stopped' in error, error)
+                        require(query(target, operation) == isolated, isolated)
+                        cmd += ' --stopped'
+                        ssh(target, cmd + ' --connect', fail=True)
+                        action(target, 'ha-claim-data srv-' + resources[vm])
+                        ssh(target, cmd, fail=True)
+                        require(query(target, operation) == isolated, isolated)
+                        action(target, 'ha-release-data')
+                        action('witness', 'ha-stale-boot ' + resources[vm])
+                        ssh(target, cmd, fail=True)
+                        require(query(target, operation) == isolated, isolated)
+                        action('witness', 'ha-good-boot ' + resources[vm])
+                        require(query(target, cmd) == isolated and query(target, cmd) == isolated, isolated)
+                        # Recover the original start from the owner receipt even
+                        # though the guest is gone and both journals are stale.
+                        action(source, 'ha-rollback-alpha')
+                        require(after_restart(source, 'ha status alpha') == previous, previous)
+                        action(target, 'ha-rollback-pre-live')
+                        require(after_restart(target, 'ha status alpha')['phase'] == 'owned', request)
+                        require('no rows' in ssh(target, operation, fail=True), request)
+                        inspect(target, vm, 'stopped')
+                        ssh(target, prefix + fresh + ' --live --stopped', fail=True)
+                        require(query(target, cmd) == isolated, isolated)
+                        for host in (target, source):
+                            require(query(host, operation) == isolated, isolated)
+                        paths('-C', vm)
                     # Replay with ports open. Only explicit --connect may leave StandAlone.
                     paths('-D', vm)
                     require(query(target, cmd) == isolated, isolated)
                     resource = 'srv-' + resources[vm]
-                    action(source, f'ha-live-ready {resource} {hosts.index(target)}')
+                    # Leave time for the service restart, drain and link interruption.
+                    rate = '128K' if live_exit == 'syncing' else '512K'
+                    action(source, f'ha-live-ready {resource} {hosts.index(target)} {rate}')
                     live_cmd = cmd
                     cmd += ' --connect'
+                if running and live_exit != 'isolated':
                     checkpoint = query(target, cmd)
                     require(checkpoint['phase'] in phases and
                             checkpoint == dict(isolated, phase=checkpoint['phase'], step='connecting'), checkpoint)
@@ -384,7 +426,7 @@ def run(base, guest, args, archive):
                     action(target, f'ha-syncing {resource} SyncSource')
                     action(source, f'ha-syncing {resource} SyncTarget')
                     paths('-C', 'beta')
-                elif vm == 'alpha':
+                elif not running and vm == 'alpha':
                     # Lose the returning runner's standby reply before either
                     # controller can commit it. Keep DRBD and runner state live.
                     action(source, 'ha-cut-standby ' + resources[vm])
@@ -395,15 +437,73 @@ def run(base, guest, args, archive):
                 action(target, 'restart-source')
                 interrupted = after_restart(target, operation)
                 require(interrupted == dict(checkpoint, phase='recovery_required'), interrupted)
-                if not running:
+                if not running or live_exit == 'isolated':
                     fenced(target, vm)
                 if running:
-                    confirmed = progress(confirmed)
+                    if live_exit != 'isolated':
+                        confirmed = progress(confirmed)
                     ssh(target, prefix + request, fail=True)
                     ssh(target, prefix + fresh + ' --live --connect', fail=True)
                     require(query(target, operation) == interrupted, interrupted)
+                    if live_exit == 'isolated':
+                        # Hold the first RPC after the kernel accepted the data
+                        # connect. The witness boot must be checked again.
+                        action(source, 'ha-pause-data')
+                        send(target, cmd)
+                        action(source, 'ha-wait-data')
+                        action('witness', 'ha-stale-boot ' + resources[vm])
+                        action(source, 'ha-release-connect')
+                        error = admin_result(fail=True)
+                        require('unconfirmed rejoin boot' in error, error)
+                        action(source, f'ha-only-connect {resource} {hosts.index(target)}')
+                        require(query(target, operation)['step'] == 'connecting', request)
+                        action('witness', 'ha-good-boot ' + resources[vm])
+                        action(source, 'ha-trace-connect')
+                    elif live_exit == 'syncing':
+                        action(source, f'ha-syncing {resource} SyncTarget')
+                        expected = drain(confirmed)
+                        action(source, f'ha-syncing {resource} SyncTarget')
+                        error = ssh(target, live_cmd + ' --stopped', fail=True)
+                        require('already connecting' in error, error)
+                        require(query(target, operation) == interrupted, interrupted)
+                        fenced(target, vm)
+                        # Restore the running-era reservation after drain. Only
+                        # the returning runner remembers the connect grant.
+                        action(source, 'ha-watch-connect')
+                        action(target, 'ha-rollback-reserved')
+                        reserved = after_restart(target, operation)
+                        require(reserved == dict(interrupted, step='reserved'), reserved)
+                        inspect(target, vm, 'stopped')
+                        restored = query(target, live_cmd + ' --stopped')
+                        require(restored['phase'] in phases and restored == dict(checkpoint, phase=restored['phase']) and
+                                query(target, operation) == restored, restored)
+                        action(source, 'ha-no-connect')
+                        fenced(target, vm)
+                        # Drop only the returning data link. The same --connect
+                        # must restore it without a guest restart or manual connect.
+                        action(source, f'ha-live-disconnect {resource} {hosts.index(target)}')
+                        fenced(target, vm)
+                        error = ssh(source, 'start ' + vm, fail=True)
+                        require('HA maintenance' in error, error)
+                        action(source, 'ha-trace-connect')
+                        resumed = query(target, cmd)
+                        action(source, f'ha-only-connect {resource} {hosts.index(target)}')
+                        require(resumed['phase'] in phases and resumed == dict(checkpoint, phase=resumed['phase']),
+                                resumed)
+                        action(source, f'ha-syncing {resource} SyncTarget')
+                        action(target, f'ha-syncing {resource} SyncSource')
+                        fenced(target, vm)
+                        # A missing owner endpoint cannot be repaired from the
+                        # returning node. Only an explicit owner connect helps.
+                        action(target, f'ha-live-disconnect {resource} {hosts.index(source)}')
+                        action(source, 'ha-watch-connect')
+                        error = ssh(target, cmd, fail=True)
+                        require('manual' in error, error)
+                        action(source, 'ha-no-connect')
+                        action(target, f'ha-manual-connect {resource} {hosts.index(source)}')
+                        action(source, f'ha-syncing {resource} SyncTarget')
+                        action(target, 'ha-snapshot-connecting')
                     # Bitmap recovery can cover much more than the guest's 8 MiB.
-                    # Only throttle until we have observed concurrent writes.
                     action(source, f'ha-live-unthrottle {resource} {hosts.index(target)}')
                 elif vm == 'alpha':
                     action(source, 'ha-rollback-alpha')
@@ -429,22 +529,43 @@ def run(base, guest, args, archive):
                     fenced(target, vm)
                     action(target, 'ha-snapshot-beta')
 
-                receipt = query(target, cmd)
-                if running:
+                def finish_live():
+                    receipt = query(target, cmd)
                     deadline = time.monotonic() + 90
                     while receipt['phase'] in phases:
-                        require(receipt == dict(checkpoint, phase=receipt['phase']) and
+                        require(receipt == dict(isolated, phase=receipt['phase'], step='connecting') and
                                 time.monotonic() < deadline, receipt)
                         time.sleep(.5)
                         receipt = query(target, cmd)
+                    return receipt
+
+                receipt = finish_live() if running else query(target, cmd)
                 require(receipt == dict(isolated, phase='completed', step='owned') and
                         receipt == query(target, operation), receipt)
                 if running:
                     require(query(source, operation) == dict(receipt, step='standby'), receipt)
-                    replay_reserved(live_cmd, checkpoint)
+                    if live_exit == 'isolated':
+                        action(source, f'ha-only-connect {resource} 2')
+                    elif live_exit == 'syncing':
+                        # Lose the coordinator's standby result, retaining both
+                        # runner receipts. Repair only the path lost since then.
+                        action(target, 'ha-rollback-connecting')
+                        require(after_restart(target, operation) == interrupted, interrupted)
+                        fenced(target, vm)
+                        missing = hosts.index(target) if takeover == 'a-b' else 2
+                        action(source, f'ha-live-disconnect {resource} {missing}')
+                        action(source, 'ha-trace-connect')
+                        require(finish_live() == receipt, receipt)
+                        action(source, f'ha-only-connect {resource} {missing}')
+                        inspect(target, vm, 'stopped')
+                    else:
+                        replay_reserved(live_cmd, checkpoint)
                     require(query(target, cmd) == receipt and query(target, operation) == receipt, receipt)
-                    action(target, f'ha-live-identity {pid}')
-                    expected = drain(progress(confirmed))
+                    if not live_exit:
+                        action(target, f'ha-live-identity {pid}')
+                        expected = drain(progress(confirmed))
+                    else:
+                        inspect(target, vm, 'stopped')
                     # Once stopped, the guest's state can no longer mask a mode mismatch.
                     ssh(target, prefix + request, fail=True)
                 if vm == 'beta':

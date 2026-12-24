@@ -3071,6 +3071,7 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"ha rejoin --inventory", "List every local HA binding before powering on a fenced host."},
 				{"ha rejoin NAME --generation N --request-id ID", "Check an isolated standby. Repeat after opening only this resource's replication paths."},
 				{"ha rejoin NAME --generation N --request-id ID --live [--connect]", "Keep the owner running. After isolation, open only this resource's paths and repeat with --connect until owned."},
+				{"ha rejoin NAME --generation N --request-id ID --live --stopped [--connect]", "Before connecting, recheck the same reservation after stopping the guest. If already connecting, continue with --live --connect."},
 				{"ha takeover NAME --prepare --generation N --request-id ID", "Reserve a standby and report the impact of fencing its owner. No shutdown or promotion."},
 				{"ha takeover NAME --cancel ID", "Release the local preparation only. Never powers on a host or clears a fence."},
 				{"ha takeover NAME --reconcile ID", "Confirm a completed emergency promotion on this boot without retrying it or starting the VM."},

@@ -122,6 +122,128 @@ func TestHARejoin(t *testing.T) {
 
 const livePayload = `{"live_rejoin":{"version":1,"owner":{"request_id":"start","boot_id":"boot","pid":42,"ticks":77},"boots":["boot","peer","witness"]}}`
 
+func TestHARejoinStopped(t *testing.T) {
+	for _, step := range []string{"reserved", "isolated", "connecting"} {
+		t.Run(step, func(t *testing.T) {
+			ctx := t.Context()
+			s := newTestStore(t)
+			prev := advanceTestHA(t, s, beginTestHA(t, s), "reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
+			set := func(state string, pid int) {
+				t.Helper()
+				if _, err := s.db.ExecContext(ctx, `UPDATE instances SET state=?, firecracker_pid=?, start_request_id='start', start_boot_id='boot' WHERE id=?`, state, pid, prev.InstanceID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			set("ready", 42)
+			payload := strings.TrimSuffix(livePayload, `}}`) + `,"extra":9007199254740993},"config":{"x":true}}`
+			stopped := strings.Replace(payload, `"extra":9007199254740993`, `"extra":9007199254740993,"stopped":true`, 1)
+			id := uuid.NewString()
+			if _, err := s.BeginHARejoin(ctx, prev, id, "ops", prev.Source, stopped); err == nil {
+				t.Fatal("reserved stopped receipt against ready VM")
+			}
+			op, err := s.BeginHARejoin(ctx, prev, id, "ops", prev.Source, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if step != "reserved" {
+				op, err = s.MarkHAIsolated(ctx, op)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step == "connecting" {
+				op, err = s.MarkHAConnecting(ctx, op)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.MarkHARejoinStopped(ctx, op); err == nil {
+				t.Fatal("marked ready VM stopped")
+			}
+			set("stopped", 42)
+			if _, err := s.MarkHARejoinStopped(ctx, op); err == nil {
+				t.Fatal("ignored stale PID")
+			}
+			set("stopped", 0)
+			forged := op
+			forged.Actor = "other"
+			if _, err := s.MarkHARejoinStopped(ctx, forged); err == nil {
+				t.Fatal("accepted changed actor")
+			}
+			want := op
+			want.Payload = stopped
+			if got, err := s.MarkHARejoinStopped(ctx, op); err != nil || got != want {
+				t.Fatal(got, err)
+			}
+			if _, err := s.MarkHARejoinStopped(ctx, op); err == nil {
+				t.Fatal("accepted stale payload")
+			}
+			advance := func(op HAOperation) (HAOperation, error) {
+				switch op.Step {
+				case "reserved":
+					return s.MarkHAIsolated(ctx, op)
+				case "isolated":
+					return s.MarkHAConnecting(ctx, op)
+				default:
+					return s.CompleteHARejoin(ctx, op, "owned")
+				}
+			}
+			set("ready", 42)
+			for _, stale := range []HAOperation{op, want} {
+				if _, err := advance(stale); err == nil {
+					t.Fatal("accepted old start after stop", stale)
+				}
+			}
+			if got, err := s.HAForName(ctx, op.Name); err != nil || got != want {
+				t.Fatal(got, err)
+			}
+			set("stopped", 0)
+			if got, err := advance(want); err != nil || got.Payload != stopped || !got.LiveRejoin {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}
+
+func TestHARejoinStoppedCatchUp(t *testing.T) {
+	ctx := t.Context()
+	a, b := newTestStore(t), newTestStore(t)
+	initial := beginTestHA(t, a)
+	inst, err := a.GetInstance(ctx, initial.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.BeginHAStandby(ctx, initial, HAStandbyIdentity{inst.NetworkCIDR, inst.GuestMAC, inst.TailnetNodeID, inst.BackupSeries()}); err != nil {
+		t.Fatal(err)
+	}
+	owner := advanceTestHA(t, a, initial, "reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
+	peer := advanceTestHA(t, b, initial, "reserved", "allocated", "configured", "ready", "standby")
+	stopped := strings.TrimSuffix(livePayload, `}}`) + `,"stopped":true}}`
+	id := uuid.NewString()
+	op, err := a.BeginHARejoin(ctx, owner, id, "ops", owner.Source, stopped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.RestoreHAConnecting(ctx, op); err != nil || got.Payload != stopped || got.Step != "connecting" {
+		t.Fatal(got, err)
+	}
+	op, err = b.BeginHARejoin(ctx, peer, id, "node", owner.Source, livePayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err = b.MarkHARejoinStopped(ctx, op)
+	if err != nil || op.Payload != stopped {
+		t.Fatal(op, err)
+	}
+	op, err = b.MarkHAIsolated(ctx, op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := b.CompleteHARejoin(ctx, op, "standby"); err != nil || got.Payload != stopped {
+		t.Fatal(got, err)
+	}
+}
+
 func TestHARejoinLiveOwner(t *testing.T) {
 	ctx := t.Context()
 	s := newTestStore(t)

@@ -233,6 +233,25 @@ func TestHATakeoverEvents(t *testing.T) {
 		if d.checkEvents(primary, "synced") == nil {
 			t.Fatal("ordinary owner accepted absent peer")
 		}
+		if err := d.checkEvents(strings.Replace(primary, "Connecting", "StandAlone", 1), "live-source"); err == nil || !strings.Contains(err.Error(), "manual") {
+			t.Fatal("owner-side StandAlone requires manual recovery", err)
+		}
+		for _, state := range []string{"Connecting", "Unconnected"} {
+			lost := strings.Replace(primary, "Connecting", state, 1)
+			if err := d.checkEvents(lost, "live-source"); err != nil {
+				t.Fatal(state, err)
+			}
+			for _, disk := range []string{"Inconsistent", "Outdated"} {
+				interrupted := strings.Replace(lost, "DUnknown", disk, 1)
+				if d.checkEvents(interrupted, "live-source") != nil || d.checkEvents(interrupted, "rejoin") == nil ||
+					d.checkEvents(strings.Replace(interrupted, "Off", "SyncTarget", 1), "live-source") == nil {
+					t.Fatal("interrupted target must only permit forward recovery", state, disk)
+				}
+			}
+			if d.checkEvents(strings.Replace(lost, "Off", "SyncTarget", 1), "live-source") == nil || d.checkEvents(lost, "rejoin") == nil {
+				t.Fatal("accepted reversed or incomplete source", state)
+			}
+		}
 		for _, phase := range []string{"takeover-secondary", "takeover-primary", "takeover-pinned"} {
 			want, wrong := primary, absent
 			if phase == "takeover-secondary" {

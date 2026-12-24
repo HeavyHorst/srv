@@ -34,12 +34,29 @@ func TestHALineage(t *testing.T) {
 	if err := CheckHALineage(owner, a); err != nil {
 		t.Fatal(err)
 	}
+	live := HALiveOwner{RequestID: "start", BootID: "boot", PID: 101, Ticks: 99}
+	r := haRecord{Request: HARequest{OperationID: "op", Generation: 8}, LiveOwner: &live, LiveStopped: true}
+	g := HALiveGrant{OperationID: "op", Generation: 8, Owner: live, Stopped: true, Lineage: owner}
+	p := HARejoin{Stopped: true, Grant: &g}
+	if err := r.checkDirection(&p, a); err != nil {
+		t.Fatal("stopped grant with mixed digest and direct lineage", err)
+	}
+	g.Stopped = false
+	if r.checkDirection(&p, a) == nil {
+		t.Fatal("accepted stale live grant")
+	}
+	g.Stopped = true
+	g.Owner.Ticks++
+	if r.checkDirection(&p, a) == nil {
+		t.Fatal("lost original start binding")
+	}
+	g.Owner = live
 	owner[0].OutOfSync, owner[0].Digest = 0, a[0].Digest
 	if err := CheckHALineage(owner, a); err != nil {
 		t.Fatalf("unchanged payload with direct bitmap: %v", err)
 	}
 	owner[0].Digest = strings.Repeat("b", 64)
-	if CheckHALineage(owner, a) == nil {
+	if CheckHALineage(owner, a) == nil || r.checkDirection(&p, a) == nil {
 		t.Fatal("accepted different payload without a delta")
 	}
 	if CheckHALineage(a, b) == nil || CheckHALineage(nil, nil) == nil || CheckHALineage(b[:1], a[:1]) == nil || CheckHALineage(b, a[:1]) == nil {
@@ -219,7 +236,7 @@ func TestHALineageStatus(t *testing.T) {
 
 func TestHALineageIsolatedCommands(t *testing.T) {
 	d := testDRBD(t, 0)
-	if d.attachIsolated(t.Context()) == nil || d.connectRejoin(t.Context()) == nil {
+	if _, err := d.connectRejoin(t.Context()); d.attachIsolated(t.Context()) == nil || err == nil {
 		t.Fatal("owner may not rejoin itself")
 	}
 	d.set.Source = 1
@@ -259,6 +276,16 @@ func TestHALineageReconnect(t *testing.T) {
 	for _, state := range []string{"SyncSource", "PausedSyncT"} {
 		if _, err := d.rejoinPeers(strings.Replace(syncing, "SyncTarget", state, 1)); err == nil {
 			t.Fatalf("accepted %s on retry", state)
+		}
+	}
+	for _, bad := range []string{
+		strings.Replace(syncing, "role:Primary", "role:Secondary", 1),
+		strings.Replace(syncing, "peer-disk:UpToDate", "peer-disk:Inconsistent", 1),
+		strings.Replace(isolated, "replication:Off", "replication:SyncSource", 1),
+		strings.Replace(isolated, "role:Unknown", "role:Secondary", 1),
+	} {
+		if _, err := d.rejoinPeers(bad); err == nil {
+			t.Fatal("accepted ambiguous reconnect", bad)
 		}
 	}
 }

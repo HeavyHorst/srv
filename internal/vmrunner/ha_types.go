@@ -49,6 +49,7 @@ type HALiveGrant struct {
 	OperationID string         `json:"operation_id"`
 	Generation  int64          `json:"generation"`
 	Owner       HALiveOwner    `json:"owner"`
+	Stopped     bool           `json:"stopped,omitempty"`
 	Lineage     []HAGeneration `json:"lineage"`
 }
 
@@ -62,6 +63,7 @@ type HALiveReservation struct {
 type HARejoin struct {
 	Reservation  *HALiveReservation `json:"reservation,omitempty"`
 	Version      int                `json:"version,omitempty"`
+	Stopped      bool               `json:"stopped,omitempty"`
 	ExpectedBoot string             `json:"expected_boot,omitempty"`
 	Previous     string             `json:"previous"`
 	Resources    []string           `json:"resources"`
@@ -72,8 +74,10 @@ type HARejoin struct {
 }
 
 type HAResult struct {
+	MoreLinks     bool               `json:"more_links,omitempty"`
 	RejoinVersion int                `json:"rejoin_version,omitempty"`
 	Reservation   *HALiveReservation `json:"reservation,omitempty"`
+	ReservedOwner *HALiveOwner       `json:"reserved_owner,omitempty"`
 	Set           HASet              `json:"set"`
 	Step          string             `json:"step"`
 	Previous      string             `json:"previous_operation,omitempty"`

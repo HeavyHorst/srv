@@ -636,10 +636,38 @@ If B lost its reservation or reverted to `reserved`, repeat `--live` without
 receipts. If it reports `connecting`, resume with `--live --connect`.
 Finish with step 6 above.
 
-The running guest keeps its disks. A plain `stop` remains possible, but if
-the guest exits before completion the operation stays fenced. This version
-cannot resume with a different process or convert a reserved live operation
-to stopped mode. Do not reboot, downgrade or force a promotion to clear it.
+#### If the guest stops during live rejoin
+
+Check `ha operation "$id"` on B. Keep the same administrator, generation,
+request ID and boots. Never start a replacement guest to finish the operation.
+
+At `reserved` or `isolated`, keep A's replication paths blocked. If the guest
+is still running and you need the stopped disk check, run `ssh b stop pg`.
+If a service restart leaves the VM in `stopping`, repeat `ssh b stop pg`
+without save or restart options. Wait for `stopped`, then run:
+
+```bash
+ssh b ha rejoin pg --generation 8 --request-id "$id" --live --stopped
+```
+
+This also recovers a missing SQLite reservation when B's runner still has
+the original receipt. It never opens a connection. Wait for this command to
+return `isolated` before opening the two paths. An older `isolated` result
+from `ha operation` does not confirm the stopped check. Then repeat:
+
+```bash
+ssh b ha rejoin pg --generation 8 --request-id "$id" --live --stopped --connect
+```
+
+At `connecting`, including when a restored journal catches up to A, use
+`--live --connect` until `completed (owned)`. Do not roll back, reattach a
+disk or close connected paths. After a link failure, restore network access
+and repeat the same command. A can reopen a missing path even if it already
+reported `standby` before B recorded completion. If B's data path reports
+`StandAlone`, investigate and restore it manually on B before retrying.
+The guest stays stopped. Finish with step 6 above. A changed boot, a lost owner or an
+uncertain replication direction requires manual investigation. Do not
+force promotion or downgrade any node while the operation is pending.
 
 ## Admin and host commands
 

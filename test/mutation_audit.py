@@ -21,12 +21,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTANTS = [
     {
+        "name": "ha-live-rejoin-revive-after-stop",
+        "file": "internal/vmrunner/ha_rejoin.go",
+        "old": "(!r.LiveStopped || proof.Stopped) && ",
+        "new": "",
+        "package": "./internal/vmrunner",
+        "test": "TestHARejoinStoppedReservation",
+        "assertion": "lost stopped-only fence on restart",
+    },
+    {
         "name": "ha-live-rejoin-legacy-protocol",
         "file": "internal/vmrunner/ha_rejoin.go",
         "old": "return p.Version == 1 && boot !=",
         "new": "return p.Version == 0 || p.Version == 1 && boot !=",
         "package": "./internal/vmrunner",
-        "test": "TestHARejoinProtocol/rejoin-connect",
+        "test": "TestHARejoinProtocol/rejoin-link",
         "assertion": "accepted live protocol 0",
     },
     {

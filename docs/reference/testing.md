@@ -266,6 +266,24 @@ needs neither root nor KVM. QEMU has no external NIC.
   This detects logged transitions only. The nightly `drbd-vm` job runs three
   rounds. The `drbd-runner` job tests the log parser against kernel messages.
 
+  Use a fresh `--logs DIR` for each run. `timings.log` records elapsed host
+  time for each runner action, including the wait for its final marker. In
+  the serial logs, `HA-TIME` pairs show the guest's handler and SSH timings.
+  For a missing `owned` marker, look for the last unmatched `begin`: the
+  stale-start check, read, comparison, write or fsync may still be pending
+  after the HTTP handler returns.
+
+  On failure the DRBD suites and `ha-cluster` collect `diagnostics.log`
+  before stopping QEMU (stderr without `--logs`). It includes host and
+  cgroup counters, QEMU process stats and a request over a separate serial
+  port for each guest's CPU, memory, disk and DRBD state. All guests share
+  four seconds to respond. A missing response is not a DRBD verdict.
+  `run.py` admits one concurrent multi-guest suite per four CPUs and 8 GiB
+  of RAM, with a minimum of one. It accounts for CPU affinity and visible
+  cgroup v2 limits. A queued run fails after two hours without a slot.
+  Slots apply within one Linux network namespace. Keep CI jobs in separate
+  containers on the same runner serialized.
+
   `drbd-vm` runs the round trip with a Firecracker guest through the HA runner
   start and stop endpoints and checks the guest write after reverse copy.
   Its `live-owner` case kills A, starts the guest on B after takeover and
@@ -286,6 +304,10 @@ needs neither root nor KVM. QEMU has no external NIC.
   srv-front. Two VMs move in opposite directions. The test compares guest
   writes against an external ledger, races a start against a handoff, drops
   replies, restarts the hosts and restores a backup under a different name.
+  The default case disconnects only the owner's DRBD link to the witness.
+  A fresh start must fail on the witness check and leave the guest stopped.
+  After reconnecting both volumes the same owner must start the same
+  generation with the previous ledger intact.
   It also checks target rejection, a reboot before receipt confirmation,
   an old database after purge and scheduled backups across re-enablement
   and a second handoff. Before the first reboot the driver reserves a standby,

@@ -13,6 +13,7 @@ Example: python3 test/qemu/run.py all --kernel /boot/vmlinuz-$(uname -r) \
 
 import argparse
 from contextlib import contextmanager, ExitStack
+import errno
 import gzip
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import queue
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -35,6 +37,8 @@ REPO = Path(__file__).resolve().parents[2]
 FS_SIZE = 64 << 20
 CUTS = ('baseline', 'admitted', 'executing', 'done', 'accepted', 'receipt', 'volatile')
 CONSOLE_TIMEOUT = 180
+SLOT_PREFIX = '\0srv-qemu-'
+SLOT_TIMEOUT = 2 * 60 * 60
 INIT = '''#!/bin/busybox sh
 set -eu
 # The jailer's pivot_root cannot run from the initial ramfs.
@@ -63,6 +67,20 @@ for arg in $(cat /proc/cmdline); do
         srv.boot=*) original=${arg#*=} ;;
     esac
 done
+if [ -x /sbin/drbdsetup ]; then
+    # Keep diagnostics independent of the command console and guest network.
+    # Give the host time to collect the failing node before poweroff.
+    trap 'echo SRV-FAIL; sleep 6; poweroff -f' EXIT
+    (
+        stty -echo
+        while read -r request; do
+            head -1 /proc/stat
+            cat /proc/loadavg /proc/meminfo /proc/diskstats
+            timeout 2 /sbin/drbdsetup events2 --now --statistics --color=never all || echo DRBD-unavailable
+            echo SRV-DIAG-END
+        done
+    ) </dev/ttyS1 >/dev/ttyS1 2>&1 &
+fi
 if [ "${mode#cluster-}" != "$mode" ]; then
     /bin/sh /cluster.sh "${mode#cluster-}"
 elif [ "${mode#life-}" != "$mode" ]; then
@@ -354,6 +372,108 @@ def newc(stream, ino, name, mode, data):
     stream.write(data + bytes(-len(data) % 4))
 
 
+def cgroups():
+    root = Path('/sys/fs/cgroup')
+    for line in Path('/proc/self/cgroup').read_text().splitlines():
+        if not line.startswith('0::'):
+            continue
+        group = root / os.path.normpath(line[3:]).lstrip('/')
+        while group.is_relative_to(root):
+            yield group
+            group = group.parent
+
+
+def cluster_slots():
+    # Four 1536 MiB guests plus the build, page cache and host services.
+    cpus = len(os.sched_getaffinity(0))
+    memory = int(Path('/proc/meminfo').read_text().split()[1]) * 1024
+    for group in cgroups():
+        for name in ('cpu.max', 'memory.max'):
+            try:
+                fields = (group / name).read_text().split()
+            except FileNotFoundError:
+                continue
+            if fields[0] == 'max':
+                continue
+            if name == 'cpu.max':
+                cpus = min(cpus, int(fields[0]) // int(fields[1]))
+            else:
+                memory = min(memory, int(fields[0]))
+    return max(1, min(cpus // 4, memory // (8 << 30)))
+
+
+@contextmanager
+def cluster_slot(mode):
+    if mode not in ('drbd', 'drbd-runner', 'drbd-vm', 'cluster', 'ha-cluster', 'lifecycle', 'backup', 'orb-cold'):
+        yield
+        return
+    # Linux abstract sockets vanish on process exit, even after SIGKILL.
+    slots = cluster_slots()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as lock:
+        started = time.monotonic()
+        print(f'{mode}: waiting for one of {slots} QEMU slots', flush=True)
+        while time.monotonic() - started < SLOT_TIMEOUT:
+            for i in range(slots):
+                try:
+                    lock.bind(SLOT_PREFIX + str(i))
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise
+                    continue
+                print(f'{mode}: slot {i} after {time.monotonic()-started:.2f}s', flush=True)
+                yield
+                return
+            time.sleep(1)
+        raise TimeoutError(f'{mode}: no free QEMU slot ({slots} total) after {SLOT_TIMEOUT}s')
+
+
+def diagnose(base, guests):
+    with (base / 'diagnostics.log').open('a') as out:
+        print(time.ctime(), file=out)
+        # Ask all nodes before waiting for any one of them. A stopped QEMU
+        # must not delay the healthy peers' snapshots or multiply the budget.
+        deadline = time.monotonic() + 4
+        for proc, (name, channel) in guests.items():
+            if proc.poll() is None:
+                try:
+                    channel.setblocking(False)
+                    channel.sendall(b'status\n')
+                except OSError as exc:
+                    print(name, exc, file=out)
+
+        def snapshot(directory, names):
+            for name in names:
+                try:
+                    data = (directory / name).read_text()
+                    print(directory / name, data.partition('\n')[0] if name == 'stat' else data, file=out)
+                except OSError as exc:
+                    print(exc, file=out)
+
+        snapshot(Path('/proc'), ('loadavg', 'stat', 'meminfo', 'diskstats', 'pressure/cpu', 'pressure/memory', 'pressure/io'))
+        for group in cgroups():
+            snapshot(group, ('cpu.stat', 'memory.current', 'memory.events', 'io.stat'))
+        for proc, (name, channel) in guests.items():
+            print(name, proc.pid, file=out)
+            if proc.poll() is not None:
+                print('exited', proc.returncode, file=out)
+            else:
+                snapshot(Path(f'/proc/{proc.pid}'), ('schedstat', 'io', 'statm'))
+            # QEMU may have exited after writing its last diagnostic bytes.
+            data = bytearray()
+            try:
+                while b'SRV-DIAG-END' not in data and len(data) < 65536:
+                    channel.settimeout(max(0, deadline - time.monotonic()))
+                    chunk = channel.recv(4096)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+            except OSError as exc:
+                print(exc, file=out)
+            print(data.decode(errors='replace'), file=out)
+            if b'SRV-DIAG-END' not in data:
+                print('incomplete guest diagnostics', file=out)
+
+
 class Console:
     def __init__(self, proc, log):
         self.proc = proc
@@ -385,7 +505,7 @@ class Console:
                 return line
             if line.startswith('SRV-FAIL'):
                 break
-            if line.startswith('net:'):
+            if line.startswith(('net:', 'HA-TIME ')):
                 print(line, flush=True)
         raise RuntimeError(f'guest did not reach {marker!r}:\n' + '\n'.join(tail))
 
@@ -431,7 +551,19 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
         mac = '02:00:00:00:00:' + ('02' if server else '01')
         cmd += ['-netdev', f'stream,id=replica,server={"on" if server else "off"},addr.type=unix,addr.path={link}',
                 '-device', f'virtio-net-pci,netdev=replica,mac={mac}']
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
+    with ExitStack() as stack:
+        fds = ()
+        if args.ha_cluster or args.mode in ('drbd', 'drbd-runner', 'drbd-vm'):
+            channel, port = socket.socketpair()
+            stack.enter_context(channel)
+            stack.enter_context(port)
+            fds = (port.fileno(),)
+            cmd += ['-chardev', f'socket,id=diag,fd={port.fileno()}', '-serial', 'chardev:diag']
+        p = stack.enter_context(subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                 stderr=subprocess.STDOUT, pass_fds=fds))
+        if fds:
+            port.close()
+            args.guests[p] = (log.name, channel)
         console = None
         try:
             console = Console(p, log)
@@ -450,7 +582,18 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
                     raise RuntimeError(f'live host exited with {p.returncode}')
             elif not mode.startswith('cluster-') and mode not in ('record', 'drbd-a', crash_target) and p.wait(timeout=15) != 0:
                 raise RuntimeError(f'QEMU exited with {p.returncode}')
+        except (Exception, SystemExit, KeyboardInterrupt):
+            if args.guests and not args.diagnosed:
+                args.diagnosed = True
+                try:
+                    diagnose(log.parent, args.guests)
+                    if not args.logs:
+                        print((log.parent / 'diagnostics.log').read_text(), file=sys.stderr)
+                except OSError as exc:
+                    print(f'QEMU diagnostics unavailable: {exc}', file=sys.stderr)
+            raise
         finally:
+            args.guests.pop(p, None)
             if p.poll() is None:
                 p.kill()
             p.wait()
@@ -557,6 +700,23 @@ def drbd_runner(args, archive, base):
         drbd_runner_case(args, archive, base, 'live-owner')
 
 
+@contextmanager
+def timed_action(base, case, node, action):
+    started = time.monotonic()
+    result = 'failed'
+    try:
+        yield
+        result = 'ok'
+    finally:
+        try:
+            with (base / 'timings.log').open('a') as log:
+                print(case, node, action, f'{time.monotonic()-started:.3f}s', result, file=log)
+        except OSError as exc:
+            if result == 'ok':
+                raise
+            print(f'QEMU timing unavailable: {exc}', file=sys.stderr)
+
+
 def drbd_runner_case(args, archive, base, case):
     # A partial restore deliberately leaves a fenced set. Never reuse its disks.
     work = base / case
@@ -588,9 +748,10 @@ def drbd_runner_case(args, archive, base, case):
         def apply(action, targets=nodes, payload=''):
             results = []
             for node in targets:
-                hosts[node].advance(action + payload)
                 marker = f'SRV-HA {node} {action} '
-                results.append(hosts[node].until(marker).removeprefix(marker))
+                with timed_action(base, case, node, action):
+                    hosts[node].advance(action + payload)
+                    results.append(hosts[node].until(marker).removeprefix(marker))
             return results
 
         def switch(owner, target):
@@ -640,8 +801,9 @@ def drbd_runner_case(args, archive, base, case):
             if hosts['a'].proc.wait(timeout=10) != -signal.SIGKILL:
                 raise RuntimeError('former owner did not crash')
             apply('takeover', ('b',), ' ' + str(uuid.uuid4()))
-            hosts['b'].advance('boot')
-            attempt = hosts['b'].until('SRV-ATTEMPT ').removeprefix('SRV-ATTEMPT ')
+            with timed_action(base, case, 'b', 'boot-attempt'):
+                hosts['b'].advance('boot')
+                attempt = hosts['b'].until('SRV-ATTEMPT ').removeprefix('SRV-ATTEMPT ')
             hosts['a'] = stack.enter_context(guest(args, archive, base / 'runner-a-return.log',
                 'runner-a', extra_disks=[work / 'a-pv', work / 'a-images'], link=work / '1', cut=case, boot=2))
             hosts['a'].until('SRV-LINK a')
@@ -650,9 +812,10 @@ def drbd_runner_case(args, archive, base, case):
                 hosts[node].advance(attempt)
 
             def step(node, action, expected, proof=''):
-                hosts[node].advance(action + (' ' + proof if proof else ''))
-                marker = f'SRV-STEP {node} {expected} '
-                return hosts[node].until(marker).removeprefix(marker)
+                with timed_action(base, case, node, action):
+                    hosts[node].advance(action + (' ' + proof if proof else ''))
+                    marker = f'SRV-STEP {node} {expected} '
+                    return hosts[node].until(marker).removeprefix(marker)
 
             for node in ('a', 'witness'):
                 step(node, 'preflight', 'eligible')
@@ -667,7 +830,8 @@ def drbd_runner_case(args, archive, base, case):
             step('a', 'finish', 'standby')
             step('witness', 'finish', 'standby')
             step('b', 'finish', 'owned')
-            hosts['b'].until('SRV-HA b boot ')
+            with timed_action(base, case, 'b', 'boot-confirm'):
+                hosts['b'].until('SRV-HA b boot ')
             hosts['a'].advance(ack)
             hosts['a'].until('SRV-VERIFIED ' + ack)
             hosts['witness'].advance('done')
@@ -895,7 +1059,7 @@ def main():
     parser.add_argument('--modules', required=True, type=Path, help='matching /lib/modules/<release> directory')
     parser.add_argument('--busybox', required=True, type=Path, help='static x86-64 BusyBox')
     parser.add_argument('--nft', type=Path, help='use this nft binary instead of PATH lookup')
-    parser.add_argument('--logs', type=Path, help='copy serial logs to this directory (also on failure)')
+    parser.add_argument('--logs', type=Path, help='copy serial logs, HA timings and failure diagnostics here')
     parser.add_argument('--init-stress', type=int, nargs='?', const=100, metavar='REPEATS',
                         help='drbd-runner: run only repeated fresh HA initializations in one guest trio (default 100)')
     parser.add_argument('--live-rejoin', type=int, metavar='REPEATS', help='drbd-vm: live fault matrix plus N benchmark rounds (0 for faults only)')
@@ -934,7 +1098,9 @@ def main():
     scratch = '/var/tmp' if args.mode in ('drbd', 'drbd-runner', 'drbd-vm', 'ha-cluster') or args.migration_large == '102400' else '/tmp'
     # Share cluster's host image, nested guest and private network setup.
     args.ha_cluster = args.mode == 'ha-cluster'
-    with tempfile.TemporaryDirectory(prefix='srv-qemu-', dir=scratch) as tmp:
+    args.guests = {}
+    args.diagnosed = False
+    with cluster_slot(args.mode), tempfile.TemporaryDirectory(prefix='srv-qemu-', dir=scratch) as tmp:
         base = Path(tmp)
         try:
             if args.mode in ('orb-cold', 'cluster', 'ha-cluster', 'lifecycle', 'backup', 'drbd-vm'):
@@ -1009,9 +1175,15 @@ def main():
                 btrfs(args, archive, base)
         finally:
             if args.logs:
-                args.logs.mkdir(parents=True, exist_ok=True)
-                for path in base.glob('*.log'):
-                    copy(path, args.logs / path.name)
+                failed = sys.exc_info()[0] is not None
+                try:
+                    args.logs.mkdir(parents=True, exist_ok=True)
+                    for path in base.glob('*.log'):
+                        copy(path, args.logs / path.name)
+                except OSError as exc:
+                    if not failed:
+                        raise
+                    print(f'Could not save QEMU logs: {exc}', file=sys.stderr)
 
 
 if __name__ == '__main__':

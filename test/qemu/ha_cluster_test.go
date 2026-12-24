@@ -219,7 +219,10 @@ func TestHAClient(t *testing.T) {
 			t.Fatal("invalid HA host")
 		}
 		go func() {
+			started := time.Now()
+			fmt.Println("HA-TIME begin", tag, host, cmd)
 			data, err := run(host, cmd)
+			fmt.Println("HA-TIME end", tag, host, cmd, time.Since(started))
 			result, _ := json.Marshal([]string{fmt.Sprint(err), string(data)})
 			if tag == "abandon" {
 				// This coordinator is killed with its RPC still outstanding.

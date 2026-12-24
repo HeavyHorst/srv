@@ -918,7 +918,22 @@ def run(base, guest, args, archive):
         owned('a', 'alpha', 1)
         require(inspect('a', 'alpha', 'ready')['firecracker_pid'] == pid, pid)
         ssh('a', 'stop alpha')
+        if not takeover:
+            # Keep the data link and management network up. Quorum alone must
+            # not permit a fresh start while the witness link is missing.
+            link = f'srv-{resources["alpha"]} 2'
+            action('a', 'ha-live-disconnect ' + link)
+            action('a', 'ha-data-quorum srv-' + resources['alpha'])
+            error = ssh('a', 'start alpha', fail=True)
+            require('unexpected DRBD peer 2 state' in error, error)
+            action('a', 'ha-data-quorum srv-' + resources['alpha'])
+            inspect('a', 'alpha', 'stopped')
+            owned('a', 'alpha', 1)
+            action('a', 'ha-manual-connect ' + link)
+            action('a', 'ha-witness-ready ' + link)
+            placement({'alpha': 'a', 'beta': 'b'})
         ssh('a', 'start alpha')
+        owned('a', 'alpha', 1)
         proof('a', 'alpha')
         for name, host, peer in pairs:
             live = name == 'alpha'

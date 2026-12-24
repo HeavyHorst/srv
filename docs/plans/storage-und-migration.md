@@ -890,6 +890,12 @@ Das Ergebnis gilt für die Ersteinrichtung. Zwei Vorläufe brachen nach dem Boot
 
 Für bereits beschriebene Replikate bleibt `recover-up` unverändert. In einem getrennten Versuch mit zwei Volumes und 30 Wiederverbindungen kam der Witness jeweils zuletzt. Beide Datenhosts starteten je 15-mal zuerst. Nach jeder regulären Promotion waren beide Schreibmarker lesbar. Die Kernelprotokolle der Datenhosts zeigten keinen erneuten Größenwechsel. Der Versuch deckt weder jede zeitliche Reihenfolge noch laufende Gäste ab.
 
+#### 6.3d.7: Zeitüberschreitungen im Testcluster eingrenzen
+
+Eine Pause von 49 Sekunden auf dem Datenhost während der lokalen Prüfsumme reproduzierte den 45-Sekunden-Fehler bei `retire`. Ohne Pause dauerte die Prüfsumme 331 ms. Eine 21-sekündige Pause des Netzwerkhubs verzögerte die Bestätigung von `owned` auf 22,5 Sekunden. Das erklärt, wie beide Schritte ins Zeitlimit laufen können. Die genaue Ursache der früheren Abbrüche lässt sich daraus nicht ableiten.
+
+Der [Testtreiber](../reference/testing.md) begrenzt parallele Cluster nach CPU und RAM. Er misst die einzelnen Schritte und fragt bei Fehlern alle Gäste unabhängig vom Testnetz über eine zweite serielle Schnittstelle ab. Der reguläre Firecracker-Test trennt die Witness-Verbindung des Besitzers bei intaktem Datenlink. Er prüft die Startsperre und nach Wiederverbindung den Start mit unveränderter Generation und vollständiger Schreibhistorie. Die Zeitlimits und Startregeln in srv bleiben unverändert.
+
 ### 6.8. Backups bleiben unabhängig von der Replikation
 
 Nur der Besitzer führt die Backup-Policy aus. Vor Übergabe laufende Sicherungen und Wartung abschließen oder nachweislich abbrechen. Auf B dieselbe Backup-Reihe übernehmen, lokale Delta-Referenzen nicht übertragen. Der erste Lauf liest vollständig über DRBD und nutzt die vorhandenen desync-Indizes, Parts-Grenzen und Store-Treiber. Kein `thin_delta` und kein Snapshot eines ungeprüften Backing-LV. Restore zunächst in eine isolierte neue VM ohne ursprüngliche Netzwerkidentität. Replikation schützt nicht vor versehentlichem Löschen.

@@ -435,6 +435,20 @@ EOF
         ha-manual-connect\ *)
             args=${action#* }
             drbdsetup connect "${args% *}" "${args#* }" ;;
+        ha-data-quorum\ *)
+            drbdsetup events2 --now "${action#* }" >/run/data-state
+            grep -q '^exists connection .* peer-node-id:2 .* connection:StandAlone ' /run/data-state
+            for volume in 0 1; do
+                grep -q "^exists device .* volume:$volume .* disk:UpToDate .* quorum:yes" /run/data-state
+                grep -q "^exists peer-device .* peer-node-id:1 .* volume:$volume replication:Established peer-disk:UpToDate " /run/data-state
+            done ;;
+        ha-witness-ready\ *)
+            args=${action#* }
+            timeout 15 sh -ec '
+                until drbdsetup events2 --now "$1" >/run/witness-state &&
+                    [ "$(grep -c "^exists peer-device .* peer-node-id:$2 .* replication:Established peer-disk:Diskless " /run/witness-state)" = 2 ]; do
+                    sleep .1
+                done' sh "${args% *}" "${args#* }" ;;
         ha-live-unthrottle\ *)
             args=${action#* }
             drbdsetup peer-device-options "${args% *}" "${args#* }" 0 --resync-rate=32M ;;

@@ -37,6 +37,12 @@ func must(err error) {
 	}
 }
 
+func beginStep(label string) func() {
+	fmt.Println("HA-TIME begin", label)
+	started := time.Now()
+	return func() { fmt.Println("HA-TIME end", label, time.Since(started)) }
+}
+
 func post(handler http.Handler, path string, req any, status int, reason string) []byte {
 	body, err := json.Marshal(req)
 	must(err)
@@ -46,7 +52,9 @@ func post(handler http.Handler, path string, req any, status int, reason string)
 	r := httptest.NewRequestWithContext(ctx, http.MethodPost, path, bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
+	end := beginStep(strings.TrimSpace(path + " " + q.Action))
 	handler.ServeHTTP(w, r)
+	end()
 	if w.Code != status || !strings.Contains(w.Body.String(), reason) {
 		log.Fatalf("%s %s: expected HTTP %d %q, got %d: %s", path, q.Action, status, reason, w.Code, w.Body.String())
 	}
@@ -877,7 +885,9 @@ func main() {
 				rejectHAStart(handler, old)
 			}
 		case "owned", "restore":
+			end := beginStep(action + " stale-start")
 			staleStart(handler, q)
+			end()
 			checkImages(q, action, root, token)
 		case "purge":
 			inv, err := vmrunner.ReadHAInventory(context.Background())
@@ -936,8 +946,11 @@ func checkImages(q vmrunner.HARequest, phase string, root []byte, token string) 
 			}
 			continue
 		}
+		label := fmt.Sprintf("%s %d ", phase, i)
+		end := beginStep(label + "read")
 		got, err := os.ReadFile(path)
 		must(err)
+		end()
 		if q.TakeoverBoot != "" && i == 1 {
 			// Extra commits after the observed ACK are allowed, but the rest
 			// of the raw data image must remain unchanged.
@@ -954,16 +967,22 @@ func checkImages(q vmrunner.HARequest, phase string, root []byte, token string) 
 			copy(root, got)
 			continue
 		}
+		end = beginStep(label + "compare")
 		if !bytes.Equal(got, want) {
 			log.Fatalf("%s: %s contents differ", phase, path)
 		}
+		end()
 		if phase == "owned" && root == nil {
+			end = beginStep(label + "write")
 			f, err := os.OpenFile(path, os.O_WRONLY, 0)
 			must(err)
 			_, err = f.Write([]byte{0xff})
 			must(err)
+			end()
+			end = beginStep(label + "fsync")
 			must(f.Sync())
 			must(f.Close())
+			end()
 		}
 	}
 }

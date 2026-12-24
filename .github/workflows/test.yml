@@ -37,6 +37,7 @@ jobs:
           go vet -tags srv_qemu_btrfs ./internal/store
           go vet -tags srv_qemu_lifecycle ./internal/provision ./internal/service ./internal/vmrunner ./cmd/srv-vm-runner
           python3 -m compileall -q test/qemu
+          python3 -m unittest discover -s test/qemu -p test_run.py
           bash -n test/qemu/ci-setup.sh
           bash -n test/qemu/thin_bench.sh
           for script in test/qemu/{life,life-guest,cluster,cluster-guest}.sh; do sh -n "$script"; done

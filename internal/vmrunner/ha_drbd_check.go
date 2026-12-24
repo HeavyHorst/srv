@@ -136,7 +136,15 @@ func (d haDRBD) checkEvents(out, phase string) error {
 	// The preflight still names the old owner. Promotion and its receipt
 	// name the new owner and require the old owner to remain disconnected.
 	absent := -1
+	initial := phase == "initial" || phase == "initial-witness"
+	suspended, quorum := "no", "yes"
 	switch phase {
+	case "initial-witness":
+		if d.node == 2 || r.Connections[1-d.node] != "StandAlone" {
+			return errors.New("expected isolated DRBD data link")
+		}
+		absent = 1 - d.node
+		suspended, quorum = "quorum", "no"
 	case "live-target":
 		if d.node != 1-d.set.Source || r.Role != "Secondary" {
 			return errors.New("expected returning DRBD secondary")
@@ -181,7 +189,7 @@ func (d haDRBD) checkEvents(out, phase string) error {
 		if id == absent {
 			return role == "Unknown"
 		}
-		if id != d.set.Source || phase == "initial" || phase == "down" || phase == "secondary" || phase == "takeover-secondary" || phase == "attached" && id == d.node {
+		if id != d.set.Source || initial || phase == "down" || phase == "secondary" || phase == "takeover-secondary" || phase == "attached" && id == d.node {
 			return role == "Secondary"
 		}
 		return role == "Primary" || role == "Secondary" && (attaching || phase == "recover" || phase == "recover-owner")
@@ -190,12 +198,12 @@ func (d haDRBD) checkEvents(out, phase string) error {
 		if id == 2 {
 			return "Diskless"
 		}
-		if phase == "initial" {
+		if initial {
 			return "Inconsistent"
 		}
 		return "UpToDate"
 	}
-	if !roleOK(d.node, r.Role) || strict && r.Suspended != "no" || len(r.Volumes) != len(d.set.Sizes) || len(r.Connections) != 2 {
+	if !roleOK(d.node, r.Role) || strict && r.Suspended != suspended || len(r.Volumes) != len(d.set.Sizes) || len(r.Connections) != 2 {
 		return errors.New("unexpected DRBD role, suspension or topology")
 	}
 	for peer, state := range r.Connections {
@@ -215,7 +223,7 @@ func (d haDRBD) checkEvents(out, phase string) error {
 			}
 			syncing = true
 		}
-		if v.Number != i || v.Minor != d.set.Nodes[d.node].Minors[i] || strict && (v.Quorum != "yes" || v.Disk != localDisk) || (v.Disk == "Diskless") != (d.node == 2) {
+		if v.Number != i || v.Minor != d.set.Nodes[d.node].Minors[i] || strict && (v.Quorum != quorum || v.Disk != localDisk) || (v.Disk == "Diskless") != (d.node == 2) {
 			return fmt.Errorf("unexpected DRBD volume %d state", i)
 		}
 		for peer, p := range v.Peers {

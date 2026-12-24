@@ -74,6 +74,7 @@ type HARejoin struct {
 }
 
 type HAResult struct {
+	WitnessFirst  bool               `json:"witness_first,omitempty"`
 	MoreLinks     bool               `json:"more_links,omitempty"`
 	RejoinVersion int                `json:"rejoin_version,omitempty"`
 	Reservation   *HALiveReservation `json:"reservation,omitempty"`

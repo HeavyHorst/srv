@@ -876,6 +876,20 @@ Die [QEMU-Matrix](../reference/testing.md) umfasst einen Basislauf und acht Vari
 
 Die vier Negativfälle je Richtung enden absichtlich ohne Rückwechsel: Partition mit Solo-Schreibvorgängen, abgetrennte Datendisk, veraltete Datendisk trotz Quorum und Ausfall des neuen Besitzers während des Resyncs. Der Management-Test zählt die Aufrufe eines simulierten Abschalthooks. Der Treiber beendet den QEMU-Prozess separat und wartet auf dessen Ende. Diese Funktionsprüfung ersetzt weder die unabhängige Abschaltung auf Testhardware noch die fünf Wiederholungen je Szenario für die Freigabemessungen aus 6.9.
 
+#### 6.3d.6: Erst den Witness verbinden, dann die Datenhosts
+
+In drei isolierten QEMU-Gästen ließ sich der sporadische Hänger ohne srv reproduzieren. DRBD 9.2.21 übernahm beim späten Witness-Handshake kurz `u_size=0`. Auf dem 36-MiB-Backing sprang die sichtbare Größe von 32.768 auf 73.648 Sektoren und rund 30 ms später zurück. Der Größen-Resync änderte die Bitmap-Generation. Beide Datenkopien waren noch `Inconsistent`, der Resync blieb vor dem Bootstrap bei `PausedSyncS` stehen. Eine spätere Größenmessung allein erkennt das Problem nicht.
+
+1. Beide Datenrunner bestätigen bei `reserve` die Fähigkeit `witness_first`. Fehlt sie, stoppt der Koordinator vor `allocate`. Bereits gesetzte Sperren bleiben erhalten. Vor einem neuen `enable` alle Runner und Dienste aktualisieren.
+2. `configure` aktiviert zuerst den Witness. Jeder Datenrunner hängt die neuen Geräte isoliert an und verbindet nur Peer 2. Er bestätigt `configured` erst, wenn der Witness für jedes Volume `Established/Diskless` meldet und der Datenlink noch `StandAlone` ist. Nur in diesem Zwischenschritt erwartet srv fehlendes Quorum und suspendierte I/O. Es gibt kein Schreibrecht.
+3. Nach beiden Bestätigungen prüft jeder Runner unmittelbar vor `link` den Zustand und die frischen Generationen erneut. Er journalisiert `linked` nach dem Verbindungsauftrag. Der Koordinator bleibt bis zur Bestätigung aller drei `ready`-Prüfungen bei `configured`. Erst mit Quorum, korrekten Größen und frischen Generationen darf die Quelle den einmaligen Bootstrap ausführen. Ein verlorener Beleg sperrt den Auftrag für die manuelle Klärung.
+
+Im [Stresstest](../reference/testing.md) mit DRBD 9.2.21 durchliefen 100 neue Ressourcen mit je vier Volumes in denselben drei QEMU-Gästen den gesamten Zyklus bis zur Rückkopie und zum Purge. In rund 44 Minuten trat weder der Hänger vor dem Bootstrap noch eine protokollierte Größenänderung nach der ersten korrekten Kapazität auf. Nach `standby` meldete der Witness in Runde 86 einen Timeout beim Zwei-Phasen-Commit. Alle drei Knoten bestätigten anschließend `down`, `retire` und `purge`.
+
+Das Ergebnis gilt für die Ersteinrichtung. Zwei Vorläufe brachen nach dem Bootstrap bei `owned` bzw. `retire` ab. Im ersten protokollierte der Empfänger einen Fehler bei `P_RS_DATA_REPLY`, im zweiten überschritt `retire` sein Zeitlimit. Die Ursache ist offen. Bei paralleler Last verweigerte srv außerdem einen Neustart wegen eines unerwarteten Witness-Zustands. Der Einzeltest `device` B → A bestand anschließend ohne Änderung am Startschutz.
+
+Für bereits beschriebene Replikate bleibt `recover-up` unverändert. In einem getrennten Versuch mit zwei Volumes und 30 Wiederverbindungen kam der Witness jeweils zuletzt. Beide Datenhosts starteten je 15-mal zuerst. Nach jeder regulären Promotion waren beide Schreibmarker lesbar. Die Kernelprotokolle der Datenhosts zeigten keinen erneuten Größenwechsel. Der Versuch deckt weder jede zeitliche Reihenfolge noch laufende Gäste ab.
+
 ### 6.8. Backups bleiben unabhängig von der Replikation
 
 Nur der Besitzer führt die Backup-Policy aus. Vor Übergabe laufende Sicherungen und Wartung abschließen oder nachweislich abbrechen. Auf B dieselbe Backup-Reihe übernehmen, lokale Delta-Referenzen nicht übertragen. Der erste Lauf liest vollständig über DRBD und nutzt die vorhandenen desync-Indizes, Parts-Grenzen und Store-Treiber. Kein `thin_delta` und kein Snapshot eines ungeprüften Backing-LV. Restore zunächst in eine isolierte neue VM ohne ursprüngliche Netzwerkidentität. Replikation schützt nicht vor versehentlichem Löschen.

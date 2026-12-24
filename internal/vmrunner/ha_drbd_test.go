@@ -279,6 +279,21 @@ func TestHATakeoverEvents(t *testing.T) {
 
 func TestHADRBDStates(t *testing.T) {
 	d := testDRBD(t, 0)
+	barrier := strings.NewReplacer("pilot", d.name(), "Connecting", "StandAlone", "minor:5", "minor:1", "UpToDate", "Inconsistent", "quorum:yes", "quorum:no", ".3:7790", ".3:7791", "ipv6:[::1]:7791", "ipv4:192.0.2.1:7789", "ipv6:[::2]:7792", "ipv4:192.0.2.2:7790").Replace(haEvents)
+	if err := d.checkEvents(barrier, "initial-witness"); err != nil {
+		t.Fatal(err)
+	}
+	if d.checkEvents(barrier, "initial") == nil {
+		t.Fatal("witness alone authorized bootstrap")
+	}
+	for from, to := range map[string]string{
+		"StandAlone": "Connecting", "Connected": "Connecting", "Established": "Off", "Diskless": "UpToDate",
+		"Inconsistent": "UpToDate", "Secondary": "Primary", "established:no": "established:yes", "Off": "PausedSyncS",
+	} {
+		if d.checkEvents(strings.Replace(barrier, from, to, 1), "initial-witness") == nil {
+			t.Errorf("accepted %s instead of %s before data link", to, from)
+		}
+	}
 	initial := strings.NewReplacer("pilot", d.name(), "suspended:quorum", "suspended:no", "Connecting role:Unknown", "Connected role:Secondary", "minor:5", "minor:1", "UpToDate", "Inconsistent", "quorum:no", "quorum:yes", "replication:Off", "replication:Established", "DUnknown", "Inconsistent", ".3:7790", ".3:7791", "ipv6:[::1]:7791", "ipv4:192.0.2.1:7789", "ipv6:[::2]:7792", "ipv4:192.0.2.2:7790", "established:no", "established:yes").Replace(haEvents)
 	if err := d.checkEvents(initial, "initial"); err != nil {
 		t.Fatal(err)

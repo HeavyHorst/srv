@@ -120,7 +120,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		}
 	case "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge":
 	case "switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby":
-	case "acquire", "confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "recover-reserve":
+	case "link", "acquire", "confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "recover-reserve":
 		if a.cfg.IsWitness() {
 			return res, errors.New("data host required")
 		}
@@ -163,7 +163,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	switch q.Action {
 	case "standby-preflight", "switch-preflight", "switch-check", "disable-reserve", "recover-reserve", "acquire", "recover-up", "recover-check", "recover-standby":
 		return a.peerTransition(ctx, b, "node:"+h.Data[haSender(q)].NodeID)
-	case "reserve", "allocate", "configure", "ready", "synced", "standby":
+	case "reserve", "allocate", "configure", "link", "ready", "synced", "standby":
 		if q.Generation != 1 || q.Set.RequestID != q.OperationID {
 			return res, errors.New("wrong enable operation")
 		}
@@ -244,7 +244,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		return res, err
 	}
 	b.Request.Set = res.Set
-	if q.Action == "synced" {
+	if q.Action == "link" || q.Action == "synced" {
 		return res, nil
 	}
 	phase := "running"

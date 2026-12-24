@@ -250,7 +250,13 @@ func haStages(action string, source int) []haStage {
 	release := []int{2, 1 - source, source}
 	switch action {
 	case "enable":
-		return []haStage{{"reserve", "reserved", all}, {"allocate", "allocated", all}, {"configure", "configured", all}, {"ready", "ready", all}, {"bootstrap", "initialized", local}, {"synced", "synced", all}, {"copy", "copied", local}, {"standby", "standby", peers}, {"owned", "owned", local}}
+		return []haStage{
+			{"reserve", "reserved", all}, {"allocate", "allocated", all},
+			{"configure", "configured", []int{2, 0, 1}},
+			{"link", "linked", []int{0, 1}}, {"ready", "ready", all},
+			{"bootstrap", "initialized", local}, {"synced", "synced", all},
+			{"copy", "copied", local}, {"standby", "standby", peers}, {"owned", "owned", local},
+		}
 	case "disable":
 		return []haStage{{"restore", "restored", local}, {"demote", "demoted", local}, {"down", "down", all}, {"retire", "retired", release}}
 	case "purge":
@@ -286,6 +292,9 @@ func (a *App) coordinateHA(ctx context.Context, op store.HAOperation, b haBindin
 				return op, fmt.Errorf("%s node %d: %w", stage.action, node, e)
 			}
 			if stage.action == "reserve" {
+				if node != 2 && !res.WitnessFirst {
+					return op, fmt.Errorf("node %d: HA runner lacks witness-first initialization", node)
+				}
 				b.Request.Set.Nodes[node] = res.Set.Nodes[node]
 			}
 			if res.Step != stage.step || res.BootID == "" || !reflect.DeepEqual(res.Set, b.Request.Set) {
@@ -298,7 +307,7 @@ func (a *App) coordinateHA(ctx context.Context, op store.HAOperation, b haBindin
 				b.Digest = res.Digest
 			}
 		}
-		if stage.action == "bootstrap" || stage.action == "standby" {
+		if stage.action == "link" || stage.action == "bootstrap" || stage.action == "standby" {
 			continue
 		}
 		phase := "running"

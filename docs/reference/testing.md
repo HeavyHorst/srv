@@ -252,6 +252,20 @@ needs neither root nor KVM. QEMU has no external NIC.
   original LVs in place. It also checks a repeated bootstrap, a local start
   with stale state and a substituted replica LV. A second cluster interrupts
   the reverse copy after one block and checks both start paths after reload.
+  The `witness-loss` case disconnects the witness after configuration. Both
+  data hosts must reject `link` and remain isolated secondaries with unchanged
+  generations. The source must also reject bootstrap.
+
+  For the initialization stress test, run `drbd-runner --init-stress 100`
+  with the same kernel, module and BusyBox arguments on a KVM host. This
+  replaces the usual cases. Each round reserves a new resource and request ID
+  in the same three guests, enables four volumes, restores them and purges the
+  replicas. The test checks initial generations and sector counts before
+  bootstrap and reads `/dev/kmsg` through synchronization. A wrong first
+  capacity, a later resize, a reset of `u_size` or a log overrun fails the run.
+  This detects logged transitions only. The nightly `drbd-vm` job runs three
+  rounds. The `drbd-runner` job tests the log parser against kernel messages.
+
   `drbd-vm` runs the round trip with a Firecracker guest through the HA runner
   start and stop endpoints and checks the guest write after reverse copy.
   Its `live-owner` case kills A, starts the guest on B after takeover and

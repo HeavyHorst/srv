@@ -72,12 +72,17 @@ if [ "$boot" = 1 ] && grep -qw srv.cut=switch /proc/cmdline; then
 fi
 if [ "$node" != witness ]; then
     remaining=$(lvs --noheadings -o lv_name vg | awk '$1 != "pool" {print $1}' | sort)
-    if grep -Eqw 'srv.cut=(partial|live-owner)' /proc/cmdline; then
+    if grep -Eqw 'srv.cut=(partial|live-owner|witness-loss)' /proc/cmdline; then
         [ "$(echo "$remaining" | grep -c '^srv-ha-')" = 4 ]
     elif [ "$node" = a ]; then
         [ "$(echo "$remaining" | grep -c '^srv-')" = 2 ]
         [ "$(echo "$remaining" | grep -c '^srv-ha-')" = 0 ]
-        echo "$remaining" | grep -qx foreign
+        if grep -qw srv.cut=stress /proc/cmdline; then
+            # Stress purges every replica without injecting an impostor LV.
+            [ "$(echo "$remaining" | wc -l)" = 2 ]
+        else
+            echo "$remaining" | grep -qx foreign
+        fi
     else
         [ -z "$remaining" ]
     fi

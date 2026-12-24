@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"srv/internal/config"
@@ -167,7 +168,33 @@ func (d haDRBD) configure(ctx context.Context) error {
 	if err := d.publish(); err != nil {
 		return err
 	}
-	return d.attach(ctx, true, d.up)
+	if d.node == 2 {
+		return d.attach(ctx, true, d.up)
+	}
+	// A late diskless peer can briefly reset u_size and trigger a grow
+	// resync between two still inconsistent disks. Negotiate it first.
+	if err := d.attach(ctx, true, d.upIsolated); err != nil {
+		return err
+	}
+	if _, err := blockCommand(ctx, "drbdsetup", "connect", d.name(), "2"); err != nil {
+		return err
+	}
+	return haWait(ctx, 30*time.Second, d.witnessReady)
+}
+
+func (d haDRBD) witnessReady(ctx context.Context) error {
+	if err := d.inspect(ctx, "initial-witness"); err != nil {
+		return err
+	}
+	return d.freshGenerations(ctx)
+}
+
+func (d haDRBD) link(ctx context.Context) error {
+	if err := d.witnessReady(ctx); err != nil {
+		return err
+	}
+	_, err := blockCommand(ctx, "drbdsetup", "connect", d.name(), strconv.Itoa(1-d.node))
+	return err
 }
 
 func (d haDRBD) recoverUp(ctx context.Context) error {
@@ -303,6 +330,10 @@ func (d haDRBD) ready(ctx context.Context) error {
 	if err := d.inspect(ctx, "initial"); err != nil {
 		return err
 	}
+	return d.freshGenerations(ctx)
+}
+
+func (d haDRBD) freshGenerations(ctx context.Context) error {
 	for i := range d.lvs {
 		gi, err := blockCommand(ctx, "drbdsetup", "get-gi", d.name(), strconv.Itoa(1-d.node), strconv.Itoa(i))
 		if err != nil {

@@ -400,8 +400,8 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
     nested = mode.startswith(('backup-', 'life-', 'cluster-')) or args.mode == 'drbd-vm'
-    accel = ['-accel', 'kvm', '-cpu', 'host'] if nested else ['-accel', 'tcg']
-    memory = '768M' if args.mode in ('btrfs', 'all') else '384M'
+    accel = ['-accel', 'kvm', '-cpu', 'host'] if nested or cut == 'stress' else ['-accel', 'tcg']
+    memory = '768M' if args.mode in ('btrfs', 'all') or cut == 'stress' and mode != 'runner-witness' else '384M'
     cmd = ['qemu-system-x86_64', *accel, '-m', '1536M' if mode == 'front' or nested else memory, '-smp', '2',
            '-nic', 'none', '-nodefaults', '-display', 'none', '-monitor', 'none',
            '-serial', 'stdio', '-no-reboot', '-kernel', str(args.kernel),
@@ -546,8 +546,13 @@ def btrfs(args, archive, base):
 
 
 def drbd_runner(args, archive, base):
+    if args.init_stress:
+        drbd_runner_case(args, archive, base, 'stress')
+        return
     for case in ('roundtrip', 'partial', 'switch'):
         drbd_runner_case(args, archive, base, case)
+    if args.mode == 'drbd-runner':
+        drbd_runner_case(args, archive, base, 'witness-loss')
     if args.mode == 'drbd-vm':
         drbd_runner_case(args, archive, base, 'live-owner')
 
@@ -595,15 +600,40 @@ def drbd_runner_case(args, archive, base, case):
             apply('switch-standby', (owner, 'witness'), op)
             apply('acquire', (target,), op)
 
-        placements = apply('reserve')
-        apply('allocate', payload=' [' + ','.join(placements) + ']')
-        apply('configure')
-        apply('ready')
-        apply('bootstrap', ('a',))
-        apply('synced')
-        apply('copy', ('a',))
-        apply('standby', ('b', 'witness'))
-        apply('owned', ('a',))
+        def configure(payload=''):
+            placements = apply('reserve', payload=payload)
+            apply('allocate', payload=' [' + ','.join(placements) + ']')
+            apply('configure', ('witness', 'a', 'b'))
+
+        def enable(payload=''):
+            configure(payload)
+            apply('link', ('a', 'b'))
+            apply('ready')
+            apply('bootstrap', ('a',))
+            apply('synced')
+            apply('copy', ('a',))
+            apply('standby', ('b', 'witness'))
+            apply('owned', ('a',))
+
+        def disable():
+            for action in ('restore', 'demote'):
+                apply(action, ('a',))
+            apply('down')
+            for action in ('retire', 'purge'):
+                apply(action, ('witness', 'b', 'a'))
+
+        if case == 'witness-loss':
+            configure()
+            apply('witness-loss')
+        elif case == 'stress':
+            for i in range(1, args.init_stress + 1):
+                resource = uuid.uuid4()
+                print(f'DRBD init {i}/{args.init_stress}: {resource}', flush=True)
+                enable(f' {resource} {uuid.uuid4()}')
+                disable()
+            apply('done')
+        else:
+            enable()
         if case == 'live-owner':
             apply('save', ('a',))
             hosts['a'].proc.kill()
@@ -644,7 +674,7 @@ def drbd_runner_case(args, archive, base, case):
             apply('checkpoint', ('b',))
         elif case == 'partial':
             apply('partial')
-        else:
+        elif case not in ('stress', 'witness-loss'):
             if case == 'switch':
                 # Carry the last acknowledged write outside the cluster, including
                 # across a cold boot of all three kernels with B still the owner.
@@ -667,11 +697,7 @@ def drbd_runner_case(args, archive, base, case):
                 apply(write, ('a',), ' ' + third)
             elif args.mode == 'drbd-vm':
                 apply('boot', ('a',))
-            for action in ('restore', 'demote'):
-                apply(action, ('a',))
-            apply('down')
-            for action in ('retire', 'purge'):
-                apply(action, ('witness', 'b', 'a'))
+            disable()
         for node in nodes:
             hosts[node].until('SRV-PASS runner ' + node)
 
@@ -870,6 +896,8 @@ def main():
     parser.add_argument('--busybox', required=True, type=Path, help='static x86-64 BusyBox')
     parser.add_argument('--nft', type=Path, help='use this nft binary instead of PATH lookup')
     parser.add_argument('--logs', type=Path, help='copy serial logs to this directory (also on failure)')
+    parser.add_argument('--init-stress', type=int, nargs='?', const=100, metavar='REPEATS',
+                        help='drbd-runner: run only repeated fresh HA initializations in one guest trio (default 100)')
     parser.add_argument('--live-rejoin', type=int, metavar='REPEATS', help='drbd-vm: live fault matrix plus N benchmark rounds (0 for faults only)')
     parser.add_argument('--series-root', choices=('btrfs', 'thin'),
                         help='cluster: root storage for the offsite migration and recovery series (default btrfs)')
@@ -880,6 +908,8 @@ def main():
     parser.add_argument('--block-verify', choices=('full', 'shadow', 'incremental', 'alternate'),
                         help='migration benchmark: verification mode (default full); alternate runs full then incremental per case and repeat')
     args = parser.parse_args()
+    if args.init_stress is not None and (args.mode != 'drbd-runner' or args.init_stress < 1):
+        parser.error('--init-stress requires drbd-runner and positive repeats')
     if args.live_rejoin is not None and (args.mode != 'drbd-vm' or args.live_rejoin < 0):
         parser.error('--live-rejoin requires drbd-vm and nonnegative repeats')
     if args.series_root and (args.mode != 'cluster' or args.migration_bench):

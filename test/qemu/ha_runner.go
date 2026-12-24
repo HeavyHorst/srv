@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -505,8 +506,102 @@ func partialRestore(cfg vmrunner.ServerConfig, q vmrunner.HARequest) {
 	}
 }
 
+var capacityChange = regexp.MustCompile(`drbd([0-9]+): detected capacity change from ([0-9]+) to ([0-9]+)\b`)
+var resizeEvent = regexp.MustCompile(`(?i)drbd.*(online grow|resize|new u_size 0 sectors\b|peer sets u_size to 0 sectors \(old: [1-9])`)
+
+func unexpectedResize(line string, minors []int, sizes []int64) bool {
+	if !strings.Contains(line, "capacity change") {
+		return resizeEvent.MatchString(line)
+	}
+	m := capacityChange.FindStringSubmatch(line)
+	if m == nil {
+		return strings.Contains(line, "drbd")
+	}
+	for i, minor := range minors {
+		if m[1] == strconv.Itoa(minor) {
+			return m[2] != "0" || m[3] != strconv.FormatInt(sizes[i]/512, 10)
+		}
+	}
+	return true
+}
+
+// A final sysfs read alone misses a grow to the backing LV followed by a
+// shrink to the configured size. Drain each guest's kernel log from reserve
+// through sync, failing even on a ring buffer overrun (EPIPE).
+func checkInitLog(fd int, set vmrunner.HASet, index int) {
+	var buf [16384]byte
+	for {
+		n, err := unix.Read(fd, buf[:])
+		if err == unix.EAGAIN {
+			return
+		}
+		must(err)
+		if bytes.Contains(buf[:n], []byte("error receiving P_RS_")) {
+			log.Fatalf("DRBD resync error: %s", buf[:n])
+		}
+		if unexpectedResize(string(buf[:n]), set.Nodes[index].Minors, set.Sizes) {
+			log.Fatalf("transient DRBD resize: %s", buf[:n])
+		}
+	}
+}
+
+func checkFresh(q vmrunner.HARequest, index int) []string {
+	var generations []string
+	for i, minor := range q.Set.Nodes[index].Minors {
+		size, err := os.ReadFile(fmt.Sprintf("/sys/dev/block/147:%d/size", minor))
+		must(err)
+		if strings.TrimSpace(string(size)) != strconv.FormatInt(q.Set.Sizes[i]/512, 10) {
+			log.Fatalf("drbd%d: got %s sectors, want %d", minor, bytes.TrimSpace(size), q.Set.Sizes[i]/512)
+		}
+		if index == 2 { // The diskless witness has no generation metadata.
+			continue
+		}
+		gi, err := exec.Command("/sbin/drbdsetup", "get-gi", "srv-"+q.Set.ResourceID, strconv.Itoa(1-index), strconv.Itoa(i)).Output()
+		must(err)
+		if !strings.HasPrefix(string(gi), "0000000000000004:0000000000000000:0000000000000000:0000000000000000:") {
+			log.Fatalf("drbd%d: not a fresh generation: %s", minor, gi)
+		}
+		generations = append(generations, string(gi))
+	}
+	return generations
+}
+
+func witnessLoss(handler http.Handler, q vmrunner.HARequest, index int) {
+	before := checkFresh(q, index)
+	drbd(q, "disconnect", "2")
+	checkIsolated := func() {
+		inv, err := vmrunner.ReadHAInventory(context.Background())
+		must(err)
+		if len(inv.Resources) != 1 || inv.Resources[0].Name != "srv-"+q.Set.ResourceID || inv.Resources[0].Role != "Secondary" ||
+			inv.Resources[0].Connections[2] != "StandAlone" || inv.Resources[0].Connections[1-index] != "StandAlone" {
+			log.Fatalf("expected isolated Secondary: %+v", inv)
+		}
+		if after := checkFresh(q, index); !slices.Equal(before, after) {
+			log.Fatalf("generation changed after witness loss: %q -> %q", before, after)
+		}
+	}
+	checkIsolated()
+	q.Action = "link"
+	post(handler, applyPath, q, 409, "HA link: unexpected DRBD peer 2 state")
+	checkIsolated()
+	if index == q.Set.Source {
+		q.Action = "bootstrap"
+		post(handler, applyPath, q, 409, "unfinished HA action requires recovery")
+		checkIsolated()
+	}
+}
+
 func main() {
 	node := os.Args[1]
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	must(err)
+	steps := map[string]string{
+		"reserve": "reserved", "allocate": "allocated", "configure": "configured", "link": "linked",
+		"ready": "ready", "bootstrap": "initialized", "synced": "synced", "copy": "copied", "standby": "standby", "owned": "owned",
+		"restore": "restored", "demote": "demoted", "down": "down", "retire": "retired", "purge": "purged",
+		"switch-check": "standby", "release": "released", "switch-standby": "standby", "acquire": "owned", "takeover": "owned",
+		"recover-up": "recover-up", "recover-check": "recover-check", "recover-owner": "owned", "recover-standby": "standby",
+	}
 	cmdline, err := os.ReadFile("/proc/cmdline")
 	must(err)
 	index := slices.Index([]string{"a", "b", "witness"}, node)
@@ -544,6 +639,13 @@ func main() {
 	const checkpoint = "/disk/request.json"
 	input := bufio.NewScanner(os.Stdin)
 	live := slices.Contains(strings.Fields(string(cmdline)), "srv.cut=live-owner")
+	stress := slices.Contains(strings.Fields(string(cmdline)), "srv.cut=stress")
+	var kmsg int
+	if stress {
+		kmsg, err = unix.Open("/dev/kmsg", unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		must(err)
+		defer unix.Close(kmsg)
+	}
 	if slices.Contains(strings.Fields(string(cmdline)), "srv.boot=2") {
 		// Reopen only this host's controller request, never edit runner journals.
 		data, err := os.ReadFile(checkpoint)
@@ -576,13 +678,30 @@ func main() {
 			}
 			q.Disks = append(q.Disks, vmrunner.HADisk{ID: id, Attached: i != 3, Block: block})
 		}
-		if node == "a" {
+		if node == "a" && !stress {
 			checkImages(q, "create", root, token)
 		}
 	}
+	initial := q
 	fmt.Println("SRV-LINK", node)
 	for input.Scan() {
 		action, payload, _ := strings.Cut(input.Text(), " ")
+		if stress && action == "reserve" {
+			q = initial
+			q.Set.ResourceID, q.Set.RequestID, _ = strings.Cut(payload, " ")
+			q.OperationID = q.Set.RequestID
+			fmt.Println("SRV-INIT", node, q.Set.ResourceID)
+			if node == "a" {
+				// The previous round restored a modified primary.
+				checkImages(q, "create", root, token)
+			}
+			_, err := unix.Seek(kmsg, 0, 2)
+			must(err)
+		}
+		if stress && action == "done" && q.Action == "purge" {
+			fmt.Println("SRV-HA", node, action, "purged")
+			return
+		}
 		q.Action = action
 		switch action {
 		case "allocate":
@@ -634,6 +753,12 @@ func main() {
 			wrong := q
 			wrong.Generation++
 			post(handler, applyPath, wrong, 409, "")
+		case "witness-loss":
+			if node != "witness" {
+				witnessLoss(handler, q, index)
+			}
+			fmt.Println("SRV-HA", node, action, "recovery required")
+			return
 		case "partial":
 			if node == "a" {
 				partialRestore(cfg, q)
@@ -670,17 +795,44 @@ func main() {
 			q.OperationID = disableID
 		case "purge":
 			q.OperationID = "f071a89d-e3ba-458d-8488-fc06dc204e2a"
-			if node == "a" {
+			if node == "a" && !stress {
 				swappedLV(handler, q)
 			}
 		}
 		var result vmrunner.HAResult
 		must(json.Unmarshal(post(handler, applyPath, q, 200, ""), &result))
-		if result.Set.ResourceID != q.Set.ResourceID || result.Step == "" {
+		if action == "reserve" {
+			if index != 2 && !result.WitnessFirst {
+				log.Fatal("missing witness-first reservation receipt")
+			}
+			q.Set.Nodes[index] = result.Set.Nodes[index]
+		}
+		if result.Step == "" || result.Step != steps[action] || result.BootID == "" || result.BootID != strings.TrimSpace(string(boot)) ||
+			!reflect.DeepEqual(result.Set, q.Set) || (action == "copy" || action == "restore") && result.Digest == "" {
 			log.Fatalf("unexpected %s result: %+v", action, result)
+		}
+		if stress && (action == "ready" || action == "synced") {
+			if action == "ready" {
+				checkFresh(q, index)
+			}
+			checkInitLog(kmsg, q.Set, index)
 		}
 		message := result.Step
 		switch action {
+		case "configure":
+			if index != 2 {
+				inv, err := vmrunner.ReadHAInventory(context.Background())
+				must(err)
+				if len(inv.Resources) != 1 || inv.Resources[0].Connections[1-index] != "StandAlone" ||
+					inv.Resources[0].Connections[2] != "Connected" || len(inv.Resources[0].Volumes) != len(q.Set.Sizes) {
+					log.Fatalf("expected witness-only connection before link: %+v", inv)
+				}
+				for _, v := range inv.Resources[0].Volumes {
+					if v.Peers[2].Replication != "Established" {
+						log.Fatalf("witness not established before link: %+v", v)
+					}
+				}
+			}
 		case "takeover":
 			// The guest dirties only the three attached disks. Give the
 			// detached replica a real delta too, before starting Firecracker.
@@ -735,7 +887,7 @@ func main() {
 			}
 		}
 		fmt.Println("SRV-HA", node, action, message)
-		if action == "purge" {
+		if action == "purge" && !stress {
 			return
 		}
 	}

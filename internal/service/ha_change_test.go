@@ -42,7 +42,7 @@ func TestHACoordination(t *testing.T) {
 	storage.SnapshotSubvolume = func(_ context.Context, src, dst string, _ bool) error {
 		return os.CopyFS(dst, os.DirFS(src))
 	}
-	for _, fail := range []string{"", "bootstrap", "copy", "standby", "collision"} {
+	for _, fail := range []string{"", "old-peer", "old-local", "configure", "link", "link-last", "ready", "ready-last", "bootstrap", "copy", "standby", "collision"} {
 		t.Run("failure-"+fail, func(t *testing.T) {
 			ctx := t.Context()
 			h := &config.HA{Data: [2]config.HANode{{Name: "a", NodeID: "id-a"}, {Name: "b", NodeID: "id-b"}}, Witness: config.HANode{Name: "w"}}
@@ -135,7 +135,11 @@ func TestHACoordination(t *testing.T) {
 						_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: "standby", BootID: "boot"})
 						return
 					}
-					if q.Action == fail {
+					if q.Action == "allocate" && strings.HasPrefix(fail, "old-") {
+						http.Error(w, "unexpected allocation", 409)
+						return
+					}
+					if q.Action == fail || fail == "link-last" && q.Action == "link" && node == 1 || fail == "ready-last" && q.Action == "ready" && node == 2 {
 						http.Error(w, "lost reply", 500)
 						return
 					}
@@ -143,9 +147,11 @@ func TestHACoordination(t *testing.T) {
 						q.Set.Nodes[node] = vmrunner.HAPlacement{Port: 7789 + node, Minors: []int{node}}
 					}
 					steps := map[string]string{"reserve": "reserved", "allocate": "allocated", "configure": "configured", "ready": "ready", "bootstrap": "initialized", "synced": "synced", "copy": "copied", "standby": "standby", "owned": "owned", "restore": "restored", "demote": "demoted", "down": "down", "retire": "retired", "purge": "purged"}
+					steps["link"] = "linked"
 					steps["recover-up"], steps["recover-check"] = "recover-up", "recover-check"
 					steps["recover-owner"], steps["recover-standby"] = "owned", "standby"
-					_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: steps[q.Action], BootID: "boot", Digest: "verified"})
+					legacy := fail == "old-peer" && node == 0 || fail == "old-local" && node == 1
+					_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: steps[q.Action], BootID: "boot", Digest: "verified", WitnessFirst: q.Action == "reserve" && !legacy})
 				})
 				cfg.NetHelperSocketPath = cfg.VMRunnerSocketPath
 				a := &App{cfg: cfg, store: newServiceTestStore(t), log: slog.Default(), migrationDial: (&net.Dialer{}).DialContext, localAPI: &local.Client{Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -202,11 +208,18 @@ func TestHACoordination(t *testing.T) {
 				return
 			}
 			op, err := a.changeHA(ctx, "ops", strings.Fields("ha enable db --to a --request-id "+id))
+			if strings.HasPrefix(fail, "old-") && (err == nil || !strings.Contains(err.Error(), "lacks witness-first initialization")) {
+				t.Fatal("missing witness-first capability not rejected at reserve")
+			}
 			if fail != "" && err == nil || fail == "" && err != nil {
 				t.Fatal(err)
 			}
 			replay, err := a.changeHA(ctx, "ops", strings.Fields("ha enable db --to a --request-id "+id))
-			if err != nil || boots.Load() != 1 {
+			wantBoots := int32(1)
+			if fail != "" && fail != "bootstrap" && fail != "copy" && fail != "standby" {
+				wantBoots = 0
+			}
+			if err != nil || boots.Load() != wantBoots {
 				t.Fatal(replay, err, boots.Load())
 			}
 			if fail != "" {

@@ -32,6 +32,9 @@ jobs:
         run: |
           test "$(id -u)" = 0
           go test -count=1 -v -skip '^TestBtrfsTwoFilesystems$' ./internal/coldstore
+      - name: Check DRBD capacity log fixtures
+        if: matrix.suite == 'drbd-runner'
+        run: go test -tags srv_qemu_ha_runner ./test/qemu
       - name: Test ${{ matrix.suite }} in QEMU
         run: |
           kernel=$(readlink -e /vmlinuz)
@@ -80,6 +83,10 @@ jobs:
           python3 test/qemu/run.py ${{ matrix.suite }} --kernel "$kernel" \
             --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs \
             --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141 "${extra[@]}"
+          if [[ '${{ matrix.suite }}' == drbd-vm ]]; then
+            python3 test/qemu/run.py drbd-runner --init-stress 3 --kernel "$kernel" \
+              --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs/init-stress
+          fi
           if [[ '${{ matrix.suite }}' == ha-cluster ]]; then
             for direction in a-b b-a; do
               for scenario in stopped live isolated syncing partition device stale owner-loss; do

@@ -21,6 +21,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTANTS = [
     {
+        "name": "ha-init-legacy-runner",
+        "file": "internal/service/ha_change.go",
+        "old": "node != 2 && !res.WitnessFirst",
+        "new": "false",
+        "package": "./internal/service",
+        "test": "TestHACoordination/failure-old-peer",
+        "assertion": "missing witness-first capability not rejected at reserve",
+    },
+    {
+        "name": "ha-init-skip-link",
+        "file": "internal/vmrunner/ha_apply.go",
+        "old": "case \"configured/ready\":\n\t\tif node == 2 {",
+        "new": "case \"configured/ready\":\n\t\tif true {",
+        "package": "./internal/vmrunner",
+        "test": "TestHAInterruptedSteps",
+        "assertion": "accepted wrong data link transition 0 ready",
+    },
+    {
         "name": "ha-live-rejoin-revive-after-stop",
         "file": "internal/vmrunner/ha_rejoin.go",
         "old": "(!r.LiveStopped || proof.Stopped) && ",

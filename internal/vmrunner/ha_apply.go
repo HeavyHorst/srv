@@ -88,7 +88,7 @@ type haRecord struct {
 }
 
 func (r haRecord) result() HAResult {
-	return HAResult{Set: r.Request.Set, Step: r.Step, Digest: r.Digest, BootID: r.BootID}
+	return HAResult{Set: r.Request.Set, Step: r.Step, Digest: r.Digest, BootID: r.BootID, WitnessFirst: r.Step == "reserved"}
 }
 
 func (s *Server) haNode() (int, error) {
@@ -433,8 +433,18 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 		return "allocated", nil
 	case "allocated/configure":
 		return "configured", nil
+	case "configured/link":
+		if node != 2 {
+			return "linked", nil
+		}
 	case "configured/ready":
-		return "ready", nil
+		if node == 2 {
+			return "ready", nil
+		}
+	case "linked/ready":
+		if node != 2 {
+			return "ready", nil
+		}
 	case "ready/bootstrap":
 		if source {
 			return "initialized", nil
@@ -704,6 +714,8 @@ func (s *Server) executeHA(ctx context.Context, r *haRecord, d haDRBD) error {
 		}
 	case "configure":
 		return d.configure(ctx)
+	case "link":
+		return d.link(ctx)
 	case "ready":
 		return haWait(ctx, 30*time.Second, d.ready)
 	case "bootstrap":

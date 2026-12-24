@@ -291,7 +291,11 @@ func TestHAInterruptedSteps(t *testing.T) {
 		}
 		q := HARequest{Set: d.set, Generation: 1, OperationID: d.set.RequestID, Action: "reserve"}
 		r := haRecord{Request: q, Step: "reserved"}
-		actions := []string{"allocate", "configure", "ready"}
+		actions := []string{"allocate", "configure"}
+		if node != 2 {
+			actions = append(actions, "link")
+		}
+		actions = append(actions, "ready")
 		if node == 0 {
 			actions = append(actions, "bootstrap", "synced", "copy", "owned", "restore", "demote")
 		} else {
@@ -300,6 +304,23 @@ func TestHAInterruptedSteps(t *testing.T) {
 		actions = append(actions, "down", "retire", "purge")
 		for _, action := range actions {
 			q.Action = action
+			if r.Step == "configured" || r.Step == "linked" {
+				wrong := q
+				wrong.Action = "bootstrap"
+				if _, err := r.next(wrong, node); err == nil {
+					t.Fatal("bootstrap before ready", node, r.Step)
+				}
+			}
+			if r.Step == "configured" {
+				wrong := q
+				wrong.Action = "ready"
+				if node == 2 {
+					wrong.Action = "link"
+				}
+				if _, err := r.next(wrong, node); err == nil {
+					t.Fatal("accepted wrong data link transition", node, wrong.Action)
+				}
+			}
 			if action == "restore" || action == "down" && node != 0 || action == "purge" {
 				q.OperationID = uuid.NewString()
 			}

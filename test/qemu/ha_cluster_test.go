@@ -51,6 +51,8 @@ func TestHAClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Println("CONTROL", control.HTTPTestServer.URL, login, status.Self.ID, mgmt.Self.ID)
+	resumeProof := make(chan struct{})
+	savedProof := make(chan []byte, 1)
 	run := func(host, command string) ([]byte, error) {
 		pub, err := os.ReadFile("/" + host + ".pub")
 		if err != nil {
@@ -66,6 +68,11 @@ func TestHAClient(t *testing.T) {
 		node, user := client, "admin"
 		args := strings.Fields(command)
 		switch args[0] {
+		case "check-power-off":
+			if len(args) != 2 || (args[1] != "rack-a" && args[1] != "rack-b") {
+				return nil, fmt.Errorf("expected check-power-off rack-a|rack-b")
+			}
+			return nil, checkPowerOff(ctx, args[1])
 		case "fence":
 			if args[1] == "-blocked" {
 				// Read-only admin check on the management machine, no SSH relay.
@@ -73,7 +80,7 @@ func TestHAClient(t *testing.T) {
 					"PROBE_POWER="+strings.TrimPrefix(args[2], "check-"), "PROBE_BLOCKED=true")
 			}
 			return runFence(ctx, manager, addr, string(pub), args[1:])
-		case "ready-off", "replay-off":
+		case "ready-off", "replay-off", "hold-takeover", "check-takeover", "wrong-asset", "restart-allowed", "old-observation", "save-proof", "submit-proof":
 			node, user = manager, "srv-fence"
 		case "ha":
 			// Test the node ID, not a different SSH username. Never print
@@ -104,13 +111,25 @@ func TestHAClient(t *testing.T) {
 		// the management exchange off the serial console, including failures.
 		if node == manager {
 			asset, name, id, generation := args[1], args[2], args[3], args[4]
-			data, err := s.Output("ha takeover " + name + " --challenge " + id)
+			prefix := "ha takeover " + name + " --"
+			promote := args[0] != "ready-off" && args[0] != "replay-off"
+			if promote {
+				prefix += "takeover-"
+			}
+			if args[0] == "submit-proof" {
+				s.Stdin = strings.NewReader(string(<-savedProof))
+				return s.Output(prefix + "confirm " + id)
+			}
+			data, err := s.Output(prefix + "challenge " + id)
 			if err != nil {
 				return nil, fmt.Errorf("challenge: %w", err)
 			}
+			if args[0] == "check-takeover" {
+				return nil, nil
+			}
 			received := time.Now()
 			var ch fence.Challenge
-			if json.Unmarshal(data, &ch) != nil || ch.Asset != asset || ch.Name != name || ch.OperationID != id || ch.Target != host ||
+			if json.Unmarshal(data, &ch) != nil || ch.Promote != promote || ch.Asset != asset || ch.Name != name || ch.OperationID != id || ch.Target != host ||
 				"rack-"+ch.Source != asset || fmt.Sprint(ch.Generation) != generation || ch.NextGeneration != ch.Generation+1 {
 				return nil, fmt.Errorf("unexpected challenge binding")
 			}
@@ -122,9 +141,21 @@ func TestHAClient(t *testing.T) {
 			// A fresh successful exchange lets us replay identical bytes
 			// without intercepting the real client's pinned SSH session.
 			obs := fence.Observation{Asset: asset, Power: "off", Inhibited: true, Observed: ch.IssuedUnix + time.Since(received).Seconds()}
+			switch args[0] {
+			case "wrong-asset":
+				obs.Asset = "rack-" + host
+			case "restart-allowed":
+				obs.Inhibited = false
+			case "old-observation":
+				obs.Observed = ch.IssuedUnix - 1
+			}
 			proof, err := json.Marshal(fence.Proof{Challenge: ch, Observation: obs})
 			if err != nil {
 				return nil, err
+			}
+			if args[0] == "save-proof" {
+				savedProof <- proof
+				return nil, nil
 			}
 			confirm := func() ([]byte, error) {
 				session, err := c.NewSession()
@@ -133,10 +164,22 @@ func TestHAClient(t *testing.T) {
 				}
 				defer session.Close()
 				session.Stdin = strings.NewReader(string(proof))
-				return session.Output("ha takeover " + name + " --confirm " + id)
+				return session.Output(prefix + "confirm " + id)
+			}
+			if args[0] == "hold-takeover" {
+				fmt.Println("PROOF-READY", id)
+				select {
+				case <-resumeProof:
+					if time.Since(received) > 15*time.Second {
+						return nil, fmt.Errorf("delayed takeover confirmation")
+					}
+					return confirm()
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}
 			out, err := confirm()
-			if err == nil {
+			if !promote && err == nil {
 				if _, replay := confirm(); replay == nil || replay.Error() != "Process exited with status 1" {
 					return nil, fmt.Errorf("unexpected replay result: %v", replay)
 				}
@@ -166,6 +209,10 @@ func TestHAClient(t *testing.T) {
 	}
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
+		if scanner.Text() == "resume-proof" {
+			resumeProof <- struct{}{}
+			continue
+		}
 		tag, line, _ := strings.Cut(scanner.Text(), " ")
 		host, cmd, _ := strings.Cut(line, " ")
 		if host != "a" && host != "b" && host != "witness" {
@@ -184,6 +231,70 @@ func TestHAClient(t *testing.T) {
 		}()
 	}
 	t.Fatal(scanner.Err())
+}
+
+// Race two management processes while the actual owner is still running.
+// The simulated switch records the effect but loses its reply. Only the
+// driver can kill the owner; this check never supplies evidence for takeover.
+func checkPowerOff(ctx context.Context, asset string) error {
+	dir, err := os.MkdirTemp("/run", "power-off-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	const probe = `#!/bin/sh
+set -eu
+: >"ready-$OPERATOR"
+until [ -f ready-0 ] && [ -f ready-1 ]; do sleep 1; done
+printf '{"asset":"%s","power":"on","observed_unix":%s}' "$1" "$(date +%s)"
+`
+	const hook = `#!/bin/sh
+set -eu
+echo "$1" >>calls
+[ -f "$1.power-off" ] && echo consumed >>calls
+exit 1
+`
+	if err := os.WriteFile(dir+"/probe", []byte(probe), 0700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(dir+"/hook", []byte(hook), 0700); err != nil {
+		return err
+	}
+	config, err := json.Marshal(map[string]string{"asset": asset, "state_dir": dir, "fence_probe": dir + "/probe", "fence_command": dir + "/hook"})
+	if err != nil {
+		return err
+	}
+	run := func(operator int) string {
+		cmd := exec.CommandContext(ctx, "/srv-fence", "power-off", asset)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), fmt.Sprintf("OPERATOR=%d", operator))
+		cmd.Stdin = strings.NewReader(string(config))
+		out, err := cmd.CombinedOutput()
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+			return fmt.Sprintf("unexpected power-off result: %v: %s", err, out)
+		}
+		return string(out)
+	}
+	results := make(chan string, 2)
+	for i := range 2 {
+		go func() { results <- run(i) }()
+	}
+	first, second := <-results, <-results
+	const unknown = "STOP: power-off outcome unknown;"
+	const refused = "STOP: cannot reserve host for power-off;"
+	if strings.HasPrefix(second, unknown) {
+		first, second = second, first
+	}
+	if !strings.HasPrefix(first, unknown) || !strings.HasPrefix(second, refused) {
+		return fmt.Errorf("unexpected power-off race: %q, %q", first, second)
+	}
+	if retry := run(2); !strings.HasPrefix(retry, refused) {
+		return fmt.Errorf("unexpected power-off retry: %q", retry)
+	}
+	if got, err := os.ReadFile(dir + "/calls"); err != nil || string(got) != asset+"\nconsumed\n" {
+		return fmt.Errorf("expected one pre-authorized hook for %s, got %q: %v", asset, got, err)
+	}
+	return nil
 }
 
 // Forward one opaque TCP stream. Only srv-fence handles SSH and the probe.

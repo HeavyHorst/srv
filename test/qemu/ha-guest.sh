@@ -49,7 +49,9 @@ if [ -b /dev/vdb ]; then
     # missing ledger by copying it from the other volume.
     # Only the takeover boot follows a hard power cut. Read back its files
     # on the next clean boot, before reporting readiness.
-    if [ -f /unclean ]; then
+    takeover=0
+    if [ -f /unclean ]; then takeover=1; fi
+    if [ "$takeover" = 1 ] || [ -f /ha-partition ]; then
         $bb touch /writing
     elif [ -f /transactions ] || [ -f /db/transactions ]; then
         root=$($bb sha256sum /transactions)
@@ -63,6 +65,11 @@ if [ -b /dev/vdb ]; then
     root=$($bb sha256sum /ledger)
     db=$($bb sha256sum /db/ledger)
     echo "HA-ACK $boot $mac ${root%% *} ${db%% *}"
+    if [ "$takeover" = 1 ]; then
+        # Give the host a window to kill srv before the nonce report.
+        echo "HA-PRE-READY $boot"
+        $bb sleep 5
+    fi
     if [ -f /writing ]; then
         write_load &
     fi

@@ -572,6 +572,32 @@ the original start receipt and rejects a stale witness boot. `--live` alone
 must not call `drbdsetup connect`. The test compares both disks with the
 guest ledger after switching back. The second VM uses stopped rejoin.
 
+Two SSH sessions prepare different takeover IDs for the same VM. Only one
+may create a reservation. On the management guest, two `srv-fence power-off`
+processes race against a simulated switch that logs the action but loses its
+reply. Including a retry, the log must contain exactly one action. The driver
+separately kills and reaps the owner. After the crash, srv must reject a proof
+issued before a service restart, a wrong asset, an old observation and a
+probe without a restart interlock. The harness hides the witness runner
+socket between challenge and confirmation while DRBD still has quorum.
+The driver kills srv after challenge consumption, then either before promotion
+(stopped) or after the runner persisted promotion (live). It also kills srv
+after ownership commits, during guest startup before the ready nonce and
+after readiness. Reconciling twice must preserve the stopped state or the
+running PID. Retrying startup must finish the same guest boot.
+After switching back, the test compares every logical byte of both stopped
+VMs across hosts and checks the third backup against the original series.
+
+Run each `SRV_HA_FAULT` case separately in both takeover directions. Leave
+`SRV_HA_LIVE_EXIT` unset. These cases end without a completed rejoin.
+
+| Fault | `SRV_HA_LIVE` | Required outcome |
+| --- | --- | --- |
+| `partition` | `0` | Stop the witness event reader before disconnecting the data link. The primary acknowledges writes on both disks, then crashes. The standby refuses a takeover challenge and guest start before and after the witness reboots. |
+| `device` | `0` | A full thin pool blocks planning. After freeing space and enabling HA, detach only the standby data disk between challenge and confirmation. The current root disk alone must not permit promotion. |
+| `stale` | `0` | Outdate only the attached data disk after challenge issuance. Both volumes retain quorum and the root stays current. The target must reject the proof and remain Secondary. |
+| `owner-loss` | `1` | Kill the new primary during `SyncTarget`. The secondary must reject start and takeover after restarting srv. After removing the maintenance marker, the runner must refuse normal startup twice without changing the rejoin record. |
+
 With `SRV_HA_LIVE=1`, set `SRV_HA_LIVE_EXIT=isolated` to stop the guest
 before connecting. The test rejects an early connect and a stale witness,
 restores both databases and repeats the stopped check with the original ID.

@@ -131,6 +131,19 @@ if [ -f /ha.template ]; then
         while read -r action; do
             case "$action" in
                 ha-sync) sync ;;
+                ha-runner-offline) mv /run/runner.sock /run/runner.offline ;;
+                ha-runner-online) mv /run/runner.offline /run/runner.sock ;;
+                ha-history-gap\ *)
+                    # Drop the observer before the partition. Only a fresh
+                    # kernel snapshot can establish the surviving state.
+                    drbdsetup events2 "${action#* }" >/run/history &
+                    reader=$!
+                    timeout 10 sh -ec 'until grep -q "^exists -" /run/history; do sleep .1; done'
+                    kill "$reader"
+                    wait "$reader" || : ;;
+                ha-owner-absent\ *)
+                    args=${action#* }
+                    timeout 45 sh -ec 'until drbdsetup events2 --now "$1" | grep -q " peer-node-id:$2 .*connection:Connecting "; do sleep .1; done' sh "${args% *}" "${args#* }" ;;
                 ha-filter\ *) ha_filter ${action#* } ;;
                 ha-stale-boot\ *|ha-good-boot\ *) ha_boot_receipt $action ;;
                 backup-clock\ *) date -u -s "@${action#backup-clock }" ;;
@@ -255,6 +268,64 @@ origin_lv() {
 while read -r action; do
     case "$action" in
         ha-sync) sync ;;
+        ha-cut-inventory\ *)
+            echo "$daemon ${action#* }" >/run/cut-inventory
+            cat >/run/drbdsetup <<'EOF'
+#!/bin/sh
+set -eu
+read -r pid resource </run/cut-inventory
+if [ "$*" = "events2 --now $resource" ]; then
+    kill -KILL "$pid"
+    touch /run/inventory-cut
+fi
+exec /sbin/drbdsetup "$@"
+EOF
+            chmod 700 /run/drbdsetup ;;
+        ha-check-inventory-cut)
+            timeout 20 sh -ec 'until test -f /run/inventory-cut; do sleep .05; done'
+            rm /run/drbdsetup
+            read -r pid resource </run/cut-inventory
+            drbdsetup events2 --now "$resource" | grep -q '^exists resource .* role:Secondary ' ;;
+        ha-fill-pool)
+            lvcreate -y -V 384M -T vg/pool -n filler
+            dd if=/dev/zero of=/dev/vg/filler bs=1M count=384 conv=fsync
+            test "$(lvs --noheadings -o data_percent vg/pool | awk '{print $1}')" = 100.00 ;;
+        ha-free-pool) lvremove -fy vg/filler ;;
+        ha-compare\ *)
+            # Both guests are stopped and all volumes are synchronized. Read
+            # just the logical guest bytes, excluding local DRBD metadata.
+            for spec in 0:80 1:16; do
+                lv=/dev/vg/srv-ha-${action#* }-${spec%:*}
+                test -b "$lv"
+                # DRBD writes bypass the backing device's page cache.
+                dd if="$lv" iflag=direct of=/disk/check bs=1M count="${spec#*:}"
+                test "$(stat -c %s /disk/check)" = "$((${spec#*:} * 1048576))"
+                echo HA-COMPARE "${spec%:*}" "$(sha256sum /disk/check | cut -d' ' -f1)"
+                rm /disk/check
+            done ;;
+        ha-detach-data\ *|ha-outdate-data\ *)
+            resource=${action#* }
+            minor=$(drbdsetup events2 --now "$resource" | awk '/^exists device .* volume:1 / {for (i=1;i<=NF;i++) if ($i ~ /^minor:/) print substr($i,7)}')
+            if [ "${action%% *}" = ha-outdate-data ]; then
+                drbdsetup outdate "$minor"
+            else
+                drbdsetup detach "$minor"
+                drbdsetup events2 --now "$resource" >/run/detached
+                grep -q '^exists device .* volume:0 .* disk:UpToDate ' /run/detached
+                grep -q '^exists device .* volume:1 .* disk:Diskless ' /run/detached
+            fi ;;
+        ha-check-stale\ *)
+            drbdsetup events2 --now "${action#* }" >/run/stale
+            grep -q '^exists resource .* role:Secondary ' /run/stale
+            grep -q '^exists connection .* peer-node-id:2 .*connection:Connected ' /run/stale
+            grep -Eq '^exists device .* volume:0 .* disk:UpToDate .*quorum:yes( |$)' /run/stale
+            grep -Eq '^exists device .* volume:1 .* disk:(Outdated|Inconsistent) .*quorum:yes( |$)' /run/stale ;;
+        ha-incomplete\ *)
+            args=${action#* }
+            timeout 45 sh -ec 'until drbdsetup events2 --now "$1" | grep -q "^exists connection .* peer-node-id:$2 .*connection:Connecting "; do sleep .1; done' sh "${args% *}" "${args#* }"
+            drbdsetup events2 --now "${args% *}" >/run/incomplete
+            grep -q '^exists resource .* role:Secondary ' /run/incomplete
+            grep -Eq '^exists device .* volume:0 .* disk:(Inconsistent|Outdated) ' /run/incomplete ;;
         ha-filter\ *) ha_filter ${action#* } ;;
         ha-stale-boot\ *|ha-good-boot\ *) ha_boot_receipt $action ;;
         ha-diverge\ *|ha-repair\ *)
@@ -390,7 +461,7 @@ EOF
             test "$(echo /sys/class/net/*)" = '/sys/class/net/eth0 /sys/class/net/lo'
             drbdsetup events2 --now >/run/paths
             test "$(cat /run/paths)" = 'exists -' ;;
-        ha-resume)
+        ha-resume|ha-refuse-resume\ *)
             test "$(echo /sys/class/net/*)" = '/sys/class/net/eth0 /sys/class/net/lo'
             kill "$daemon"
             wait "$daemon" || :
@@ -402,8 +473,21 @@ EOF
             rm /etc/srv/ha-maintenance
             /srv-net-helper -client-group root &
             nethelper=$!
-            start_runner
-            start_srv "$1" ;;
+            if [ "$action" = ha-resume ]; then
+                start_runner
+                start_srv "$1"
+            else
+                # The runner checks the entire returning inventory. Either
+                # the interrupted sync or the still isolated peer can be first.
+                record=/disk/data/jailer/.ha-v1/${action#* }/record.json
+                cp "$record" /run/incomplete-record
+                for attempt in 1 2; do
+                    if timeout 10 /runner -client-group root -firecracker-bin /firecracker -jailer-bin /jailer -cgroup-root /runner >/run/refused 2>&1; then exit 1; fi
+                    grep -Eq 'HA maintenance: standby [0-9a-f-]+ not confirmed for this boot' /run/refused
+                    test ! -S /run/runner.sock
+                    cmp "$record" /run/incomplete-record
+                done
+            fi ;;
         ha-block-target) mkdir /disk/data/instances/alpha ;;
         ha-unblock-target) rmdir /disk/data/instances/alpha ;;
         ha-cut-before\ *|ha-cut-after\ *)
@@ -417,14 +501,32 @@ read -r cut resource daemon </run/ha-cut
 if [ "$#" = 4 ] && [ "$1" = -c ] && [ "$3" = primary ] && [ "$4" = "$resource" ]; then
     echo "$cut" >>/run/ha-attempts
     test "$(cat /run/ha-attempts)" = "$cut"
-    if [ "$cut" = ha-cut-before ]; then exit 1; fi
-    # Let the real runner finish and persist its receipt, but prevent
-    # srv from consuming the response or committing ownership.
+    # Neither a failed promotion nor a successful runner receipt may
+    # reach srv before the driver kills it.
     kill -STOP "$daemon"
+    if [ "$cut" = ha-cut-before ]; then exit 1; fi
 fi
 exec /sbin/drbdadm "$@"
 EOF
             chmod 700 /run/drbdadm ;;
+        ha-cut-stopped)
+            timeout 40 sh -ec 'until grep -q "^State:.*T (stopped)" "/proc/$1/status"; do sleep .05; done' sh "$daemon" ;;
+        ha-cut-guest\ *)
+            name=${action#* }
+            log=/disk/data/instances/$name/serial.log
+            timeout 45 sh -ec 'until grep -q "^HA-PRE-READY [0-9a-f-]\\{36\\}" "$1" 2>/dev/null; do sleep .05; done' sh "$log"
+            kill -9 "$daemon"
+            # Fail if the nonce was already visible at the cut. Older boots
+            # may have left nonce reports in the same serial log.
+            guest_boot=$(awk '/^HA-PRE-READY / {boot=$2; n++} boot && /srv-boot: / {ready=1}
+                END {if (n != 1 || ready) exit 1; print boot}' "$log" | tr -d '\r')
+            test -n "$guest_boot"
+            dir=/disk/data/jailer/.start-receipts/$(printf %s "$name" | sha256sum | cut -d' ' -f1)
+            receipt=$(grep -l '"State":"started"' "$dir"/*.json)
+            pid=$(sed -n 's/.*"PID":\([0-9]*\),.*/\1/p' "$receipt")
+            ticks=$(awk '{print $22}' "/proc/$pid/stat")
+            grep -q "\"PID\":$pid,\"Ticks\":$ticks," "$receipt"
+            echo "HA-GUEST-CUT $guest_boot $pid" ;;
         ha-check-cut\ *)
             read -r cut resource pid </run/ha-cut
             record=/disk/data/jailer/.ha-v1/${resource#srv-}/record.json

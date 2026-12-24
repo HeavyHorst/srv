@@ -21,6 +21,10 @@ def run(base, guest, args, archive):
     live_exit = os.environ.get('SRV_HA_LIVE_EXIT', '')
     require(live_exit in ('', 'isolated', 'syncing'), 'SRV_HA_LIVE_EXIT must be isolated or syncing')
     require(not live_exit or live_rejoin, 'SRV_HA_LIVE_EXIT requires SRV_HA_LIVE=1')
+    fault = os.environ.get('SRV_HA_FAULT', '')
+    require(fault in ('', 'partition', 'device', 'stale', 'owner-loss'), 'invalid SRV_HA_FAULT')
+    require(not fault or takeover and not live_exit and live_rejoin == (fault == 'owner-loss'),
+            'fault requires takeover; only owner-loss requires live rejoin')
     with ExitStack() as stack:
         nodes = {}
         logs = {}
@@ -203,13 +207,14 @@ def run(base, guest, args, archive):
             for _ in range(2):
                 require(nodes[host].until('HA-RESTORED ').split()[1] == saved, 'restored ledger differs')
             nodes[host].until('DONE ha-restore')
+            return second
 
         def fenced(host, name):
             error = ssh(host, 'start ' + name, fail=True)
             require('HA' in error, error)
             inspect(host, name, 'stopped')
 
-        def rejoin(source, target, generation):
+        def rejoin(source, target, generation, second):
             generations = {'alpha': generation + 1, 'beta': generation}
 
             def paths(op, vm):
@@ -330,12 +335,11 @@ def run(base, guest, args, archive):
                 cmd = prefix + request + (' --live' if running else '')
                 operation = 'ha operation ' + request
                 if vm == 'beta':
-                    if takeover == 'a-b':
-                        action(source, 'ha-diverge ' + resources[vm])
-                        require('equality not proven' in ssh(target, cmd, fail=True), cmd)
-                        require(query(target, operation)['step'] == 'reserved', cmd)
-                        paths('-C', vm)
-                        action(source, 'ha-repair ' + resources[vm])
+                    action(source, 'ha-diverge ' + resources[vm])
+                    require('equality not proven' in ssh(target, cmd, fail=True), cmd)
+                    require(query(target, operation)['step'] == 'reserved', cmd)
+                    paths('-C', vm)
+                    action(source, 'ha-repair ' + resources[vm])
                     # Lose the first admin response after the isolated commit.
                     require(ssh(target, 'lose --json ' + cmd) == 'reply lost', cmd)
                     isolated = query(target, operation)
@@ -408,7 +412,7 @@ def run(base, guest, args, archive):
                     require(query(target, cmd) == isolated, isolated)
                     resource = 'srv-' + resources[vm]
                     # Leave time for the service restart, drain and link interruption.
-                    rate = '128K' if live_exit == 'syncing' else '512K'
+                    rate = '128K' if live_exit == 'syncing' or fault == 'owner-loss' else '512K'
                     action(source, f'ha-live-ready {resource} {hosts.index(target)} {rate}')
                     live_cmd = cmd
                     cmd += ' --connect'
@@ -421,6 +425,22 @@ def run(base, guest, args, archive):
                     live_status(target, request, 'connecting', 'SyncSource')
                     live_status(source, request, 'isolated', 'SyncTarget')
                     confirmed = progress(confirmed)
+                    if fault == 'owner-loss':
+                        action(source, f'ha-syncing {resource} SyncTarget')
+                        nodes[target].proc.kill()
+                        require(nodes[target].proc.wait(timeout=10) == -9, 'new owner still running')
+                        for attempt in range(2):
+                            if attempt:
+                                action(source, 'kill-source')
+                                action(source, 'restart-source')
+                            action(source, f'ha-incomplete {resource} {hosts.index(target)}')
+                            pending = after_restart(source, operation)
+                            require(pending['step'] == 'isolated' and pending['phase'] in phases, pending)
+                            for command in ('start alpha', f'ha takeover alpha --prepare --generation {current} --request-id {fresh}'):
+                                require('HA maintenance' in ssh(source, command, fail=True), command)
+                        action(source, 'ha-refuse-resume ' + resources['alpha'])
+                        action(source, f'ha-incomplete {resource} {hosts.index(target)}')
+                        return
                     replay_reserved(live_cmd, checkpoint)
                     confirmed = progress(confirmed)
                     action(target, f'ha-syncing {resource} SyncSource')
@@ -608,6 +628,23 @@ def run(base, guest, args, archive):
             owned(source, 'alpha', generation + 2)
             fenced(target, 'alpha')
             placement({'alpha': source, 'beta': target})
+            for vm, owner in (('alpha', source), ('beta', target)):
+                inspect(owner, vm, 'stopped')
+                digests = []
+                for host in (source, target):
+                    command = 'ha-compare ' + resources[vm]
+                    nodes[host].advance(command)
+                    for volume in range(2):
+                        digest = nodes[host].until(f'HA-COMPARE {volume} ').split()[-1]
+                        require(re.fullmatch('[0-9a-f]{64}', digest), digest)
+                        digests.append(digest)
+                    nodes[host].until('DONE ' + command)
+                require(digests[:2] == digests[2:], (vm, digests))
+            action(source, 'disk-only-store ' + store_id)
+            third = backup(source)
+            rows = query(source, 'backup list alpha --store shared')['backups']
+            require(len(rows) == 3 and {row['id'] for row in rows} == {first, second, third} and
+                    all(row['series_id'] == identities['alpha'][0] for row in rows), rows)
             for host, vm in ((source, 'alpha'), (target, 'beta')):
                 ssh(host, 'start ' + vm)
                 logs = proof(host, vm)
@@ -617,10 +654,28 @@ def run(base, guest, args, archive):
                     print(marker, flush=True)
 
         def lose_owner(source, target, name, generation):
-            request = str(uuid4())
             cmd = 'ha takeover ' + name
             asset = 'rack-' + source
-            prepared = query(target, f'{cmd} --prepare --generation {generation} --request-id {request}')
+            prepare = f'{cmd} --prepare --generation {generation} --request-id '
+            candidates = {str(uuid4()), str(uuid4())}
+            for candidate in candidates:
+                send(target, '--json ' + prepare + candidate, candidate)
+            winners = []
+            for _ in range(2):
+                _, tag, payload = client.until('RESULT ', timeout=200).split(' ', 2)
+                error, text = json.loads(payload)
+                require(tag in candidates, tag)
+                if error == '<nil>':
+                    winners.append(tag)
+                    prepared = json.loads(text)
+                else:
+                    require(error == 'Process exited with status 1' and
+                            ('instance_busy' in text or 'conflicting HA operation' in text), payload)
+            require(len(winners) == 1, winners)
+            request = winners[0]
+            other, = candidates - {request}
+            require('no rows' in ssh(target, 'ha operation ' + other, fail=True), other)
+            require(prepared['operation_id'] == request and query(target, prepare + request) == prepared, prepared)
             require(prepared['asset'] == asset and prepared['phase'] == 'awaiting_proof' and
                     prepared['step'] == 'prepared' and prepared['generation'] == generation and
                     not prepared['inventory_complete'] and name in prepared['known_guests'], prepared)
@@ -628,12 +683,52 @@ def run(base, guest, args, archive):
             owned(source, name, generation)
             if takeover:
                 inspect(source, name, 'ready')
+            if fault == 'partition':
+                # Both nodes still see the witness. Only the primary can see
+                # the writes acknowledged after the direct link went down.
+                action('witness', 'ha-history-gap srv-' + resources[name])
+                action(source, f'ha-live-disconnect srv-{resources[name]} {hosts.index(target)}')
+                writer = ledgers[name][-1]
+                counts = re.findall(rf'HA-TX {writer} (\d+) committed', ssh(source, f'logs {name} serial'))
+                require(counts, writer)
+                action(source, f'ha-marker {name} HA-TX {writer} {int(counts[-1]) + 2} committed')
+            ssh(target, 'check-power-off ' + asset)
             nodes[source].proc.kill()
             require(nodes[source].proc.wait(timeout=10) == -9, 'owner still running')
 
             # An admin rejection while DRBD still sees the owner proves nothing.
             # Wait for a successful management challenge on this same request.
             binding = f'{asset} {name} {request}'
+            if fault == 'partition':
+                # Wait until the witness also detects the crash. A rejection
+                # while the previous owner still appears connected is vacuous.
+                action('witness', f'ha-owner-absent srv-{resources[name]} {hosts.index(source)}')
+                for attempt in range(2):
+                    if attempt:
+                        action('witness', 'ha-sync')
+                        nodes['witness'].proc.kill()
+                        require(nodes['witness'].proc.wait(timeout=10) == -9, 'witness still running')
+                        witness = boot('witness', 2)
+                        witness.until('WAIT-CONTROL')
+                        witness.advance(control)
+                        require(witness.until('ENROLLED ').split()[1] == ids[2], ids)
+                        witness.advance(' '.join(ids))
+                        action('witness', 'ha-sync')
+                        for retry in range(20):
+                            report = query(target, 'ha status')['nodes'][2]
+                            if not report.get('error'):
+                                break
+                            time.sleep(1)
+                        require(not report.get('error') and not report['resources'], report)
+                    status = query(target, 'ha status ' + name)
+                    require(status['takeover_status'] in ('stale_disk', 'history_missing') and
+                            status['generation'] == generation and status['step'] == 'prepared', status)
+                    send(target, f'check-takeover {binding} {generation}')
+                    _, tag, payload = client.until('RESULT ').split(' ', 2)
+                    require(tag == 'admin' and json.loads(payload)[0] == 'challenge: Process exited with status 1', payload)
+                    ssh(target, 'start ' + name, fail=True)
+                print('PASS ha-cluster partition', takeover, status['takeover_status'], flush=True)
+                return
             for attempt in range(60):
                 send(target, f'ready-off {binding} {generation}')
                 _, tag, payload = client.until('RESULT ').split(' ', 2)
@@ -672,38 +767,78 @@ def run(base, guest, args, archive):
                 return
 
             ssh(target, f'{cmd} --takeover-challenge {request}', fail=True)
+            # A restart must invalidate even an unused, unexpired proof.
+            started = time.monotonic()
+            ssh(target, f'save-proof {binding} {generation}')
+            action(target, 'kill-source')
+            action(target, 'restart-source')
+            require(after_restart(target, 'ha operation ' + request) == receipt, receipt)
+            ssh(target, f'submit-proof {binding} {generation}', fail=True)
+            require(time.monotonic() - started < 30, 'proof expired before restart check')
+            # Confirmation consumes the challenge before re-reading the local
+            # DRBD inventory. Crash there, before the promotion intent exists.
+            ssh(target, f'save-proof {binding} {generation}')
+            action(target, 'ha-cut-inventory srv-' + resources[name])
+            send(target, f'submit-proof {binding} {generation}', 'abandon')
+            action(target, 'ha-check-inventory-cut')
+            action(target, 'restart-source')
+            require(after_restart(target, 'ha operation ' + request) == receipt, receipt)
+            for _ in range(2):
+                ssh(target, f'{cmd} --reconcile {request}', fail=True)
+                require(query(target, 'ha operation ' + request) == receipt, receipt)
+            for invalid in ('wrong-asset', 'restart-allowed', 'old-observation'):
+                ssh(target, f'{invalid} {binding} {generation}', fail=True)
+                require(query(target, 'ha operation ' + request) == receipt, invalid)
+            # Change only the data disk or witness runner between challenge
+            # and confirmation, while the signed proof is still fresh.
+            send(target, f'hold-takeover {binding} {generation}')
+            client.until('PROOF-READY ' + request)
+            if fault == 'device':
+                action(target, 'ha-detach-data srv-' + resources[name])
+            elif fault == 'stale':
+                action(target, 'ha-outdate-data srv-' + resources[name])
+                action(target, 'ha-check-stale srv-' + resources[name])
+            else:
+                action('witness', 'ha-runner-offline')
+            client.advance('resume-proof')
+            admin_result(fail=True)
+            require(query(target, 'ha operation ' + request) == receipt, receipt)
+            ssh(target, 'start ' + name, fail=True)
+            if fault in ('device', 'stale'):
+                status = query(target, 'ha status ' + name)
+                expected = 'stale_disk' if fault == 'stale' else 'history_missing'
+                require(status['takeover_status'] == expected, status)
+                if fault == 'stale':
+                    action(target, 'ha-check-stale srv-' + resources[name])
+                print('PASS ha-cluster', fault, takeover, flush=True)
+                return
+            action('witness', 'ha-runner-online')
             promote = 'fence takeover ' + binding
             reconcile = f'{cmd} --reconcile {request}'
-            if takeover == 'a-b':
-                action(target, 'ha-cut-after ' + resources[name])
-                send(target, promote, 'abandon')
-                action(target, 'ha-check-cut ' + request)
-                action(target, 'kill-source')
-                action(target, 'restart-source')
-                interrupted = after_restart(target, 'ha operation ' + request)
-            else:
-                action(target, 'ha-cut-before ' + resources[name])
-                send(target, promote)
-                _, tag, payload = client.until('RESULT ', timeout=200).split(' ', 2)
-                error, text = json.loads(payload)
-                require(tag == 'admin' and error == 'exit status 1' and 'proof not acknowledged' in text, payload)
-                action(target, 'ha-check-cut ' + request)
-                interrupted = query(target, 'ha operation ' + request)
+            # Both directions exercise both boundaries in the stopped/live matrix.
+            cut = 'ha-cut-after' if live_rejoin else 'ha-cut-before'
+            action(target, f'{cut} {resources[name]}')
+            send(target, promote, 'abandon')
+            action(target, 'ha-cut-stopped')
+            action(target, 'ha-check-cut ' + request)
+            action(target, 'kill-source')
+            action(target, 'restart-source')
+            interrupted = after_restart(target, 'ha operation ' + request)
             require(interrupted['phase'] == 'recovery_required' and interrupted['step'] == 'promoting' and
                     interrupted['operation_id'] == request and interrupted['generation'] == generation + 1 and
                     interrupted['resource_id'] == resources[name], interrupted)
             fenced(target, name)
-            if takeover == 'a-b':
-                completed = query(target, reconcile)
-                require(query(target, reconcile) == completed, completed)
-                action(target, 'ha-no-repromotion')
-            else:
-                ssh(target, reconcile, fail=True)
-                require(query(target, 'ha operation ' + request) == interrupted, interrupted)
-                fenced(target, name)
+            if cut == 'ha-cut-before':
+                for _ in range(2):
+                    ssh(target, reconcile, fail=True)
+                    require(query(target, 'ha operation ' + request) == interrupted, interrupted)
+                    fenced(target, name)
                 result = json.loads(ssh(target, promote))
                 require(result == {'step': 'owned'}, result)
-                completed = query(target, reconcile)
+            completed = query(target, reconcile)
+            require(query(target, reconcile) == completed, completed)
+            if cut == 'ha-cut-after':
+                action(target, 'ha-no-repromotion')
             receipt = query(target, 'ha operation ' + request)
             require(receipt == completed and receipt['operation_id'] == request and receipt['action'] == 'takeover' and
                     receipt['instance_id'] == identities[name][0] and receipt['resource_id'] == resources[name] and
@@ -713,11 +848,39 @@ def run(base, guest, args, archive):
             require(status['takeover_status'] == 'rejoin_pending' and status['operation_id'] == request, status)
             inspect(target, name, 'stopped')
             ssh(target, f'{cmd} --cancel {request}', fail=True)
-            check_restore(target)
+            second = check_restore(target)
+            # Ownership is durable, but does not itself request a guest boot.
+            action(target, 'kill-source')
+            action(target, 'restart-source')
+            require(after_restart(target, reconcile) == completed and query(target, reconcile) == completed, completed)
+            inspect(target, name, 'stopped')
+            send(target, 'start ' + name, 'abandon')
+            command = 'ha-cut-guest ' + name
+            nodes[target].advance(command)
+            _, boot_id, pid = nodes[target].until('HA-GUEST-CUT ').split()
+            nodes[target].until('DONE ' + command)
+            pid = int(pid)
+            action(target, 'restart-source')
+            require(after_restart(target, 'ha operation ' + request) == completed, completed)
+            for _ in range(2):
+                require(query(target, reconcile) == completed, completed)
+                vm = query(target, 'inspect ' + name)['instance']
+                require(vm['firecracker_pid'] == pid and vm['state'] == 'awaiting-guest', vm)
+            # HA sweeps only reconcile runtime. Resume the pending nonce check
+            # explicitly and prove it did not launch a second Firecracker.
             ssh(target, 'start ' + name)
             proof(target, name)
-            rejoin(source, target, generation)
-            print('PASS ha-cluster takeover', takeover, flush=True)
+            require(ledgers[name][-1] == boot_id, ledgers[name])
+            require(inspect(target, name, 'ready')['firecracker_pid'] == pid, pid)
+            action(target, 'kill-source')
+            action(target, 'restart-source')
+            require(after_restart(target, reconcile) == completed and query(target, reconcile) == completed, completed)
+            require(inspect(target, name, 'ready')['firecracker_pid'] == pid, pid)
+            # The serial tail can already consist entirely of transactions.
+            boots = re.findall(r'HA-(?:ACK|TX) ([0-9a-f-]{36}) ', ssh(target, f'logs {name} serial'))
+            require(boots and boots[-1] == boot_id, boots)
+            rejoin(source, target, generation, second)
+            print('PASS ha-cluster', fault or 'takeover', takeover, flush=True)
 
         # Enable A first so B's allocator must respect A's reserved /30.
         pairs = [('alpha', 'a', 'b'), ('beta', 'b', 'a')]
@@ -728,6 +891,11 @@ def run(base, guest, args, archive):
             ssh(host, 'start ' + name)
             proof(host, name)
             ssh(host, 'stop ' + name)
+            if fault == 'device' and name == 'alpha':
+                action(peer, 'ha-fill-pool')
+                blocked = query(host, f'ha plan {name} --to {peer}')
+                require(blocked['blockers'] == [peer + ':insufficient_space'], blocked)
+                action(peer, 'ha-free-pool')
             plan = query(host, f'ha plan {name} --to {peer}')
             require(not plan['blockers'] and len(plan['volumes']) == 2, plan)
             if name == 'alpha':

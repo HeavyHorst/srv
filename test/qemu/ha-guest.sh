@@ -29,6 +29,17 @@ thaw /dev/vdb"
         $bb dd if=/dev/urandom of="/$2/write-probe" bs=4096 count=1 conv=fsync 2>/dev/null
         echo "WRITTEN $($bb cat /proc/sys/kernel/random/boot_id)"
         exit 0 ;;
+    stream-write|stream-read)
+        if [ "$1" = stream-write ]; then
+            # Overwrite the same allocated blocks on both frozen filesystems.
+            for file in /stream-probe /db/stream-probe; do
+                $bb dd if=/dev/urandom of="$file" bs=4096 count=1 conv=notrunc,fsync 2>/dev/null
+            done
+        fi
+        root=$($bb sha256sum /stream-probe)
+        db=$($bb sha256sum /db/stream-probe)
+        echo "HA-STREAM $($bb cat /proc/sys/kernel/random/boot_id) ${root%% *} ${db%% *}"
+        exit 0 ;;
 esac
 if [ "${1:-}" = stop ]; then
     echo "HA-STOP $($bb cat /proc/sys/kernel/random/boot_id)"
@@ -129,6 +140,8 @@ EOF
         $bb nc -l -p 7003 -e /bin/busybox sh /boot kill-helper &
         $bb nc -ll -p 7004 -e /bin/busybox sh /boot write-probe log &
         $bb nc -ll -p 7007 -e /bin/busybox sh /boot write-probe db &
+        $bb nc -ll -p 7008 -e /bin/busybox sh /boot stream-write &
+        $bb nc -ll -p 7009 -e /bin/busybox sh /boot stream-read &
     fi
 fi
 echo "srv-boot: {\"nonce\":\"$nonce\"}"

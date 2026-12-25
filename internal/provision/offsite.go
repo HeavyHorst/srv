@@ -137,6 +137,10 @@ func offsiteScope(storeID, series string) string {
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(storeID+":"+series)).String()
 }
 
+func (p *Provisioner) haPublishReceipt(storeID, series string) string {
+	return filepath.Join(p.cfg.StateDir(), "ha-publish-"+offsiteScope(storeID, series)+".json")
+}
+
 func (p *Provisioner) PruneOffsiteRefs(ctx context.Context, inst model.Instance, images, thin []string) error {
 	if id, err := p.store.HAReservation(ctx, inst.Name); err != nil || id != "" {
 		// No local delta references are used or modified during HA.
@@ -172,10 +176,16 @@ type OffsiteBlocked struct{ error }
 // CreateOffsite holds the caller's instance lock across capture, publication
 // and reference promotion. A replayed slot never calls the capture callback.
 func (p *Provisioner) CreateOffsite(ctx context.Context, inst model.Instance, freeze []string, s *offsite.Store, storeID string, opts offsite.CreateOptions) (offsite.Info, error) {
+	// Disabling HA does not change the series or resolve an ambiguous PUT.
+	if storeID != "" {
+		if _, err := os.Lstat(p.haPublishReceipt(storeID, inst.BackupSeries())); !errors.Is(err, os.ErrNotExist) {
+			return offsite.Info{}, OffsiteBlocked{errors.New("unresolved HA manifest publication; reconcile the local publication receipt before retrying")}
+		}
+	}
 	if ha, err := p.haBackupOwner(ctx, inst, freeze); err != nil {
 		return offsite.Info{}, OffsiteBlocked{err}
 	} else if ha != nil {
-		return p.createHAOffsite(ctx, ha, freeze, s, storeID, opts, nil)
+		return p.createHAOffsite(ctx, ha, freeze, s, storeID, opts)
 	}
 	if err := p.CheckOffsiteOwner(ctx, inst); err != nil {
 		return offsite.Info{}, OffsiteBlocked{err}

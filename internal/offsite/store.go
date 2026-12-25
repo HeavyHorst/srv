@@ -31,6 +31,10 @@ import (
 
 var ErrUnlock = errors.New("backup store lock release failed")
 
+// ErrPublishUnknown means a live manifest write was attempted but could not
+// be confirmed. Reconcile the returned Info.ID before starting another capture.
+var ErrPublishUnknown = errors.New("backup manifest publication unconfirmed")
+
 type Store struct {
 	objects
 	storeID    string
@@ -66,6 +70,15 @@ type CreateOptions struct {
 	Slot                 int64
 	Incremental          bool
 	ImageMode            string
+	Live                 *LivePublication `json:"-"`
+}
+
+// LivePublication requires both callbacks and a pinned store in CreateFullSeries.
+// Slot replays skip both. BeforePublish runs under the store lock.
+type LivePublication struct {
+	CapturedAt    func() time.Time
+	BeforePublish func(context.Context, Info) error
+	uncertain     []byte // exact envelope for one read-only reconciliation
 }
 
 type manifest struct {
@@ -241,7 +254,7 @@ func (s *Store) manifestIDs(ctx context.Context) ([]string, error) {
 
 // Only the manifest makes a generation visible. Never publish a manifest
 // that exceeds the corresponding reader's limit after encryption.
-func (s *Store) publish(ctx context.Context, m manifest) error {
+func (s *Store) publishManifest(ctx context.Context, m manifest, live *LivePublication) error {
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -251,15 +264,42 @@ func (s *Store) publish(ctx context.Context, m manifest) error {
 	if len(data) > maxVMManifest {
 		return errors.New("oversize backup manifest")
 	}
-	if err := s.Put(ctx, k, data); err != nil {
-		return err
+	if live != nil {
+		if err := s.checkMarkers(ctx, false); err != nil {
+			return err
+		}
+		if err := live.BeforePublish(ctx, m.Info); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
-	got, err := s.Get(ctx, k, maxVMManifest)
+	putErr := s.Put(ctx, k, data)
+	if putErr != nil && live == nil {
+		return putErr
+	}
+	err = s.confirmManifest(ctx, k, data, putErr != nil)
+	if err != nil && live != nil {
+		live.uncertain = data
+		return errors.Join(ErrPublishUnknown, putErr, err)
+	}
+	return err
+}
+
+// A lost PUT response can also mean rename succeeded but the directory
+// sync failed. Under the store lock, fence the visible bytes without ever
+// resending them. SSH sync covers the filesystem even on a fresh session.
+func (s *Store) confirmManifest(ctx context.Context, key string, data []byte, uncertain bool) error {
+	got, err := s.Get(ctx, key, maxVMManifest)
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(got, data) {
 		return errors.New("backup manifest readback mismatch")
+	}
+	if uncertain {
+		return s.syncFiles()
 	}
 	return nil
 }
@@ -408,6 +448,9 @@ func (s *Store) Create(ctx context.Context, name string, capture func(SaveDisk) 
 }
 
 func (s *Store) CreateSeries(ctx context.Context, name string, opts CreateOptions, capture func(SaveDisk, *DeltaWriter) (json.RawMessage, error)) (Info, error) {
+	if opts.Live != nil {
+		return Info{}, errors.New("live publication requires CreateFullSeries")
+	}
 	return s.createSeries(ctx, name, opts, func(_ Info, save SaveDisk, delta *DeltaWriter) (json.RawMessage, error) {
 		return capture(save, delta)
 	})
@@ -418,6 +461,13 @@ func (s *Store) CreateSeries(ctx context.Context, name string, opts CreateOption
 func (s *Store) CreateFullSeries(ctx context.Context, name, storeID string, opts CreateOptions, capture func(Info, SaveDisk) (json.RawMessage, error)) (Info, error) {
 	if storeID != s.storeID {
 		return Info{}, errors.New("backup store identity mismatch")
+	}
+	if opts.Live != nil {
+		live := *opts.Live
+		if storeID == "" || live.BeforePublish == nil || live.CapturedAt == nil {
+			return Info{}, errors.New("live publication requires store identity and both callbacks")
+		}
+		opts.Live = &live
 	}
 	opts.Incremental, opts.ImageMode = false, "full"
 	return s.createSeries(ctx, name, opts, func(info Info, save SaveDisk, _ *DeltaWriter) (json.RawMessage, error) {
@@ -498,6 +548,12 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 		if err != nil {
 			return err
 		}
+		if opts.Live != nil {
+			m.CreatedAt = opts.Live.CapturedAt().UTC()
+			if m.CreatedAt.Unix() <= 0 || m.CreatedAt.After(time.Now()) {
+				return errors.New("invalid live capture time")
+			}
+		}
 		if err := writer.finish(); err != nil {
 			return err
 		}
@@ -511,12 +567,26 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 		if err := s.checkPresence(ctx, m); err != nil {
 			return err
 		}
-		if err := s.publish(ctx, m); err != nil {
-			return err
+		err = s.publishManifest(ctx, m, opts.Live)
+		if err == nil || errors.Is(err, ErrPublishUnknown) {
+			committed = m.Info
 		}
-		committed = m.Info
-		return nil
+		return err
 	})
+	// A broken SSH session loses both the response and its lock. Only a
+	// fresh lock on the same store can confirm the write. Never resend it.
+	if _, ssh := s.objects.(*sshObjects); ssh && errors.Is(err, ErrPublishUnknown) && ctx.Err() == nil {
+		confirmed := false
+		checkErr := s.locked(ctx, false, func() error {
+			e := s.confirmManifest(ctx, manifestKey(committed.ID), opts.Live.uncertain, true)
+			confirmed = e == nil
+			return e
+		})
+		if confirmed {
+			return committed, checkErr
+		}
+		err = errors.Join(err, checkErr)
+	}
 	return committed, err
 }
 

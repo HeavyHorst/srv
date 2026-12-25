@@ -64,9 +64,9 @@ def run(base, guest, args, archive):
             send(host, cmd)
             return admin_result(fail)
 
-        def admin_result(fail):
+        def admin_result(fail, tag='admin'):
             _, received, payload = client.until('RESULT ', timeout=200).split(' ', 2)
-            require(received == 'admin', (received, payload))
+            require(received == tag, (received, payload))
             error, text = json.loads(payload)
             # A dial failure, lost channel or timeout is not a start fence.
             require(error == ('Process exited with status 1' if fail else '<nil>'), (error, text))
@@ -203,21 +203,29 @@ def run(base, guest, args, archive):
         def backup(host):
             return backup_id(ssh(host, 'backup create alpha --store shared --wait'))
 
+        def restored_ledgers(host, name, saved, probes=None):
+            cmd = ('ha-restore-stream ' if probes else 'ha-restore ') + name
+            nodes[host].advance(cmd)
+            for i in range(2):
+                require(nodes[host].until('HA-RESTORED ').split()[1] == saved, 'restored ledger differs')
+                if probes:
+                    digest = nodes[host].until('HA-STREAM-RESTORED ').split()[1]
+                    require(digest == probes[i], (name, i, digest, probes))
+            nodes[host].until('DONE ' + cmd)
+
         def check_restore(host):
             saved = ledger_digest('alpha')
             second = backup(host)
             rows = query(host, 'backup list alpha --store shared')['backups']
-            require(first != second and len(rows) == 2 and {row['id'] for row in rows} == {first, second} and
+            expected = {first, second} if takeover else {first, second, live_id}
+            require(first != second and len(rows) == len(expected) and {row['id'] for row in rows} == expected and
                     all(row['series_id'] == identities['alpha'][0] and row['source_bytes'] == 96 << 20
                         for row in rows), rows)
             ssh(host, f'backup restore {second} recovered --storage btrfs --store shared --wait')
             restored = inspect(host, 'recovered', 'stopped')
             require(restored['guest_network'] == 'external-only' and restored['id'] != identities['alpha'][0] and
                     restored['guest_ip'] != identities['alpha'][2], restored)
-            nodes[host].advance('ha-restore')
-            for _ in range(2):
-                require(nodes[host].until('HA-RESTORED ').split()[1] == saved, 'restored ledger differs')
-            nodes[host].until('DONE ha-restore')
+            restored_ledgers(host, 'recovered', saved)
             return second
 
         def fenced(host, name):
@@ -959,6 +967,85 @@ def run(base, guest, args, archive):
             owned(host, 'alpha', generation)
             require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == pid, 'capture changed guest')
 
+        probe = 'backup create alpha --store shared --freeze --wait'
+
+        def live_backup(host, generation):
+            vm = inspect(host, 'alpha', 'ready')
+            action(host, 'ha-live-before ' + vm['guest_ip'].split('/')[0])
+            action(host, 'ha-live-store ' + store_id)
+
+            def clean():
+                action(host, f'ha-live-clean {resources["alpha"]} {ledgers["alpha"][-1]}')
+                owned(host, 'alpha', generation)
+                require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == vm['firecracker_pid'], vm)
+
+            def manifests():
+                rows = query(host, 'backup list alpha --store shared')['backups']
+                return {row['id']: row for row in rows}
+
+            def stream_probe(stage):
+                cmd = 'ha-stream-' + stage
+                nodes[host].advance(cmd)
+                _, boot_id, root, db = nodes[host].until('HA-STREAM ').split()
+                nodes[host].until('DONE ' + cmd)
+                require(boot_id == ledgers['alpha'][-1] and all(re.fullmatch('[0-9a-f]{64}', d) for d in (root, db)),
+                        (boot_id, root, db))
+                print('HA-STREAM', stage, boot_id, root, db, flush=True)
+                return root, db
+
+            before = manifests()
+            probes = None
+            if transport == 'ssh':
+                # Cut a chunk or index write after thaw, before the manifest.
+                from ha_store_faults import interrupt
+                interrupt(ssh, host, 'upload', probe)
+                clean()
+                require(manifests().keys() == before.keys(), 'failed live upload published a manifest')
+                # Lose the reply on a manual job with no slot to replay. The
+                # client must confirm its exact manifest on a fresh session.
+                probes = stream_probe('before')
+                ssh('store', 'arm hold-publish')
+                try:
+                    send(host, probe, 'live')
+                    ssh('store', 'wait-upload')
+                    try:
+                        changed = stream_probe('during ' + resources['alpha'])
+                        require(all(old != new for old, new in zip(probes, changed)), (probes, changed))
+                    finally:
+                        client.advance('resume-upload')
+                    saved = backup_id(admin_result(False, 'live'))
+                finally:
+                    require(ssh('store', 'disarm') == 'hold-publish', 'missed live manifest acknowledgement')
+            else:
+                saved = backup_id(ssh(host, probe))
+            clean()
+            rows = manifests()
+            require(saved not in before and rows.keys() == before.keys() | {saved}, rows)
+            row = rows[saved]
+            require(not row.get('slot') and row['series_id'] == vm['id'] and
+                    row['source_bytes'] == (120 if transport else 96) << 20, row)
+            ssh(host, f'backup restore-test {saved} --store shared --wait')
+            ssh(host, f'backup restore {saved} livecopy --storage btrfs --store shared --wait')
+            restored = inspect(host, 'livecopy', 'stopped')
+            require(not restored.get('ha') and restored['rootfs_size_bytes'] == 80 << 20, restored)
+            expected = {'db': (16 << 20, True)}
+            if transport:
+                expected['archive'] = (24 << 20, False)
+                actual = disks(host, 'livecopy')
+                require(actual['archive'] == original['archive'], (actual, original))
+            volumes = query(host, 'volume list livecopy')
+            require({v['id']: (v['size_bytes'], v['attached']) for v in volumes} == expected, volumes)
+            restored_ledgers(host, 'livecopy', ledger_digest('alpha'), probes)
+            if probes:
+                require(stream_probe('after') == changed, 'original lost post-thaw writes')
+            ssh(host, 'volume detach livecopy db')
+            for volume in expected:
+                ssh(host, f'volume delete livecopy {volume} --confirm')
+            ssh(host, 'delete livecopy')
+            clean()
+            action(host, 'disk-only-store ' + store_id)
+            return saved
+
         if transport:
             if transport == 'ssh':
                 from ha_local import local_round
@@ -967,9 +1054,13 @@ def run(base, guest, args, archive):
             def write(host):
                 ssh(host, 'start alpha')
                 proof(host, 'alpha')
-                if transport == 'directory' and host == 'b':
-                    live_capture(host, 'a', 2, 'ha-live-directory ' + store_id)
+                saved = None
+                if host == 'b':
+                    if transport == 'directory':
+                        live_capture(host, 'a', 2, 'ha-live-directory ' + store_id)
+                    saved = live_backup(host, 2)
                 ssh(host, 'stop alpha')
+                return saved
 
             def clock(slot, *machines):
                 cmd = f'backup-clock {slot + 60}'
@@ -1035,7 +1126,8 @@ def run(base, guest, args, archive):
             require(not any(r['name'] == 'alpha' for r in query('a', 'backup schedule --dry-run')['instances']), first)
             error = ssh('a', 'backup create alpha --store shared --wait', fail=True)
             require('does not grant local ownership' in error, error)
-            write('b')
+            live_id = write('b')
+            live_acks = ledgers['alpha'].copy()
             if transport == 'ssh':
                 ssh('store', 'arm publish')
             restart('b', slot + 3600, *hosts)
@@ -1091,8 +1183,9 @@ def run(base, guest, args, archive):
             after_restart('restore', 'list')
             if transport == 's3':
                 rows = query('restore', 'backup list alpha --store shared')['backups']
-                require({row['id'] for row in rows} == {saved, newest}, rows)
+                require({row['id'] for row in rows} == {live_id, saved, newest}, rows)
                 ssh('restore', f'backup restore-test {newest} --store shared --wait')
+            ssh('restore', f'backup restore-test {live_id} --store shared --wait')
             ssh('restore', f'backup restore-test {saved} --store shared --wait')
             restore_cmd = (f'backup restore {saved} recovered --storage {dest} --volume-storage db=thick '
                            '--volume-storage archive=thin --store shared --wait')
@@ -1119,6 +1212,17 @@ def run(base, guest, args, archive):
             proof('restore', 'recovered')
             require(macs['alpha'] != macs['recovered'], macs)
             print(f'PASS ha-restore {transport} {source}->{dest} restore-to-sql={time.monotonic()-started:.3f}s', flush=True)
+            ssh('restore', 'stop recovered')
+            # The live cut predates the last failover. Boot it independently
+            # and check SQL against its own ACKs, not the later scheduled set.
+            identities.pop('livecopy')
+            ledgers['livecopy'] = live_acks
+            started = time.monotonic()
+            ssh('restore', f'backup restore {live_id} livecopy --storage btrfs --store shared --wait')
+            ssh('restore', 'start livecopy')
+            proof('restore', 'livecopy')
+            require(macs['alpha'] != macs['livecopy'], macs)
+            print(f'PASS ha-live-restore {transport} restore-to-sql={time.monotonic()-started:.3f}s', flush=True)
             return
 
         # Enable A first so B's allocator must respect A's reserved /30.
@@ -1151,9 +1255,11 @@ def run(base, guest, args, archive):
         if not takeover:
             live_capture('a', 'b', 1, 'ha-live-backup ' + store_id)
             action('a', 'ha-probe-store ' + store_id)
-            probe = 'backup create alpha --store shared --freeze --wait'
             error = ssh('a', probe, fail=True)
-            require('live HA owner verified; coordinated freeze unavailable' in error, error)
+            require('requires an explicit --ha-v1 argument' in error, error)
+            action('a', 'ha-probe-clean')
+            live_id = live_backup('a', 1)
+            action('a', 'ha-witness-store ' + store_id)
         # A conflicting path on B must reject a live handoff before A
         # stops or binds a new generation. Then retry with a fresh ID.
         pid = inspect('a', 'alpha', 'ready')['firecracker_pid']

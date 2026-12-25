@@ -1024,7 +1024,7 @@ Die weiteren Fälle waren ein Gastabbruch ohne Snapshot als Kontrolle, ein offen
 
 ##### 6.3e.4.2: Besitzer prüfen und Aufnahme reservieren
 
-**Stand 6.3e.4.2:** [srv](../../internal/provision/ha_offsite.go) und [Runner](../../internal/vmrunner/ha_live_backup.go) prüfen den laufenden Primary über `/vm/ha-backup-live-v1`. Bei `--freeze` endet der öffentliche Weg nach dieser Prüfung mit einer Fehlermeldung, noch vor Dump, Gast-Hook und Reservierung. Erst 6.3e.4.3 und 6.3e.4.4 liefern den koordinierten Schnitt und den Upload. Der [gestoppte Pfad](../../internal/vmrunner/ha_backup.go) nutzt weiterhin `O_EXCL` und `/vm/ha-backup-v1`.
+[srv](../../internal/provision/ha_offsite.go) und [Runner](../../internal/vmrunner/ha_live_backup.go) prüfen den laufenden Primary über `/vm/ha-backup-live-v1`. Der [gestoppte Pfad](../../internal/vmrunner/ha_backup.go) nutzt weiterhin `O_EXCL` und `/vm/ha-backup-v1`.
 
 Beim Upgrade auf allen Hosts zuerst den Runner aktualisieren. Fehlt die HA-Bindung in SQLite, muss der Runner bestätigen, dass für den Namen keine Startsperre vorliegt. Das gilt auch nach dem Entfernen der HA-Konfiguration. Sonst könnte eine Datenbankkopie von vor der HA-Aktivierung veraltete lokale Images als aktuelle Sicherung ausgeben. Mit einem alten Runner blockiert srv deshalb auch neue Offsite-Backups gewöhnlicher VMs.
 
@@ -1045,7 +1045,7 @@ Der Runner schreibt `backup-v1.json` im Ressourcenverzeichnis vor der Bestätigu
 
 ##### 6.3e.4.3: Gast koordinieren und native Snapshots anlegen
 
-**Stand 6.3e.4.3:** Der interne [Aufnahmeweg](../../internal/provision/ha_capture.go) liefert nach dem bestätigten Abbau nur den Aufnahmezeitpunkt. Er veröffentlicht kein Backup. `--freeze` bleibt für HA vor dem Dump gesperrt, bis 6.3e.4.4 den Stream und die Veröffentlichung absichert.
+Der [Aufnahmeweg](../../internal/provision/ha_capture.go) liefert den bestätigten Aufnahmezeitpunkt erst nach dem Abbau. Ohne Leser verwirft er den Satz nach dem Auftauen.
 
 Der [Runner](../../internal/vmrunner/ha_capture.go) hält die Reservierung über eine einzige Verbindung zu `/vm/ha-capture-v1`. Er prüft die [Kapazität](../../internal/vmrunner/ha_capture_lvm.go) vor und nach dem Freeze. Zusätzlich zu offenen Zusagen, möglichen Thin-Schreibvorgängen und vollständigem Überschreiben der geschützten Disks bleiben mindestens 10 % des freien Platzes oder 16 MiB frei, je nachdem, welcher Wert größer ist. Überbuchte Thin-Pools können deshalb auch bei geringer aktueller Belegung abgelehnt werden.
 
@@ -1064,6 +1064,10 @@ Der Runner setzt für den Schnitt eine Frist von zwölf Sekunden. Bei Abbruch ve
 Abnahme in QEMU mit dem produktiven Helfer statt nur dem Pilotgast: Prozess und Verbindung an jeder Grenze abbrechen, verspätete und fremde Antworten einspeisen, fehlgeschlagene Flushes, RAW ohne Schreiberbestätigung, offene Leser und Teilanlagen prüfen. Ein unbestätigter Thaw löst einen Alarm aus und sperrt weitere Aufnahmen. Ein fehlender Beleg ist nie ein Erfolg.
 
 ##### 6.3e.4.4: Offsite-Stream und Veröffentlichung absichern
+
+**Manuelle Live-Backups** laufen über `backup create NAME --store STORE --freeze --wait`. Der [Runner](../../internal/vmrunner/ha_capture_stream.go) prüft vor und nach dem Stream sowie alle zwei Sekunden während der Übertragung die Besitzerbindung, DRBD, Snapshots und Reserven. Eine Prüfung hat 15 Sekunden Zeit. Ein blockierter Socket-Schreibvorgang hat eine Minute Zeit. Der Stream endet spätestens 30 Minuten nach dem Schnitt, für die Abbaubestätigung bleibt eine eigene Minute. Festhängende Kernelaufrufe können die tatsächliche Freigabe verzögern. Die Fristen erlauben keinen erzwungenen Abbau.
+
+Vor der Veröffentlichung speichert srv `state/ha-publish-<scope>.json` für das Paar aus Store und Serie. Nur ein bytegenau zurückgelesenes Manifest bestätigt den Auftrag. Nach einem SSH-Verbindungsabbruch prüft srv die gleiche Manifest-ID einmal unter einer neuen Sperre, ohne erneut zu schreiben. Bleibt der Ausgang unklar, meldet srv die ID und sperrt lokal weitere Aufnahmen dieser Serie im selben Store. Die automatische Klärung nach Neustart und die Scheduler-Umstellung folgen in 6.3e.4.5.
 
 Die Aufnahme liefert dem vorhandenen [HA-Writer](../../internal/provision/ha_offsite.go) dieselbe geordnete Folge von Nutzdaten wie der gestoppte Stream. Ein interner Live-Auftrag muss Reservierung, vollständigen Satz, bestätigtes Auftauen und Abschluss unterscheiden. Vor dem Thaw keine Disk lesen. Für den Stream Auftrags-ID und einmalige Nonce prüfen. Nur aus den gepinnten Snapshot-Geräten lesen, exakt `Set.Sizes[i]` Bytes ab Offset null. Die Größen aus der DRBD-Bindung gegen die tatsächlich exportierten Größen prüfen. Niemals interne DRBD-Metadaten am Ende des LV, das laufende Origin oder einen anderen Satz verwenden.
 

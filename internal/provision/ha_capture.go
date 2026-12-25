@@ -16,12 +16,23 @@ import (
 	"srv/internal/vmrunner"
 )
 
-// CaptureHALive exercises the complete primary cut and releases the set.
-// It does not publish a backup. Only the trusted store hook chooses the guest
-// connection and mount paths; the runner never executes that command.
-func CaptureHALive(ctx context.Context, c *vmrunner.Client, b vmrunner.HALiveBackup, mac string, argv []string) (time.Time, error) {
+type liveHARunner interface {
+	LiveBackup(context.Context, vmrunner.HALiveBackup, func(context.Context) error) error
+	CaptureHA(context.Context, vmrunner.HALiveBackup, func(context.Context) (func() error, error), func(time.Time, io.Reader) error) (time.Time, error)
+}
+
+func checkHAHook(argv []string) error {
 	if len(argv) < 2 || !slices.Contains(argv[1:], "--ha-v1") {
-		return time.Time{}, errors.New("HA freeze command requires an explicit --ha-v1 argument")
+		return errors.New("HA freeze command requires an explicit --ha-v1 argument")
+	}
+	return nil
+}
+
+// Only the trusted store hook chooses the guest connection and mount paths.
+// The runner starts the optional stream only after a confirmed thaw.
+func CaptureHALive(ctx context.Context, c liveHARunner, b vmrunner.HALiveBackup, mac string, argv []string, consume func(time.Time, io.Reader) error) (time.Time, error) {
+	if err := checkHAHook(argv); err != nil {
+		return time.Time{}, err
 	}
 	q := b.Binding
 	addr, err := net.ParseMAC(mac)
@@ -135,5 +146,5 @@ func CaptureHALive(ctx context.Context, c *vmrunner.Client, b vmrunner.HALiveBac
 			return nil, errors.Join(err, thaw())
 		}
 		return thaw, nil
-	})
+	}, consume)
 }

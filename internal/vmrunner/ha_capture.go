@@ -1,6 +1,7 @@
 package vmrunner
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -18,10 +19,19 @@ import (
 const haCaptureEndpoint = "/vm/ha-capture-v1"
 const haCutWindow = 12 * time.Second
 
-// This exchange holds both locks on one connection. A successful cut is
-// discarded after thaw until the offsite reader can consume the pinned set.
+// HAStreamTimeout bounds snapshot reads from the cut, including guest thaw.
+const HAStreamTimeout = 30 * time.Minute
+
+type haCaptureRequest struct {
+	HALiveBackup
+	Nonce  string
+	Stream bool
+}
+
+// Newline-framed control records bracket the exact-length binary payload.
 type haCut struct {
 	Step     string
+	JobID    string
 	Manifest string
 	Nonce    string
 	Expires  time.Time
@@ -30,19 +40,22 @@ type haCut struct {
 
 // CaptureHA never receives a command, guest path or credential. The caller
 // owns the guest channel; even a broken runner connection must release it.
-func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(context.Context) (func() error, error)) (time.Time, error) {
+func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(context.Context) (func() error, error), consume func(time.Time, io.Reader) error) (time.Time, error) {
 	if !b.valid() || b.ManifestID == "" || freeze == nil {
 		return time.Time{}, errors.New("invalid HA capture request")
 	}
 	if _, err := haCopyLayout(b.Binding); err != nil {
 		return time.Time{}, err
 	}
-	first, err := json.Marshal(b)
+	request := haCaptureRequest{b, uuid.NewString(), consume != nil}
+	first, err := json.Marshal(request)
 	if err != nil {
 		return time.Time{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	reservation := time.AfterFunc(time.Minute, cancel)
+	defer reservation.Stop()
 	reader, writer := io.Pipe()
 	defer writer.Close()
 	defer reader.Close()
@@ -67,10 +80,24 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 		}
 		return time.Time{}, fmt.Errorf("HA capture rejected: %s", resp.Status)
 	}
-	d := json.NewDecoder(io.LimitReader(resp.Body, 4096))
-	d.DisallowUnknownFields()
+	body := bufio.NewReader(resp.Body)
+	receive := func(cut *haCut) error {
+		line, err := body.ReadSlice('\n')
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(line, cut); err != nil {
+			return err
+		}
+		// Do not let JSON absorb extra payload bytes as whitespace.
+		canonical, err := json.Marshal(cut)
+		if err != nil || !bytes.Equal(line[:len(line)-1], canonical) {
+			return errors.New("invalid HA capture record")
+		}
+		return nil
+	}
 	var cut haCut
-	if d.Decode(&cut) != nil || cut.Step != "freeze" || cut.Manifest != b.ManifestID || !canonicalColdUUID(cut.Nonce) || !cut.Captured.IsZero() {
+	if receive(&cut) != nil || cut.Step != "freeze" || cut.JobID != b.JobID || cut.Manifest != b.ManifestID || cut.Nonce != request.Nonce || !cut.Captured.IsZero() {
 		return time.Time{}, errors.New("missing HA freeze authorization")
 	}
 	if remaining := time.Until(cut.Expires); remaining <= 0 || remaining > haCutWindow {
@@ -88,7 +115,7 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 	var result haCut
 	response := make(chan error, 1)
 	go func() {
-		err := d.Decode(&result)
+		err := receive(&result)
 		if err != nil {
 			endCut()
 		}
@@ -113,23 +140,53 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 	if err = errors.Join(err, thaw(), cutCtx.Err()); err != nil {
 		return time.Time{}, err
 	}
-	if result.Manifest != cut.Manifest || result.Nonce != cut.Nonce || result.Expires != cut.Expires || result.Step != "thaw" || !result.Captured.Before(cut.Expires) {
+	if result.JobID != cut.JobID || result.Manifest != cut.Manifest || result.Nonce != cut.Nonce || result.Expires != cut.Expires || result.Step != "thaw" || !result.Captured.Before(cut.Expires) {
 		return time.Time{}, errors.New("invalid HA snapshot response")
 	}
 	result.Step = "thawed"
 	if err := json.NewEncoder(writer).Encode(result); err != nil {
 		return time.Time{}, err
 	}
-	if !stopCut() || !time.Now().Before(cut.Expires) {
+	if !stopCut() || !reservation.Stop() || !time.Now().Before(cut.Expires) {
 		return time.Time{}, context.DeadlineExceeded
 	}
 	writer.Close()
+	if result.Captured.Location() != time.UTC || result.Captured.Before(cut.Expires.Add(-haCutWindow)) || result.Captured.After(time.Now()) {
+		return time.Time{}, errors.New("invalid HA capture time")
+	}
+	timeout := time.Minute
+	if consume != nil {
+		timeout = time.Until(result.Captured.Add(HAStreamTimeout))
+	}
+	timer := time.AfterFunc(timeout, cancel)
+	defer timer.Stop()
+	if consume != nil {
+		var start haCut
+		result.Step = "streaming"
+		if receive(&start) != nil || start != result || ctx.Err() != nil {
+			return time.Time{}, errors.New("HA stream not authorized")
+		}
+		payload := &io.LimitedReader{R: body}
+		for _, size := range b.Binding.Set.Sizes { // overflow checked by haCopyLayout
+			payload.N += size
+		}
+		if err := consume(start.Captured, payload); err != nil {
+			return time.Time{}, err
+		}
+		if payload.N != 0 || !timer.Stop() || !time.Now().Before(start.Captured.Add(HAStreamTimeout)) {
+			return time.Time{}, errors.New("incomplete or late HA stream")
+		}
+		timer.Reset(time.Minute) // separate bounded teardown window
+	}
 	var done haCut
 	result.Step = "released"
-	if d.Decode(&done) != nil || done != result || done.Captured.IsZero() || d.Decode(new(any)) != io.EOF {
+	if receive(&done) != nil || done != result {
 		return time.Time{}, errors.New("HA snapshot set or cleanup not confirmed")
 	}
-	return done.Captured, ctx.Err()
+	if _, err := body.ReadByte(); err != io.EOF || !timer.Stop() || ctx.Err() != nil {
+		return time.Time{}, errors.New("invalid HA stream termination")
+	}
+	return done.Captured, nil
 }
 
 func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
@@ -139,21 +196,23 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Connection", "close")
-	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	deadline, _ := ctx.Deadline()
+	reservation := time.AfterFunc(time.Minute, cancel)
+	defer reservation.Stop()
+	deadline := time.Now().Add(time.Minute)
 	if rc.SetReadDeadline(deadline) != nil || rc.SetWriteDeadline(deadline) != nil {
 		respondError(w, 400, errors.New("cannot bound HA capture"))
 		return
 	}
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	d.DisallowUnknownFields()
-	var b HALiveBackup
-	if d.Decode(&b) != nil || !b.valid() || b.ManifestID == "" {
+	var b haCaptureRequest
+	if d.Decode(&b) != nil || !b.valid() || b.ManifestID == "" || !canonicalColdUUID(b.Nonce) {
 		respondError(w, 400, errors.New("invalid HA capture binding"))
 		return
 	}
-	cut := haCut{Manifest: b.ManifestID, Nonce: uuid.NewString()}
+	cut := haCut{JobID: b.JobID, Manifest: b.ManifestID, Nonce: b.Nonce}
 	enc := json.NewEncoder(w)
 	exchange := func(step, reply string) error {
 		cut.Step = step
@@ -170,18 +229,39 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}
-	err := s.liveBackup(ctx, b, func(ctx context.Context, intent *haBackupIntent) error {
-		return s.withHACapacity(ctx, intent, func(ctx context.Context, pin func(context.Context) ([]pinnedSnapshot, error)) error {
+	err := s.liveBackup(ctx, b.HALiveBackup, func(ctx context.Context, intent *haBackupIntent) error {
+		registry := blockRegistry{blockDir, loadBlockState}
+		return registry.runHACapture(ctx, s.haRoot(), intent, func(ctx context.Context, pin func(context.Context) ([]pinnedSnapshot, error)) error {
 			// The guest watchdog has its own independent 15 second limit.
 			limit := time.Now().Add(haCutWindow)
 			if deadline.Before(limit) {
 				return errors.New("insufficient HA reservation time")
 			}
 			deadline = limit
-			if err := rc.SetReadDeadline(limit); err != nil {
+			if err := errors.Join(rc.SetReadDeadline(limit), rc.SetWriteDeadline(limit)); err != nil {
 				return err
 			}
-			return captureSet(ctx, intent, pin, &cut, exchange, limit)
+			return captureSet(ctx, intent, pin, &cut, exchange, limit, func(pins []pinnedSnapshot) error {
+				if d.Decode(new(any)) != io.EOF || !reservation.Stop() || !time.Now().Before(limit) {
+					return errors.New("invalid HA capture request termination")
+				}
+				if err := errors.Join(rc.SetReadDeadline(time.Time{}), rc.SetWriteDeadline(time.Now().Add(time.Minute))); err != nil {
+					return err
+				}
+				if !b.Stream {
+					return nil
+				}
+				// The cut's cleanup callbacks capture the old registry and its
+				// inherited locks. Transfer only the verified readers.
+				for i := range pins {
+					pins[i].finish = nil
+				}
+				intent.pins = pins
+				return nil
+			})
+		}, func() error {
+			cut.Step = "streaming"
+			return s.streamHACapture(ctx, w, intent, intent.pins, cut)
 		})
 	})
 	if err != nil {
@@ -196,7 +276,7 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 	_ = enc.Encode(cut)
 }
 
-func captureSet(ctx context.Context, intent *haBackupIntent, pin func(context.Context) ([]pinnedSnapshot, error), cut *haCut, exchange func(string, string) error, limit time.Time) error {
+func captureSet(ctx context.Context, intent *haBackupIntent, pin func(context.Context) ([]pinnedSnapshot, error), cut *haCut, exchange func(string, string) error, limit time.Time, afterThaw func([]pinnedSnapshot) error) error {
 	d := intent.guard
 	path := filepath.Join(d.dir, "backup-v1.json")
 	intent.Phase = "capturing"
@@ -224,11 +304,18 @@ func captureSet(ctx context.Context, intent *haBackupIntent, pin func(context.Co
 			cut.Captured = time.Now().UTC()
 		}
 	}
-	if e := intent.releaseCapture(path, pinned, exchange("thaw", "thawed")); e != nil {
-		return errors.Join(err, e)
-	}
+	thawErr := exchange("thaw", "thawed")
 	if cut.Captured.IsZero() {
 		err = errors.Join(err, errors.New("incomplete or late HA snapshot set"))
+	}
+	if err == nil && thawErr == nil && ctx.Err() == nil {
+		err = afterThaw(pinned)
+		if intent.pins != nil {
+			return err // The stream now owns teardown, including on cancellation.
+		}
+	}
+	if e := intent.releaseCapture(path, pinned, thawErr); e != nil {
+		return errors.Join(err, e)
 	}
 	if e := os.Remove(path); e != nil {
 		return errors.Join(err, e)
@@ -240,9 +327,13 @@ func captureSet(ctx context.Context, intent *haBackupIntent, pin func(context.Co
 // transition must not skip LV cleanup or authorize removal of the fence.
 func (intent *haBackupIntent) releaseCapture(path string, pinned []pinnedSnapshot, thawErr error) error {
 	if thawErr == nil {
-		intent.Phase = "cleanup_pending"
-		intent.Expires = time.Now().UTC().Add(time.Minute)
-		thawErr = atomicColdJSON(path, intent, 0600)
+		thawErr = intent.markCleanup(path)
 	}
 	return errors.Join(thawErr, closeHASnapshots(pinned))
+}
+
+func (intent *haBackupIntent) markCleanup(path string) error {
+	intent.Phase = "cleanup_pending"
+	intent.Expires = time.Now().UTC().Add(time.Minute)
+	return atomicColdJSON(path, intent, 0600)
 }

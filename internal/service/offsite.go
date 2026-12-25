@@ -498,9 +498,13 @@ func (r *backupResult) created(info offsite.Info, err error) error {
 	if blocked, ok := err.(provision.OffsiteBlocked); ok {
 		return blocked
 	}
+	if errors.Is(err, offsite.ErrPublishUnknown) {
+		r.ID = info.ID
+		return r.storeError(err, false)
+	}
 	if info.ID != "" {
 		r.Backup, r.ID = &info, info.ID
-		if err != nil && !errors.Is(err, offsite.ErrUnlock) {
+		if err != nil && !errors.Is(err, offsite.ErrUnlock) && !errors.Is(err, provision.ErrHAPublishReceipt) {
 			return errors.New("backup committed; local reference update failed, next backup may require a full scan")
 		}
 	}
@@ -514,6 +518,22 @@ func (r backupResult) storeError(err error, imported bool) error {
 		return nil
 	}
 	const warning = "failed to release store lock; check and recover the store lock before retrying"
+	if errors.Is(err, provision.ErrHAPublishReceipt) {
+		msg := provision.ErrHAPublishReceipt
+		if r.Backup != nil {
+			msg = fmt.Errorf("backup committed; %w", msg)
+		}
+		if errors.Is(err, offsite.ErrUnlock) {
+			return errors.Join(msg, errors.New(warning))
+		}
+		return msg
+	}
+	if errors.Is(err, offsite.ErrPublishUnknown) {
+		if errors.Is(err, offsite.ErrUnlock) {
+			return errors.Join(offsite.ErrPublishUnknown, errors.New(warning))
+		}
+		return offsite.ErrPublishUnknown
+	}
 	thaw := errors.Is(err, provision.ErrThawUnconfirmed)
 	if errors.Is(err, offsite.ErrUnlock) {
 		switch {

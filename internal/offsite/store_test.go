@@ -25,6 +25,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func (s *Store) publish(ctx context.Context, m manifest) error {
+	return s.publishManifest(ctx, m, nil)
+}
+
 func validateFixture(data json.RawMessage) error {
 	var meta struct{ Instance struct{ Name string } }
 	if json.Unmarshal(data, &meta) != nil || meta.Instance.Name == "" {

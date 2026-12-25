@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -23,6 +24,26 @@ func blockCommand(ctx context.Context, name string, args ...string) (string, err
 	return blockCommandFD(ctx, nil, name, args...)
 }
 
+type haProbeKey struct{}
+
+func haProbeContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, haProbeKey{}, true)
+}
+
+// Restrict cancellation to the reports used by the HA stream monitor. In
+// particular, neither lvm nor drbdsetup is read-only in general.
+func haProbeReport(name string, args []string) bool {
+	switch name {
+	case "lvs":
+		return true
+	case "lvm":
+		return len(args) > 0 && args[0] == "vgs"
+	case "drbdsetup":
+		return len(args) > 0 && (args[0] == "show" || args[0] == "events2")
+	}
+	return false
+}
+
 func blockCommandFD(ctx context.Context, pin *os.File, name string, args ...string) (string, error) {
 	path, err := exec.LookPath(name)
 	if err != nil {
@@ -33,15 +54,26 @@ func blockCommandFD(ctx context.Context, pin *os.File, name string, args ...stri
 	}
 	// LVM closes inherited descriptors on entry. Keep a waiting shell as
 	// their owner even if the runner dies. The explicit exit prevents tail
-	// exec; no arguments are interpolated into shell code. Check cancellation
-	// before launch, but never kill the waiter out from under a running tool.
+	// exec; no arguments are interpolated into shell code.
 	cmd := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c", `"$@"; exit $?`, "srv-block", path}, args...)...)
-	cmd.Cancel = nil
+	probe := pin == nil && ctx.Value(haProbeKey{}) == true && haProbeReport(name, args)
+	if probe {
+		// Killing only the waiter would leave the report running with open
+		// output pipes. Output waits for the waiter and drains both pipes.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return unix.Kill(-cmd.Process.Pid, unix.SIGKILL) }
+	} else {
+		// Never interrupt an in-flight mutation or its lock holder.
+		cmd.Cancel = nil
+	}
 	if pin != nil {
 		cmd.ExtraFiles = []*os.File{pin}
 	}
 	storage.InheritLocks(ctx, cmd)
 	out, err := cmd.Output()
+	if probe && ctx.Err() != nil {
+		return "", context.Cause(ctx)
+	}
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {

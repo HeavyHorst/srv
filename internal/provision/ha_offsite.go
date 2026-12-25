@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"reflect"
 	"time"
 
 	"github.com/google/uuid"
 	"srv/internal/model"
 	"srv/internal/offsite"
+	"srv/internal/storage"
 	"srv/internal/vmrunner"
 )
 
@@ -117,9 +119,10 @@ func (p *Provisioner) haBackupOwner(ctx context.Context, expected model.Instance
 	return &haCapture{runner: r, q: q, inst: inst, policy: policy}, nil
 }
 
-// The caller already holds the instance lock. Never reacquire it from the
-// store callback. Until guest coordination is available, only probe the owner.
-func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze []string, s *offsite.Store, storeID string, opts offsite.CreateOptions, use func(context.Context) error) (offsite.Info, error) {
+var ErrHAPublishReceipt = errors.New("could not finalize the local HA publication receipt; check the receipt before retrying")
+
+// The caller already holds the instance lock. Never reacquire it from the store callback.
+func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze []string, s *offsite.Store, storeID string, opts offsite.CreateOptions) (offsite.Info, error) {
 	if opts.Slot != 0 {
 		if err := h.checkPolicy(opts.PolicyHash); err != nil {
 			return offsite.Info{}, OffsiteBlocked{err}
@@ -131,9 +134,7 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 			return h.capture(ctx, save)
 		})
 	}
-	r, ok := p.vmRunner.(interface {
-		LiveBackup(context.Context, vmrunner.HALiveBackup, func(context.Context) error) error
-	})
+	r, ok := p.vmRunner.(liveHARunner)
 	if !ok || storeID == "" {
 		return offsite.Info{}, OffsiteBlocked{errors.New("live HA backup requires an initialized store and compatible runner")}
 	}
@@ -144,20 +145,78 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 	if err := r.LiveBackup(ctx, b, nil); err != nil {
 		return offsite.Info{}, OffsiteBlocked{errors.New("runner cannot confirm synchronized live HA owner")}
 	}
-	if use == nil {
-		return offsite.Info{}, OffsiteBlocked{errors.New("live HA owner verified; coordinated freeze unavailable")}
+	if err := checkHAHook(freeze); err != nil {
+		return offsite.Info{}, OffsiteBlocked{err}
 	}
-	return s.CreateFullSeries(ctx, h.inst.Name, storeID, opts, func(info offsite.Info, _ offsite.SaveDisk) (json.RawMessage, error) {
+	checkOwner := func(ctx context.Context) error {
 		current, err := p.haBackupOwner(ctx, h.inst, freeze)
 		if err != nil || current == nil || current.owner == nil || *current.owner != b.Owner || !reflect.DeepEqual(current.q, b.Binding) {
-			return nil, errors.New("live HA owner changed while waiting for store")
+			return errors.New("live HA owner changed during backup")
 		}
-		b.ManifestID = info.ID
-		if err := r.LiveBackup(ctx, b, use); err != nil {
+		if b.Slot != 0 {
+			return current.checkPolicy(b.PolicyHash)
+		}
+		return nil
+	}
+	var captured time.Time
+	var publishing bool
+	journal := p.haPublishReceipt(storeID, opts.SeriesID)
+	opts.Live = &offsite.LivePublication{
+		CapturedAt: func() time.Time { return captured },
+		BeforePublish: func(ctx context.Context, info offsite.Info) error {
+			if captured.IsZero() || !info.CreatedAt.Equal(captured) || info.ID != b.ManifestID || info.InstanceID != h.inst.ID || info.SeriesID != b.SeriesID || info.PolicyHash != b.PolicyHash || info.Slot != b.Slot {
+				return errors.New("HA manifest does not match the completed capture")
+			}
+			f, err := os.OpenFile(journal, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err != nil {
+				return err
+			}
+			publishing = true
+			err = json.NewEncoder(f).Encode(struct {
+				vmrunner.HALiveBackup
+				Captured time.Time
+			}{b, captured})
+			if err := errors.Join(err, f.Sync(), f.Close(), storage.SyncPath(p.cfg.StateDir())); err != nil {
+				return err
+			}
+			if err := checkOwner(ctx); err != nil {
+				return err
+			}
+			probe := b
+			probe.ManifestID = ""
+			return r.LiveBackup(ctx, probe, nil)
+		},
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	info, err := s.CreateFullSeries(ctx, h.inst.Name, storeID, opts, func(info offsite.Info, save offsite.SaveDisk) (json.RawMessage, error) {
+		if err := checkOwner(ctx); err != nil {
 			return nil, err
 		}
-		return nil, errors.New("live HA reservation is not a captured backup")
+		b.ManifestID = info.ID
+		var streamed time.Time
+		at, err := CaptureHALive(ctx, r, b, h.inst.GuestMAC, freeze, func(at time.Time, src io.Reader) error {
+			// A stalled store may be blocked inside Put, not reading the runner.
+			timer := time.AfterFunc(time.Until(at.Add(vmrunner.HAStreamTimeout)), cancel)
+			defer timer.Stop()
+			streamed = at
+			return h.saveDisks(ctx, src, save)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if at.IsZero() || !at.Equal(streamed) {
+			return nil, errors.New("missing HA stream completion")
+		}
+		captured = at
+		return h.metadata(at)
 	})
+	if publishing && !errors.Is(err, offsite.ErrPublishUnknown) {
+		if cleanup := errors.Join(os.Remove(journal), storage.SyncPath(p.cfg.StateDir())); cleanup != nil {
+			err = errors.Join(err, ErrHAPublishReceipt, cleanup)
+		}
+	}
+	return info, err
 }
 
 // HABackupBinding identifies the configured series even for a running guest.
@@ -187,7 +246,17 @@ func (h *haCapture) checkPolicy(hash string) error {
 }
 
 func (h *haCapture) capture(ctx context.Context, save offsite.SaveDisk) (json.RawMessage, error) {
-	m := portableManifestFromInstance(time.Now().UTC(), h.inst)
+	metadata, err := h.metadata(time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	return metadata, h.runner.BackupHA(ctx, h.q, func(src io.Reader) error {
+		return h.saveDisks(ctx, src, save)
+	})
+}
+
+func (h *haCapture) metadata(at time.Time) (json.RawMessage, error) {
+	m := portableManifestFromInstance(at, h.inst)
 	// The backup is a portable copy, not an authorization to reuse the
 	// network identity or any local backing LV, even on an older importer.
 	m.Version, m.ManagedRoot = 6, false
@@ -203,20 +272,18 @@ func (h *haCapture) capture(ctx context.Context, save offsite.SaveDisk) (json.Ra
 	if err != nil {
 		return nil, err
 	}
-	if err := ValidateOffsite(metadata); err != nil {
-		return nil, err
-	}
-	err = h.runner.BackupHA(ctx, h.q, func(src io.Reader) error {
-		for i, disk := range h.q.Disks {
-			size := h.q.Set.Sizes[i]
-			if err := save(offsiteKey(h.inst, disk.ID), size, func(_ context.Context, w io.Writer) error {
-				_, err := io.CopyN(w, src, size)
-				return err
-			}); err != nil {
-				return err
-			}
+	return metadata, ValidateOffsite(metadata)
+}
+
+func (h *haCapture) saveDisks(ctx context.Context, src io.Reader, save offsite.SaveDisk) error {
+	for i, disk := range h.q.Disks {
+		size := h.q.Set.Sizes[i]
+		if err := save(offsiteKey(h.inst, disk.ID), size, func(_ context.Context, w io.Writer) error {
+			_, err := io.CopyN(w, src, size)
+			return err
+		}); err != nil {
+			return err
 		}
-		return ctx.Err()
-	})
-	return metadata, err
+	}
+	return ctx.Err()
 }

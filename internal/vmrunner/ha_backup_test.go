@@ -166,7 +166,8 @@ func TestHACaptureExchange(t *testing.T) {
 			c := receiptHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rc := http.NewResponseController(w)
 				d := json.NewDecoder(r.Body)
-				if rc.EnableFullDuplex() != nil || d.Decode(new(HALiveBackup)) != nil {
+				var req haCaptureRequest
+				if rc.EnableFullDuplex() != nil || d.Decode(&req) != nil || req.Stream {
 					t.Error("no duplex request")
 					return
 				}
@@ -175,7 +176,7 @@ func TestHACaptureExchange(t *testing.T) {
 					respondError(w, 409, errors.New("busy"))
 					return
 				}
-				cut := haCut{Step: "freeze", Manifest: b.ManifestID, Nonce: uuid.NewString(), Expires: limit}
+				cut := haCut{Step: "freeze", JobID: b.JobID, Manifest: b.ManifestID, Nonce: req.Nonce, Expires: limit}
 				if mode == "foreign" {
 					cut.Manifest = uuid.NewString()
 				}
@@ -235,7 +236,7 @@ func TestHACaptureExchange(t *testing.T) {
 					}
 					return nil
 				}, nil
-			})
+			}, nil)
 			if frozen != thawed || frozen != (mode != "reject" && mode != "foreign" && mode != "expired" && mode != "overlong" && mode != "freeze-failed") ||
 				(err == nil) != (mode == "ok") || at.IsZero() != (err != nil) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				t.Fatal(at, err, frozen, thawed, ctx.Err())
@@ -267,7 +268,7 @@ func TestHACaptureJournal(t *testing.T) {
 					t.Fatal(step, got.Phase, got.Expires, cut.Expires)
 				}
 				return lost
-			}, limit)
+			}, limit, nil)
 			if !errors.Is(err, lost) {
 				t.Fatal(err)
 			}

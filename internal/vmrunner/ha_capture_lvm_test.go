@@ -2,11 +2,15 @@ package vmrunner
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
@@ -56,7 +60,7 @@ func captureLVMFixture(t *testing.T, pool string) (*haBackupIntent, []haCaptureD
 		identity := "LVM-" + vg + strings.ReplaceAll(id, "-", "")
 		c := blockClaim{Target: target, Identity: "dm/uuid:" + identity, SnapshotToken: strings.TrimPrefix(b.Origins[i].Snapshot, "srv-"), Block: BlockVolume{Storage: "fast", SizeBytes: 64 << 20, Token: fmt.Sprintf("ha-%d", i)}}
 		disks = append(disks, haCaptureDisk{origin: c})
-		inventory = append(inventory, fmt.Sprintf("%s:2:srv-ha-%d:%s:%s:67108864:%s::", captureVG, i, id, pool, attr))
+		inventory = append(inventory, fmt.Sprintf("%s:2:srv-ha-%d:%s:%s:67108864:%s::srv.ha-%d,srv.request.test:", captureVG, i, id, pool, attr, i))
 		maps = append(maps, fmt.Sprintf("vg-srv--ha--%d:%s:L--w", i, identity))
 		status := "0 131072 linear"
 		if pool != "" {
@@ -98,7 +102,7 @@ func TestHACaptureCapacity(t *testing.T) {
 			} else {
 				for key, value := range map[string]string{
 					"DATA": "38", "META": "94",
-					"INVENTORY": strings.ReplaceAll(os.Getenv("INVENTORY"), ":2:", ":3:") + "\n" + captureVG + ":3:resync:" + captureID + ":thin:134217728:Vwi-aotz--::",
+					"INVENTORY": strings.ReplaceAll(os.Getenv("INVENTORY"), ":2:", ":3:") + "\n" + captureVG + ":3:resync:" + captureID + ":thin:134217728:Vwi-aotz--:::",
 				} {
 					old := os.Getenv(key)
 					t.Setenv(key, value)
@@ -128,7 +132,7 @@ func TestHACaptureCapacity(t *testing.T) {
 				t.Fatal("trusted allocation receipt without LV")
 			}
 			if pool == "" {
-				t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INVENTORY"), ":2:", ":3:")+"\n"+captureVG+":3:"+name+":"+captureID+"::121634816:-wi-ao----::")
+				t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INVENTORY"), ":2:", ":3:")+"\n"+captureVG+":3:"+name+":"+captureID+"::121634816:-wi-ao----:::")
 				if err := check(); err != nil {
 					t.Fatal("double-charged allocated extents", err)
 				}
@@ -204,7 +208,7 @@ func TestHACaptureRefusesUnsafeCleanup(t *testing.T) {
 		t.Fatal("ignored leftover COW mapper")
 	}
 	t.Setenv("MAPS", maps)
-	t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INVENTORY"), ":2:", ":3:")+"\n"+captureVG+":3:"+o.Snapshot+":"+captureID+":thin:67108864:Vri-a-tz--::")
+	t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INVENTORY"), ":2:", ":3:")+"\n"+captureVG+":3:"+o.Snapshot+":"+captureID+":thin:67108864:Vri-a-tz--:::")
 	if err := verifyHAOrigins(t.Context(), disks); err == nil {
 		t.Fatal("adopted ambiguous creation")
 	}
@@ -252,6 +256,134 @@ func TestHACaptureOriginRestoration(t *testing.T) {
 			t.Setenv("TARGET1", "0 131072 snapshot-origin")
 			if err := closeHASnapshots(pins); err == nil || !strings.Contains(err.Error(), "srv-ha-1") {
 				t.Fatal("missed damaged second origin", err)
+			}
+		})
+	}
+}
+
+type haCaptureReader struct {
+	io.Reader
+	closed chan struct{}
+}
+
+func (p haCaptureReader) Close() error { close(p.closed); return nil }
+
+func TestHACaptureConcurrentPools(t *testing.T) {
+	for _, mode := range []string{"ok", "cancel", "claimed", "foreign-fence"} {
+		t.Run(mode, func(t *testing.T) {
+			b, disks := captureLVMFixture(t, "thin")
+			d := testDRBD(t, 0)
+			d.live, d.h.Data[0].Pool = true, "fast"
+			d.lvs, d.set.Sizes = d.lvs[:1], d.set.Sizes[:1]
+			b.guard, b.Origins = &d, b.Origins[:1]
+			disk := disks[0]
+			disk.origin.Block.Token = "ha-" + d.set.ResourceID + "-0"
+			d.lvs[0] = haLV{Path: "/dev/" + disk.origin.lv(), UUID: disk.receipt.UUID, Size: disk.origin.Block.SizeBytes}
+			for _, key := range []string{"INVENTORY", "STATUS"} {
+				t.Setenv(key, strings.ReplaceAll(os.Getenv(key), "srv-ha-0", "srv-"+disk.origin.Block.Token))
+			}
+			t.Setenv("MAPS", strings.ReplaceAll(os.Getenv("MAPS"), "srv--ha--0", "srv--"+strings.ReplaceAll(disk.origin.Block.Token, "-", "--")))
+			root := t.TempDir()
+			journal := filepath.Join(d.dir, "backup-v1.json")
+			const target = "vg/thin"
+			policy := blockPolicy{Pools: map[string]string{"fast": target, "alias": target, "bulk": "other"}}
+			dir := t.TempDir()
+			claimsPath := filepath.Join(dir, "claims.json")
+			if err := atomicColdJSON(claimsPath, blockClaims{}, 0600); err != nil {
+				t.Fatal(err)
+			}
+			r := blockRegistry{dir, func(bool) (blockPolicy, blockClaims, error) {
+				var claims blockClaims
+				data, err := os.ReadFile(claimsPath)
+				if err == nil {
+					err = json.Unmarshal(data, &claims)
+				}
+				return policy, claims, err
+			}}
+			reader := haCaptureReader{strings.NewReader("data"), make(chan struct{})}
+			cut := func(context.Context, func(context.Context) ([]pinnedSnapshot, error)) error {
+				disk.receipt.SnapshotUUID = captureID
+				b.disks = []haCaptureDisk{disk}
+				b.pins = []pinnedSnapshot{{file: reader}}
+				return atomicColdJSON(journal, b, 0600)
+			}
+			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			upload, cancel := context.WithCancel(ctx)
+			defer cancel()
+			streaming, resume := make(chan struct{}), make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- r.runHACapture(upload, root, b, cut, func() error {
+					close(streaming)
+					select {
+					case <-resume:
+						return nil
+					case <-upload.Done():
+						return upload.Err()
+					}
+				})
+			}()
+			select {
+			case <-streaming:
+			case err := <-done:
+				t.Fatal("no stream", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			lock, err := lockHADir(ctx, root)
+			if err != nil {
+				t.Fatal("HA root locked during upload", err)
+			}
+			defer lock.Close()
+			if err := r.reserveCapacity(ctx, "bulk", &HAInventory{}); err != nil {
+				t.Fatal("independent pool blocked", err)
+			}
+			if err := r.reserveCapacity(ctx, "alias", &HAInventory{}); err == nil || !strings.Contains(err.Error(), "HA capture fence") {
+				t.Fatal("same pool not fenced", err)
+			}
+			// Another cleanup holds the registry as the stream ends. Readers
+			// must close now, but removal must wait and reload the new claims.
+			err = r.withLock(ctx, unix.LOCK_EX, false, func(context.Context, blockPolicy, blockClaims) error {
+				if mode == "cancel" {
+					cancel()
+				} else {
+					close(resume)
+				}
+				select {
+				case <-reader.closed:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				if _, err := os.Stat(os.Getenv("LOG")); !os.IsNotExist(err) || checkHAPoolFence(r.dir, target) == nil {
+					return errors.New("premature teardown")
+				}
+				switch mode {
+				case "claimed":
+					id := "dm/uuid:LVM-" + disk.receipt.VG + strings.ReplaceAll(captureID, "-", "")
+					return atomicColdJSON(claimsPath, blockClaims{"other": {Name: "other", Identity: id}}, 0600)
+				case "foreign-fence":
+					return atomicColdJSON(haPoolFence(r.dir, target), haPoolReservation{target, journal, uuid.NewString()}, 0600)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err = <-done:
+			case <-ctx.Done():
+				t.Fatal("teardown blocked", ctx.Err())
+			}
+			log, readErr := os.ReadFile(os.Getenv("LOG"))
+			_, journalErr := os.Stat(journal)
+			fenced := checkHAPoolFence(r.dir, target) != nil
+			if mode == "claimed" || mode == "foreign-fence" {
+				if err == nil || !os.IsNotExist(readErr) || !fenced || journalErr != nil {
+					t.Fatal("unsafe cleanup", err, string(log), fenced, journalErr)
+				}
+			} else if (err == nil) != (mode == "ok") || mode == "cancel" && !errors.Is(err, context.Canceled) || strings.Count(string(log), "remove") != 1 || fenced || !os.IsNotExist(journalErr) {
+				t.Fatal("incomplete cleanup", err, string(log), fenced, journalErr)
 			}
 		})
 	}

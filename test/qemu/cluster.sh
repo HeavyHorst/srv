@@ -211,7 +211,7 @@ EOF
     if [ ! -d /disk/srv-block ]; then
         vgcreate vg /dev/vdb
         pool_size=384M
-        if [ "$transport" = directory ] && [ "$1" = b ]; then pool_size=768M; fi
+        if [ -f /restore-mode ] && [ "$1" = b ]; then pool_size=768M; fi
         if [ -f /benchmark-large ]; then pool_size=10G; fi
         lvcreate --type thin-pool -L "$pool_size" -n pool vg
         mkdir -m 700 /disk/srv-block
@@ -280,7 +280,7 @@ start_srv() {
 }
 start_srv "$1"
 echo NODE-UP
-live_backup_test() {
+install_ha_hook() {
     cat >/run/ha-hook <<'EOF'
 #!/bin/sh
 test "$2" = --ha-v1 || exit 1
@@ -298,8 +298,16 @@ fi
 exec /bin/busybox nc "$1" 7000
 EOF
     chmod 700 /run/ha-hook
+}
+live_backup_test() {
+    install_ha_hook
     HA_BACKUP_STORE="${action#* }" HA_BACKUP_MODE="$1" HA_RUNNER_PID="$runner" \
         /front.test -test.v -test.run '^TestHALiveBackupReservation$' -test.timeout=120s
+}
+capture_inventory() {
+    lvs -a --noheadings -o lv_name,lv_uuid,lv_tags vg >/run/ha-devices
+    dmsetup info -c --noheadings -o name,uuid >>/run/ha-devices
+    sort /run/ha-devices
 }
 origin_lv() {
     # Matrix origins have distinct sizes. Ignore retained snapshots and
@@ -700,18 +708,26 @@ EOF
             fi
             start_srv "$1" ;;
         ha-policy)
-            echo '{"default":"hourly","overrides":{"beta":"exclude","recovered":"exclude"},"policies":{"hourly":{"store":"shared","every_hours":1,"keep_days":30,"restore_test_days":7}}}' >/etc/srv/policies.tmp
+            echo '{"default":"hourly","overrides":{"beta":"exclude","recovered":"exclude","livecopy":"exclude"},"policies":{"hourly":{"store":"shared","every_hours":1,"keep_days":30,"restore_test_days":7}}}' >/etc/srv/policies.tmp
             chmod 600 /etc/srv/policies.tmp
             mv /etc/srv/policies.tmp /etc/srv/backup-policies.json ;;
-        ha-restore)
+        ha-restore\ *|ha-restore-stream\ *)
+            restored=/disk/data/instances/${action#* }
+            test "$(stat -c %s "$restored/disk/rootfs.img")" = $((80 << 20))
+            test "$(stat -c %s "$restored/volumes/db/data.img")" = $((16 << 20))
             for image in disk/rootfs.img volumes/db/data.img; do
                 # debugfs skips journal replay. A hard power cut can leave
                 # acknowledged ext4 metadata in the journal on either disk.
-                cp "/disk/data/instances/recovered/$image" /disk/restore-check.img
+                cp "$restored/$image" /disk/restore-check.img
                 e2fsck -p -E journal_only /disk/restore-check.img || test "$?" = 1
                 debugfs -R 'cat /ledger' /disk/restore-check.img >/run/ledger
-                rm /disk/restore-check.img
                 echo HA-RESTORED "$(sha256sum /run/ledger)"
+                if [ "${action%% *}" = ha-restore-stream ]; then
+                    debugfs -R 'cat /stream-probe' /disk/restore-check.img >/run/stream-probe
+                    test "$(stat -c %s /run/stream-probe)" = 4096
+                    echo HA-STREAM-RESTORED "$(sha256sum /run/stream-probe)"
+                fi
+                rm /disk/restore-check.img
             done ;;
         ha-marker\ *)
             args=${action#ha-marker }
@@ -719,7 +735,31 @@ EOF
         ha-freeze)
             kill -STOP "$daemon"
             timeout 3 sh -c 'until grep -q "^State:.*T (stopped)" "/proc/$1/status"; do sleep .01; done' sh "$daemon" ;;
-        shared-store|shared-store\ *|disk-only-store\ *|full-store\ *|ha-probe-store\ *)
+        ha-live-before\ *)
+            install_ha_hook
+            echo "${action#* }" >/run/ha-guest
+            capture_inventory >/run/ha-before ;;
+        ha-stream-before|ha-stream-during\ *|ha-stream-after)
+            port=7008
+            if [ "$action" = ha-stream-after ]; then port=7009; fi
+            if [ "${action%% *}" = ha-stream-during ]; then
+                intent=/disk/data/jailer/.ha-v1/${action#* }/backup-v1.json
+                grep -q '"Phase":"streaming"' "$intent"
+            fi
+            timeout 10 nc "$(cat /run/ha-guest)" "$port" </dev/null
+            if [ "${action%% *}" = ha-stream-during ]; then
+                grep -q '"Phase":"streaming"' "$intent"
+            fi ;;
+        ha-live-clean\ *)
+            args=${action#* }
+            # A failed upload closes the stream before runner cleanup completes.
+            timeout 15 sh -ec 'while [ -e "$1" ]; do sleep .05; done' sh "/disk/data/jailer/.ha-v1/${args%% *}/backup-v1.json"
+            capture_inventory >/run/ha-after
+            cmp /run/ha-before /run/ha-after
+            for port in 7004 7007; do
+                test "$(timeout 5 nc "$(cat /run/ha-guest)" "$port" </dev/null)" = "WRITTEN ${args#* }"
+            done ;;
+        shared-store|shared-store\ *|disk-only-store\ *|full-store\ *|ha-probe-store\ *|ha-live-store\ *|ha-witness-store\ *)
             echo "$1" >/run/backup-host
             settings=
             if [ "$action" != shared-store ]; then
@@ -730,6 +770,12 @@ EOF
                 disk-only-store\ *) dump= ;;
                 ha-probe-store\ *)
                     settings="$settings\"freeze_command\":[\"/bin/touch\",\"/run/unexpected-freeze\"],"
+                    dump=',"dump_command":["/bin/touch","/run/unexpected-dump"]' ;;
+                ha-live-store\ *)
+                    settings="$settings\"freeze_command\":[\"/run/ha-hook\",\"$(cat /run/ha-guest)\",\"--ha-v1\"],"
+                    dump= ;;
+                ha-witness-store\ *)
+                    settings="$settings\"freeze_command\":[\"/bin/sh\",\"-c\",\"touch /run/unexpected-freeze\",\"--ha-v1\"],"
                     dump=',"dump_command":["/bin/touch","/run/unexpected-dump"]' ;;
                 full-store\ *) settings="$settings\"image_mode\":\"full\"," ;;
             esac

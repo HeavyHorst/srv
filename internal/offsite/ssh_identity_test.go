@@ -15,6 +15,27 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func testSSHClient(t *testing.T, handler gssh.Handler) *sshObjects {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	server := &gssh.Server{HostSigners: []gssh.Signer{signer}, Handler: handler}
+	go server.Serve(ln)
+	t.Cleanup(func() { server.Close() })
+	return &sshObjects{name: "vault", addr: ln.Addr().String(), config: &ssh.ClientConfig{User: "full", HostKeyCallback: ssh.FixedHostKey(signer.PublicKey())}}
+}
+
 func TestSSHIdentityAndRestoreTestRoles(t *testing.T) {
 	ctx, dir, series := t.Context(), t.TempDir(), gcVM(2)
 	if err := os.Chmod(dir, 0700); err != nil {
@@ -30,20 +51,7 @@ func TestSSHIdentityAndRestoreTestRoles(t *testing.T) {
 		t.Fatal(err)
 	}
 	latest := maintenanceGeneration(t, local, "destination", series, "daily", 0, 2)
-	_, key, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := ssh.NewSignerFromKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	server := &gssh.Server{HostSigners: []gssh.Signer{signer}, Handler: func(sess gssh.Session) {
+	client := testSSHClient(t, func(sess gssh.Session) {
 		if sess.User() == "legacy" {
 			if sess.RawCommand() != "srv-store-v1 vault observe" {
 				t.Errorf("unexpected fallback: %s", sess.RawCommand())
@@ -54,14 +62,11 @@ func TestSSHIdentityAndRestoreTestRoles(t *testing.T) {
 		if err := serveSSH(ctx, "vault", dir, sess.User(), sess.RawCommand(), sess, sess); err != nil {
 			sess.Exit(1)
 		}
-	}}
-	go server.Serve(ln)
-	defer server.Close()
+	})
 	remote, err := Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &sshObjects{name: "vault", addr: ln.Addr().String(), config: &ssh.ClientConfig{User: "full", HostKeyCallback: ssh.FixedHostKey(signer.PublicKey())}}
 	remote.objects = client
 	unlock, err := local.Lock(ctx)
 	if err != nil {

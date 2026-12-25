@@ -47,6 +47,12 @@ func (r *haStreamRunner) BackupHA(_ context.Context, q vmrunner.HARequest, consu
 type liveBackupRunner struct {
 	*bootReportRunner
 	requests []vmrunner.HALiveBackup
+	capture  func() error
+}
+
+func (r *liveBackupRunner) CaptureHA(_ context.Context, b vmrunner.HALiveBackup, _ func(context.Context) (func() error, error), _ func(time.Time, io.Reader) error) (time.Time, error) {
+	r.requests = append(r.requests, b)
+	return time.Time{}, r.capture()
 }
 
 func (r *liveBackupRunner) LiveBackup(ctx context.Context, b vmrunner.HALiveBackup, use func(context.Context) error) error {
@@ -85,24 +91,25 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 	}
 	opts := offsite.CreateOptions{JobID: uuid.NewString()}
 	freeze := []string{"/bin/false"}
-	if _, err := p.CreateOffsite(ctx, vm, freeze, s, cfg.StoreID, opts); err == nil || !strings.Contains(err.Error(), "coordinated freeze unavailable") {
+	if _, err := p.CreateOffsite(ctx, vm, freeze, s, cfg.StoreID, opts); err == nil || !strings.Contains(err.Error(), "--ha-v1") {
 		t.Fatal("live path not gated", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
 		t.Fatal("probe reached store or reserved")
 	}
+	freeze = []string{"/bin/sh", "-c", `read op job session rest; echo "READY $job $session"; read command`, "--ha-v1"}
 	h, err := p.haBackupOwner(ctx, vm, freeze)
 	if err != nil || h == nil || h.owner == nil {
 		t.Fatal(err)
 	}
 	stop := errors.New("stop before freeze")
-	use := func(context.Context) error {
+	r.capture = func() error {
 		if _, err := os.Stat(marker); err != nil {
 			t.Fatal("reservation before dump", err)
 		}
 		return stop
 	}
-	if _, err := p.createHAOffsite(ctx, h, freeze, s, uuid.NewString(), opts, use); err == nil || len(r.requests) != 2 {
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, uuid.NewString(), opts); err == nil || len(r.requests) != 2 {
 		t.Fatal("foreign store accepted", err)
 	}
 	noDump := func() {
@@ -112,12 +119,25 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 		}
 	}
 	noDump()
+	// Even a partial receipt after a crash blocks a second manual attempt.
+	journal := filepath.Join(p.cfg.StateDir(), "ha-publish-"+offsiteScope(cfg.StoreID, vm.BackupSeries())+".json")
+	if err := os.WriteFile(journal, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.requests = nil
+	if _, err := p.CreateOffsite(ctx, vm, freeze, s, cfg.StoreID, opts); !errors.As(err, new(OffsiteBlocked)) || len(r.requests) != 0 {
+		t.Fatal("unresolved publication allowed a new attempt", err)
+	}
+	noDump()
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
 	identity := filepath.Join(cfg.Directory, "srv-series-v1")
 	if err := os.WriteFile(identity, []byte(uuid.NewString()), 0600); err != nil {
 		t.Fatal(err)
 	}
 	r.requests = nil
-	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts, use); err == nil || !strings.Contains(err.Error(), "store identity mismatch") || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts); err == nil || !strings.Contains(err.Error(), "store identity mismatch") || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
 		t.Fatal("replaced store marker accepted", err)
 	}
 	noDump()
@@ -125,7 +145,7 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 		t.Fatal(err)
 	}
 	r.requests = nil
-	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts, use); !errors.Is(err, stop) || len(r.requests) != 2 {
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts); !errors.Is(err, stop) || len(r.requests) != 2 {
 		t.Fatal("reservation missing", err)
 	}
 	b := r.requests[1]
@@ -155,32 +175,28 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 	}
 	h.policy = opts.PolicyHash
 	r.requests = nil
-	if replay, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts, use); err != nil || replay.ID != first.ID || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
+	if replay, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts); err != nil || replay.ID != first.ID || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
 		t.Fatal("live slot replay", replay, err)
 	}
 	noDump()
 	r.requests = nil
 	conflict := opts
 	conflict.PolicyHash = strings.Repeat("b", 64)
-	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, conflict, use); err == nil || len(r.requests) != 0 {
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, conflict); err == nil || len(r.requests) != 0 {
 		t.Fatal("changed HA policy reached runner", err)
 	}
 	noDump()
 	h.policy = conflict.PolicyHash
-	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, conflict, use); !errors.Is(err, offsite.ErrSlotConflict) || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, conflict); !errors.Is(err, offsite.ErrSlotConflict) || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
 		t.Fatal("published slot policy conflict", err)
 	}
 	noDump()
 	h.policy = opts.PolicyHash
 	opts.Slot++
 	r.requests = nil
-	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts, use); !errors.Is(err, stop) || len(r.requests) != 2 {
-		t.Fatal("fresh slot reservation missing", err)
-	}
-	for i, req := range r.requests {
-		if req.Slot != opts.Slot || req.PolicyHash != opts.PolicyHash || (req.ManifestID == "") != (i == 0) || req.ManifestID == first.ID {
-			t.Fatal("lost scheduled backup binding", req)
-		}
+	// The durable VM binding still has policy "none", unlike the synthetic slot.
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts); err == nil || !strings.Contains(err.Error(), "policy changed") || len(r.requests) != 1 {
+		t.Fatal("fresh slot accepted a stale policy", err)
 	}
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
@@ -190,7 +206,7 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 		t.Fatal(err)
 	}
 	r.requests = nil
-	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts, use); err == nil || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts); err == nil || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
 		t.Fatal("stale start reached reservation", err)
 	}
 	if rows, err := s.List(ctx, name); err != nil || len(rows) != 1 || rows[0].ID != first.ID {

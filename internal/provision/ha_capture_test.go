@@ -55,7 +55,7 @@ if [ "$1" != early-thaw ]; then echo "THAWED $a $b $thaw"; fi
 			}
 			if mode == "legacy" {
 				for _, argv := range [][]string{{hook}, {hook, "helper --ha-v1"}, {hook, "--ha-v1-watchdog"}} {
-					if _, err := CaptureHALive(t.Context(), nil, b, mac, argv); err == nil || !strings.Contains(err.Error(), "--ha-v1") {
+					if _, err := CaptureHALive(t.Context(), nil, b, mac, argv, nil); err == nil || !strings.Contains(err.Error(), "--ha-v1") {
 						t.Fatal(argv, err)
 					}
 				}
@@ -72,7 +72,8 @@ if [ "$1" != early-thaw ]; then echo "THAWED $a $b $thaw"; fi
 			s := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rc := http.NewResponseController(w)
 				d := json.NewDecoder(r.Body)
-				if rc.EnableFullDuplex() != nil || d.Decode(new(vmrunner.HALiveBackup)) != nil {
+				var request struct{ JobID, Nonce string }
+				if rc.EnableFullDuplex() != nil || d.Decode(&request) != nil || request.JobID != b.JobID || uuid.Validate(request.Nonce) != nil {
 					t.Error("missing duplex request")
 					return
 				}
@@ -80,7 +81,10 @@ if [ "$1" != early-thaw ]; then echo "THAWED $a $b $thaw"; fi
 				if mode == "deadline" {
 					limit = time.Now().UTC().Add(250 * time.Millisecond)
 				}
-				cut := map[string]any{"Step": "freeze", "Expires": limit, "Nonce": uuid.NewString(), "Manifest": b.ManifestID}
+				cut := struct {
+					Step, JobID, Manifest, Nonce string
+					Expires, Captured            time.Time
+				}{"freeze", request.JobID, b.ManifestID, request.Nonce, limit, time.Time{}}
 				e := json.NewEncoder(w)
 				e.Encode(cut)
 				rc.Flush()
@@ -90,11 +94,11 @@ if [ "$1" != early-thaw ]; then echo "THAWED $a $b $thaw"; fi
 				if mode != "ok" && mode != "early-thaw" {
 					t.Error("unexpected snapshot request")
 				}
-				cut["Step"], cut["Captured"] = "thaw", time.Now().UTC()
+				cut.Step, cut.Captured = "thaw", time.Now().UTC()
 				e.Encode(cut)
 				rc.Flush()
 				if d.Decode(new(any)) == nil {
-					cut["Step"] = "released"
+					cut.Step = "released"
 					e.Encode(cut)
 				}
 			})}
@@ -113,7 +117,7 @@ if [ "$1" != early-thaw ]; then echo "THAWED $a $b $thaw"; fi
 					}
 				}()
 			}
-			at, err := CaptureHALive(ctx, vmrunner.NewClient(socket), b, mac, []string{hook, mode, "--ha-v1"})
+			at, err := CaptureHALive(ctx, vmrunner.NewClient(socket), b, mac, []string{hook, mode, "--ha-v1"}, nil)
 			if (err == nil) != (mode == "ok") || at.IsZero() != (err != nil) || errors.Is(ctx.Err(), context.DeadlineExceeded) ||
 				errors.Is(err, ErrThawUnconfirmed) != (mode == "early-thaw") || mode == "cancel" && !errors.Is(err, context.Canceled) ||
 				mode == "deadline" && !errors.Is(err, context.DeadlineExceeded) {

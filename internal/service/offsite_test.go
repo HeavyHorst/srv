@@ -289,6 +289,21 @@ func TestOffsiteThawWarning(t *testing.T) {
 }
 
 func TestOffsitePostCommitFailure(t *testing.T) {
+	for _, lockErr := range []error{nil, offsite.ErrUnlock} {
+		r := backupResult{Action: "create"}
+		r.finish(r.created(offsite.Info{ID: "pending-id"}, errors.Join(offsite.ErrPublishUnknown, errors.New("secret-url"), lockErr)))
+		if r.Status != "failed" || r.ID != "pending-id" || r.Backup != nil || !strings.Contains(r.Error, "unconfirmed") || strings.Contains(r.Error, "committed") || strings.Contains(r.Error, "secret-url") || strings.Contains(r.Error, "store lock") != (lockErr != nil) {
+			t.Fatal(r)
+		}
+		r = backupResult{Action: "create"}
+		r.finish(r.created(offsite.Info{ID: "committed-id"}, errors.Join(provision.ErrHAPublishReceipt, errors.New("private-path"), lockErr)))
+		res, err := r.render(outputFormatText)
+		if err == nil || r.Status != "failed" || r.Backup == nil || !strings.Contains(res.stdout, "backup-id: committed-id") ||
+			!strings.Contains(res.stderr, "backup committed") || !strings.Contains(res.stderr, "publication receipt") ||
+			strings.Contains(res.stderr, "full scan") || strings.Contains(res.stdout+res.stderr, "private-path") || strings.Contains(res.stderr, "store lock") != (lockErr != nil) {
+			t.Fatal(res, err)
+		}
+	}
 	r := backupResult{Action: "create"}
 	r.finish(r.created(offsite.Info{ID: "committed-id"}, errors.New("secret-url")))
 	res, err := r.render(outputFormatText)

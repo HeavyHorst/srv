@@ -1,7 +1,9 @@
 package vmrunner
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -28,15 +30,29 @@ func checkHAPoolFence(dir, target string) error {
 	return nil
 }
 
+type haPoolReservation struct{ Target, Journal, JobID string }
+
+func (f haPoolReservation) verify(dir string) error {
+	data, err := os.ReadFile(haPoolFence(dir, f.Target))
+	want, marshalErr := json.Marshal(f)
+	if err != nil || marshalErr != nil || !bytes.Equal(data, want) {
+		return errors.Join(err, marshalErr, errors.New("HA capture fence changed"))
+	}
+	return nil
+}
+
 func withHAPoolFence(dir, target, journal string, intent *haBackupIntent, use func() error) error {
 	if err := checkHAPoolFence(dir, target); err != nil {
 		return err
 	}
 	path := haPoolFence(dir, target)
-	if err := atomicColdJSON(path, struct{ Target, Journal, JobID string }{target, journal, intent.JobID}, 0600); err != nil {
+	if err := atomicColdJSON(path, haPoolReservation{target, journal, intent.JobID}, 0600); err != nil {
 		return err
 	}
 	err := use()
+	if intent.pins != nil {
+		return err // finishHAStream releases the fence under a fresh registry lock.
+	}
 	// Even an aborted cut may have completed teardown. Only the live owner
 	// may release the fence, after durable intent removal or before capture.
 	if intent.Phase != "reserved" {
@@ -50,14 +66,29 @@ func withHAPoolFence(dir, target, journal string, intent *haBackupIntent, use fu
 	return errors.Join(err, os.Remove(path), syncDirectory(dir))
 }
 
-// All local backing LVs use the data node's one pool. Serialize new HA
-// promises as well as actual allocations until use has thawed and cleaned up.
-func (s *Server) withHACapacity(ctx context.Context, intent *haBackupIntent, use func(context.Context, func(context.Context) ([]pinnedSnapshot, error)) error) error {
+type haCaptureCut func(context.Context, func(context.Context) ([]pinnedSnapshot, error)) error
+
+// Only the resource and name locks and the durable pool fence span the upload.
+// Never pass the cut's inherited lock context to the stream or teardown.
+func (r blockRegistry) runHACapture(ctx context.Context, root string, b *haBackupIntent, cut haCaptureCut, stream func() error) error {
+	err := r.withHACapacity(ctx, root, b, cut)
+	if b.pins == nil {
+		return err
+	}
+	if err == nil && ctx.Err() == nil {
+		err = stream()
+	}
+	return errors.Join(err, r.finishHAStream(context.WithoutCancel(ctx), b), ctx.Err())
+}
+
+// Serialize outstanding HA promises and allocations through the cut. After
+// thaw, reserveCapacity and allocators see the fence under the registry lock.
+func (r blockRegistry) withHACapacity(ctx context.Context, haRoot string, intent *haBackupIntent, use haCaptureCut) error {
 	d := intent.guard
 	if d == nil || !d.live || d.node != d.set.Source || len(d.lvs) == 0 || len(d.lvs) != len(intent.Origins) || len(d.lvs) != len(d.set.Sizes) {
 		return errors.New("missing HA capture binding")
 	}
-	root, err := storage.OpenNoSymlinks(s.haRoot(), unix.O_RDONLY|unix.O_DIRECTORY)
+	root, err := storage.OpenNoSymlinks(haRoot, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return err
 	}
@@ -67,7 +98,7 @@ func (s *Server) withHACapacity(ctx context.Context, intent *haBackupIntent, use
 		return fmt.Errorf("HA reservation busy: %w", err)
 	}
 	ctx = storage.WithInheritedLock(ctx, root)
-	return withBlockRegistry(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+	return r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		disks := make([]haCaptureDisk, len(d.lvs))
 		for i, lv := range d.lvs {
 			c, err := haReplicaClaim(p, d.h.Data[d.node].Pool, d.set, i)
@@ -86,7 +117,7 @@ func (s *Server) withHACapacity(ctx context.Context, intent *haBackupIntent, use
 			}
 			disks[i] = haCaptureDisk{origin: c, receipt: o}
 		}
-		if err := checkHACapacity(ctx, s.haRoot(), d.set, disks); err != nil {
+		if err := checkHACapacity(ctx, haRoot, d.set, disks); err != nil {
 			return err
 		}
 		journal := filepath.Join(d.dir, "backup-v1.json")
@@ -96,7 +127,7 @@ func (s *Server) withHACapacity(ctx context.Context, intent *haBackupIntent, use
 				return nil, errors.New("invalid HA capture phase")
 			}
 			started = true
-			if err := checkHACapacity(ctx, s.haRoot(), d.set, disks); err != nil {
+			if err := checkHACapacity(ctx, haRoot, d.set, disks); err != nil {
 				return nil, err
 			}
 			for _, disk := range disks {
@@ -104,11 +135,45 @@ func (s *Server) withHACapacity(ctx context.Context, intent *haBackupIntent, use
 					return nil, err
 				}
 			}
+			intent.disks = disks
 			return intent.pinHALVs(ctx, disks, claims, journal)
 		}
-		return withHAPoolFence(blockDir, disks[0].origin.Target, journal, intent, func() error {
+		return withHAPoolFence(r.dir, disks[0].origin.Target, journal, intent, func() error {
 			return use(ctx, pin)
 		})
+	})
+}
+
+// The monitor has joined. Close all readers before waiting for another VM's
+// registry operation. Never remove an LV with claims cached before the upload.
+func (r blockRegistry) finishHAStream(ctx context.Context, b *haBackupIntent) error {
+	journal := filepath.Join(b.guard.dir, "backup-v1.json")
+	err := b.markCleanup(journal)
+	for _, pin := range slices.Backward(b.pins) {
+		err = errors.Join(err, pin.file.Close())
+	}
+	fence := haPoolReservation{b.disks[0].origin.Target, journal, b.JobID}
+	return r.withLock(ctx, unix.LOCK_EX, false, func(ctx context.Context, _ blockPolicy, claims blockClaims) error {
+		if e := fence.verify(r.dir); e != nil {
+			return errors.Join(err, e)
+		}
+		for _, disk := range slices.Backward(b.disks) {
+			if e := claims.available(disk.origin); e != nil {
+				err = errors.Join(err, e)
+				continue
+			}
+			err = errors.Join(err, disk.remove(ctx, claims))
+		}
+		if err := errors.Join(err, verifyHAOrigins(ctx, b.disks)); err != nil {
+			return err
+		}
+		if err := os.Remove(journal); err != nil {
+			return err
+		}
+		if err := syncDirectory(b.guard.dir); err != nil {
+			return err
+		}
+		return errors.Join(os.Remove(haPoolFence(r.dir, fence.Target)), syncDirectory(r.dir))
 	})
 }
 
@@ -116,18 +181,21 @@ type haCaptureDisk struct {
 	origin  blockClaim
 	receipt *haBackupOrigin
 	cow     int64
+	// The first disk retains the common pool binding and pre-cut reserve.
+	pool    thinPool
+	reserve int64
 }
 
 // Use a single VG report for both the volume count and the rows. A partial
 // inventory can neither bound other writers nor prove a snapshot is gone.
 type haCaptureLV struct {
-	id, pool, attr, origin, descendants string
-	size                                int64
+	id, pool, attr, origin, tags, descendants string
+	size                                      int64
 }
 
 func (d haCaptureDisk) inventory(ctx context.Context) (map[string]haCaptureLV, error) {
 	vg, _, _ := strings.Cut(d.origin.Target, "/")
-	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "vg_uuid,lv_count,lv_name,lv_uuid,pool_lv,lv_size,lv_attr,origin_uuid,lv_descendants", vg)
+	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "vg_uuid,lv_count,lv_name,lv_uuid,pool_lv,lv_size,lv_attr,origin_uuid,lv_tags,lv_descendants", vg)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +203,7 @@ func (d haCaptureDisk) inventory(ctx context.Context) (map[string]haCaptureLV, e
 	volumes := make(map[string]haCaptureLV, len(rows))
 	for _, row := range rows {
 		f := strings.Split(strings.TrimSpace(row), ":")
-		if len(f) != 9 || !haLVMID.MatchString(f[0]) || strings.ReplaceAll(f[0], "-", "") != d.receipt.VG || f[1] != strconv.Itoa(len(rows)) ||
+		if len(f) != 10 || !haLVMID.MatchString(f[0]) || strings.ReplaceAll(f[0], "-", "") != d.receipt.VG || f[1] != strconv.Itoa(len(rows)) ||
 			f[2] == "" || volumes[f[2]].id != "" || !haLVMID.MatchString(f[3]) || len(f[6]) != 10 {
 			return nil, errors.New("invalid HA VG inventory")
 		}
@@ -143,7 +211,7 @@ func (d haCaptureDisk) inventory(ctx context.Context) (map[string]haCaptureLV, e
 		if err != nil || size <= 0 || size%512 != 0 {
 			return nil, errors.New("invalid HA VG volume size")
 		}
-		volumes[f[2]] = haCaptureLV{f[3], f[4], f[6], f[7], f[8], size}
+		volumes[f[2]] = haCaptureLV{f[3], f[4], f[6], f[7], f[8], f[9], size}
 	}
 	return volumes, nil
 }
@@ -156,7 +224,14 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 	}
 	// Leave at least 10% of current headroom and 16 MiB for operation
 	// and teardown. Subtract one allocation at a time to avoid overflow.
-	free -= max(free/10, 16<<20)
+	streaming := disks[0].receipt.SnapshotUUID != ""
+	if !streaming {
+		disks[0].reserve = max(disks[0].reserve, free/10, 16<<20)
+	}
+	free -= disks[0].reserve
+	if free < 0 || disks[0].reserve < 16<<20 {
+		return errors.New("lost HA operating reserve")
+	}
 	charge := func(n int64) error {
 		if n <= 0 || n > free {
 			return fmt.Errorf("insufficient HA snapshot reserve in %s: need %d bytes, %d available", c.Target, n, free)
@@ -213,11 +288,20 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 		// resync and pre-freeze growth of the origins themselves. Charge
 		// the protected set separately below for a full rewrite after cut.
 		p, err := c.readBackupPool(ctx)
-		if err != nil || p.pressure {
+		if err != nil || p.pressure || disks[0].pool.uuid != "" && p != disks[0].pool {
 			return errors.Join(err, errors.New("unsafe HA thin pool pressure"))
 		}
-		for _, lv := range volumes {
-			if lv.pool != pool {
+		disks[0].pool = p
+		// After the cut only the pinned read-only copies cannot grow.
+		// Keep charging every writable LV, including the live origins.
+		pinned := make(map[string]string)
+		if streaming {
+			for _, disk := range disks {
+				pinned[disk.receipt.Snapshot] = disk.receipt.SnapshotUUID
+			}
+		}
+		for name, lv := range volumes {
+			if lv.pool != pool || pinned[name] == lv.id {
 				continue
 			}
 			if lv.attr[0] != 'V' {
@@ -235,8 +319,18 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 	}
 	for i, disk := range disks {
 		lv := volumes[filepath.Base(disk.origin.lv())]
-		if lv.id != disk.receipt.UUID || lv.size != disk.origin.Block.SizeBytes || lv.pool != pool || volumes[disk.receipt.Snapshot].id != "" {
+		o := disk.receipt
+		if lv.id != o.UUID || lv.size != disk.origin.Block.SizeBytes || lv.pool != pool || volumes[o.Snapshot].id != o.SnapshotUUID {
 			return errors.New("HA origin changed or snapshot already exists")
+		}
+		if streaming {
+			tags := strings.Split(lv.tags, ",")
+			if o.SnapshotUUID == "" || lv.origin != "" || lv.descendants != o.Snapshot || lv.attr[1] != 'w' || lv.attr[4] != 'a' || lv.attr[8] != '-' ||
+				thin && (lv.attr[0] != 'V' || lv.attr[6:8] != "tz") || !thin && lv.attr[0] != 'o' ||
+				!slices.Contains(tags, "srv."+disk.origin.Block.Token) || !slices.Contains(tags, "srv.request."+set.RequestID) {
+				return errors.New("HA stream origin ownership or health changed")
+			}
+			continue // COW extents already allocated; do not charge twice.
 		}
 		// Apply the replica margin again to the *backing* size. At a
 		// fixed 64 KiB COW chunk this more than covers a 16-byte exception

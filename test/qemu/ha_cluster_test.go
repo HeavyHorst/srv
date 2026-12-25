@@ -313,7 +313,7 @@ func TestHALiveBackupReservation(t *testing.T) {
 	before := devices()
 	b.JobID, b.ManifestID = uuid.NewString(), uuid.NewString()
 	started := time.Now()
-	at, err := provision.CaptureHALive(ctx, c, b, vm.GuestMAC, hook)
+	at, err := provision.CaptureHALive(ctx, c, b, vm.GuestMAC, hook, nil)
 	if err != nil || at.Before(started.Add(-time.Second)) || at.After(time.Now()) {
 		t.Fatal("native HA capture", at, err)
 	}
@@ -338,7 +338,7 @@ exec /sbin/lvcreate "$@"
 	if err := os.WriteFile("/run/lvcreate", []byte(wrapper), 0700); err != nil {
 		t.Fatal(err)
 	}
-	at, err = provision.CaptureHALive(ctx, c, b, vm.GuestMAC, hook)
+	at, err = provision.CaptureHALive(ctx, c, b, vm.GuestMAC, hook, nil)
 	if e := os.Remove("/run/lvcreate"); e != nil || err == nil || !at.IsZero() {
 		t.Fatal("partial capture", e, at, err)
 	}
@@ -406,7 +406,7 @@ exec /sbin/lvcreate "$@"
 				reader, e = os.Open(root)
 				return e
 			}, nil
-		})
+		}, nil)
 		if err == nil || !at.IsZero() || !confirmed || writeResult(t, dial(t, "7004")) != boot {
 			t.Fatal(fault, at, err, confirmed)
 		}
@@ -563,7 +563,7 @@ exec /sbin/%s "$@"
 			t.Fatal(err)
 		}
 		b.ManifestID = uuid.NewString()
-		at, err := provision.CaptureHALive(ctx, c, b, mac, hook)
+		at, err := provision.CaptureHALive(ctx, c, b, mac, hook, nil)
 		if err == nil || !at.IsZero() || os.Remove("/run/"+tool) != nil || !bytes.Equal(read(path), read(saved)) {
 			t.Fatal("capture survived cut", cut, at, err)
 		}
@@ -838,6 +838,12 @@ func TestHAClient(t *testing.T) {
 			resumeProof <- struct{}{}
 			continue
 		}
+		if scanner.Text() == "resume-upload" {
+			if err := os.Remove(storeFault + ".blocked"); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		tag, line, _ := strings.Cut(scanner.Text(), " ")
 		host, cmd, _ := strings.Cut(line, " ")
 		if host != "a" && host != "b" && host != "witness" && host != "store" && host != "restore" {
@@ -872,6 +878,13 @@ func storeCommand(command string) ([]byte, error) {
 		return exec.Command("date", "-u", "-s", "@"+arg).CombinedOutput()
 	case "arm":
 		return nil, os.WriteFile(storeFault, []byte(arg), 0600)
+	case "wait-upload":
+		for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			if _, err := os.Stat(storeFault + ".blocked"); !os.IsNotExist(err) {
+				return nil, err
+			}
+		}
+		return nil, errors.New("no live chunk upload")
 	case "recover-s3-lock":
 		// Only the isolated VersityGW fixture, after all writers are off.
 		return nil, os.Remove("/disk/s3/backups/qemu/.lock")
@@ -952,11 +965,28 @@ func TestHAStoreRelay(t *testing.T) {
 		}
 	}
 	forward(channel, line(server))
+	hold := string(fault) == "hold-publish"
 	for {
 		request := line(client)
 		forward(in, request)
 		if request == "end\n" {
 			return
+		}
+		if hold && strings.HasPrefix(request, "put chunks/") {
+			// Stop the first chunk body, not the final index or manifest.
+			hold = false
+			if err := os.WriteFile(storeFault+".blocked", nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(30 * time.Second)
+			for {
+				if _, err := os.Stat(storeFault + ".blocked"); os.IsNotExist(err) {
+					break
+				} else if err != nil || time.Now().After(deadline) {
+					t.Fatalf("live upload not released: %v", err)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
 		}
 		if strings.HasPrefix(request, "put ") {
 			// Cut a fresh chunk, or the index if all chunks deduplicate.
@@ -967,7 +997,7 @@ func TestHAStoreRelay(t *testing.T) {
 			}
 		}
 		reply := line(server)
-		if string(fault) == "publish" && strings.HasPrefix(request, "put manifests/") && reply == "ok\n" {
+		if (string(fault) == "publish" || string(fault) == "hold-publish") && strings.HasPrefix(request, "put manifests/") && reply == "ok\n" {
 			break // srv-store committed; do not forward its acknowledgement.
 		}
 		forward(channel, reply)

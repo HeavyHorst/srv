@@ -93,6 +93,19 @@ func TestOffsiteImagePublication(t *testing.T) {
 	create := func(slot int64) (offsite.Info, error) {
 		return p.CreateOffsite(ctx, vm, nil, s, cfg.StoreID, offsite.CreateOptions{Incremental: true, ImageMode: cfg.ImageMode, Slot: slot, PolicyHash: "daily"})
 	}
+	// A local VM can retain its series after HA is disabled. Only a receipt
+	// for this store and series should block its next regular backup.
+	for _, scope := range []string{offsiteScope(uuid.NewString(), vm.BackupSeries()), offsiteScope(cfg.StoreID, uuid.NewString()), offsiteScope(cfg.StoreID, vm.BackupSeries())} {
+		if err := os.WriteFile(filepath.Join(p.cfg.StateDir(), "ha-publish-"+scope+".json"), []byte("{"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := create(1); !errors.As(err, new(OffsiteBlocked)) || len(r.finished) != 0 {
+		t.Fatal("regular backup bypassed unresolved HA publication", err)
+	}
+	if err := os.Remove(filepath.Join(p.cfg.StateDir(), "ha-publish-"+offsiteScope(cfg.StoreID, vm.BackupSeries())+".json")); err != nil {
+		t.Fatal(err)
+	}
 	first, err := create(1)
 	if err != nil || first.SourceBytes != 512 || r.request.Parent != "" {
 		t.Fatal(first, err)

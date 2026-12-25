@@ -288,7 +288,7 @@ func (a *App) scheduledCapture(ctx context.Context, s *offsite.Store, inst model
 	if err := checkPolicy(r.storesPath, r.name, *r.policy); err != nil {
 		return errors.Join(captureErr, err)
 	}
-	if errors.Is(rawErr, offsite.ErrUnlock) || errors.Is(rawErr, provision.ErrThawUnconfirmed) {
+	if errors.Is(rawErr, offsite.ErrUnlock) || errors.Is(rawErr, offsite.ErrPublishUnknown) || errors.Is(rawErr, provision.ErrThawUnconfirmed) {
 		return captureErr
 	}
 	// A blocked live capture must not suppress a due test of an existing

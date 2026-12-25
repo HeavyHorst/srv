@@ -1,0 +1,171 @@
+package vmrunner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"srv/internal/transfer"
+)
+
+func (s *Server) streamHACapture(ctx context.Context, w http.ResponseWriter, b *haBackupIntent, pins []pinnedSnapshot, cut haCut) error {
+	d := b.guard
+	if len(pins) == 0 || len(pins) != len(b.disks) || len(pins) != len(d.set.Sizes) {
+		return errors.New("incomplete HA stream set")
+	}
+	fence := haPoolReservation{b.disks[0].origin.Target, filepath.Join(d.dir, "backup-v1.json"), b.JobID}
+	b.Phase, b.Expires = "streaming", cut.Captured.Add(HAStreamTimeout)
+	if err := atomicColdJSON(fence.Journal, b, 0600); err != nil {
+		return err
+	}
+	ctx, stop := context.WithDeadline(ctx, b.Expires)
+	defer stop()
+	check := func(ctx context.Context) error {
+		if err := fence.verify(blockDir); err != nil {
+			return err
+		}
+		// Unlike inspectHAOwner, require precisely our own descendant.
+		r, err := readHARecord(d.dir)
+		if err != nil || r.Step != "owned" || r.Pending != "" || r.BootID != b.Owner.BootID || !reflect.DeepEqual(r.Request, b.Binding) || !slices.Equal(r.LVs, d.lvs) {
+			return errors.Join(err, errors.New("HA stream owner changed"))
+		}
+		if err := s.matchHAFence(b.Binding); err != nil {
+			return err
+		}
+		guard := *d
+		if err := s.bindLiveOwner(&guard, b.Owner, b.Binding, r.BootID); err != nil {
+			return err
+		}
+		if err := checkHACapacity(ctx, s.haRoot(), d.set, b.disks); err != nil {
+			return err
+		}
+		for i, disk := range b.disks {
+			_, status, err := disk.status(ctx)
+			if err != nil {
+				return err
+			}
+			if err := status.healthy(); err != nil {
+				return err
+			}
+			f, ok := pins[i].file.(*os.File)
+			if !ok || f == nil || disk.receipt.SnapshotUUID == "" || d.set.Sizes[i] >= disk.origin.Block.SizeBytes {
+				return errors.New("invalid pinned HA snapshot or payload size")
+			}
+			snap := disk.origin.snapshotLV()
+			snap.Identity = status.identity
+			if err := snap.inspect(ctx, int(f.Fd()), 0, true, false); err != nil {
+				return err
+			}
+			if ro, err := unix.IoctlGetInt(int(f.Fd()), unix.BLKROGET); err != nil || ro != 1 {
+				return errors.New("HA snapshot lost read protection")
+			}
+		}
+		// Includes BLKGETSIZE64 and sysfs sector counts on every DRBD
+		// minor, even volumes not attached to the current guest.
+		return guard.inspect(ctx, "backup-live")
+	}
+	return writeHAStream(ctx, w, cut, pins, d.set.Sizes, d.h.Data[d.node].Pool, check)
+}
+
+// A canceled context alone cannot wake a blocked net/http Write. Expire
+// the socket too, and join both the monitor and the interrupt before the
+// handler closes descriptors, drops inherited locks or writes a receipt.
+func writeHAStream(ctx context.Context, w http.ResponseWriter, cut haCut, pins []pinnedSnapshot, sizes []int64, pool string, check func(context.Context) error) error {
+	rc := http.NewResponseController(w)
+	ctx, abort := context.WithCancelCause(ctx)
+	defer abort(nil)
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = rc.SetWriteDeadline(time.Now())
+		close(interrupted)
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+	}()
+	probe := func() error {
+		watch := time.AfterFunc(15*time.Second, func() { abort(context.DeadlineExceeded) })
+		err := check(haProbeContext(ctx))
+		if !watch.Stop() {
+			return context.DeadlineExceeded
+		}
+		return errors.Join(err, context.Cause(ctx))
+	}
+	if err := probe(); err != nil {
+		return err
+	}
+	finished, joined := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(joined)
+		tick := time.NewTicker(2 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-finished:
+				return
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if err := probe(); err != nil {
+					abort(err)
+					return
+				}
+			}
+		}
+	}()
+	err := func() error {
+		defer func() { close(finished); <-joined }()
+		if err := json.NewEncoder(w).Encode(cut); err != nil {
+			return err
+		}
+		if err := rc.Flush(); err != nil {
+			return err
+		}
+		buf := make([]byte, 256<<10)
+		for i, p := range pins {
+			file, ok := p.file.(io.ReaderAt)
+			if !ok {
+				return errors.New("HA snapshot cannot be read at offset zero")
+			}
+			src := transfer.Reader(ctx, io.NewSectionReader(file, 0, sizes[i]), transfer.Read, pool)
+			for left := sizes[i]; left > 0; {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				n, err := io.ReadFull(src, buf[:min(left, int64(len(buf)))])
+				if err != nil {
+					return err
+				}
+				// Check cancellation *after* setting the stall deadline so a
+				// concurrent interrupt can never be overwritten before Write.
+				if err := rc.SetWriteDeadline(time.Now().Add(time.Minute)); err != nil {
+					return err
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if written, err := w.Write(buf[:n]); err != nil || written != n {
+					return errors.Join(err, io.ErrShortWrite)
+				}
+				left -= int64(n)
+			}
+		}
+		return rc.Flush()
+	}()
+	if err != nil || ctx.Err() != nil {
+		return errors.Join(err, context.Cause(ctx))
+	}
+	if err := probe(); err != nil {
+		return err
+	}
+	return rc.SetWriteDeadline(time.Now().Add(time.Minute))
+}

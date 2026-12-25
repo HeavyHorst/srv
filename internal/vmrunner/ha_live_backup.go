@@ -70,6 +70,8 @@ type haBackupIntent struct {
 	Expires time.Time `json:",omitzero"`
 	Origins []haBackupOrigin
 	guard   *haDRBD
+	disks   []haCaptureDisk  // verified in-memory handles; never recovered for reading
+	pins    []pinnedSnapshot // transferred to the stream only after confirmed thaw
 }
 
 func (b *haBackupIntent) addOrigin(i int, vg, id string) {
@@ -153,7 +155,7 @@ func (s *Server) backupBlocked(dir string) bool {
 		switch intent.Phase {
 		case "reserved":
 			return s.checkReservedBackup(dir, data) != nil
-		case "capturing", "cleanup_pending":
+		case "capturing", "streaming", "cleanup_pending":
 			return !time.Now().Before(intent.Expires)
 		default:
 			return true

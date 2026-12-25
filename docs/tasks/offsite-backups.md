@@ -102,6 +102,21 @@ List each filesystem once, with root last. The helper needs `CAP_SYS_ADMIN`. Pre
 
 Filesystem freeze does not flush application buffers. For a logical database backup, configure `"dump_command": ["/usr/local/libexec/dump-vm"]`. This host command receives `SRV_BACKUP_VM` and must write a nonempty dump to stdout and exit successfully. It runs before disk capture, so the dump has its own recovery point. VM restore does not replay it.
 
+### Live backups on a DRBD Primary
+
+Use an initialized store with `store_id` and a trusted HA hook on the owner. For example, configure `"freeze_command": ["/usr/local/libexec/freeze-ha", "--ha-v1"]`. The hook must check the VM name and use a fixed guest connection. For `mysql01` with root and one attached `db` disk mounted at `/data`, it can run:
+
+```sh
+#!/bin/sh
+set -eu
+test "$SRV_BACKUP_VM" = mysql01 && test "$1" = --ha-v1 || exit 1
+exec ssh -T -o BatchMode=yes mysql01-freeze /usr/local/bin/srv-backup-freeze --ha-v1 mysql01 @root=/ db=/data
+```
+
+Run `ssh srv backup create mysql01 --store remote --freeze --wait` on the healthy Primary. List attached disks in guest order. srv includes detached volumes in the backup without asking the guest to freeze them. Both replicas must be current and the witness connected. Use the same srv and runner build and the HA-aware guest helper. A legacy hook cannot authorize this operation.
+
+The guest resumes writes before the upload. Allow enough pool space for a complete rewrite and enough bandwidth to read all disks within 30 minutes. Deduplication still applies. The backup timestamp records the disk cut. If publication is unconfirmed, keep the reported ID and follow the [HA recovery procedure](drbd-ha.md#ausfall-und-abbruchmatrix) before retrying. Scheduled HA backups still require a stopped owner. Keep the existing policy unchanged.
+
 ## Restore to a new VM
 
 Configure the same store and key on the recovery host. Choose an unused name:

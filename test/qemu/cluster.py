@@ -55,6 +55,15 @@ def prepare_cluster(base, root, bench, large, *, ha=False):
                        env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'})
     if ha:
         shutil.copy2(Path(__file__).with_name('ha-guest.sh'), inner / 'boot')
+        shutil.copy2(Path(__file__).with_name('ha-disks.sh'), root / 'ha-disks.sh')
+        if os.environ.get('SRV_HA_RESTORE') in ('ssh', 'directory', 's3'):
+            from run import libraries, tool
+            # Keep the restore guest login-free. Only the outer hosts get
+            # SSH keys and store credentials; none belong in the backup.
+            require({p.relative_to(inner).as_posix() for p in inner.rglob('*') if not p.is_dir()} ==
+                    {'bin/busybox', 'sbin/init', 'etc/inittab', 'boot'}, 'unexpected HA guest files')
+            shutil.copy2(tool('sqlite3'), inner / 'sqlite3')
+            libraries(inner / 'sqlite3', inner)
         if os.environ.get('SRV_HA_LIVE') == '1':
             (inner / 'ha-live').touch()
         if os.environ.get('SRV_HA_FAULT') == 'partition':

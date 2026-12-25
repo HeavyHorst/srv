@@ -60,7 +60,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        suite: [backup, lifecycle, orb-cold, cluster, drbd-vm, ha-cluster]
+        suite: [backup, lifecycle, orb-cold, cluster, drbd-vm, ha-cluster, ha-restore]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -76,6 +76,14 @@ jobs:
           kernel=$(readlink -e /vmlinuz)
           fc=/opt/srv-ci/$(cat contrib/firecracker/revision)-x86_64
           (cd "$fc" && sha256sum -c SHA256SUMS)
+          if [[ '${{ matrix.suite }}' == ha-restore ]]; then
+            for store in directory ssh s3; do
+              SRV_HA_RESTORE="$store" python3 test/qemu/run.py ha-cluster --kernel "$kernel" \
+                --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs "logs/$store" \
+                --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141
+            done
+            exit 0
+          fi
           extra=()
           if [[ '${{ matrix.suite }}' == lifecycle ]]; then
             extra+=(--upgrade-kernel /opt/srv-ci/vmlinux-6.1.155)

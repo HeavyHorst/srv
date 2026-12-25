@@ -9,8 +9,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +43,15 @@ func TestHAEnroll(t *testing.T) {
 // Independent admin sessions let a second start race a switch. There is no
 // forwarded actor, migration grant or trusted frontend in this cluster.
 func TestHAClient(t *testing.T) {
+	if _, err := os.Stat("/sbin/versitygw"); err == nil {
+		listener, err := net.Listen("tcp4", "192.0.2.2:7071")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		go http.Serve(listener, s3FaultHandler())
+	}
+
 	control, client, login := testTailnet(t, "cluster-store")
 	status, err := client.Up(t.Context())
 	if err != nil {
@@ -54,6 +67,9 @@ func TestHAClient(t *testing.T) {
 	resumeProof := make(chan struct{})
 	savedProof := make(chan []byte, 1)
 	run := func(host, command string) ([]byte, error) {
+		if host == "store" {
+			return storeCommand(command)
+		}
 		pub, err := os.ReadFile("/" + host + ".pub")
 		if err != nil {
 			return nil, err
@@ -215,7 +231,7 @@ func TestHAClient(t *testing.T) {
 		}
 		tag, line, _ := strings.Cut(scanner.Text(), " ")
 		host, cmd, _ := strings.Cut(line, " ")
-		if host != "a" && host != "b" && host != "witness" {
+		if host != "a" && host != "b" && host != "witness" && host != "store" && host != "restore" {
 			t.Fatal("invalid HA host")
 		}
 		go func() {
@@ -234,6 +250,190 @@ func TestHAClient(t *testing.T) {
 		}()
 	}
 	t.Fatal(scanner.Err())
+}
+
+// The driver arms one fault at a time. Require a receipt from the actual
+// transfer so that an unrelated nonzero admin exit cannot pass the test.
+const storeFault = "/run/ha-store-fault"
+
+func storeCommand(command string) ([]byte, error) {
+	op, arg, _ := strings.Cut(command, " ")
+	switch op {
+	case "backup-clock":
+		return exec.Command("date", "-u", "-s", "@"+arg).CombinedOutput()
+	case "arm":
+		return nil, os.WriteFile(storeFault, []byte(arg), 0600)
+	case "recover-s3-lock":
+		// Only the isolated VersityGW fixture, after all writers are off.
+		return nil, os.Remove("/disk/s3/backups/qemu/.lock")
+	case "disarm":
+		if err := os.Remove(storeFault); err != nil {
+			return nil, err
+		}
+		hit, err := os.ReadFile(storeFault + ".hit")
+		if err != nil {
+			return nil, err
+		}
+		return hit, os.Remove(storeFault + ".hit")
+	case "hide-index", "return-index":
+		if len(arg) != 36 || strings.ContainsAny(arg, "./") {
+			return nil, fmt.Errorf("invalid backup ID")
+		}
+		index := "/disk/s3/backups/qemu/indexes/" + arg + "/rootfs.caibx"
+		hidden := "/disk/hidden.caibx"
+		if op == "hide-index" {
+			return nil, os.Rename(index, hidden)
+		}
+		return nil, os.Rename(hidden, index)
+	}
+	return nil, fmt.Errorf("unknown store command %q", command)
+}
+
+// ha-store.sh invokes this relay only while armed, with the SSH channel on
+// fd 3 so the test runner's own status lines cannot enter the protocol.
+func TestHAStoreRelay(t *testing.T) {
+	fault, err := os.ReadFile(storeFault)
+	if os.IsNotExist(err) {
+		t.Skip("armed HA store only")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := os.NewFile(3, "ssh")
+	defer channel.Close()
+	cmd := exec.CommandContext(t.Context(), "/srv-store", "shared", "/disk/shared", "full")
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Wait()
+	defer in.Close()
+	defer out.Close() // Unblock a partially forwarded chunk before waiting for srv-store.
+	client, server := bufio.NewReader(os.Stdin), bufio.NewReader(out)
+	line := func(r *bufio.Reader) string {
+		s, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	forward := func(w io.Writer, s string) {
+		if _, err := io.WriteString(w, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := func(w io.Writer, r io.Reader, size string, cut bool) {
+		n, err := strconv.ParseInt(size, 10, 64)
+		if err != nil || n < 2 {
+			t.Fatal("invalid frame length")
+		}
+		if cut {
+			n /= 2
+		}
+		if _, err := io.CopyN(w, r, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	forward(channel, line(server))
+	for {
+		request := line(client)
+		forward(in, request)
+		if request == "end\n" {
+			return
+		}
+		if strings.HasPrefix(request, "put ") {
+			// Cut a fresh chunk, or the index if all chunks deduplicate.
+			cut := string(fault) == "upload" && (strings.HasPrefix(request, "put chunks/") || strings.HasPrefix(request, "put indexes/"))
+			body(in, client, strings.Fields(request)[2], cut)
+			if cut {
+				break
+			}
+		}
+		reply := line(server)
+		if string(fault) == "publish" && strings.HasPrefix(request, "put manifests/") && reply == "ok\n" {
+			break // srv-store committed; do not forward its acknowledgement.
+		}
+		forward(channel, reply)
+		if strings.HasPrefix(request, "list ") {
+			for reply != "ok\n" {
+				reply = line(server)
+				forward(channel, reply)
+			}
+		} else if strings.HasPrefix(reply, "data ") {
+			cut := string(fault) == "restore" && strings.HasPrefix(request, "get chunks/")
+			body(channel, server, strings.Fields(reply)[1], cut)
+			if cut {
+				break
+			}
+		}
+	}
+	if err := os.WriteFile(storeFault+".hit", fault, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Preserve the signed Host header. For the credentials case, have the real
+// gateway reject the request rather than synthesizing a 403 in the proxy.
+func s3FaultHandler() http.Handler {
+	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:7070"})
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		r := resp.Request
+		if r.Method != "GET" || !strings.HasSuffix(r.URL.Path, "/rootfs.caibx") {
+			return nil
+		}
+		fault, _ := os.ReadFile(storeFault)
+		switch string(fault) {
+		case "missing":
+			if resp.StatusCode != http.StatusNotFound {
+				return nil
+			}
+		case "denied":
+			if resp.StatusCode != http.StatusForbidden {
+				return nil
+			}
+		case "read":
+			if resp.StatusCode != http.StatusOK || resp.ContentLength < 2 {
+				return nil
+			}
+			// Keep Content-Length intact: the client must see a short body.
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.LimitReader(resp.Body, resp.ContentLength/2), resp.Body}
+		default:
+			return nil
+		}
+		return os.WriteFile(storeFault+".hit", fault, 0600)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/manifests/") {
+			if fault, _ := os.ReadFile(storeFault); string(fault) == "crash" {
+				// Drain the request so net/http notices the writer's disconnect.
+				// The gateway has the chunks and indexes, but no manifest.
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					panic(http.ErrAbortHandler)
+				}
+				fmt.Println("S3-MANIFEST-BLOCKED")
+				<-r.Context().Done()
+				fmt.Println("S3-WRITER-DISCONNECTED")
+				return
+			}
+		}
+		if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/rootfs.caibx") {
+			if fault, _ := os.ReadFile(storeFault); string(fault) == "denied" {
+				r.Header.Set("Authorization", strings.Replace(r.Header.Get("Authorization"), "Credential=", "Credential=invalid-", 1))
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	})
 }
 
 // Race two management processes while the actual owner is still running.

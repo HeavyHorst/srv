@@ -15,8 +15,11 @@ case "$1" in
     front|witness) id=3 ;;
     a) id=4 ;;
     b) id=5 ;;
+    restore) id=6 ;;
     *) exit 1 ;;
 esac
+transport=ssh
+if [ -f /restore-mode ]; then read -r transport </restore-mode; fi
 ip addr add 192.0.2.$id/24 dev eth0
 ip route add default via 192.0.2.1
 export HOME=/tmp TS_NO_LOGS_NO_SUPPORT=true TS_AUTHKEY=test-key
@@ -32,6 +35,12 @@ if [ "$1" = store ]; then
         chmod 700 /disk/shared
         echo "restrict,command=\"SRV_TRANSFER_STANDALONE=1 /srv-store shared /disk/shared full\" $(cat /shared.pub)" >>/allowed
     fi
+    if [ "$transport" = s3 ]; then
+        mkdir -p /disk/s3/backups
+        /sbin/versitygw --access testuser --secret test-only-secret posix /disk/s3 >/tmp/gateway.log 2>&1 &
+        timeout 15 sh -c 'until nc -w 1 127.0.0.1 7070 </dev/null; do sleep .2; done' || { cat /tmp/gateway.log; exit 1; }
+    fi
+    if [ -f /ha-store.sh ]; then . /ha-store.sh; fi
     /sbin/sshd -e -f /dev/null -h /server -o AuthorizedKeysFile=/allowed -o PasswordAuthentication=no -o AllowUsers=root
     timeout=25m
     if [ -f /benchmark ]; then timeout=2h; fi
@@ -102,7 +111,11 @@ ha_boot_receipt() {
         mv /run/good-receipt "$record"
     fi
 }
-if [ -f /ha.template ]; then
+if [ "$1" = restore ]; then
+    test ! -d /disk/data
+    export SRV_HOSTNAME=restore SRV_EXTERNAL_UPLINKS=eth0 SRV_VM_NETWORK_CIDR=172.29.0.0/16
+    trusted=
+elif [ -f /ha.template ]; then
     hostname "$1"
     export SRV_HOSTNAME=$1 SRV_DATA_DIR=/disk/data SRV_VM_RUNNER_SOCKET=/run/runner.sock
     modprobe crc32c_generic
@@ -169,6 +182,12 @@ mount -t cgroup2 none /sys/fs/cgroup
 echo '+cpu +memory +pids' >/sys/fs/cgroup/cgroup.subtree_control
 mkdir /sys/fs/cgroup/runner
 mkdir -p /etc/srv
+if [ "$transport" = directory ]; then
+    modprobe 9pnet_virtio
+    modprobe 9p
+    mkdir /archive /run/hidden
+    mount -t 9p -o trans=virtio,version=9p2000.L,cache=none,msize=262144 archive /archive
+fi
 echo '{"load":{"directory":"/disk/backup-load"}}' >/etc/srv/backup-stores.json
 chmod 600 /etc/srv/backup-stores.json
 pools='{}'
@@ -220,6 +239,7 @@ if [ ! -d /disk/data/instances ]; then
     touch /disk/data/.host-locks/payload.lock
     chmod 660 /disk/data/.host-locks/payload.lock
     if [ ! -f /ha.template ]; then cp /node-"$1" /disk/data/state/host_key; fi
+    if [ "$1" = restore ]; then cp /restore /disk/data/state/host_key; fi
     (cd /disk/data/images && cp /new /new.img . && sha256sum new.img new >manifest.txt)
 fi
 mkdir -p /var/lib/srv-net-helper /var/run
@@ -266,8 +286,21 @@ origin_lv() {
         awk -v size="$1" '$1 ~ /^srv-/ && $2 == size && NF == 2 {print $1}')
     test -b "/dev/vg/$lv"
 }
+if [ -f /restore-mode ]; then . /ha-disks.sh; fi
 while read -r action; do
     case "$action" in
+        ha-disks\ *) ha_disks ${action#* } ;;
+        mark-archive)
+            # The first sector precedes the ext4 superblock. No guest has this LV attached.
+            origin_lv $((24 << 20))
+            dd if=/dev/urandom of="/dev/vg/$lv" bs=512 count=1 conv=notrunc,fsync ;;
+        archive-absent) test ! -e /archive/shared ;;
+        import-absent) test ! -e /disk/data/instances/recovered ;;
+        stop-scheduler) kill "$daemon"; wait "$daemon" || test "$?" = 143 ;;
+        start-scheduler) start_srv "$1" ;;
+        # Keep existing handles valid, but force a fresh lookup to see the bare path.
+        archive-off) mount -o move /archive /run/hidden ;;
+        archive-on) mount -o move /run/hidden /archive ;;
         ha-sync) sync ;;
         ha-cut-inventory\ *)
             echo "$daemon ${action#* }" >/run/cut-inventory
@@ -653,9 +686,13 @@ EOF
                 disk-only-store\ *) dump= ;;
                 full-store\ *) settings="$settings\"image_mode\":\"full\"," ;;
             esac
+            case "$transport" in
+                ssh) remote='"ssh":"root@192.0.2.2","store":"shared","identity_file":"/shared","known_hosts":"/known_hosts"' ;;
+                directory) remote='"directory":"/archive/shared"' ;;
+                s3) remote='"endpoint":"http://192.0.2.2:7071","bucket":"backups","region":"us-east-1","access_key":"testuser","secret_key":"test-only-secret","prefix":"qemu"' ;;
+            esac
             cat >/etc/srv/stores.tmp <<EOF
-{"load":{"directory":"/disk/backup-load"},"shared":{${settings}
-"ssh":"root@192.0.2.2","store":"shared","identity_file":"/shared","known_hosts":"/known_hosts",
+{"load":{"directory":"/disk/backup-load"},"shared":{${settings}${remote},
 "encryption_key":"$SRV_STORE_ENCRYPTION_KEY"${dump}}}
 EOF
             chmod 600 /etc/srv/stores.tmp

@@ -24,6 +24,7 @@ import (
 type haStreamRunner struct {
 	cleanupRunner
 	captures           int
+	truncate           bool
 	probeErr, finalErr error
 }
 
@@ -35,7 +36,11 @@ func (r *haStreamRunner) BackupHA(_ context.Context, q vmrunner.HARequest, consu
 		return errors.New("unexpected HA layout")
 	}
 	r.captures++
-	return errors.Join(consume(strings.NewReader(strings.Repeat("R", 512)+strings.Repeat("C", 512)+strings.Repeat("D", 512))), r.finalErr)
+	var src io.Reader = strings.NewReader(strings.Repeat("R", 512) + strings.Repeat("C", 512) + strings.Repeat("D", 512))
+	if r.truncate {
+		src = io.LimitReader(src, 2*512+256)
+	}
+	return errors.Join(consume(src), r.finalErr)
 }
 
 func TestHAOffsiteRoundTrip(t *testing.T) {
@@ -67,7 +72,8 @@ func TestHAOffsiteRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := offsite.Open(offsite.Config{Directory: t.TempDir()})
+	cfg := offsite.Config{Directory: t.TempDir()}
+	s, err := offsite.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,8 +113,20 @@ func TestHAOffsiteRoundTrip(t *testing.T) {
 		t.Fatal(failed, err)
 	}
 	r.finalErr = nil
+	r.truncate = true
+	if failed, err := create(2); err == nil || failed.ID != "" {
+		t.Fatal(failed, err)
+	}
+	r.truncate = false
+	s, err = offsite.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := s.List(ctx, vm.Name); err != nil || len(rows) != 1 || rows[0].ID != first.ID {
+		t.Fatal(rows, err)
+	}
 	second, err := create(2)
-	if err != nil || second.SourceBytes != 1536 || second.UploadedBytes != 0 || r.captures != 3 {
+	if err != nil || second.SourceBytes != 1536 || second.UploadedBytes != 0 || r.captures != 4 {
 		t.Fatal(second, err)
 	}
 	dst := volumeDestination(t)

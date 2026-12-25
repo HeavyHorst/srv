@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -58,7 +59,7 @@ func TestHACoordination(t *testing.T) {
 			defer api.Close()
 			kernel := filepath.Join(t.TempDir(), "kernel")
 			writeSparseServiceTestFile(t, kernel, 4096)
-			var boots, plans, checks atomic.Int32
+			var boots, plans, checks, purges atomic.Int32
 			var effects atomic.Int32
 			var reconciles atomic.Int32
 			firstPlan, resume := make(chan struct{}), make(chan struct{})
@@ -113,6 +114,9 @@ func TestHACoordination(t *testing.T) {
 					}
 					if q.Action == "bootstrap" {
 						boots.Add(1)
+					}
+					if q.Action == "purge" {
+						purges.Add(1)
 					}
 					if node == 1 && q.Action == "release" {
 						t.Error("released despite rejected switch")
@@ -352,12 +356,30 @@ func TestHACoordination(t *testing.T) {
 				t.Fatal("purged despite changed root")
 			}
 			writeSparseServiceTestFile(t, inst.RootFSPath, inst.RootFSSizeBytes)
-			op, err = a.changeHA(ctx, "ops", purge)
-			if err != nil || op.Step != "purged" {
-				t.Fatal(op, err)
+			// Let indexing finish, then fail the published backup's verification.
+			verificationErr := errors.New("backup no longer read-only")
+			checkReadonly := storage.RequireReadonly
+			storage.RequireReadonly = func(ctx context.Context, path string) error {
+				if _, err := os.Stat(filepath.Join(filepath.Dir(path), "manifest.json")); err == nil {
+					return verificationErr
+				}
+				return checkReadonly(ctx, path)
 			}
-			if backups, err := a.provisioner.ListBackups(ctx, inst.Name); err != nil || len(backups) != 2 {
-				t.Fatal("expected one backup per request", backups, err)
+			_, err = a.changeHA(ctx, "ops", purge)
+			storage.RequireReadonly = checkReadonly
+			if !errors.Is(err, verificationErr) || purges.Load() != 0 {
+				t.Fatal("expected verification failure before any purge action", err, purges.Load())
+			}
+			if failed, err := a.store.HAOperation(ctx, purge[len(purge)-1]); err != nil || failed.Phase != "failed" || failed.Step != "retired" {
+				t.Fatal("purge did not stop at retirement", failed, err)
+			}
+			purge[len(purge)-1] = uuid.NewString()
+			op, err = a.changeHA(ctx, "ops", purge)
+			if err != nil || op.Step != "purged" || purges.Load() != 3 {
+				t.Fatal(op, err, purges.Load())
+			}
+			if backups, err := a.provisioner.ListBackups(ctx, inst.Name); err != nil || len(backups) != 3 {
+				t.Fatal("expected backups for enable and both purge attempts", backups, err)
 			}
 			for _, app := range apps[:2] {
 				if err := app.store.CheckHAFence(ctx, inst.Name); err != nil {

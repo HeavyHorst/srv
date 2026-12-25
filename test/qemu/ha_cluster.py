@@ -1,6 +1,7 @@
 """Direct srv handoffs on two nested KVM hosts and a diskless DRBD witness."""
 
 from contextlib import ExitStack
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -22,6 +23,8 @@ def run(base, guest, args, archive):
     require(live_exit in ('', 'isolated', 'syncing'), 'SRV_HA_LIVE_EXIT must be isolated or syncing')
     require(not live_exit or live_rejoin, 'SRV_HA_LIVE_EXIT requires SRV_HA_LIVE=1')
     fault = os.environ.get('SRV_HA_FAULT', '')
+    transport = args.ha_restore
+    require(not transport or not (takeover or live_rejoin or fault), 'restore has its own takeover scenario')
     require(fault in ('', 'partition', 'device', 'stale', 'owner-loss'), 'invalid SRV_HA_FAULT')
     require(not fault or takeover and not live_exit and live_rejoin == (fault == 'owner-loss'),
             'fault requires takeover; only owner-loss requires live rejoin')
@@ -33,7 +36,7 @@ def run(base, guest, args, archive):
         def boot(host, epoch):
             disk = base / host
             disks = [disk]
-            if host in ('a', 'b'):
+            if host in ('a', 'b', 'restore'):
                 disks.append(base / f'pv-{host}')
             if epoch == 1:
                 for path in disks:
@@ -137,6 +140,8 @@ def run(base, guest, args, archive):
             ledger.append(boot_id)
             digest = ledger_digest(name)
             require(root == db == digest, (host, name, ledger, acks))
+            if transport:
+                require(re.findall(r'HA-SQL ([0-9a-f]{64})', logs)[-1:] == [digest], logs)
             print('HA-LEDGER', host, name, ledger, digest, flush=True)
             return logs
 
@@ -773,6 +778,10 @@ def run(base, guest, args, archive):
                 require('does not exist' in error, error)
             else:
                 fenced(target, name)
+            if transport:
+                require(json.loads(ssh(target, 'fence takeover ' + binding)) == {'step': 'owned'}, binding)
+                owned(target, name, generation + 1)
+                return
             if not takeover:
                 cancelled = query(target, f'{cmd} --cancel {request}')
                 require(cancelled['phase'] == 'failed' and cancelled['generation'] == generation, cancelled)
@@ -896,6 +905,203 @@ def run(base, guest, args, archive):
             require(boots and boots[-1] == boot_id, boots)
             rejoin(source, target, generation, second)
             print('PASS ha-cluster', fault or 'takeover', takeover, flush=True)
+
+        scheduler_log = {}
+
+        def wait_log(host, marker):
+            deadline = time.monotonic() + 180
+            while marker.encode() not in logs[host].read_bytes()[scheduler_log.get(host, 0):]:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f'{host} did not report {marker}')
+                time.sleep(1)
+
+        def scheduled(host, slot, *, drill_due=False):
+            # The manifest can become visible before the restore drill finishes.
+            wait_log(host, f'msg="HA backup maintenance completed" instance=alpha slot={slot}')
+            rows = query(host, 'backup schedule')['instances']
+            row = next(r for r in rows if r['name'] == 'alpha')
+            require(row.get('job_id') and 'last_restore_test' in row and 'problem' not in row, row)
+            if drill_due:
+                checked = datetime.fromisoformat(row['last_restore_test'].replace('Z', '+00:00'))
+                require(slot <= checked.timestamp() < slot + 3600, row)
+            result = backup_id(ssh(host, 'backup watch ' + row['job_id']))
+            backups = query(host, 'backup list alpha --store shared')['backups']
+            matches = [r for r in backups if r.get('slot') == slot]
+            require(len(matches) == 1 and matches[0]['id'] == result and
+                    matches[0]['series_id'] == identities['alpha'][0], matches)
+            return result
+
+        def disks(host, command):
+            node = nodes[host]
+            node.advance('ha-disks ' + command)
+            result = {}
+            for _ in range(3):
+                _, key, size, digest = node.until('HA-DISK ').split()
+                require(re.fullmatch('[0-9a-f]{64}', digest), digest)
+                result[key] = (int(size), digest)
+            node.until('DONE ha-disks ' + command)
+            require(set(result) == {'root', 'db', 'archive'}, result)
+            return result
+
+        if transport:
+            if transport == 'ssh':
+                from ha_local import local_round
+                local_round(ssh, query, action, nodes, change, owned, proof, inspect)
+
+            def write(host):
+                ssh(host, 'start alpha')
+                proof(host, 'alpha')
+                ssh(host, 'stop alpha')
+
+            def clock(slot, *machines):
+                cmd = f'backup-clock {slot + 60}'
+                ssh('store', cmd)
+                for host in machines:
+                    action(host, cmd)
+
+            def restart(host, next_slot=None, *machines):
+                # Finish the old tick before moving wall time. In particular a
+                # killed S3 writer would leave its persistent lock behind.
+                action(host, 'stop-scheduler')
+                if next_slot is not None:
+                    clock(next_slot, *machines)
+                scheduler_log[host] = logs[host].stat().st_size
+                action(host, 'start-scheduler')
+                after_restart(host, 'list')
+
+            # Rotate root placement. Swap the attached and detached data pools.
+            source, dest = {'ssh': ('btrfs', 'thin'), 'directory': ('thin', 'thick'),
+                            's3': ('thick', 'btrfs')}[transport]
+            ssh('a', f'new alpha --guest-network host --ram 128M --cpus 1 --rootfs-size 80M --storage {source}')
+            ssh('a', 'stop alpha')
+            ssh('a', 'volume create alpha db --size 16M --storage thin --backup offline')
+            ssh('a', 'volume create alpha archive --size 24M --storage thick --backup offline')
+            ssh('a', 'volume detach alpha archive')
+            action('a', 'mark-archive')
+            write('a')
+            original = disks('a', 'alpha')
+            if transport == 'directory':
+                action('a', 'archive-off')
+                local = backup_id(ssh('a', 'backup create alpha --store load --wait'))
+                ssh('a', f'backup restore-test {local} --store load --wait')
+                ssh('a', f'backup restore {local} recovered --storage btrfs --store load --wait')
+                inspect('a', 'recovered', 'stopped')
+                require(original == disks('a', 'recovered'), 'local directory restore differs')
+                action('a', 'archive-on')
+
+            slot = (int(time.time()) // 3600 + 1) * 3600
+            clock(slot, *hosts)
+            for host in ('a', 'b'):
+                action(host, 'ha-policy')
+            change('a', 'alpha', 'enable alpha --to b', 1)
+            restart('a')
+            first = scheduled('a', slot)
+            if transport == 'directory':
+                action('b', 'archive-off')
+                # Same path but a different filesystem, first empty, then initialized.
+                for initialized in (False, True):
+                    if initialized:
+                        action('b', 'shared-store')
+                        other = ssh('b', 'backup init --store shared')
+                        require(store_id not in other, other)
+                        action('b', 'disk-only-store ' + store_id)
+                    error = ssh('a', f'ha switch alpha --to b --generation 1 --request-id {uuid4()}', fail=True)
+                    require('switch-preflight node 1: Process exited with status 1' in error, error)
+                    if not initialized:
+                        action('b', 'archive-absent')
+                    owned('a', 'alpha', 1)
+                action('b', 'archive-on')
+            change('a', 'alpha', 'switch alpha --to b --generation 1', 2)
+            restart('b')
+            require(scheduled('b', slot) == first, first)
+            require(not any(r['name'] == 'alpha' for r in query('a', 'backup schedule --dry-run')['instances']), first)
+            error = ssh('a', 'backup create alpha --store shared --wait', fail=True)
+            require('does not grant local ownership' in error, error)
+            write('b')
+            if transport == 'ssh':
+                ssh('store', 'arm publish')
+            restart('b', slot + 3600, *hosts)
+            if transport == 'ssh':
+                # srv-store has committed, but the uploader never sees its reply.
+                wait_log('b', 'msg="scheduled backup deferred" instance=alpha')
+                require(ssh('store', 'disarm') == 'publish', 'missed manifest acknowledgement')
+                rows = query('b', 'backup list alpha --store shared')['backups']
+                committed, = [r['id'] for r in rows if r.get('slot') == slot + 3600]
+                restart('b')
+            second = scheduled('b', slot + 3600)
+            require(second != first and (transport != 'ssh' or second == committed), second)
+            lose_owner('b', 'a', 'alpha', 2)
+            restart('a')
+            require(scheduled('a', slot + 3600) == second, second)
+            write('a')
+            # Cross both retention and drill deadlines, after fencing is complete.
+            last = slot + 31 * 86400
+            restart('a', last, 'witness', 'a')
+            saved = scheduled('a', last, drill_due=True)
+            rows = query('a', 'backup list alpha --store shared')['backups']
+            require([r['id'] for r in rows if r.get('slot')] == [saved], rows)
+            expected = disks('a', 'alpha ' + resources['alpha'])
+            require(expected['archive'] == original['archive'], (original, expected))
+            acknowledged = ledgers['alpha'].copy()
+            if transport != 'directory':
+                from ha_store_faults import check_faults
+                write('a')
+                action('a', 'disable-policy')
+                newest = check_faults(transport, 'a', ssh, query, saved)
+            if transport == 's3':
+                ssh('store', 'arm crash')
+                ssh('a', 'backup create alpha --store shared')
+                wait_log('store', 'S3-MANIFEST-BLOCKED')
+                action('a', 'kill-source')
+                wait_log('store', 'S3-WRITER-DISCONNECTED')
+
+            # Neither data host nor the witness may help the importer.
+            for host in ('a', 'witness'):
+                nodes[host].proc.kill()
+                require(nodes[host].proc.wait(timeout=10) == -9, host)
+            if transport == 's3':
+                # Follow the manual recovery procedure only after all clients
+                # have stopped and the interrupted request has drained.
+                ssh('store', 'recover-s3-lock')
+            fresh = boot('restore', 1)
+            fresh.until('WAIT-CONTROL')
+            fresh.advance(control)
+            fresh.until('NODE-UP')
+            action('restore', 'isolate-restore')
+            action('restore', f'backup-clock {last + 60}')
+            action('restore', 'disk-only-store ' + store_id)
+            after_restart('restore', 'list')
+            if transport == 's3':
+                rows = query('restore', 'backup list alpha --store shared')['backups']
+                require({row['id'] for row in rows} == {saved, newest}, rows)
+                ssh('restore', f'backup restore-test {newest} --store shared --wait')
+            ssh('restore', f'backup restore-test {saved} --store shared --wait')
+            restore_cmd = (f'backup restore {saved} recovered --storage {dest} --volume-storage db=thick '
+                           '--volume-storage archive=thin --store shared --wait')
+            if transport == 'ssh':
+                from ha_store_faults import interrupt
+                interrupt(ssh, 'restore', 'restore', restore_cmd)
+                require('does not exist' in ssh('restore', 'inspect recovered', fail=True), 'partial import')
+                action('restore', 'import-absent')
+                action('restore', 'lv-clean')
+            started = time.monotonic()
+            ssh('restore', restore_cmd)
+            identities.pop('recovered', None)
+            vm = inspect('restore', 'recovered', 'stopped')
+            require(not vm.get('ha') and vm['guest_network'] == 'external-only' and
+                    vm['guest_ip'] != identities['alpha'][2] and vm['id'] != identities['alpha'][0] and
+                    vm['rootfs_storage'] == dest and vm['rootfs_size_bytes'] == 80 << 20, vm)
+            volumes = query('restore', 'volume list recovered')
+            require({v['id']: (v['size_bytes'], v['attached'], v['storage']) for v in volumes} ==
+                    {'db': (16 << 20, True, 'thick'), 'archive': (24 << 20, False, 'thin')}, volumes)
+            actual = disks('restore', 'recovered')
+            require(actual == expected, (actual, expected))
+            ledgers['recovered'] = acknowledged
+            ssh('restore', 'start recovered')
+            proof('restore', 'recovered')
+            require(macs['alpha'] != macs['recovered'], macs)
+            print(f'PASS ha-restore {transport} {source}->{dest} restore-to-sql={time.monotonic()-started:.3f}s', flush=True)
+            return
 
         # Enable A first so B's allocator must respect A's reserved /30.
         pairs = [('alpha', 'a', 'b'), ('beta', 'b', 'a')]
@@ -1091,24 +1297,6 @@ def run(base, guest, args, archive):
         change('b', 'alpha', 'enable alpha --to a', 1)
         require(resources['alpha'] != old, resources)
         owned('b', 'alpha', 1)
-
-        def scheduled(host, slot):
-            deadline = time.monotonic() + 180
-            # The manifest can become visible before the restore drill finishes.
-            marker = f'msg="HA backup maintenance completed" instance=alpha slot={slot}'
-            while marker not in logs[host].read_text(errors='replace'):
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f'{host} did not report {marker}')
-                time.sleep(1)
-            rows = query(host, 'backup schedule')['instances']
-            row = next(r for r in rows if r['name'] == 'alpha')
-            require(row.get('job_id') and 'last_restore_test' in row and 'problem' not in row, row)
-            result = backup_id(ssh(host, 'backup watch ' + row['job_id']))
-            backups = query(host, 'backup list alpha --store shared')['backups']
-            matches = [r for r in backups if r.get('slot') == slot]
-            require(len(matches) == 1 and matches[0]['id'] == result and
-                    matches[0]['series_id'] == identities['alpha'][0], matches)
-            return result
 
         slot = (int(time.time()) // 3600 + 1) * 3600
         for host in hosts:

@@ -170,6 +170,9 @@ func ObserveSchedule(ctx context.Context, c Config, series []string) (map[string
 	if err != nil {
 		return nil, err
 	}
+	if dir, ok := s.objects.(*directoryObjects); ok {
+		defer dir.root.Close()
+	}
 	return s.observeSchedule(ctx, series)
 }
 

@@ -228,6 +228,15 @@ def initramfs(args, base, mode):
             binaries.update({name: tool(name) for name in ('setpriv', 'fallocate')})
             if args.ha_cluster:
                 binaries.update({name: tool(name) for name in ('drbdadm', 'drbdmeta', 'drbdsetup')})
+                if args.ha_restore:
+                    (root / 'restore-mode').write_text(args.ha_restore + '\n')
+                    command('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root / 'restore')
+                    if args.ha_restore == 'ssh':
+                        copy(REPO / 'test/qemu/ha-store.sh', root / 'ha-store.sh')
+                    if args.ha_restore == 's3':
+                        copy(tool('versitygw'), root / 'sbin/versitygw')
+                    if args.ha_restore == 'directory':
+                        (base / 'archive').mkdir(mode=0o700)
     if mode_btrfs or args.mode in ('orb-cold', 'cluster'):
         from orb_cold import prepare_vault
         prepare_vault(root)
@@ -292,6 +301,8 @@ def initramfs(args, base, mode):
         drivers += ('tun', 'loop')
         if args.ha_cluster:
             drivers += ('drbd_transport_tcp', 'crc32c_generic')
+            if args.ha_restore == 'directory':
+                drivers += ('9p', '9pnet_virtio')
     if args.mode in ('lifecycle', 'cluster'):
         drivers += ('dm_thin_pool', 'dm_snapshot')
     if ha_runner:
@@ -542,6 +553,10 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     if mode.startswith('cluster-'):
         from cluster import network
         ports = ('witness' if args.ha_cluster else 'front', 'a', 'b')
+        if args.ha_restore:
+            ports += ('restore',)
+            if args.ha_restore == 'directory' and mode in ('cluster-a', 'cluster-b', 'cluster-restore'):
+                cmd += ['-virtfs', f'local,path={link}/archive,mount_tag=archive,security_model=mapped-xattr']
         cmd += network(mode.removeprefix('cluster-'), link, ports=ports)
     elif mode.startswith(('quorum-', 'runner-')):
         from cluster import network
@@ -1098,6 +1113,9 @@ def main():
     scratch = '/var/tmp' if args.mode in ('drbd', 'drbd-runner', 'drbd-vm', 'ha-cluster') or args.migration_large == '102400' else '/tmp'
     # Share cluster's host image, nested guest and private network setup.
     args.ha_cluster = args.mode == 'ha-cluster'
+    args.ha_restore = os.environ.get('SRV_HA_RESTORE', '') if args.ha_cluster else ''
+    if args.ha_restore not in ('', 'ssh', 'directory', 's3'):
+        parser.error('SRV_HA_RESTORE must be ssh, directory or s3')
     args.guests = {}
     args.diagnosed = False
     with cluster_slot(args.mode), tempfile.TemporaryDirectory(prefix='srv-qemu-', dir=scratch) as tmp:

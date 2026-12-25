@@ -202,8 +202,14 @@ func bindingFor(ctx context.Context, path, name string) (string, error) {
 		return "", err
 	}
 	if a.Name != "exclude" {
-		store, err := Open(a.Config)
-		if err != nil || store.verifyIdentity(ctx) != nil {
+		store, err := openStore(a.Config, false)
+		if err != nil {
+			return "", errors.New("cannot confirm backup store identity")
+		}
+		if dir, ok := store.objects.(*directoryObjects); ok {
+			defer dir.root.Close()
+		}
+		if store.verifyIdentity(ctx) != nil {
 			return "", errors.New("cannot confirm backup store identity")
 		}
 	}

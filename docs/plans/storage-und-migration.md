@@ -963,6 +963,20 @@ Den [Runner-Stream](../../internal/vmrunner/ha_backup.go), die [HA-Aufnahme](../
 
 **Abnahme:** Für jeden Store zuerst `backup restore-test`, dann auf einem frischen, vom ursprünglichen Cluster getrennten Host unter neuem Namen wiederherstellen. Root, angeschlossene und abgehängte Volumes, Größen, Zuordnung und Prüfsummen vor dem ersten Boot vergleichen. Btrfs-Images, Thin und Thick als Ausgangs- und Zieltypen abdecken. Keine HA-Bindung oder übernommene Netzwerkidentität, kein Autostart. Gastzugänge und eingebettete Anmeldedaten vor dem isolierten Start bereinigen. Datenbank hochfahren und extern bestätigte Transaktionen bis zum Sicherungspunkt prüfen. Restore-Zeit bis zur nutzbaren Anwendung messen.
 
+**Ergebnis 6.3e.3:** Alle drei [Restore-Läufe](../reference/testing.md) mit DRBD 9.2.21 und Firecracker bestanden. Nach dem Wechsel A → B und der Notübernahme B → A blieb es bei einer Veröffentlichung pro Zeitfenster. Nach 31 simulierten Tagen entfernte der Scheduler die alten planmäßigen Sicherungen und prüfte den neuen Stand. Beim Import waren beide Datenhosts und der Witness ausgeschaltet.
+
+| Ziel der Sicherung | Root vor HA → nach Import | Vom Import bis zur geprüften SQLite-Transaktion im letzten Lauf |
+| --- | --- | ---: |
+| Gemeinsames Verzeichnis über 9p | Thin → Thick | 10,937 s |
+| SSH mit `srv-store` | Btrfs → Thin | 11,347 s |
+| S3 mit VersityGW | Thick → Btrfs | 8,318 s |
+
+Die Uhr startete nach `backup restore-test`. Der Vergleich aller 120 MiB vor dem Boot, der Gaststart und die SQLite-Prüfung zählen mit. Neben der 80-MiB-Rootdisk wechselte das angeschlossene Datenvolume (16 MiB) von Thin auf Thick und das abgehängte Archiv (24 MiB) von Thick auf Thin. Alle drei vor der Sicherung bestätigten Transaktionen waren vorhanden. Die Zeiten gelten für das isolierte Testnetz, nicht als Zusage für große Datenbanken oder externe Cloud-Ziele.
+
+Der lokale Test stellte die Stände vor `enable` und nach `disable` getrennt wieder her. Während der Bindung blieb der Restore gesperrt. Bei fehlendem Mount oder falscher Store-ID scheiterte der Wechsel vor der Übergabe. Nach verlorener SSH-Bestätigung fand der neue Dienst dieselbe Backup-ID wieder. Ein unterbrochener Upload veröffentlichte keinen Teilsatz. Bei fehlendem S3-Index blieb der ältere Stand lesbar.
+
+Der abgebrochene SSH-Import hinterließ weder eine VM noch ein Instanzverzeichnis oder zusätzliche LVs. Der zweite Import unter demselben Namen gelang. Beim S3-Absturz vor der Manifestveröffentlichung blieb die Sperre bestehen. Erst nach Verbindungsende und Abschalten aller Clusterknoten entfernte der Test die Sperre im isolierten Gateway. Der neue Host fand genau die beiden zuvor vollständigen Sicherungen und prüfte beide erfolgreich.
+
 #### 6.3e.4: Aufnahmeverfahren nach gemessener Unterbrechung auswählen
 
 **Empfehlung für den ersten Piloten:** Den gestoppten Besitzer als Referenz behalten. Die Policy meldet den Bedarf, der Betreiber stoppt bewusst. Die gesamte Zeit bis zur erneuten Anwendungsbereitschaft messen, einschließlich der vollständigen DRBD-Lektüre und des Store-Zugriffs. Vor dem Versuch mit dem Betreiber maximal zulässige Unterbrechung, Sicherungsabstand und Wiederherstellungszeit festlegen. Passt das nicht, bleibt die VM außerhalb der Freigabe.

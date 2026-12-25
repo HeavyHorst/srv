@@ -173,7 +173,7 @@ and jail cleanup in isolated mount namespaces. The harness requires a PASS
 line for each test and each unsafe lock path case.
 
 The same workflow runs `backup`, `lifecycle`, `orb-cold`, `cluster`,
-`drbd-vm` and `ha-cluster` one at a time on a dedicated runner, only on the default branch.
+`drbd-vm`, `ha-cluster` and `ha-restore` one at a time on a dedicated runner, only on the default branch.
 The `release-gate` job fails if either matrix fails or skips. A manual run on
 the default branch builds a Linux amd64 `srv` archive for the tested SHA only
 after the gate passes. Scheduled runs check the gate without building an
@@ -336,6 +336,32 @@ needs neither root nor KVM. QEMU has no external NIC.
   leaves the altered bytes intact before the test restores the original block.
   Use the same kernel, DRBD modules and Firecracker arguments as `drbd-vm`,
   plus the OpenSSH tools from `cluster`.
+
+  The `ha-restore` CI job runs `ha-cluster` once per `SRV_HA_RESTORE` value.
+  Leave takeover, live and fault overrides unset. Each run switches from A to B,
+  powers off B, takes over on A and advances the guest clocks by 31 days.
+  The scheduler must reuse each published slot, expire the old backups and
+  run the next restore test. The importer starts with an empty disk and a new
+  network after both data hosts and the witness have shut down.
+
+  | Value | Root placement | Additional checks |
+  | --- | --- | --- |
+  | `directory` | Thin → Thick | Local directory copy, shared 9p archive, missing mount and wrong store ID |
+  | `ssh` | Btrfs → Thin | Local backups before enable, after disable and at purge, interrupted upload and import, lost manifest acknowledgement |
+  | `s3` | Thick → Btrfs | VersityGW, rejected request, short read, missing index and writer crash before manifest publication |
+
+  The driver records the detached volume's digest before enabling HA. After an
+  interrupted SSH import, the destination must have no VM, instance directory
+  or extra LV before retrying the same name. The S3 test removes the stale
+  lock in the disposable gateway only after the writer disconnects and all
+  cluster nodes are off. See [S3 recovery](../tasks/offsite-backups.md) for
+  the operator checks required on a shared store.
+
+  Use `ci-setup.sh ha-restore` for the gateway and SQLite dependencies. The
+  directory case needs QEMU virtfs and the `9p` and `9pnet_virtio` modules.
+  `restore-to-sql` starts after `backup restore-test`. It includes the import,
+  pre-boot disk checks, Firecracker startup and verification of the SQLite
+  transactions against the driver's log. The test guest has no login keys.
 
   The remaining cases use two QEMU guests on a private socket link with Protocol C,
   Single-Primary and `quorum off`, as in the [failover runbook](../tasks/drbd-failover.md).

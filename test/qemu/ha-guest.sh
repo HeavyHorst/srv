@@ -61,6 +61,17 @@ if [ -b /dev/vdb ]; then
     $bb touch /unclean
     echo "$boot" >>/ledger
     echo "$boot" >>/db/ledger
+    if [ -x /sqlite3 ]; then
+        /sqlite3 -bail /db/boots.sqlite "PRAGMA synchronous=FULL;
+            CREATE TABLE IF NOT EXISTS boots(id TEXT NOT NULL UNIQUE);
+            INSERT INTO boots VALUES('$boot');"
+        # Reopen the committed database independently of the flat ledgers.
+        check=$(/sqlite3 -bail -readonly /db/boots.sqlite 'PRAGMA integrity_check;')
+        test "$check" = ok
+        rows=$(/sqlite3 -bail -readonly /db/boots.sqlite 'SELECT id FROM boots ORDER BY rowid;')
+        sql=$(printf '%s\n' "$rows" | $bb sha256sum)
+        echo "HA-SQL ${sql%% *}"
+    fi
     $bb sync
     root=$($bb sha256sum /ledger)
     db=$($bb sha256sum /db/ledger)

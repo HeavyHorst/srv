@@ -107,7 +107,9 @@ func (c Config) CaptureOptions() CreateOptions {
 }
 
 func Open(c Config) (*Store, error) {
-	return openStore(c, true)
+	// A pinned archive must already exist. Never create a local directory
+	// in place of a missing shared mount, even for a scheduled writer.
+	return openStore(c, c.StoreID == "")
 }
 
 func openStore(c Config, createDirectory bool) (*Store, error) {

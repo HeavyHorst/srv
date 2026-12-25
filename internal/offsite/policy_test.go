@@ -111,5 +111,17 @@ func TestPolicyStoreIdentity(t *testing.T) {
 		if entries, err := os.ReadDir(cfg.Directory); err != nil || len(entries) != 0 {
 			t.Fatal(entries, err)
 		}
+		missing := filepath.Join(cfg.Directory, "unmounted")
+		write("stores.json", fmt.Sprintf(`{"db":{"directory":%q,"store_id":%q}}`, missing, id))
+		if _, err := bindingFor(ctx, path, "prod"); err == nil {
+			t.Fatal("accepted missing archive")
+		}
+		cfg.Directory = missing
+		if _, err := Open(cfg); !os.IsNotExist(err) {
+			t.Fatal("opened missing pinned archive", err)
+		}
+		if _, err := os.Stat(missing); !os.IsNotExist(err) {
+			t.Fatal("created a local directory for a missing archive", err)
+		}
 	}
 }

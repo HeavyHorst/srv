@@ -61,17 +61,20 @@ func (b HALiveBackup) valid() bool {
 
 type haBackupOrigin struct {
 	VG, UUID, Snapshot, Tag string
+	SnapshotUUID            string `json:",omitempty"`
 }
 
 type haBackupIntent struct {
 	HALiveBackup
 	Phase   string
+	Expires time.Time `json:",omitzero"`
 	Origins []haBackupOrigin
+	guard   *haDRBD
 }
 
 func (b *haBackupIntent) addOrigin(i int, vg, id string) {
 	name := fmt.Sprintf("srv-backup-%s-%d", b.JobID, i)
-	b.Origins = append(b.Origins, haBackupOrigin{vg, id, name, "srv.backup." + b.JobID})
+	b.Origins = append(b.Origins, haBackupOrigin{VG: vg, UUID: id, Snapshot: name, Tag: "srv.backup." + b.JobID})
 }
 
 // The resource and name locks cover the entire request. A leftover reserved
@@ -85,6 +88,16 @@ func (s *Server) recoverBackupIntent(dir string, probe bool) error {
 	if err != nil {
 		return err
 	}
+	if err := s.checkReservedBackup(dir, data); err != nil || probe {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
+}
+
+func (s *Server) checkReservedBackup(dir string, data []byte) error {
 	var old haBackupIntent
 	if err := json.Unmarshal(data, &old); err != nil {
 		return err
@@ -92,7 +105,7 @@ func (s *Server) recoverBackupIntent(dir string, probe bool) error {
 	// Only discard the exact format atomicColdJSON writes. This also rejects
 	// duplicate keys, missing fields and unknown future extensions.
 	canonical, err := json.Marshal(old)
-	if err != nil || !bytes.Equal(data, canonical) || old.Phase != "reserved" || !old.valid() ||
+	if err != nil || !bytes.Equal(data, canonical) || old.Phase != "reserved" || !old.Expires.IsZero() || !old.valid() ||
 		old.ManifestID == "" || old.Binding.Set.ResourceID != filepath.Base(dir) || len(old.Origins) != len(old.Binding.Disks) {
 		return errors.New("unknown HA backup state; manual recovery required")
 	}
@@ -106,17 +119,47 @@ func (s *Server) recoverBackupIntent(dir string, probe bool) error {
 		return errors.New("invalid HA backup owner action")
 	}
 	for i, origin := range old.Origins {
-		if len(origin.VG) != 32 || !haLVMID.MatchString(origin.UUID) || origin.Tag != "srv.backup."+old.JobID || origin.Snapshot != fmt.Sprintf("srv-backup-%s-%d", old.JobID, i) {
+		if origin.SnapshotUUID != "" || len(origin.VG) != 32 || !haLVMID.MatchString(origin.UUID) || origin.Tag != "srv.backup."+old.JobID || origin.Snapshot != fmt.Sprintf("srv-backup-%s-%d", old.JobID, i) {
 			return errors.New("invalid HA backup origin receipt")
 		}
 	}
-	if probe {
-		return nil
+	return nil
+}
+
+// LVM waiters inherit the lock and can outlive the runner. Only suppress
+// an in-progress cut until its durable deadline, never wait for the lock.
+func (s *Server) backupBlocked(dir string) bool {
+	path := filepath.Join(dir, "backup-v1.json")
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return false
 	}
-	if err := os.Remove(path); err != nil {
-		return err
+	lock, err := storage.OpenNoSymlinks(dir, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return true
 	}
-	return syncDirectory(dir)
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			return true
+		}
+		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		var intent haBackupIntent
+		if err != nil || json.Unmarshal(data, &intent) != nil {
+			return true
+		}
+		switch intent.Phase {
+		case "reserved":
+			return s.checkReservedBackup(dir, data) != nil
+		case "capturing", "cleanup_pending":
+			return !time.Now().Before(intent.Expires)
+		default:
+			return true
+		}
+	}
+	return s.recoverBackupIntent(dir, true) != nil
 }
 
 // LiveBackup holds the reservation only for the lifetime of use. The reply
@@ -161,7 +204,7 @@ func (s *Server) handleLiveBackup(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
 	started := false
-	err := s.liveBackup(ctx, b, func() error {
+	err := s.liveBackup(ctx, b, func(ctx context.Context, _ *haBackupIntent) error {
 		started = true
 		if _, err := io.WriteString(w, b.ManifestID); err != nil {
 			return err
@@ -181,7 +224,7 @@ func (s *Server) handleLiveBackup(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) liveBackup(ctx context.Context, b HALiveBackup, use func() error) error {
+func (s *Server) liveBackup(ctx context.Context, b HALiveBackup, use func(context.Context, *haBackupIntent) error) error {
 	q := b.Binding
 	if _, err := haCopyLayout(q); err != nil {
 		return err
@@ -221,5 +264,9 @@ func (s *Server) liveBackup(ctx context.Context, b HALiveBackup, use func() erro
 	if err := atomicColdJSON(filepath.Join(dir, "backup-v1.json"), intent, 0600); err != nil {
 		return err
 	}
-	return errors.Join(use(), s.recoverBackupIntent(dir, false))
+	err = use(ctx, &intent)
+	if intent.Phase != "reserved" {
+		return err // The capture owns all later phases, including cleanup.
+	}
+	return errors.Join(err, s.recoverBackupIntent(dir, false))
 }

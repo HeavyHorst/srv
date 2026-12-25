@@ -27,7 +27,8 @@ def prepare_cluster(base, root, bench, large, *, ha=False):
             return dict(name=name, node_id=f'ID_{name}', address=f'{name}.srv.test:22',
                         replication_ip=f'192.0.2.{ip}', host_key=(root / f'{name}.pub').read_text().strip(), **options)
         pool = 'thin' if os.environ.get('SRV_HA_FAULT') == 'device' else 'thick'
-        topology = dict(data=[node('a', 4, pool=pool, asset='rack-a'), node('b', 5, pool=pool, asset='rack-b')],
+        pool_b = 'thin' if os.environ.get('SRV_HA_RESTORE') == 'directory' else pool
+        topology = dict(data=[node('a', 4, pool=pool, asset='rack-a'), node('b', 5, pool=pool_b, asset='rack-b')],
                         management_node_id='ID_manager',
                         witness=node('witness', 3), port_min=7700, port_max=7710, minor_min=0, minor_max=15)
         (root / 'ha.template').write_text(json.dumps(topology))
@@ -64,6 +65,12 @@ def prepare_cluster(base, root, bench, large, *, ha=False):
                     {'bin/busybox', 'sbin/init', 'etc/inittab', 'boot'}, 'unexpected HA guest files')
             shutil.copy2(tool('sqlite3'), inner / 'sqlite3')
             libraries(inner / 'sqlite3', inner)
+        if not os.environ.get('SRV_HA_TAKEOVER') and os.environ.get('SRV_HA_RESTORE', '') in ('', 'directory'):
+            for binary, source in [('srv-backup-freeze', './cmd/srv-backup-freeze'),
+                                   ('flush-error', './test/qemu/ha_flush_error.go')]:
+                subprocess.run(['go', 'build', '-o', inner / binary, source],
+                               cwd=Path(__file__).resolve().parents[2], check=True,
+                               env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'})
         if os.environ.get('SRV_HA_LIVE') == '1':
             (inner / 'ha-live').touch()
         if os.environ.get('SRV_HA_FAULT') == 'partition':

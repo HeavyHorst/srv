@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"time"
 
@@ -109,7 +110,10 @@ func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() i
 		}
 		return matchBackupDisks(current, q)
 	}
-	if err := verify(false); err != nil || b.Probe {
+	if err := verify(false); err != nil {
+		return err
+	}
+	if err := s.recoverBackupIntent(filepath.Join(s.haRoot(), q.Set.ResourceID), true); err != nil || b.Probe {
 		return err
 	}
 	minors := q.Set.Nodes[q.Set.Source].Minors

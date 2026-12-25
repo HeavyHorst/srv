@@ -135,6 +135,11 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 	if action == "switch" || action == "recover" {
 		return a.transitionHA(ctx, inst, previous, b, id, actor, action)
 	}
+	if action == "disable" || action == "purge" {
+		if _, err := a.haReceipt(ctx, source, b, "backup-check", "backup-clear"); err != nil {
+			return op, err
+		}
+	}
 	if action == "disable" {
 		b.Previous = previous.ID
 		if _, err := a.haReceipt(ctx, 1-source, b, "standby-preflight", "standby"); err != nil {

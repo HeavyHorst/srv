@@ -1,12 +1,15 @@
 package vmrunner
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -25,6 +28,90 @@ func TestHAGeneration(t *testing.T) {
 		q.Action, q.OperationID = "switch-check", uuid.NewString()
 		if (q.validate(d.h, 2) == nil) != (generation > 0) {
 			t.Fatal("switch-check", generation)
+		}
+	}
+}
+
+func TestHAHandoffBackupGate(t *testing.T) {
+	d := testDRBD(t, 0)
+	d.h.Data[0].Name = "owner"
+	d.h.PortMin, d.h.PortMax, d.h.MinorMax = 7789, 7791, 5
+	s := &Server{}
+	s.config.HA, s.config.HAHost, s.config.JailerBaseDir = d.h, "owner", d.dir
+	q := haCopyFixture()
+	d.set.Sizes, d.set.Topology, d.set.ConfigHash = q.Set.Sizes, d.h.Digest(), strings.Repeat("ab", 32)
+	q.Set, q.Generation, q.OperationID, q.Action = d.set, 2, uuid.NewString(), "acquire"
+	dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := haRecord{Request: q, Step: "owned", BootID: uuid.NewString()}
+	if err := r.write(dir); err != nil {
+		t.Fatal(err)
+	}
+	q.Action, q.OperationID = "backup-check", uuid.NewString()
+	lock, err := lockHADir(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	_, err = s.applyHA(ctx, q)
+	lock.Close()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("probe bypassed resource lock", err)
+	}
+	if result, err := s.applyHA(t.Context(), q); err != nil || result.Step != "backup-clear" {
+		t.Fatal(result, err)
+	}
+	path := filepath.Join(dir, "backup-v1.json")
+	intent := haBackupIntent{HALiveBackup: HALiveBackup{
+		Binding: r.Request, Owner: HALiveOwner{RequestID: uuid.NewString(), BootID: r.BootID, PID: 77, Ticks: 91},
+		JobID: uuid.NewString(), SeriesID: uuid.NewString(), StoreID: uuid.NewString(), ManifestID: uuid.NewString(),
+	}}
+	for i, lv := range d.lvs {
+		intent.addOrigin(i, strings.Repeat("d", 32), lv.UUID)
+	}
+	for _, phase := range []string{"reserved", "capturing", "cleanup_pending"} {
+		intent.Phase = phase
+		if phase == "cleanup_pending" {
+			intent.Origins[0].SnapshotUUID = "abcdef-1234-5678-abcd-efgh-1234-567899"
+		}
+		if err := atomicColdJSON(path, intent, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if phase == "reserved" {
+			if _, err := s.applyHA(t.Context(), q); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal("probe removed disposable receipt", err)
+			}
+			continue
+		}
+		for _, action := range []string{"backup-check", "release", "restore", "purge", "rejoin-resume"} {
+			request := q
+			request.Action = action
+			if action == "rejoin-resume" {
+				request.Rejoin = &HARejoin{}
+			}
+			if _, err := s.applyHA(t.Context(), request); err == nil || !strings.Contains(err.Error(), "HA backup recovery required") {
+				t.Fatal(phase, action, err)
+			}
+		}
+		if got, err := readHARecord(dir); err != nil || !reflect.DeepEqual(got, r) {
+			t.Fatal("changed binding before clearance", got, err)
+		}
+		released := haRecord{Request: q, Step: "released", BootID: r.BootID}
+		released.Request.Action = "release"
+		if err := released.write(dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.applyHA(t.Context(), released.Request); err == nil || !strings.Contains(err.Error(), "HA backup recovery required") {
+			t.Fatal("replayed release", phase, err)
+		}
+		if err := r.write(dir); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

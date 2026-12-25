@@ -1,0 +1,466 @@
+package vmrunner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+	"srv/internal/storage"
+)
+
+// The registry lock excludes allocators only while the runner (or a child)
+// lives. Fence the resolved LVM target durably before publishing capturing.
+// Aliases for the same pool share a fence. Never recover a stale fence here.
+func haPoolFence(dir, target string) string {
+	return filepath.Join(dir, "ha-capture-"+receiptKey(target)+".json")
+}
+
+func checkHAPoolFence(dir, target string) error {
+	if _, err := os.Lstat(haPoolFence(dir, target)); !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(err, fmt.Errorf("HA capture fence for %s; manual recovery required", target))
+	}
+	return nil
+}
+
+func withHAPoolFence(dir, target, journal string, intent *haBackupIntent, use func() error) error {
+	if err := checkHAPoolFence(dir, target); err != nil {
+		return err
+	}
+	path := haPoolFence(dir, target)
+	if err := atomicColdJSON(path, struct{ Target, Journal, JobID string }{target, journal, intent.JobID}, 0600); err != nil {
+		return err
+	}
+	err := use()
+	// Even an aborted cut may have completed teardown. Only the live owner
+	// may release the fence, after durable intent removal or before capture.
+	if intent.Phase != "reserved" {
+		if _, e := os.Lstat(journal); !errors.Is(e, os.ErrNotExist) {
+			return errors.Join(err, e, errors.New("HA capture fence retained"))
+		}
+		if e := syncDirectory(filepath.Dir(journal)); e != nil {
+			return errors.Join(err, e)
+		}
+	}
+	return errors.Join(err, os.Remove(path), syncDirectory(dir))
+}
+
+// All local backing LVs use the data node's one pool. Serialize new HA
+// promises as well as actual allocations until use has thawed and cleaned up.
+func (s *Server) withHACapacity(ctx context.Context, intent *haBackupIntent, use func(context.Context, func(context.Context) ([]pinnedSnapshot, error)) error) error {
+	d := intent.guard
+	if d == nil || !d.live || d.node != d.set.Source || len(d.lvs) == 0 || len(d.lvs) != len(intent.Origins) || len(d.lvs) != len(d.set.Sizes) {
+		return errors.New("missing HA capture binding")
+	}
+	root, err := storage.OpenNoSymlinks(s.haRoot(), unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	// reserveHA may itself need the name lock we already hold.
+	if err := unix.Flock(int(root.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return fmt.Errorf("HA reservation busy: %w", err)
+	}
+	ctx = storage.WithInheritedLock(ctx, root)
+	return withBlockRegistry(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+		disks := make([]haCaptureDisk, len(d.lvs))
+		for i, lv := range d.lvs {
+			c, err := haReplicaClaim(p, d.h.Data[d.node].Pool, d.set, i)
+			if err != nil {
+				return err
+			}
+			o := &intent.Origins[i]
+			if lv.Path != "/dev/"+c.lv() || lv.UUID != o.UUID || o.SnapshotUUID != "" || o.Snapshot != fmt.Sprintf("srv-backup-%s-%d", intent.JobID, i) || o.Tag != "srv.backup."+intent.JobID {
+				return errors.New("HA snapshot binding changed")
+			}
+			c.Identity = "dm/uuid:LVM-" + o.VG + strings.ReplaceAll(o.UUID, "-", "")
+			c.Block.SizeBytes = lv.Size
+			c.SnapshotToken = strings.TrimPrefix(o.Snapshot, "srv-")
+			if err := claims.available(c); err != nil {
+				return err
+			}
+			disks[i] = haCaptureDisk{origin: c, receipt: o}
+		}
+		if err := checkHACapacity(ctx, s.haRoot(), d.set, disks); err != nil {
+			return err
+		}
+		journal := filepath.Join(d.dir, "backup-v1.json")
+		started := false
+		pin := func(ctx context.Context) ([]pinnedSnapshot, error) {
+			if started || intent.Phase != "capturing" {
+				return nil, errors.New("invalid HA capture phase")
+			}
+			started = true
+			if err := checkHACapacity(ctx, s.haRoot(), d.set, disks); err != nil {
+				return nil, err
+			}
+			for _, disk := range disks {
+				if _, err := haReplicaUUID(ctx, disk.origin, d.set.RequestID); err != nil {
+					return nil, err
+				}
+			}
+			return intent.pinHALVs(ctx, disks, claims, journal)
+		}
+		return withHAPoolFence(blockDir, disks[0].origin.Target, journal, intent, func() error {
+			return use(ctx, pin)
+		})
+	})
+}
+
+type haCaptureDisk struct {
+	origin  blockClaim
+	receipt *haBackupOrigin
+	cow     int64
+}
+
+// Use a single VG report for both the volume count and the rows. A partial
+// inventory can neither bound other writers nor prove a snapshot is gone.
+type haCaptureLV struct {
+	id, pool, attr, origin, descendants string
+	size                                int64
+}
+
+func (d haCaptureDisk) inventory(ctx context.Context) (map[string]haCaptureLV, error) {
+	vg, _, _ := strings.Cut(d.origin.Target, "/")
+	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "vg_uuid,lv_count,lv_name,lv_uuid,pool_lv,lv_size,lv_attr,origin_uuid,lv_descendants", vg)
+	if err != nil {
+		return nil, err
+	}
+	rows := strings.Split(report, "\n")
+	volumes := make(map[string]haCaptureLV, len(rows))
+	for _, row := range rows {
+		f := strings.Split(strings.TrimSpace(row), ":")
+		if len(f) != 9 || !haLVMID.MatchString(f[0]) || strings.ReplaceAll(f[0], "-", "") != d.receipt.VG || f[1] != strconv.Itoa(len(rows)) ||
+			f[2] == "" || volumes[f[2]].id != "" || !haLVMID.MatchString(f[3]) || len(f[6]) != 10 {
+			return nil, errors.New("invalid HA VG inventory")
+		}
+		size, err := strconv.ParseInt(f[5], 10, 64)
+		if err != nil || size <= 0 || size%512 != 0 {
+			return nil, errors.New("invalid HA VG volume size")
+		}
+		volumes[f[2]] = haCaptureLV{f[3], f[4], f[6], f[7], f[8], size}
+	}
+	return volumes, nil
+}
+
+func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCaptureDisk) error {
+	c := disks[0].origin
+	free, unit, err := haCapacity(ctx, c.Target)
+	if err != nil {
+		return err
+	}
+	// Leave at least 10% of current headroom and 16 MiB for operation
+	// and teardown. Subtract one allocation at a time to avoid overflow.
+	free -= max(free/10, 16<<20)
+	charge := func(n int64) error {
+		if n <= 0 || n > free {
+			return fmt.Errorf("insufficient HA snapshot reserve in %s: need %d bytes, %d available", c.Target, n, free)
+		}
+		free -= n
+		return nil
+	}
+	volumes, err := disks[0].inventory(ctx)
+	if err != nil {
+		return err
+	}
+	vg, pool, thin := strings.Cut(c.Target, "/")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name() == set.ResourceID {
+			continue
+		}
+		r, err := readHARecord(filepath.Join(root, entry.Name()))
+		if err != nil {
+			return err
+		}
+		if r.Step == "retired" || r.Step == "purged" {
+			continue
+		}
+		other := r.Request.Set
+		if other.Topology != set.Topology || len(other.Sizes) == 0 {
+			return errors.New("unknown HA storage promise")
+		}
+		for i, size := range other.Sizes {
+			need, err := haReplicaSize(size, unit)
+			if err != nil {
+				return err
+			}
+			// Only an exact allocation receipt discharges a promise. The
+			// VG already excludes those extents; thin writes count below.
+			if i < len(r.LVs) {
+				name := fmt.Sprintf("srv-ha-%s-%d", other.ResourceID, i)
+				lv, allocated := volumes[name], r.LVs[i]
+				if allocated.Path == "/dev/"+vg+"/"+name && allocated.UUID == lv.id && allocated.Size == need && lv.size == need && lv.pool == pool {
+					continue
+				}
+			}
+			if err := charge(need); err != nil {
+				return err
+			}
+		}
+	}
+	if thin {
+		// haCapacity bounds both data and metadata (64 bytes/chunk).
+		// Reserve all virtual writes, including foreign volumes, DRBD
+		// resync and pre-freeze growth of the origins themselves. Charge
+		// the protected set separately below for a full rewrite after cut.
+		p, err := c.readBackupPool(ctx)
+		if err != nil || p.pressure {
+			return errors.Join(err, errors.New("unsafe HA thin pool pressure"))
+		}
+		for _, lv := range volumes {
+			if lv.pool != pool {
+				continue
+			}
+			if lv.attr[0] != 'V' {
+				return errors.New("unexpected HA thin volume")
+			}
+			if err := charge(lv.size); err != nil {
+				return err
+			}
+			if rem := lv.size % p.chunk; rem != 0 {
+				if err := charge(p.chunk - rem); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for i, disk := range disks {
+		lv := volumes[filepath.Base(disk.origin.lv())]
+		if lv.id != disk.receipt.UUID || lv.size != disk.origin.Block.SizeBytes || lv.pool != pool || volumes[disk.receipt.Snapshot].id != "" {
+			return errors.New("HA origin changed or snapshot already exists")
+		}
+		// Apply the replica margin again to the *backing* size. At a
+		// fixed 64 KiB COW chunk this more than covers a 16-byte exception
+		// per chunk, the header and the final metadata chunk.
+		need, err := haReplicaSize(disk.origin.Block.SizeBytes, unit)
+		if err != nil {
+			return err
+		}
+		if err := charge(need); err != nil {
+			return err
+		}
+		if !thin {
+			disks[i].cow = need
+		}
+	}
+	return nil
+}
+
+// Return even unfinished handles: cleanup must wait for the guest thaw.
+func (b *haBackupIntent) pinHALVs(ctx context.Context, disks []haCaptureDisk, claims blockClaims, path string) ([]pinnedSnapshot, error) {
+	var pins []pinnedSnapshot
+	for i, disk := range disks {
+		o := disk.receipt
+		args := []string{"-y", "-s", "-p", "r", "-a", "y", "-n", o.Snapshot, "--addtag", o.Tag, "--addtag", "srv." + disk.origin.SnapshotToken}
+		if disk.cow == 0 {
+			args = append(args, "-K")
+		} else {
+			args = append(args, "-c", "64K", "-L", fmt.Sprintf("%dB", disk.cow))
+		}
+		pins = append(pins, pinnedSnapshot{finish: func() error {
+			cleanup := context.WithoutCancel(ctx)
+			err := disk.remove(cleanup, claims)
+			// closeHASnapshots runs in reverse. Verify the entire original
+			// set after the last removal, even on partial creation or teardown.
+			if i == 0 {
+				err = errors.Join(err, verifyHAOrigins(cleanup, disks))
+			}
+			return err
+		}})
+		if _, err := blockCommand(ctx, "lvcreate", append(args, disk.origin.lv())...); err != nil {
+			return pins, err
+		}
+		id, status, err := disk.status(context.WithoutCancel(ctx))
+		if err != nil {
+			return pins, err
+		}
+		o.SnapshotUUID = id
+		if err := atomicColdJSON(path, b, 0600); err != nil {
+			return pins, err
+		}
+		if err := status.healthy(); err != nil {
+			return pins, err
+		}
+	}
+	// Check the whole set after the last creation, not just each disk
+	// at its own creation time. The kernel exports origin size even when
+	// the classic snapshot's reported LV size is its COW allocation.
+	for i, disk := range disks {
+		_, status, err := disk.status(ctx)
+		if err != nil {
+			return pins, err
+		}
+		if err := status.healthy(); err != nil {
+			return pins, err
+		}
+		snap := disk.origin.snapshotLV()
+		snap.Identity = status.identity
+		f, err := snap.open(ctx, false)
+		if err != nil {
+			return pins, err
+		}
+		pins[i].file = f
+		if err := claims.available(snap); err != nil {
+			return pins, err
+		}
+		if ro, err := unix.IoctlGetInt(int(f.Fd()), unix.BLKROGET); err != nil || ro != 1 {
+			return pins, errors.New("HA snapshot kernel device not read-only")
+		}
+	}
+	return pins, ctx.Err()
+}
+
+func (d haCaptureDisk) status(ctx context.Context) (string, lvSnapshotStatus, error) {
+	var status lvSnapshotStatus
+	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "vg_uuid,lv_uuid,origin_uuid,origin,lv_tags,pool_lv,lv_attr,data_percent,lv_size,lv_descendants", d.origin.snapshotLV().lv())
+	if err != nil {
+		return "", status, err
+	}
+	f := strings.Split(report, ":")
+	o := d.receipt
+	_, pool, thin := strings.Cut(d.origin.Target, "/")
+	if len(f) != 10 || !haLVMID.MatchString(f[0]) || strings.ReplaceAll(f[0], "-", "") != o.VG || !haLVMID.MatchString(f[1]) || f[1] == o.UUID ||
+		o.SnapshotUUID != "" && f[1] != o.SnapshotUUID || f[2] != o.UUID || f[3] != filepath.Base(d.origin.lv()) || f[5] != pool || f[9] != "" ||
+		len(f[6]) != 10 || thin && f[6][0] != 'V' || !thin && f[6][0] != 's' {
+		return "", status, errors.New("HA snapshot identity or relationship changed")
+	}
+	tags := strings.Split(f[4], ",")
+	if len(tags) != 2 || !slices.Contains(tags, o.Tag) || !slices.Contains(tags, "srv."+d.origin.SnapshotToken) {
+		return "", status, errors.New("HA snapshot tags changed")
+	}
+	size, err := strconv.ParseInt(f[8], 10, 64)
+	if err != nil || thin && size != d.origin.Block.SizeBytes || !thin && (size < d.origin.Block.SizeBytes || size > d.cow) {
+		return "", status, errors.New("HA snapshot size changed")
+	}
+	status.identity = "dm/uuid:LVM-" + o.VG + strings.ReplaceAll(f[1], "-", "")
+	status.attr, status.percent = f[6], f[7]
+	return f[1], status, nil
+}
+
+func (d haCaptureDisk) remove(ctx context.Context, claims blockClaims) error {
+	snap := d.origin.snapshotLV()
+	o := d.receipt
+	if o.SnapshotUUID != "" {
+		_, status, err := d.status(ctx)
+		if err != nil {
+			return err
+		}
+		if err := status.healthy(); err != nil || status.attr[5] != '-' {
+			return errors.Join(err, errors.New("unsafe or busy HA snapshot"))
+		}
+		snap.Identity = status.identity
+		if err := claims.available(snap); err != nil {
+			return err
+		}
+		vg, _, _ := strings.Cut(snap.Target, "/")
+		selection := fmt.Sprintf("vg_name=%s && lv_name=%s && lv_uuid=%s && origin_uuid=%s && lv_tags={%s,srv.%s} && lv_descendants=[] && lv_device_open=0", vg, o.Snapshot, o.SnapshotUUID, o.UUID, o.Tag, snap.Block.Token)
+		if _, err := blockCommand(ctx, "lvremove", "-y", "--select", selection); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyHAOrigins(ctx context.Context, disks []haCaptureDisk) error {
+	volumes, err := disks[0].inventory(ctx)
+	if err != nil {
+		return err
+	}
+	report, err := blockCommand(ctx, "dmsetup", "info", "-c", "--noheadings", "--separator", ":", "-o", "name,uuid,attr")
+	if err != nil {
+		return err
+	}
+	for _, disk := range disks {
+		if e := disk.verifyOrigin(ctx, volumes, report); e != nil {
+			err = errors.Join(err, fmt.Errorf("%s: %w", disk.origin.lv(), e))
+		}
+	}
+	return err
+}
+
+func (d haCaptureDisk) verifyOrigin(ctx context.Context, volumes map[string]haCaptureLV, report string) error {
+	o := d.receipt
+	lv := volumes[filepath.Base(d.origin.lv())]
+	_, pool, thin := strings.Cut(d.origin.Target, "/")
+	if lv.id != o.UUID || lv.size != d.origin.Block.SizeBytes || lv.pool != pool || lv.origin != "" || lv.descendants != "" || len(lv.attr) != 10 ||
+		lv.attr[1] != 'w' || lv.attr[4] != 'a' || lv.attr[8] != '-' || thin && (lv.attr[0] != 'V' || lv.attr[6:8] != "tz") ||
+		!thin && (lv.attr[0] != '-' || lv.attr[6] != '-') || volumes[o.Snapshot].id != "" {
+		return errors.New("cannot confirm HA origin restoration")
+	}
+	for _, other := range volumes {
+		if other.id == o.SnapshotUUID || other.origin == o.UUID {
+			return errors.New("HA snapshot or descendant still present")
+		}
+	}
+	mapper := func(c blockClaim) string { return strings.ReplaceAll(strings.ReplaceAll(c.lv(), "-", "--"), "/", "-") }
+	origin, snap := mapper(d.origin), mapper(d.origin.snapshotLV())
+	originID := strings.TrimPrefix(d.origin.Identity, "dm/uuid:")
+	snapID := "LVM-" + o.VG + strings.ReplaceAll(o.SnapshotUUID, "-", "")
+	found := false
+	for row := range strings.Lines(report) {
+		name, rest, _ := strings.Cut(strings.TrimSpace(row), ":")
+		id, attr, ok := strings.Cut(rest, ":")
+		if !ok || name == "" || name == snap || strings.HasPrefix(name, snap+"-") || o.SnapshotUUID != "" && strings.HasPrefix(id, snapID) ||
+			strings.HasPrefix(name, origin+"-") || strings.HasPrefix(id, originID+"-") {
+			return errors.New("cannot confirm HA snapshot mapper removal")
+		}
+		if name == origin || id == originID {
+			if found || name != origin || id != originID || attr != "L--w" {
+				return errors.New("unexpected HA origin mapper state")
+			}
+			found = true
+		}
+	}
+	if !found {
+		return errors.New("missing HA origin mapper")
+	}
+	status, err := blockCommand(ctx, "dmsetup", "status", "--noflush", origin)
+	if err != nil {
+		return err
+	}
+	// A classic snapshot can leave the public mapper on snapshot-origin
+	// even after the LV and its COW device have disappeared.
+	var sector int64
+	for row := range strings.Lines(status) {
+		f := strings.Fields(row)
+		if len(f) < 3 || f[0] != strconv.FormatInt(sector, 10) || thin && (f[2] != "thin" || len(f) != 5) || !thin && (f[2] != "linear" || len(f) != 3) {
+			return errors.New("unexpected HA origin target")
+		}
+		if thin {
+			_, mappedErr := strconv.ParseUint(f[3], 10, 64)
+			_, highestErr := strconv.ParseUint(f[4], 10, 64)
+			if mappedErr != nil || highestErr != nil && f[4] != "-" {
+				return errors.New("invalid HA thin origin status")
+			}
+		}
+		n, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil || n <= 0 || n > lv.size/512-sector {
+			return errors.New("invalid HA origin target length")
+		}
+		sector += n
+	}
+	if sector != lv.size/512 {
+		return errors.New("incomplete HA origin target")
+	}
+	return nil
+}
+
+func closeHASnapshots(pins []pinnedSnapshot) error {
+	var err error
+	for _, p := range slices.Backward(pins) {
+		if p.file != nil {
+			err = errors.Join(err, p.file.Close())
+		}
+		err = errors.Join(err, p.finish())
+	}
+	return err
+}

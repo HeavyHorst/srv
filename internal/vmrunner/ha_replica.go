@@ -48,20 +48,28 @@ func haReserve(ctx context.Context, h *config.HA, node int, set HASet, others []
 		return HAPlacement{}, err
 	}
 	if node != 2 {
-		p, err := readBlockPolicy()
-		if err != nil {
-			return HAPlacement{}, err
-		}
-		target, err := p.target(BlockVolume{Storage: h.Data[node].Pool})
-		if err != nil {
-			return HAPlacement{}, err
-		}
-		inv.FreeBytes, inv.AllocationUnit, err = haCapacity(ctx, target)
-		if err != nil {
+		r := blockRegistry{blockDir, loadBlockState}
+		if err := r.reserveCapacity(ctx, h.Data[node].Pool, &inv); err != nil {
 			return HAPlacement{}, err
 		}
 	}
 	return haPlacementFor(h, node, set, others, inv)
+}
+
+// reserveHA keeps the HA root locked through publication, so no capture
+// can start between this check and the durable reservation.
+func (r blockRegistry) reserveCapacity(ctx context.Context, pool string, inv *HAInventory) error {
+	return r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, _ blockClaims) error {
+		target, err := p.target(BlockVolume{Storage: pool})
+		if err != nil {
+			return err
+		}
+		if err := checkHAPoolFence(r.dir, target); err != nil {
+			return err
+		}
+		inv.FreeBytes, inv.AllocationUnit, err = haCapacity(ctx, target)
+		return err
+	})
 }
 
 // drbdadm normalizes statements to separate lines. Include even remote
@@ -185,6 +193,9 @@ func (r blockRegistry) allocateReplica(ctx context.Context, pool string, set HAS
 	err := r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		c, err := haReplicaClaim(p, pool, set, index)
 		if err != nil {
+			return err
+		}
+		if err := checkHAPoolFence(r.dir, c.Target); err != nil {
 			return err
 		}
 		free, unit, err := haCapacity(ctx, c.Target)

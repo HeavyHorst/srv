@@ -127,6 +127,9 @@ func (a *App) localHealth(op store.HAOperation, inv haObservation, now time.Time
 				step = "standby"
 			}
 			proof, ok := inv.receipts[op.ResourceID]
+			if proof.BackupBlocked {
+				h.flag("backup_recovery")
+			}
 			stepOK := proof.Step == step
 			if rejoining {
 				stepOK = proof.Step == "isolated" || owner && proof.Step == "owned" || !owner && (proof.Step == "connecting" || proof.Step == "standby")

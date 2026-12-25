@@ -286,6 +286,9 @@ func (d coldRootRegistry) restore(ctx context.Context, q ColdRequest, r *coldDis
 		if err != nil || target != c.Target {
 			return errors.New("cold root destination mapping changed")
 		}
+		if err := checkHAPoolFence(d.dir, target); err != nil {
+			return err
+		}
 		for token, other := range claims {
 			if token == c.Block.Token || other.OperationID == c.OperationID || other.Name == c.Name && other.ID == c.ID {
 				return errors.New("conflicting cold root destination claim")

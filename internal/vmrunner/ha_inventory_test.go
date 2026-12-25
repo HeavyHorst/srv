@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
@@ -150,6 +151,21 @@ func TestHAInventoryReceipts(t *testing.T) {
 	want.Step, want.Pending, want.CurrentBoot, want.FenceOK = "owned", false, false, true
 	if got := s.observeHAReceipts(resources); got[d.set.ResourceID] != want {
 		t.Fatal(got)
+	}
+	for _, phase := range []string{"capturing", "cleanup_pending"} {
+		for _, ttl := range []time.Duration{-time.Second, time.Second * 10} {
+			intent := haBackupIntent{Phase: phase, Expires: time.Now().UTC().Add(ttl)}
+			if err := atomicColdJSON(filepath.Join(dir, "backup-v1.json"), intent, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if s.observeHAReceipts(resources)[d.set.ResourceID].BackupBlocked != (ttl < 0) {
+				t.Fatal("wrong alarm under inherited lock", phase, ttl)
+			}
+		}
+	}
+	lock.Close()
+	if !s.observeHAReceipts(resources)[d.set.ResourceID].BackupBlocked {
+		t.Fatal("missing abandoned capture alarm")
 	}
 	s.config.HA = nil
 	if got := s.observeHAReceipts(resources); got != nil {

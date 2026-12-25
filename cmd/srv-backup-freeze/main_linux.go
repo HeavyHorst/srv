@@ -42,6 +42,12 @@ func run(ctx context.Context, paths []string) error {
 	if len(paths) == 0 {
 		return errors.New("usage: srv-backup-freeze / [/data ...]")
 	}
+	switch paths[0] {
+	case "--ha-v1":
+		return superviseHA(ctx, paths[1:])
+	case "--ha-v1-watchdog":
+		return runHA(ctx, paths[1:])
+	}
 	var mounts []mount
 	seen := make(map[[2]uint32]string)
 	for _, path := range paths {
@@ -53,17 +59,10 @@ func run(ctx context.Context, paths []string) error {
 			return fmt.Errorf("open %q: %w", path, err)
 		}
 		defer unix.Close(fd)
-		var st unix.Statx_t
-		if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &st); err != nil {
-			return fmt.Errorf("statx %q: %w", path, err)
+		dev, err := mountDevice(fd, path)
+		if err != nil {
+			return err
 		}
-		if st.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT == 0 {
-			return errors.New("kernel cannot verify mount roots via statx")
-		}
-		if st.Attributes&unix.STATX_ATTR_MOUNT_ROOT == 0 {
-			return fmt.Errorf("not a mount root: %q", path)
-		}
-		dev := [2]uint32{st.Dev_major, st.Dev_minor}
 		if other, ok := seen[dev]; ok {
 			return fmt.Errorf("%q and %q share a filesystem", other, path)
 		}
@@ -75,25 +74,44 @@ func run(ctx context.Context, paths []string) error {
 	return coordinate(ctx, mounts, unix.IoctlSetInt, os.Stdin, os.Stdout)
 }
 
+func mountDevice(fd int, path string) ([2]uint32, error) {
+	var st unix.Statx_t
+	if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &st); err != nil {
+		return [2]uint32{}, fmt.Errorf("statx %q: %w", path, err)
+	}
+	if st.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT == 0 {
+		return [2]uint32{}, errors.New("kernel cannot verify mount roots via statx")
+	}
+	if st.Attributes&unix.STATX_ATTR_MOUNT_ROOT == 0 {
+		return [2]uint32{}, fmt.Errorf("not a mount root: %q", path)
+	}
+	return [2]uint32{st.Dev_major, st.Dev_minor}, nil
+}
+
 type ioctlFunc func(int, uint, int) error
 
 func coordinate(ctx context.Context, mounts []mount, ioctl ioctlFunc, in io.Reader, out io.Writer) error {
-	if err := hold(ctx, mounts, ioctl, in, out); err != nil {
+	if err := hold(ctx, mounts, ioctl, nil, func() error {
+		return exchange(ctx, out, "FROZEN\n", in)
+	}); err != nil {
 		return err
 	}
 	return exchange(ctx, out, "THAWED\n", nil)
 }
 
-func hold(ctx context.Context, mounts []mount, ioctl ioctlFunc, in io.Reader, out io.Writer) error {
+func hold(ctx context.Context, mounts []mount, ioctl ioctlFunc, raw []haDisk, frozen func() error) error {
+	release := func(prefix []mount) error {
+		return errors.Join(thaw(prefix, ioctl), releaseRaw(raw))
+	}
 	for i, m := range mounts {
 		if err := ctx.Err(); err != nil {
-			return errors.Join(err, thaw(mounts[:i], ioctl))
+			return errors.Join(err, release(mounts[:i]))
 		}
 
 		// FIFREEZE can block indefinitely. During this call only, the
 		// watchdog may take ownership of the already frozen prefix.
 		done := make(chan error, 1)
-		stop := context.AfterFunc(ctx, func() { done <- thaw(mounts[:i], ioctl) })
+		stop := context.AfterFunc(ctx, func() { done <- release(mounts[:i]) })
 		err := ioctl(m.fd, fiFreeze, 0)
 		if err != nil {
 			err = fmt.Errorf("freeze %q: %w", m.path, err)
@@ -107,11 +125,11 @@ func hold(ctx context.Context, mounts []mount, ioctl ioctlFunc, in io.Reader, ou
 			return errors.Join(ctx.Err(), err, <-done)
 		}
 		if err != nil {
-			return errors.Join(err, thaw(mounts[:i], ioctl))
+			return errors.Join(err, release(mounts[:i]))
 		}
 	}
-	err := exchange(ctx, out, "FROZEN\n", in)
-	return errors.Join(err, thaw(mounts, ioctl))
+	err := frozen()
+	return errors.Join(err, release(mounts))
 }
 
 func thaw(mounts []mount, ioctl ioctlFunc) error {

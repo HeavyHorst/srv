@@ -336,6 +336,12 @@ func (s *Server) inspectHAOwner(ctx context.Context, req StartRequest, pinned bo
 	if err := d.inspect(ctx, phase); err != nil {
 		return HARequest{}, err
 	}
+	if live != nil {
+		// Repeat the kernel and process checks under the capacity lock,
+		// without acquiring the block registry twice or appending origins.
+		d.backup = nil
+		live.guard = &d
+	}
 	return q, nil
 }
 
@@ -590,6 +596,25 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 	r, err := readHARecord(dir)
 	if err != nil {
 		return HAResult{}, err
+	}
+	// Inspect the durable intent under the same resource lock as capture,
+	// before replay, journal writes or device commands. Fenced takeover
+	// does not depend on backup recovery.
+	if node != 2 && (rejoin || q.Action == "backup-check" || q.Action == "switch-check" ||
+		q.Action == "release" || q.Action == "switch-standby" || q.Action == "acquire" ||
+		q.Action == "restore" || q.Action == "demote" || q.Action == "down" || q.Action == "retire" || q.Action == "purge") {
+		if err := s.recoverBackupIntent(dir, true); err != nil {
+			return HAResult{}, fmt.Errorf("HA backup recovery required: %w", err)
+		}
+	}
+	if q.Action == "backup-check" {
+		// A running owner cannot pass storageIdleLocked. This read only
+		// attests backup clearance, never ownership or permission to start.
+		if node != q.Set.Source || r.Request.fence() != q.fence() || r.Request.Generation != q.Generation ||
+			!reflect.DeepEqual(r.Request.Set, q.Set) || !reflect.DeepEqual(r.Request.Disks, q.Disks) || r.BootID == "" {
+			return HAResult{}, errors.New("HA backup check binding mismatch")
+		}
+		return HAResult{Set: q.Set, Step: "backup-clear", BootID: r.BootID}, nil
 	}
 	if rejoin {
 		result, err := s.rejoinHA(ctx, node, q, r, dir)

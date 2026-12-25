@@ -47,6 +47,9 @@ func (a *App) transitionHA(ctx context.Context, inst model.Instance, previous st
 	check := "standby-preflight"
 	if action == "switch" {
 		check = "switch-preflight"
+		if _, err = a.haReceipt(ctx, owner, b, "backup-check", "backup-clear"); err != nil {
+			return op, err
+		}
 		if _, err = a.haReceipt(ctx, 2, b, "switch-check", "standby"); err != nil {
 			return op, err
 		}
@@ -98,6 +101,11 @@ func (a *App) transitionHA(ctx context.Context, inst model.Instance, previous st
 		return op, err
 	}
 	if b.Running {
+		// Peer reservation may have taken time. Never stop a guest on
+		// the strength of the earlier probe alone.
+		if _, err = a.haReceipt(ctx, owner, b, "backup-check", "backup-clear"); err != nil {
+			return op, err
+		}
 		if inst, err = a.provisioner.StopHASwitch(ctx, op); err != nil {
 			return op, err
 		}

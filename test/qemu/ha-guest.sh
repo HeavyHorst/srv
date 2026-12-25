@@ -1,6 +1,35 @@
 #!/bin/busybox sh
 set -eu
 bb=/bin/busybox
+case "${1:-}" in
+    bad-raw)
+        $bb umount /db
+        /srv-backup-freeze --ha-v1 alpha @root=/ db=raw:/raw-hook 2>/log/raw-error && exit 1
+        $bb mount /dev/vdb /db
+        $bb grep -q 'did not confirm freeze' /log/raw-error
+        test "$($bb cat /log/raw-ops)" = "freeze /dev/vdb
+thaw /dev/vdb"
+        echo RAW-REJECTED
+        exit 0 ;;
+    bad-flush)
+        /flush-error /srv-backup-freeze --ha-v1 alpha @root=/ db=/db 2>/log/flush-error && exit 1
+        $bb grep -q 'input/output error' /log/flush-error
+        echo FLUSH-REJECTED
+        exit 0 ;;
+    freeze)
+        echo "$$" >/log/helper-pid
+        exec /srv-backup-freeze --ha-v1 alpha @root=/ db=/db ;;
+    kill-helper)
+        read -r pid </log/helper-pid
+        test "$($bb readlink /proc/"$pid"/exe)" = /srv-backup-freeze
+        kill -9 "$pid"
+        echo KILLED
+        exit 0 ;;
+    write-probe)
+        $bb dd if=/dev/urandom of="/$2/write-probe" bs=4096 count=1 conv=fsync 2>/dev/null
+        echo "WRITTEN $($bb cat /proc/sys/kernel/random/boot_id)"
+        exit 0 ;;
+esac
 if [ "${1:-}" = stop ]; then
     echo "HA-STOP $($bb cat /proc/sys/kernel/random/boot_id)"
     if [ -f /writing ]; then
@@ -83,6 +112,23 @@ if [ -b /dev/vdb ]; then
     fi
     if [ -f /writing ]; then
         write_load &
+    fi
+    if [ -x /srv-backup-freeze ]; then
+        # Private host/guest link. No commands or mount paths come from the wire.
+        $bb cat >/raw-hook <<'EOF'
+#!/bin/busybox sh
+echo "$*" >>/log/raw-ops
+case $1 in freeze) echo OK ;; thaw) echo THAWED ;; esac
+EOF
+        $bb chmod 700 /raw-hook
+        $bb nc -l -p 7005 -e /bin/busybox sh /boot bad-flush &
+        $bb nc -l -p 7006 -e /bin/busybox sh /boot bad-raw &
+        $bb nc -ll -p 7000 -e /srv-backup-freeze --ha-v1 alpha @root=/ db=/db &
+        $bb nc -l -p 7001 -e /srv-backup-freeze --ha-v1 alpha @root=/ db=/db &
+        $bb nc -l -p 7002 -e /bin/busybox sh /boot freeze &
+        $bb nc -l -p 7003 -e /bin/busybox sh /boot kill-helper &
+        $bb nc -ll -p 7004 -e /bin/busybox sh /boot write-probe log &
+        $bb nc -ll -p 7007 -e /bin/busybox sh /boot write-probe db &
     fi
 fi
 echo "srv-boot: {\"nonce\":\"$nonce\"}"

@@ -46,6 +46,9 @@ func TestHAHealth(t *testing.T) {
 		return got
 	}
 	read(0)
+	proof.BackupBlocked = true
+	read(0, "backup_recovery")
+	proof.BackupBlocked = false
 	standby := op
 	standby.Source, standby.Target = "a", "b"
 	standby.Payload = `{"request":{"operation_id":"previous","set":{"source":0,"resource_id":"r","sizes":[1,2]}}}`

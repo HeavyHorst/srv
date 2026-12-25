@@ -943,6 +943,22 @@ def run(base, guest, args, archive):
             require(set(result) == {'root', 'db', 'archive'}, result)
             return result
 
+        def live_capture(host, peer, generation, cmd):
+            node = nodes[host]
+            pid = inspect(host, 'alpha', 'ready')['firecracker_pid']
+            node.advance(cmd)
+            for fault in ('reader', 'lost-thaw'):
+                node.until('HA-CAPTURE-BLOCKED ' + fault)
+                error = ssh(host, f'ha switch alpha --to {peer} --generation {generation} --request-id {uuid4()}', fail=True)
+                require('backup-check' in error, error)
+                owned(host, 'alpha', generation)
+                require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == pid, fault)
+                node.advance()
+            node.until('DONE ' + cmd)
+            action(host, 'ha-capture-crashes ' + store_id)
+            owned(host, 'alpha', generation)
+            require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == pid, 'capture changed guest')
+
         if transport:
             if transport == 'ssh':
                 from ha_local import local_round
@@ -952,7 +968,7 @@ def run(base, guest, args, archive):
                 ssh(host, 'start alpha')
                 proof(host, 'alpha')
                 if transport == 'directory' and host == 'b':
-                    action(host, 'ha-live-directory ' + store_id)
+                    live_capture(host, 'a', 2, 'ha-live-directory ' + store_id)
                 ssh(host, 'stop alpha')
 
             def clock(slot, *machines):
@@ -1133,7 +1149,7 @@ def run(base, guest, args, archive):
         if takeover == 'a-b':
             return lose_owner('a', 'b', 'alpha', 1)
         if not takeover:
-            action('a', 'ha-live-backup ' + store_id)
+            live_capture('a', 'b', 1, 'ha-live-backup ' + store_id)
             action('a', 'ha-probe-store ' + store_id)
             probe = 'backup create alpha --store shared --freeze --wait'
             error = ssh('a', probe, fail=True)

@@ -26,6 +26,11 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: Read the operation on the accepting host before any retry.
+      - alert: SrvHABackupRecovery
+        expr: srv_ha_resources{job="srv-ha",reason="backup_recovery"} > 0
+        labels: {severity: critical}
+        annotations:
+          summary: Verify guest thaw and inspect the local snapshot journal before retrying.
       - alert: SrvHABackupAttention
         expr: srv_ha_resources{job="srv-ha",reason=~"backup_due|restore_test_due|maintenance_required|backup_unknown|backup_unconfigured"} > 0
         labels: {severity: warning}

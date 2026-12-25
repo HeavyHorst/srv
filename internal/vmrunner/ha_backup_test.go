@@ -148,6 +148,159 @@ func TestHALiveBackupRunnerLoss(t *testing.T) {
 	})
 }
 
+func TestHACaptureExchange(t *testing.T) {
+	q := haCopyFixture()
+	q.Set.ResourceID, q.Generation = uuid.NewString(), 1
+	b := HALiveBackup{Binding: q, Owner: HALiveOwner{RequestID: uuid.NewString(), BootID: uuid.NewString(), PID: 77, Ticks: 91},
+		JobID: uuid.NewString(), SeriesID: uuid.NewString(), StoreID: uuid.NewString(), ManifestID: uuid.NewString()}
+	for _, mode := range []string{"ok", "reject", "foreign", "expired", "overlong", "changed-limit", "freeze-failed", "cancel", "disconnect", "lost-during-freeze", "wrong-nonce", "thaw-failed", "missing-end"} {
+		t.Run(mode, func(t *testing.T) {
+			started := make(chan struct{})
+			limit := time.Now().UTC().Add(2 * time.Second)
+			switch mode {
+			case "expired":
+				limit = time.Now().UTC()
+			case "overlong":
+				limit = limit.Add(time.Minute)
+			}
+			c := receiptHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rc := http.NewResponseController(w)
+				d := json.NewDecoder(r.Body)
+				if rc.EnableFullDuplex() != nil || d.Decode(new(HALiveBackup)) != nil {
+					t.Error("no duplex request")
+					return
+				}
+				w.Header().Set("Connection", "close")
+				if mode == "reject" {
+					respondError(w, 409, errors.New("busy"))
+					return
+				}
+				cut := haCut{Step: "freeze", Manifest: b.ManifestID, Nonce: uuid.NewString(), Expires: limit}
+				if mode == "foreign" {
+					cut.Manifest = uuid.NewString()
+				}
+				e := json.NewEncoder(w)
+				e.Encode(cut)
+				rc.Flush()
+				if mode == "lost-during-freeze" {
+					select {
+					case <-started:
+					case <-r.Context().Done():
+					}
+					return
+				}
+				var reply haCut
+				if d.Decode(&reply) != nil || mode == "disconnect" {
+					return
+				}
+				cut.Step, cut.Captured = "thaw", time.Now().UTC()
+				if mode == "wrong-nonce" {
+					cut.Nonce = uuid.NewString()
+				}
+				if mode == "changed-limit" {
+					cut.Expires = limit.Add(time.Second)
+				}
+				e.Encode(cut)
+				rc.Flush()
+				if d.Decode(&reply) == nil && mode != "missing-end" {
+					cut.Step = "released"
+					e.Encode(cut)
+				}
+			}))
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			frozen, thawed := false, false
+			at, err := c.CaptureHA(ctx, b, func(cut context.Context) (func() error, error) {
+				if deadline, ok := cut.Deadline(); !ok || !deadline.Equal(limit) {
+					t.Fatal("wrong freeze deadline", deadline, limit)
+				}
+				if mode == "freeze-failed" {
+					return nil, errors.New("failed freeze")
+				}
+				frozen = true
+				if mode == "lost-during-freeze" {
+					close(started)
+					<-cut.Done()
+					if cut.Err() != context.Canceled {
+						t.Fatal("runner disconnect did not interrupt freeze", cut.Err())
+					}
+				}
+				if mode == "cancel" {
+					cancel()
+				}
+				return func() error {
+					thawed = true
+					if mode == "thaw-failed" {
+						return errors.New("missing thaw")
+					}
+					return nil
+				}, nil
+			})
+			if frozen != thawed || frozen != (mode != "reject" && mode != "foreign" && mode != "expired" && mode != "overlong" && mode != "freeze-failed") ||
+				(err == nil) != (mode == "ok") || at.IsZero() != (err != nil) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Fatal(at, err, frozen, thawed, ctx.Err())
+			}
+		})
+	}
+}
+
+func TestHACaptureJournal(t *testing.T) {
+	for _, mode := range []string{"confirmed", "unconfirmed", "persist-failed"} {
+		t.Run(mode, func(t *testing.T) {
+			d := testDRBD(t, 0)
+			intent := haBackupIntent{guard: &d}
+			path := filepath.Join(d.dir, "backup-v1.json")
+			limit := time.Now().Add(haCutWindow)
+			var cut haCut
+			read := func() haBackupIntent {
+				var got haBackupIntent
+				data, err := os.ReadFile(path)
+				if err != nil || json.Unmarshal(data, &got) != nil {
+					t.Fatal("invalid journal", err)
+				}
+				return got
+			}
+			lost := errors.New("missing receipt")
+			err := captureSet(t.Context(), &intent, nil, &cut, func(step, reply string) error {
+				got := read()
+				if step != "freeze" || got.Phase != "capturing" || got.Expires != limit.UTC() || cut.Expires != got.Expires {
+					t.Fatal(step, got.Phase, got.Expires, cut.Expires)
+				}
+				return lost
+			}, limit)
+			if !errors.Is(err, lost) {
+				t.Fatal(err)
+			}
+			var thawErr error
+			journal := path
+			switch mode {
+			case "unconfirmed":
+				thawErr = lost
+			case "persist-failed":
+				journal = filepath.Join(path, "not-a-directory")
+			}
+			cleaned := false
+			before := time.Now().UTC()
+			pin := pinnedSnapshot{finish: func() error {
+				cleaned = true
+				got := read()
+				if mode == "confirmed" {
+					if got.Phase != "cleanup_pending" || got.Expires.Before(before.Add(time.Minute)) || got.Expires.After(time.Now().Add(time.Minute)) {
+						t.Fatal(got.Phase, got.Expires)
+					}
+				} else if got.Phase != "capturing" || got.Expires != limit.UTC() {
+					t.Fatal(got.Phase, got.Expires)
+				}
+				return nil
+			}}
+			err = intent.releaseCapture(journal, []pinnedSnapshot{pin}, thawErr)
+			if !cleaned || (err == nil) != (mode == "confirmed") {
+				t.Fatal(cleaned, err)
+			}
+		})
+	}
+}
+
 func TestHABackupCommit(t *testing.T) {
 	q := haCopyFixture()
 	q.Generation = 2

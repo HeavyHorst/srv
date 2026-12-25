@@ -17,6 +17,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,6 +28,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
 	"srv/internal/fence"
+	"srv/internal/provision"
 	"srv/internal/store"
 	"srv/internal/vmrunner"
 	"tailscale.com/tsnet"
@@ -72,6 +75,12 @@ func TestHALiveBackupReservation(t *testing.T) {
 	}
 	const saved = "/run/ha-orphan.json"
 	mode := os.Getenv("HA_BACKUP_MODE")
+	guest, _, _ := strings.Cut(vm.GuestAddr, "/")
+	hook := []string{"/run/ha-hook", guest, "--ha-v1"}
+	if cut := os.Getenv("HA_CUT"); cut != "" {
+		captureCrash(t, c, b, vm.GuestMAC, hook, path, cut, mode)
+		return
+	}
 	var orphan []byte
 	if mode == "recover" {
 		orphan, err = os.ReadFile(saved)
@@ -134,17 +143,19 @@ func TestHALiveBackupReservation(t *testing.T) {
 		}
 	}
 	// Resolve each DRBD slave independently of the runner's LV journal.
-	rows, err := exec.CommandContext(ctx, "lvs", "--noheadings", "-o", "lv_kernel_major,lv_kernel_minor,vg_uuid,lv_uuid", "vg").Output()
+	rows, err := exec.CommandContext(ctx, "lvs", "--noheadings", "-o", "lv_kernel_major,lv_kernel_minor,vg_uuid,lv_uuid,segtype", "vg").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
 	lvs := make(map[string]string)
+	segments := make(map[string]string)
 	for line := range strings.Lines(string(rows)) {
 		f := strings.Fields(line)
-		if len(f) != 4 {
+		if len(f) != 5 {
 			t.Fatal("bad lvs row", line)
 		}
 		lvs[f[0]+":"+f[1]] = strings.ReplaceAll(f[2], "-", "") + ":" + f[3]
+		segments[f[3]] = f[4]
 	}
 	check := func() []byte {
 		t.Helper()
@@ -160,6 +171,13 @@ func TestHALiveBackupReservation(t *testing.T) {
 			t.Fatal("incomplete reservation", err)
 		}
 		for i, origin := range proof.Origins {
+			want := "linear"
+			if mode == "directory" {
+				want = "thin"
+			}
+			if segments[origin.UUID] != want {
+				t.Fatalf("origin %d: expected %s, got %s", i, want, segments[origin.UUID])
+			}
 			disk := proof.Binding.Disks[i]
 			root := fmt.Sprintf("/sys/block/drbd%d/slaves/", minors[i])
 			slaves, err := os.ReadDir(root)
@@ -254,6 +272,366 @@ func TestHALiveBackupReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitReleased()
+
+	dial := func(t *testing.T, port string) net.Conn {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(guest, port), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	// Each probe fsyncs a fresh block on the selected filesystem.
+	writeResult := func(t *testing.T, probe net.Conn) string {
+		t.Helper()
+		line, err := bufio.NewReader(probe).ReadString('\n')
+		id, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "WRITTEN ")
+		if err != nil || !ok || uuid.Validate(id) != nil {
+			t.Fatal("guest write failed", line, err)
+		}
+		return id
+	}
+	boot := writeResult(t, dial(t, "7004"))
+	inventory := func(cmd string, args ...string) string {
+		t.Helper()
+		out, err := exec.CommandContext(ctx, cmd, args...).Output()
+		if err != nil || len(out) == 0 {
+			t.Fatal(cmd, err)
+		}
+		lines := strings.Split(string(out), "\n")
+		slices.Sort(lines)
+		return strings.Join(lines, "\n")
+	}
+	devices := func() string {
+		return inventory("lvs", "-a", "--noheadings", "-o", "lv_name,lv_uuid,lv_tags", "vg") +
+			inventory("dmsetup", "info", "-c", "--noheadings", "-o", "name,uuid")
+	}
+	before := devices()
+	b.JobID, b.ManifestID = uuid.NewString(), uuid.NewString()
+	started := time.Now()
+	at, err := provision.CaptureHALive(ctx, c, b, vm.GuestMAC, hook)
+	if err != nil || at.Before(started.Add(-time.Second)) || at.After(time.Now()) {
+		t.Fatal("native HA capture", at, err)
+	}
+	waitReleased()
+	if after := devices(); after != before {
+		t.Fatalf("native snapshot cleanup changed LV/mapper inventory:\n%s\nvs\n%s", before, after)
+	}
+	if writeResult(t, dial(t, "7004")) != boot {
+		t.Fatal("guest rebooted during capture")
+	}
+
+	// Fail the second creation only after the first real snapshot exists.
+	b.JobID, b.ManifestID = uuid.NewString(), uuid.NewString()
+	wrapper := `#!/bin/sh
+case " $* " in
+    *" srv-backup-` + b.JobID + `-1 "*)
+        test -b /dev/vg/srv-backup-` + b.JobID + `-0 && touch /run/partial
+        exit 5 ;;
+esac
+exec /sbin/lvcreate "$@"
+`
+	if err := os.WriteFile("/run/lvcreate", []byte(wrapper), 0700); err != nil {
+		t.Fatal(err)
+	}
+	at, err = provision.CaptureHALive(ctx, c, b, vm.GuestMAC, hook)
+	if e := os.Remove("/run/lvcreate"); e != nil || err == nil || !at.IsZero() {
+		t.Fatal("partial capture", e, at, err)
+	}
+	waitReleased()
+	if _, e := os.Stat("/run/partial"); e != nil || devices() != before || writeResult(t, dial(t, "7004")) != boot {
+		t.Fatal("missing partial snapshot or failed rollback", e)
+	}
+	freeze := func(t *testing.T, conn net.Conn, want string) func() error {
+		t.Helper()
+		in := bufio.NewReader(conn)
+		ids := b.JobID + " " + uuid.NewString()
+		sizes := b.Binding.Set.Sizes
+		hello := fmt.Sprintf("HA1 %s alpha %s @root:%d db:%d", ids, vm.GuestMAC, sizes[0], sizes[len(sizes)-1])
+		exchange := func(send, want string) error {
+			if _, err := fmt.Fprintln(conn, send); err != nil {
+				return err
+			}
+			if line, err := in.ReadString('\n'); err != nil || line != want+"\n" {
+				return fmt.Errorf("expected %s, got %q: %v", want, line, err)
+			}
+			return nil
+		}
+		if err := exchange(hello, "READY "+ids); err != nil {
+			t.Fatal(err)
+		}
+		if want == "READY" {
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}
+		freezeID, thawID := ids+" "+uuid.NewString(), ids+" "+uuid.NewString()
+		if want == "FROZEN" {
+			want += " " + freezeID
+		}
+		if err := exchange("FREEZE "+freezeID, want); err != nil {
+			t.Fatal(err)
+		}
+		return func() error { return exchange("THAW "+thawID, "THAWED "+thawID) }
+	}
+	for _, test := range []struct{ port, want string }{{"7000", "READY"}, {"7005", "FLUSH-REJECTED"}, {"7006", "RAW-REJECTED"}} {
+		t.Run(test.want, func(t *testing.T) {
+			freeze(t, dial(t, test.port), test.want)
+			if writeResult(t, dial(t, "7004")) != boot || writeResult(t, dial(t, "7007")) != boot {
+				t.Fatal("failed guest release")
+			}
+		})
+	}
+	for _, fault := range []string{"reader", "lost-thaw"} {
+		b.JobID, b.ManifestID = uuid.NewString(), uuid.NewString()
+		root := "/dev/vg/srv-backup-" + b.JobID + "-0"
+		var reader *os.File
+		confirmed := false
+		at, err = c.CaptureHA(ctx, b, func(context.Context) (func() error, error) {
+			thaw := freeze(t, dial(t, "7000"), "FROZEN")
+			return func() error {
+				if err := thaw(); err != nil {
+					return err
+				}
+				confirmed = true
+				if fault == "lost-thaw" {
+					return errors.New("discard thaw confirmation")
+				}
+				var e error
+				reader, e = os.Open(root)
+				return e
+			}, nil
+		})
+		if err == nil || !at.IsZero() || !confirmed || writeResult(t, dial(t, "7004")) != boot {
+			t.Fatal(fault, at, err, confirmed)
+		}
+		pool := "thick"
+		if mode == "directory" {
+			pool = "thin"
+		}
+		for until := time.Now().Add(8 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			inv, e := c.HAInventory(ctx, pool)
+			if e == nil && inv.Receipts[op.ResourceID].BackupBlocked {
+				break
+			}
+			if time.Now().After(until) {
+				t.Fatal("missing recovery alarm", fault, e)
+			}
+		}
+		probe := b
+		probe.ManifestID = ""
+		if e := c.LiveBackup(ctx, probe, nil); !errors.Is(e, vmrunner.ErrBlockRejected) {
+			t.Fatal("missing recovery fence", fault, e)
+		}
+		fmt.Println("HA-CAPTURE-BLOCKED", fault)
+		var reply string
+		if _, e := fmt.Scanln(&reply); e != nil || reply != "continue" || writeResult(t, dial(t, "7004")) != boot || writeResult(t, dial(t, "7007")) != boot {
+			t.Fatal("guest stopped during rejected handoff", reply, e)
+		}
+		// Manual recovery in this disposable VG only, after checking the receipt.
+		var proof struct{ Phase, JobID string }
+		if json.Unmarshal(read(), &proof) != nil || proof.JobID != b.JobID {
+			t.Fatal("wrong recovery receipt")
+		}
+		if fault == "reader" {
+			if proof.Phase != "cleanup_pending" || reader == nil || reader.Close() != nil {
+				t.Fatal("unprotected reader", proof)
+			}
+			if out, e := exec.CommandContext(ctx, "lvremove", "-y", root).CombinedOutput(); e != nil {
+				t.Fatal(string(out), e)
+			}
+		} else if proof.Phase != "capturing" {
+			t.Fatal("missing thaw fence", proof)
+		}
+		if devices() != before {
+			t.Fatal("incomplete test recovery", fault)
+		}
+		clearCaptureFixture(t, path, b.JobID)
+	}
+	// Exercise the guest independently, with no host THAW or retry possible.
+	for _, test := range []struct{ name, port string }{{"disconnect", "7001"}, {"SIGKILL", "7002"}, {"foreign", "7000"}, {"expiry", "7000"}} {
+		t.Run(test.name, func(t *testing.T) {
+			conn := dial(t, test.port)
+			thaw := freeze(t, conn, "FROZEN")
+			start := time.Now()
+			// The same pending write must block under FROZEN, then complete
+			// without THAW after we cut the connection or kill the helper.
+			probes := []net.Conn{dial(t, "7004"), dial(t, "7007")}
+			for _, probe := range probes {
+				if err := probe.SetReadDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+				if n, err := probe.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatal("write did not block during freeze", probe.RemoteAddr(), n, err)
+				}
+				if err := probe.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch test.name {
+			case "SIGKILL":
+				// Keep the protocol socket open until the write succeeds.
+				if line, err := bufio.NewReader(dial(t, "7003")).ReadString('\n'); err != nil || line != "KILLED\n" {
+					t.Fatal("helper not killed", line, err)
+				}
+			case "foreign":
+				if _, err := fmt.Fprintln(conn, "THAW", b.JobID, uuid.NewString()); err != nil {
+					t.Fatal(err)
+				}
+			case "disconnect":
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, probe := range probes {
+				if writeResult(t, probe) != boot {
+					t.Fatal("guest rebooted instead of thawing")
+				}
+			}
+			if test.name == "expiry" && (time.Since(start) < 13*time.Second || thaw() == nil) {
+				t.Fatal("expired freeze acknowledged or released prematurely")
+			}
+			if test.name != "expiry" && time.Since(start) >= 10*time.Second {
+				t.Fatal("release waited for watchdog deadline")
+			}
+		})
+	}
+}
+
+// Only the disposable cluster fixture may clear an orphan after accounting
+// for all of its LVs. Production recovery is deliberately not automatic.
+func clearCaptureFixture(t *testing.T, path, job string) {
+	t.Helper()
+	files, err := filepath.Glob("/var/lib/srv-block/ha-capture-*.json")
+	if err != nil || len(files) != 1 {
+		t.Fatal("missing pool fence", files, err)
+	}
+	var fence struct{ Journal, JobID string }
+	data, err := os.ReadFile(files[0])
+	if err != nil || json.Unmarshal(data, &fence) != nil || fence.JobID != job || fence.Journal != path {
+		t.Fatal("different pool fence", fence, err)
+	}
+	if err := errors.Join(os.Remove(path), os.Remove(files[0])); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func captureCrash(t *testing.T, c *vmrunner.Client, b vmrunner.HALiveBackup, mac string, hook []string, path, cut, mode string) {
+	ctx := t.Context()
+	const saved = "/run/cut-receipt"
+	read := func(file string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	if mode == "kill" {
+		pid, err := strconv.Atoi(os.Getenv("HA_RUNNER_PID"))
+		if err != nil || pid <= 1 {
+			t.Fatal("missing runner PID")
+		}
+		tool, index, run := "lvcreate", 0, `/sbin/lvcreate "$@"`
+		switch cut {
+		case "pending":
+			index = -1 // The guest adapter cuts before forwarding FROZEN.
+		case "between":
+			index, run = 1, ":"
+		case "complete":
+			index = len(b.Binding.Disks) - 1
+		case "cleanup":
+			tool, index, run = "lvremove", len(b.Binding.Disks)-1, `/sbin/lvremove "$@"`
+		}
+		wrapper := fmt.Sprintf(`#!/bin/sh
+set -eu
+case "$*" in
+    *srv-backup-%s-%d*)
+        %s
+        cp %s %s
+        kill -9 %d
+        exit 1 ;;
+esac
+exec /sbin/%s "$@"
+`, b.JobID, index, run, path, saved, pid, tool)
+		if err := os.WriteFile("/run/"+tool, []byte(wrapper), 0700); err != nil {
+			t.Fatal(err)
+		}
+		b.ManifestID = uuid.NewString()
+		at, err := provision.CaptureHALive(ctx, c, b, mac, hook)
+		if err == nil || !at.IsZero() || os.Remove("/run/"+tool) != nil || !bytes.Equal(read(path), read(saved)) {
+			t.Fatal("capture survived cut", cut, at, err)
+		}
+		return
+	}
+	var proof struct {
+		vmrunner.HALiveBackup
+		Phase   string
+		Origins []struct{ Snapshot, SnapshotUUID string }
+	}
+	data := read(saved)
+	if json.Unmarshal(data, &proof) != nil || proof.Binding.Generation != b.Binding.Generation || proof.Owner != b.Owner || len(proof.Origins) != len(b.Binding.Disks) {
+		t.Fatal("different capture after restart", cut)
+	}
+	pool := "thick"
+	if len(b.Binding.Disks) == 3 {
+		pool = "thin"
+	}
+	inv, err := c.HAInventory(ctx, pool)
+	if err != nil || !inv.Receipts[b.Binding.Set.ResourceID].BackupBlocked {
+		t.Fatal("missing orphan alarm", cut, err)
+	}
+	if err := c.LiveBackup(ctx, b, nil); !errors.Is(err, vmrunner.ErrBlockRejected) || !bytes.Equal(read(path), data) {
+		t.Fatal("unprotected orphan", cut, err)
+	}
+	for _, port := range []string{"7004", "7007"} {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(hook[1], port), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		conn.Close()
+		if err != nil || !strings.HasPrefix(line, "WRITTEN ") {
+			t.Fatal("guest still frozen", port, err)
+		}
+	}
+	if proof.Phase != map[bool]string{true: "cleanup_pending", false: "capturing"}[cut == "cleanup"] {
+		t.Fatal(cut, proof.Phase)
+	}
+	n := len(proof.Origins)
+	recorded := map[string]int{"pending": 0, "created": 0, "between": 1, "complete": n - 1, "cleanup": n}[cut]
+	remaining := map[string]int{"pending": 0, "created": 1, "between": 1, "complete": n, "cleanup": n - 1}[cut]
+	for i, o := range proof.Origins {
+		known := i < recorded
+		if o.Snapshot != fmt.Sprintf("srv-backup-%s-%d", proof.JobID, i) || (o.SnapshotUUID != "") != known {
+			t.Fatal("wrong creation boundary", cut, o)
+		}
+		lv := "vg/" + o.Snapshot
+		if i >= remaining {
+			if _, err := os.Stat("/dev/" + lv); !os.IsNotExist(err) {
+				t.Fatal("unexpected remaining device", lv, err)
+			}
+			continue
+		}
+		out, err := exec.CommandContext(ctx, "lvs", "--noheadings", "-o", "lv_uuid", lv).Output()
+		if err != nil || len(strings.TrimSpace(string(out))) != 38 || known && strings.TrimSpace(string(out)) != o.SnapshotUUID {
+			t.Fatal("orphan changed", lv, string(out), err)
+		}
+		if err := exec.CommandContext(ctx, "lvremove", "-y", lv).Run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clearCaptureFixture(t, path, proof.JobID)
+	if err := c.LiveBackup(ctx, b, nil); err != nil {
+		t.Fatal("manual recovery failed", err)
+	}
+	fmt.Println("HA-CAPTURE-RECOVERED", cut)
 }
 
 // Enroll before generating the topology. srv reopens this exact tsnet state

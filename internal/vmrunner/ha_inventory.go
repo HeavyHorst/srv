@@ -43,6 +43,7 @@ type HAReceipt struct {
 	InstanceID    string   `json:"instance_id"`
 	Source        int      `json:"source"`
 	FenceOK       bool     `json:"fence_ok"`
+	BackupBlocked bool     `json:"backup_blocked,omitempty"`
 	Topology      string   `json:"topology"`
 }
 
@@ -167,7 +168,8 @@ func (s *Server) observeHAReceipts(resources []HAResource) map[string]HAReceipt 
 		if id == "" {
 			continue
 		}
-		r, err := readHARecord(filepath.Join(s.haRoot(), id))
+		dir := filepath.Join(s.haRoot(), id)
+		r, err := readHARecord(dir)
 		if err != nil {
 			continue
 		}
@@ -177,6 +179,7 @@ func (s *Server) observeHAReceipts(resources []HAResource) map[string]HAReceipt 
 			Step:          r.Step, Pending: r.Pending != "", CurrentBoot: bootErr == nil && boot == r.BootID,
 			Generation: q.Generation, InstanceID: q.InstanceID, Source: q.Set.Source,
 			FenceOK: s.matchHAFence(q) == nil, Topology: q.Set.Topology,
+			BackupBlocked: s.backupBlocked(dir),
 		}
 	}
 	return receipts

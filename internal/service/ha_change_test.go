@@ -60,6 +60,7 @@ func TestHACoordination(t *testing.T) {
 			kernel := filepath.Join(t.TempDir(), "kernel")
 			writeSparseServiceTestFile(t, kernel, 4096)
 			var boots, plans, checks, purges atomic.Int32
+			var backupBlocked atomic.Bool
 			var effects atomic.Int32
 			var reconciles atomic.Int32
 			firstPlan, resume := make(chan struct{}), make(chan struct{})
@@ -120,6 +121,14 @@ func TestHACoordination(t *testing.T) {
 					}
 					if node == 1 && q.Action == "release" {
 						t.Error("released despite rejected switch")
+					}
+					if node == 1 && q.Action == "backup-check" {
+						if backupBlocked.Load() {
+							http.Error(w, "HA backup recovery required", 409)
+							return
+						}
+						_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: "backup-clear", BootID: "boot"})
+						return
 					}
 					if node == 1 && (q.Action == "restore" || q.Action == "recover-up") {
 						effects.Add(1)
@@ -267,6 +276,33 @@ func TestHACoordination(t *testing.T) {
 			if current, err := a.store.HAForName(ctx, inst.Name); err != nil || current != replay {
 				t.Fatal("rejection changed owner", current, err)
 			}
+			backupBlocked.Store(true)
+			for _, change := range []string{"disable db --pool local", "switch db --to a"} {
+				if strings.HasPrefix(change, "switch") {
+					running := inst
+					running.State, running.FirecrackerPID = model.StateReady, os.Getpid()
+					if err := a.store.UpdateInstance(ctx, running); err != nil {
+						t.Fatal(err)
+					}
+				}
+				request := uuid.NewString()
+				if _, err := a.changeHA(ctx, "ops", strings.Fields("ha "+change+" --generation 1 --request-id "+request)); err == nil || !strings.Contains(err.Error(), "backup-check") {
+					t.Fatal("expected blocked owner backup", change, err)
+				}
+				if _, err := a.store.HAOperation(ctx, request); err == nil {
+					t.Fatal("blocked handoff bound request", change)
+				}
+				if current, err := apps[0].store.HAForName(ctx, inst.Name); err != nil || current != peer {
+					t.Fatal("blocked handoff reserved standby", current, err)
+				}
+			}
+			if current, err := a.store.GetInstance(ctx, inst.Name); err != nil || current.State != model.StateReady || current.FirecrackerPID != os.Getpid() {
+				t.Fatal("blocked switch touched guest", current.State, current.FirecrackerPID, err)
+			}
+			if err := a.store.UpdateInstance(ctx, inst); err != nil {
+				t.Fatal(err)
+			}
+			backupBlocked.Store(false)
 			for _, change := range []string{"switch db --to a", "disable db --pool local", "recover db"} {
 				if change == "recover db" {
 					boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")

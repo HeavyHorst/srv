@@ -21,6 +21,8 @@ tests:
         values: '1 stale _ _ _'
       - series: 'srv_ha_resources{job="srv-ha",instance="a",reason="receipt_conflict"}'
         values: '_ 1 stale _ _'
+      - series: 'srv_ha_resources{job="srv-ha",instance="b",reason="backup_recovery"}'
+        values: '_ 1 stale _ _'
       - series: 'srv_ha_idle_limit_seconds{job="srv-ha",instance="a"}'
         values: '60+0x4'
       - series: 'srv_ha_resync_max_idle_seconds{job="srv-ha",instance="a"}'
@@ -34,6 +36,7 @@ tests:
         eval_time: 30s
         exp_samples:
           - {labels: '{alertname="SrvHAUnsafe"}', value: 1}
+          - {labels: '{alertname="SrvHABackupRecovery"}', value: 1}
       - expr: 'count(ALERTS{alertstate="firing"}) by (alertname)'
         eval_time: 1m
         exp_samples:

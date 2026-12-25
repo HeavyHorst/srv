@@ -57,6 +57,9 @@ func (claims blockClaims) createSnapshot(ctx context.Context, c blockClaim, regi
 	if err := c.checkSnapshotOrigin(); err != nil {
 		return nil, err
 	}
+	if err := checkHAPoolFence(filepath.Dir(registry), c.Target); err != nil {
+		return nil, err
+	}
 	origin, err := os.Open("/dev/" + c.lv())
 	if err != nil {
 		return nil, err

@@ -554,6 +554,11 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 		if q.Action == "verify-root" && q.OperationID != "" && (!c.Image || c.OperationID != q.OperationID) {
 			return empty, nil, errors.New("cannot confirm restore successor")
 		}
+		if q.Action == "grow" {
+			if err := checkHAPoolFence(filepath.Dir(registry), c.Target); err != nil {
+				return empty, nil, err
+			}
+		}
 		if c.SnapshotToken != "" {
 			if err := claims.removeSnapshot(ctx, &c, registry, false); err != nil {
 				return empty, nil, err
@@ -685,6 +690,9 @@ func (claims blockClaims) provision(ctx context.Context, p blockPolicy, q BlockR
 		return empty, err
 	}
 	if lv {
+		if err := checkHAPoolFence(filepath.Dir(registry), target); err != nil {
+			return empty, err
+		}
 		// A missing pool must not create an intent that needs that same
 		// pool to prove no allocation took place.
 		if present, err := c.lvPresent(ctx, claims); err != nil {

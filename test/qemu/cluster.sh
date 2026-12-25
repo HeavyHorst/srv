@@ -211,6 +211,7 @@ EOF
     if [ ! -d /disk/srv-block ]; then
         vgcreate vg /dev/vdb
         pool_size=384M
+        if [ "$transport" = directory ] && [ "$1" = b ]; then pool_size=768M; fi
         if [ -f /benchmark-large ]; then pool_size=10G; fi
         lvcreate --type thin-pool -L "$pool_size" -n pool vg
         mkdir -m 700 /disk/srv-block
@@ -280,8 +281,25 @@ start_srv() {
 start_srv "$1"
 echo NODE-UP
 live_backup_test() {
+    cat >/run/ha-hook <<'EOF'
+#!/bin/sh
+test "$2" = --ha-v1 || exit 1
+if [ "${HA_CUT:-}" = pending ]; then
+    /bin/busybox nc "$1" 7000 | while read -r line; do
+        case "$line" in
+            FROZEN\ *)
+                cp /disk/data/jailer/.ha-v1/*/backup-v1.json /run/cut-receipt || exit 1
+                kill -9 "$HA_RUNNER_PID" ;;
+            *) echo "$line" ;;
+        esac
+    done
+    exit $?
+fi
+exec /bin/busybox nc "$1" 7000
+EOF
+    chmod 700 /run/ha-hook
     HA_BACKUP_STORE="${action#* }" HA_BACKUP_MODE="$1" HA_RUNNER_PID="$runner" \
-        /front.test -test.v -test.run '^TestHALiveBackupReservation$' -test.timeout=45s
+        /front.test -test.v -test.run '^TestHALiveBackupReservation$' -test.timeout=120s
 }
 origin_lv() {
     # Matrix origins have distinct sizes. Ignore retained snapshots and
@@ -562,6 +580,18 @@ EOF
             live_backup_test recover
             rm /run/ha-orphan.json ;;
         ha-live-directory\ *) live_backup_test directory ;;
+        ha-capture-crashes\ *)
+            for cut in pending created between complete cleanup; do
+                export HA_CUT="$cut"
+                live_backup_test kill
+                rc=0
+                wait "$runner" || rc=$?
+                test "$rc" = 137
+                rm /run/runner.sock
+                start_runner
+                live_backup_test verify
+                unset HA_CUT
+            done ;;
         ha-block-target) mkdir /disk/data/instances/alpha ;;
         ha-unblock-target) rmdir /disk/data/instances/alpha ;;
         ha-cut-before\ *|ha-cut-after\ *)

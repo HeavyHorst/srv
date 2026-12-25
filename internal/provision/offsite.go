@@ -25,21 +25,25 @@ var ErrThawUnconfirmed = errors.New("guest filesystem thaw not confirmed; check 
 var ErrFreezeStopped = errors.New("--freeze requires a running VM")
 var ErrOfflineVolume = errors.New("offline volume backup requires a stopped VM")
 
-// The guest has its own thaw watchdog. Require a positive acknowledgement:
-// a lost connection or early watchdog expiry invalidates the entire capture.
-func freezeGuest(ctx context.Context, name string, argv []string) (func() error, error) {
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+type freezeHook struct {
+	cmd *exec.Cmd
+	in  io.WriteCloser
+	out io.ReadCloser
+}
+
+func startFreezeHook(ctx context.Context, name string, argv []string) (*freezeHook, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("missing freeze command")
+	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = append(os.Environ(), "SRV_BACKUP_VM="+name)
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		cancel()
 		return nil, err
 	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		cancel()
 		in.Close()
 		return nil, err
 	}
@@ -49,33 +53,45 @@ func freezeGuest(ctx context.Context, name string, argv []string) (func() error,
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &freezeHook{cmd, in, out}, nil
+}
+
+func (h *freezeHook) expect(line string) error {
+	b := make([]byte, len(line))
+	if _, err := io.ReadFull(h.out, b); err != nil || string(b) != line {
+		return errors.New("guest did not acknowledge filesystem freeze or thaw")
+	}
+	return nil
+}
+
+// The guest has its own thaw watchdog. Require a positive acknowledgement:
+// a lost connection or early watchdog expiry invalidates the entire capture.
+func freezeGuest(ctx context.Context, name string, argv []string) (func() error, error) {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	h, err := startFreezeHook(ctx, name, argv)
+	if err != nil {
 		cancel()
 		return nil, err
 	}
-	expect := func(line string) error {
-		b := make([]byte, len(line))
-		if _, err := io.ReadFull(out, b); err != nil || string(b) != line {
-			return errors.New("guest did not acknowledge filesystem freeze or thaw")
-		}
-		return nil
-	}
-	if err := expect("FROZEN\n"); err != nil {
-		in.Close()
+	if err := h.expect("FROZEN\n"); err != nil {
+		h.in.Close()
 		cancel()
-		cmd.Wait()
+		h.cmd.Wait()
 		// The guest may already have frozen a subset of its mounts.
 		return nil, errors.Join(ErrThawUnconfirmed, err)
 	}
 	return sync.OnceValue(func() error {
 		defer cancel()
-		_, writeErr := io.WriteString(in, "THAW\n")
-		in.Close()
-		err := expect("THAWED\n")
-		out.Close()
+		_, writeErr := io.WriteString(h.in, "THAW\n")
+		h.in.Close()
+		err := h.expect("THAWED\n")
+		h.out.Close()
 		if err != nil {
 			err = errors.Join(ErrThawUnconfirmed, err)
 		}
-		return errors.Join(writeErr, err, cmd.Wait())
+		return errors.Join(writeErr, err, h.cmd.Wait())
 	}), nil
 }
 

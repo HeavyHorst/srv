@@ -232,6 +232,11 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 		remoteID = before.Previous
 	}
 	b.Request.OperationID, b.Request.TakeoverBoot = id, ""
+	// Stopped rejoin otherwise preflights only the returning node. Check
+	// the local intent before reserving or resuming either direction.
+	if _, err := a.haReceipt(ctx, owner, b, "backup-check", "backup-clear"); err != nil {
+		return op, err
+	}
 	markStopped := stopped && b.LiveRejoin != nil && !b.LiveRejoin.Stopped
 	if markStopped {
 		b.LiveRejoin.Stopped = true

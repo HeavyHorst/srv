@@ -1,6 +1,7 @@
 """Recover a Firecracker writer on its DRBD peer after killing its QEMU host."""
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -24,11 +25,17 @@ def prepare(args, base, root, libraries):
     shutil.copy2(args.busybox, inner / 'bin/busybox')
     shutil.copy2(shutil.which('sqlite3'), inner / 'sqlite3')
     libraries(inner / 'sqlite3', inner)
-    shutil.copy2(Path(__file__).with_name('drbd-vm-init.sh'), inner / 'init')
-    (inner / 'init').chmod(0o755)
+    if not args.live_snapshot:
+        shutil.copy2(Path(__file__).with_name('drbd-vm-init.sh'), inner / 'init')
+        (inner / 'init').chmod(0o755)
     if args.live_rejoin is not None:
         from drbd_live import prepare_live
         prepare_live(base, inner)
+    if args.live_snapshot:
+        subprocess.run(['go', 'build', '-o', inner / 'init', Path(__file__).with_name('drbd_snap_guest.go')],
+                       env={**os.environ, 'CGO_ENABLED': '0'}, check=True)
+        if args.snapshot_large:
+            (root / 'large').touch()
     subprocess.run(['mkfs.ext4', '-q', '-F', '-d', inner, root / 'runner.img', '16M'], check=True)
     subprocess.run(['mkfs.ext4', '-q', '-F', '-d', inner, root / 'root.img', '64M'], check=True)
     subprocess.run(['mkfs.ext4', '-q', '-F', root / 'data.img', '32M'], check=True)
@@ -47,6 +54,16 @@ def prepare(args, base, root, libraries):
                                 is_read_only=False, cache_type='Writeback')
                            for i, (name, path) in enumerate(zip(('rootfs', 'data'), paths))],
             }
+            if args.live_snapshot and layout == 'direct':
+                if args.snapshot_faults:
+                    config['boot-source']['boot_args'] += ' snap.extra=1'
+                for drive in config['drives']:
+                    drive['io_engine'] = 'Async'
+                (root / f'direct-{node}.json').write_text(json.dumps(config))
+                for i, drive in enumerate(config['drives']):
+                    drive['path_on_host'] = f'/tmp/copy{i}'
+                (root / f'restore-{node}.json').write_text(json.dumps(config))
+                continue
             (root / f'{layout}-{node}.json').write_text(json.dumps(config))
             if args.live_rejoin is not None and layout == 'direct':
                 config['boot-source']['boot_args'] = config['boot-source']['boot_args'].replace('init=/init', 'init=/live-init')

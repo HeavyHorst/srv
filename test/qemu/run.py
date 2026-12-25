@@ -261,6 +261,9 @@ def initramfs(args, base, mode):
             binaries['mkfs.ext4'] = tool('mkfs.ext4')
             if args.live_rejoin is not None:
                 copy(REPO / 'test/qemu/drbd-live.sh', root / 'drbd-live.sh')
+            if args.live_snapshot:
+                from drbd_snapshot import prepare_snapshot
+                prepare_snapshot(root)
             prepare(args, base, root, libraries)
     if mode_front:
         binaries['btrfs'] = tool('btrfs')
@@ -307,6 +310,8 @@ def initramfs(args, base, mode):
         drivers += ('dm_thin_pool', 'dm_snapshot')
     if ha_runner:
         drivers += ('dm_mod', 'dm_thin_pool')
+    if args.live_snapshot:
+        drivers += ('dm_snapshot',)
     if args.mode == 'drbd-vm':
         drivers += ('tun', 'ext4')
     if mode == 'drbd':
@@ -574,6 +579,8 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
             stack.enter_context(port)
             fds = (port.fileno(),)
             cmd += ['-chardev', f'socket,id=diag,fd={port.fileno()}', '-serial', 'chardev:diag']
+            if args.live_snapshot:
+                cmd += ['-serial', 'file:'+str(log.with_suffix('.acks.log'))]
         p = stack.enter_context(subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                  stderr=subprocess.STDOUT, pass_fds=fds))
         if fds:
@@ -1078,6 +1085,9 @@ def main():
     parser.add_argument('--init-stress', type=int, nargs='?', const=100, metavar='REPEATS',
                         help='drbd-runner: run only repeated fresh HA initializations in one guest trio (default 100)')
     parser.add_argument('--live-rejoin', type=int, metavar='REPEATS', help='drbd-vm: live fault matrix plus N benchmark rounds (0 for faults only)')
+    parser.add_argument('--live-snapshot', type=int, metavar='CYCLES', help='drbd-vm: native LVM snapshot pilot per host and backend')
+    parser.add_argument('--snapshot-large', action='store_true', help='use fresh sparse 100 GiB volumes for the snapshot pilot')
+    parser.add_argument('--snapshot-faults', choices=('primary', 'secondary'), help='instead of timing, interrupt snapshots on this replica')
     parser.add_argument('--series-root', choices=('btrfs', 'thin'),
                         help='cluster: root storage for the offsite migration and recovery series (default btrfs)')
     parser.add_argument('--migration-bench', type=int, nargs=2, metavar=('REPEATS', 'WRITE_MS'),
@@ -1087,6 +1097,14 @@ def main():
     parser.add_argument('--block-verify', choices=('full', 'shadow', 'incremental', 'alternate'),
                         help='migration benchmark: verification mode (default full); alternate runs full then incremental per case and repeat')
     args = parser.parse_args()
+    if args.snapshot_faults:
+        if args.snapshot_large or args.live_snapshot is not None:
+            parser.error('--snapshot-faults runs separately from the timing matrix')
+        args.live_snapshot = 1
+    if args.live_snapshot is not None and (args.mode != 'drbd-vm' or args.live_snapshot < 1 or args.live_rejoin is not None):
+        parser.error('--live-snapshot requires drbd-vm, positive cycles and no --live-rejoin')
+    if args.snapshot_large and not args.live_snapshot:
+        parser.error('--snapshot-large requires --live-snapshot')
     if args.init_stress is not None and (args.mode != 'drbd-runner' or args.init_stress < 1):
         parser.error('--init-stress requires drbd-runner and positive repeats')
     if args.live_rejoin is not None and (args.mode != 'drbd-vm' or args.live_rejoin < 0):
@@ -1143,6 +1161,10 @@ def main():
                     if not args.upgrade_kernel:
                         parser.error('lifecycle needs --upgrade-kernel')
                 archive = initramfs(args, base, mode)
+                if args.live_snapshot:
+                    from drbd_snapshot import run_snapshots
+                    run_snapshots(base, guest, args, archive)
+                    return
                 if args.live_rejoin is not None:
                     from drbd_live import run_live
                     run_live(base, guest, args, archive)

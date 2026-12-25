@@ -1,0 +1,211 @@
+package service
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"srv/internal/config"
+	"srv/internal/model"
+	"srv/internal/provision"
+	"srv/internal/store"
+	"srv/internal/vmrunner"
+)
+
+func TestHAHealth(t *testing.T) {
+	h := &config.HA{Data: [2]config.HANode{{Name: "a"}, {Name: "b"}}}
+	a := App{cfg: config.Config{HA: h, Hostname: "b"}}
+	op := store.HAOperation{HAEnableRequest: store.HAEnableRequest{ID: "private", Source: "b", Target: "a", Topology: h.Digest(), InstanceID: "vm"}, Generation: 2, Phase: "completed", Step: "owned", ResourceID: "r", Payload: `{"request":{"set":{"source":1,"resource_id":"r","sizes":[1,2]}}}`}
+	base := time.Unix(1700000000, 0)
+	r := vmrunner.HAResource{Name: "srv-r", Role: "Primary", Suspended: "no", Connections: map[int]string{0: "Connected", 2: "Connected"}, PeerRoles: map[int]string{0: "Secondary", 2: "Secondary"}}
+	for _, n := range []int{1, 0} {
+		r.Volumes = append(r.Volumes, vmrunner.HAVolume{Number: n, Disk: "UpToDate", Quorum: "yes", Peers: map[int]vmrunner.HAPeerVolume{0: {Disk: "UpToDate", Replication: "Established"}, 2: {Disk: "Diskless", Replication: "Established"}}, OutOfSyncKiB: map[int]uint64{0: 0, 2: 999}})
+	}
+	proof := vmrunner.HAReceipt{Step: "owned", CurrentBoot: true, FenceOK: true, Generation: 2, InstanceID: "vm", Source: 1, Topology: op.Topology}
+	proof.OperationHash = sha256.Sum256([]byte(op.ID))
+	read := func(seconds int, want ...string) haHealth {
+		t.Helper()
+		now := base.Add(time.Duration(seconds) * time.Second)
+		inv := haObservation{ObservedAt: now, Resources: []vmrunner.HAResource{r}, receipts: map[string]vmrunner.HAReceipt{"r": proof}}
+		got := a.localHealth(op, inv, now)
+		a.haMonitor.observe(op, inv, &got, now)
+		slices.Sort(got.Issues)
+		slices.Sort(want)
+		if !slices.Equal(got.Issues, want) {
+			t.Fatalf("at %ds: got %+v, want %v", seconds, got, want)
+		}
+		return got
+	}
+	read(0)
+	standby := op
+	standby.Source, standby.Target = "a", "b"
+	standby.Payload = `{"request":{"operation_id":"previous","set":{"source":0,"resource_id":"r","sizes":[1,2]}}}`
+	for _, tc := range []struct{ action, phase, step, id string }{
+		{"takeover", "awaiting_proof", "prepared", "previous"},
+		{"switch", "running", "released", op.ID},
+	} {
+		standby.Action, standby.Phase, standby.Step = tc.action, tc.phase, tc.step
+		secondary, receipt := r, proof
+		secondary.Role, receipt.Source, receipt.Step = "Secondary", 0, "standby"
+		receipt.OperationHash = sha256.Sum256([]byte(tc.id))
+		inv := haObservation{ObservedAt: base, Resources: []vmrunner.HAResource{secondary}, receipts: map[string]vmrunner.HAReceipt{"r": receipt}}
+		if got := a.localHealth(standby, inv, base); len(got.Issues) != 0 {
+			t.Fatalf("%s: %+v", tc.action, got)
+		}
+	}
+	for _, tc := range []struct{ action, step string }{{"enable", "staging"}, {"disable", "retired"}} {
+		standby.Action, standby.Step = tc.action, tc.step
+		if got := a.localHealth(standby, haObservation{ObservedAt: base}, base); len(got.Issues) != 0 {
+			t.Fatalf("%s: %+v", tc.step, got)
+		}
+	}
+	for _, action := range []string{"recover", "rejoin"} {
+		op.Action, op.ID = action, "earlier"
+		read(0, "receipt_conflict")
+	}
+	op.ID = "private"
+	r.Connections[2] = "StandAlone"
+	read(1, "witness_missing")
+	r.Connections[2] = "Connected"
+	proof.Generation = 1
+	r.PeerRoles[0] = "Primary"
+	r.Suspended = "quorum"
+	r.Volumes[0].Quorum = "no"
+	read(2, "receipt_conflict", "role_conflict", "io_suspended", "no_quorum")
+	r.Suspended, r.PeerRoles[0], r.Volumes[0].Quorum = "no", "Secondary", "yes"
+	op.Action, op.Phase, op.Step = "rejoin", "running", "connecting"
+	proof.Generation, proof.Step = 2, "isolated"
+	r.Role = "Secondary"
+	read(2, "role_conflict")
+	r.Role = "Primary"
+	for _, v := range r.Volumes {
+		v.Peers[0] = vmrunner.HAPeerVolume{Disk: "Inconsistent", Replication: "SyncSource"}
+		v.OutOfSyncKiB[0] = 4096
+	}
+	read(3, "data_missing")
+	r.Volumes[1].OutOfSyncKiB[0] = 8192
+	read(60, "data_missing")
+	r.Volumes[1].OutOfSyncKiB[0] = 4096
+	r.Volumes[0].OutOfSyncKiB[0] = 100
+	got := read(123, "data_missing")
+	if got.Age != 121 || got.Idle != 0 || *got.Volumes[0].Idle != 120 || *got.Volumes[1].Idle != 0 {
+		t.Fatal(got)
+	}
+	r.Volumes[1].Peers[0] = vmrunner.HAPeerVolume{Disk: "UpToDate", Replication: "PausedSyncT"}
+	delete(r.Volumes[1].OutOfSyncKiB, 0)
+	got = read(130, "wrong_direction", "data_missing", "incomplete")
+	if got.Volumes[0].RemainingKiB != "unknown" || got.Volumes[0].Idle != nil {
+		t.Fatal(got)
+	}
+	stale := haObservation{ObservedAt: base.Add(130 * time.Second), Resources: []vmrunner.HAResource{r}}
+	now := base.Add(161 * time.Second)
+	got = a.localHealth(op, stale, now)
+	a.haMonitor.observe(op, stale, &got, now)
+	if got.Role != "unknown" || got.Volumes != nil || *got.InventoryAge != 38 || got.Idle != 38 || !slices.Equal(got.Issues, []string{"inventory_unavailable"}) {
+		t.Fatal(got)
+	}
+}
+
+func TestHAMetricsInventoryFailure(t *testing.T) {
+	var logs bytes.Buffer
+	a := App{cfg: loadServiceTestConfig(t, nil), store: newServiceTestStore(t), log: slog.New(slog.NewTextHandler(&logs, nil))}
+	a.cfg.Hostname = "a"
+	a.cfg.HA = &config.HA{Data: [2]config.HANode{{Name: "a", Pool: "fast"}, {Name: "b"}}}
+	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/vm/ha-inventory-v1" {
+			t.Error(r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", AllocationUnit: 4096, FreeBytes: 8192, UsedMinors: []int{}, UsedPorts: []int{}, Resources: []vmrunner.HAResource{
+			{Name: "srv-foreign", Role: "Primary", Suspended: "yes"},
+			{Name: "srv-26f8d031-3ef4-45a9-a5c0-205a0310c121", Role: "Primary", Suspended: "quorum", Volumes: []vmrunner.HAVolume{{Quorum: "no"}}},
+		}})
+	})
+	handler := a.metricsHandler()
+	scrape := func() string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+		body := w.Body.String()
+		if w.Code != 200 || !strings.Contains(body, "srv_migration_precopy_jobs ") || !strings.Contains(body, "srv_ha_inventory_last_success_timestamp_seconds ") || strings.Contains(body, "private") || strings.Contains(body, "secret") {
+			t.Fatal(w.Code, body)
+		}
+		return body
+	}
+	body := scrape()
+	for _, want := range []string{"srv_ha_pool_free_bytes 8192", `srv_ha_resources{reason="unbound_resource"} 1`, `srv_ha_resources{reason="io_suspended"} 1`, `srv_ha_resources{reason="no_quorum"} 1`, `srv_ha_resources{reason="receipt_missing"} 1`} {
+		if !strings.Contains(body, want) || strings.Contains(body, "26f8d031") {
+			t.Fatal(body)
+		}
+	}
+	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) { http.Error(w, `{"error":"secret runner dump"}`, 500) })
+	_, _ = a.haBindingStatus(t.Context(), commandRequest{}, store.HAOperation{Phase: "completed", Step: "owned"}, "ready")
+	if body := scrape(); strings.Contains(body, "srv_ha_pool_free_bytes") || !strings.Contains(body, "srv_ha_inventory_up 0") {
+		t.Fatal(body)
+	}
+	if strings.Contains(logs.String(), "secret") {
+		t.Fatal(logs.String())
+	}
+}
+
+func TestHAMetricsDoNotOccupyVMWorkers(t *testing.T) {
+	a := App{cfg: loadServiceTestConfig(t, nil), store: newServiceTestStore(t), log: slog.Default()}
+	a.cfg.Hostname = "a"
+	a.cfg.HA = &config.HA{Data: [2]config.HANode{{Name: "a", Pool: "fast"}, {Name: "b"}}}
+	var calls atomic.Int32
+	ready := make(chan struct{})
+	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 9 {
+			close(ready)
+		}
+		select {
+		case <-ready:
+		case <-r.Context().Done():
+			return
+		}
+		if r.URL.Path == "/vm/ha-inventory-v1" {
+			http.Error(w, "failed", 500)
+			return
+		}
+		fmt.Fprint(w, `{"cpu_usage_usec":10,"memory_current_bytes":600,"memory_limit_bytes":700}`)
+	})
+	var err error
+	a.provisioner, err = provision.New(a.cfg, a.log, a.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 8 {
+		name := fmt.Sprintf("vm%d", i)
+		if err := a.store.CreateInstance(t.Context(), model.Instance{ID: name, Name: name, State: model.StateReady, FirecrackerPID: 100 + i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := a.collectMetrics(t.Context())
+	if err != nil || len(m["vm_memory_current_bytes"]) != 8 || !slices.Equal(m["ha_inventory_up"], []string{" 0"}) {
+		t.Fatal(err, m)
+	}
+}
+
+func TestHABackupFreshness(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	m := haMonitor{backups: map[string]haBackup{"a": {checked: now, next: now.Add(time.Hour), testDue: now}}}
+	for _, tc := range []struct {
+		id     string
+		delta  time.Duration
+		reason string
+	}{{"a", 0, "restore_test_due"}, {"a", 7 * time.Minute, "backup_unknown"}, {"b", 0, "backup_unknown"}} {
+		counts := map[string]int{}
+		m.backupIssues(store.HAOperation{HAEnableRequest: store.HAEnableRequest{ID: tc.id}}, &model.Instance{State: model.StateStopped}, counts, now.Add(tc.delta))
+		if len(counts) != 1 || counts[tc.reason] != 1 {
+			t.Fatal(tc, counts)
+		}
+	}
+}

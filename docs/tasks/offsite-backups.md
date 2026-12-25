@@ -66,6 +66,8 @@ Use absolute paths, mode 0600 and an SSH private key without a passphrase. Verif
 
 Backup and maintenance operations hold an exclusive directory lock over one SSH connection. Local maintenance uses the same lock. The migration identity probe can read only the two store markers and needs no lock. A busy store rejects a second locked operation. After a disconnect, let the server process exit and retry the operation. Configure `ClientAliveInterval` and `ClientAliveCountMax` in sshd to detect unreachable clients. Never remove individual chunks to free space.
 
+Upgrade the SSH store helper before the data hosts. `backup schedule` and HA monitoring use `srv-store-v1 NAME observe` to read store markers, manifests and restore-test receipts without taking the publication lock. An older helper rejects this request. The schedule then reports an inventory problem and HA reports `backup_unknown`. Neither retries with an exclusive lock. Retention previews still need the lock.
+
 All three SSH roles can run `restore-test`. Only `full` can issue or revoke a receipt for the latest generation. A successful test with a restricted key does not authorize expiration.
 
 ## Create and check a backup
@@ -154,6 +156,8 @@ Upgrade all readers, backends, runners, migration coordinators and SSH store hel
 ```
 
 Run `ssh srv backup schedule` directly on the backend. The scheduler checks inventory about once a minute and processes one VM at a time. Slots start at multiples of `every_hours` since the Unix epoch. After downtime, srv catches up only the current slot. The store serializes publication per series and slot. A busy VM, uncertain ownership, cold disk, saved RAM or unmet volume or hook requirement can defer the backup. srv never stops a VM for this job. A configured dump runs for every new capture.
+
+Schedule status and HA monitoring can see a new manifest before its restore test finishes. Neither provides an atomic snapshot. A later manual backup can block expiration without making the scheduled backup due again.
 
 `ssh srv backup schedule --dry-run` checks replacement data and previews expiration. A scheduled restore test writes and rereads one temporary disk at a time, including the first run. Allow space for the largest disk in the service's temporary directory. The test does not boot a guest. Expiration requires a current successful test and a full check of the replacement. srv retains the newest generation, generations without the matching policy fingerprint and backups of VMs no longer scheduled. Check for retained history after changing policies. `purge` remains a separate administrative decision.
 

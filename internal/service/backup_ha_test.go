@@ -169,12 +169,22 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 				t.Fatal("changed published slot", op.Step, op.Phase, history, err)
 			}
 			rows := status(a)
+			a.haMonitor.backups = a.readHABackups(ctx, path)
+			if len(b.readHABackups(ctx, path)) != 0 {
+				t.Fatal("standby must not report backup coverage")
+			}
 			if op.Phase != "completed" {
 				if len(rows) != 0 {
 					t.Fatal("pending owner visible", op.Step, op.Phase, rows)
 				}
 			} else if len(rows) != 1 || strings.Contains(rows[0].Problem, "maintenance window") != (cycle == 0) {
 				t.Fatal(rows)
+			}
+			// Visibility continues during rejoin even though capture is fenced.
+			counts := map[string]int{}
+			a.haMonitor.backupIssues(op, &running, counts, time.Now())
+			if counts["backup_unknown"] != 0 || counts["backup_due"] != 1-cycle || counts["maintenance_required"] != 1-cycle || counts["restore_test_due"] != 1-cycle {
+				t.Fatal(cycle, counts)
 			}
 		}
 		checkDeferred()

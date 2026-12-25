@@ -74,9 +74,12 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 	if u, e := uuid.Parse(id); e != nil || u == uuid.Nil || u.String() != id || args[len(args)-2] != "--request-id" {
 		return op, errors.New("--request-id requires a canonical UUID")
 	}
+	audit := haAudit{actor: actor, action: action, id: id, name: name, generation: gen}
+	defer func() { a.logLocalHA(audit, op, err) }()
 	var previous store.HAOperation
 	if action == "purge" {
 		previous, err = a.store.HARetired(ctx, name)
+		audit.name = previous.Name
 		if err != nil {
 			return op, err
 		}

@@ -67,11 +67,37 @@ type SeriesResult struct {
 	LastTest time.Time
 	Report   Report // Expired is per series; object counts describe the shared sweep.
 	Err      error
+	slots    map[int64]string
 }
 
 var ErrPolicyConflict = errors.New("latest backup has a missing or conflicting policy")
 
-// Preserve newest-first order. This index lives only inside the publication lock.
+// SlotCovered reports scheduled coverage from a status or preview, independent
+// of a newer manual generation. Conflicting publications never count as success.
+func (r SeriesResult) SlotCovered(slot int64, policy string) (bool, error) {
+	hash, found := r.slots[slot]
+	if found && (hash == "" || hash != policy) {
+		return false, ErrSlotConflict
+	}
+	return found, nil
+}
+
+func scheduledSlots(history []*manifest) map[int64]string {
+	slots := make(map[int64]string)
+	for _, m := range history {
+		if m.Slot == 0 {
+			continue
+		}
+		if hash, ok := slots[m.Slot]; ok && hash != m.PolicyHash {
+			slots[m.Slot] = ""
+		} else {
+			slots[m.Slot] = m.PolicyHash
+		}
+	}
+	return slots
+}
+
+// Preserve newest-first order within this inventory only.
 func bySeries(all []manifest) map[string][]*manifest {
 	groups := make(map[string][]*manifest)
 	for i := range all {
@@ -125,6 +151,44 @@ func (s *Store) SeriesStatus(ctx context.Context, series string) (Info, time.Tim
 // SeriesStatuses does not initialize an unused store. Missing objects during
 // inventory, unlike a missing initial store marker, are errors.
 func (s *Store) SeriesStatuses(ctx context.Context, series []string) (map[string]SeriesResult, error) {
+	results := statusResults(series)
+	opened := false
+	err := s.locked(ctx, false, func() error {
+		opened = true
+		return s.readStatuses(ctx, results)
+	})
+	if !opened && s.storeID == "" && errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnlock) {
+		err = nil
+	}
+	return results, err
+}
+
+// ObserveSchedule reads published metadata on a fresh connection without a
+// publication lock. This is not a snapshot and must never authorize mutation.
+func ObserveSchedule(ctx context.Context, c Config, series []string) (map[string]SeriesResult, error) {
+	s, err := openStore(c, false)
+	if err != nil {
+		return nil, err
+	}
+	return s.observeSchedule(ctx, series)
+}
+
+func (s *Store) observeSchedule(ctx context.Context, series []string) (results map[string]SeriesResult, err error) {
+	if remote, ok := s.objects.(*sshObjects); ok {
+		closeSession, openErr := remote.connect(ctx, sshCommand+remote.name+" observe")
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer func() { err = errors.Join(err, closeSession()) }()
+	}
+	if err := s.checkMarkers(ctx, false); err != nil {
+		return nil, err
+	}
+	results = statusResults(series)
+	return results, s.readStatuses(ctx, results)
+}
+
+func statusResults(series []string) map[string]SeriesResult {
 	results := make(map[string]SeriesResult, len(series))
 	for _, id := range series {
 		var r SeriesResult
@@ -133,26 +197,23 @@ func (s *Store) SeriesStatuses(ctx context.Context, series []string) (map[string
 		}
 		results[id] = r
 	}
-	opened := false
-	err := s.locked(ctx, false, func() error {
-		opened = true
-		all, err := s.inventory(ctx)
-		if err != nil {
-			return err
-		}
-		groups := bySeries(all)
-		for id, r := range results {
-			if r.Err == nil {
-				m, receipt, err := s.seriesState(ctx, groups[id])
-				results[id] = SeriesResult{Latest: m.Info, LastTest: receipt.TestedAt, Err: err}
-			}
-		}
-		return nil
-	})
-	if !opened && s.storeID == "" && errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnlock) {
-		err = nil
+	return results
+}
+
+func (s *Store) readStatuses(ctx context.Context, results map[string]SeriesResult) error {
+	all, err := s.inventory(ctx)
+	if err != nil {
+		return err
 	}
-	return results, err
+	groups := bySeries(all)
+	for id, r := range results {
+		if r.Err != nil {
+			continue
+		}
+		m, receipt, err := s.seriesState(ctx, groups[id])
+		results[id] = SeriesResult{Latest: m.Info, LastTest: receipt.TestedAt, Err: err, slots: scheduledSlots(groups[id])}
+	}
+	return ctx.Err()
 }
 
 // TestDue can test a manual generation or a series whose next capture is
@@ -257,6 +318,9 @@ func (s *Store) prepareSeries(ctx context.Context, history []*manifest, p Mainte
 	r.Latest, r.LastTest, r.Err = latest.Info, receipt.TestedAt, err
 	if err != nil || latest.ID == "" {
 		return nil
+	}
+	if r.Report.DryRun {
+		r.slots = scheduledSlots(history)
 	}
 	if !p.TestOnly && latest.PolicyHash != p.PolicyHash {
 		r.Err = ErrPolicyConflict

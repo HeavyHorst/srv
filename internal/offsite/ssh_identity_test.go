@@ -44,6 +44,13 @@ func TestSSHIdentityAndRestoreTestRoles(t *testing.T) {
 	}
 	defer ln.Close()
 	server := &gssh.Server{HostSigners: []gssh.Signer{signer}, Handler: func(sess gssh.Session) {
+		if sess.User() == "legacy" {
+			if sess.RawCommand() != "srv-store-v1 vault observe" {
+				t.Errorf("unexpected fallback: %s", sess.RawCommand())
+			}
+			sess.Exit(1)
+			return
+		}
 		if err := serveSSH(ctx, "vault", dir, sess.User(), sess.RawCommand(), sess, sess); err != nil {
 			sess.Exit(1)
 		}
@@ -68,6 +75,18 @@ func TestSSHIdentityAndRestoreTestRoles(t *testing.T) {
 		t.Fatal("accepted wrong SSH store")
 	}
 	remote.storeID = cfg.StoreID
+	status, err := remote.observeSchedule(ctx, []string{series})
+	if err != nil || status[series].Err != nil || status[series].Latest.ID != latest.ID {
+		t.Fatal("SSH observer blocked by writer", status, err)
+	}
+	if _, err := remote.SeriesStatuses(ctx, []string{series}); err == nil {
+		t.Fatal("ordinary status bypassed writer lock")
+	}
+	for _, request := range []string{"delete srv-series-v1", "put srv-store-v1 0", "sync", "clean", "fence", "has srv-store-v1", "list chunks/", "list restore-tests/", "get " + indexKey(latest.ID, "rootfs") + " 1024", "get " + receiptKey(series) + " 1025"} {
+		if err := serveSSH(ctx, "vault", dir, "full", "srv-store-v1 vault observe", strings.NewReader(request+"\nend\n"), io.Discard); err == nil {
+			t.Fatalf("observer accepted %q", request)
+		}
+	}
 	for _, request := range []string{"delete srv-series-v1", "put srv-store-v1 0", "list manifests/", "get srv-series-v1 257", "sync"} {
 		if err := serveSSH(ctx, "vault", dir, "full", "srv-store-v1 vault identity", strings.NewReader(request+"\nend\n"), io.Discard); err == nil {
 			t.Fatalf("unlocked SSH accepted %q", request)
@@ -75,6 +94,10 @@ func TestSSHIdentityAndRestoreTestRoles(t *testing.T) {
 	}
 	if err := unlock(); err != nil {
 		t.Fatal(err)
+	}
+	client.config.User = "legacy"
+	if _, err := remote.observeSchedule(ctx, []string{series}); err == nil {
+		t.Fatal("accepted incompatible server")
 	}
 	var receipt []byte
 	for _, role := range []string{"full", "read", "append"} {

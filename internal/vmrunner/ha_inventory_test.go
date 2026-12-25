@@ -1,6 +1,8 @@
 package vmrunner
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 )
 
@@ -71,9 +74,86 @@ func TestHAEvents(t *testing.T) {
 	if r.Name != "pilot" || r.Role != "Secondary" || r.Suspended != "quorum" || r.Connections[1] != "Connecting" || r.Connections[2] != "Connected" || len(r.Volumes) != 2 {
 		t.Fatal(r)
 	}
+	if r.PeerRoles[1] != "Unknown" || r.PeerRoles[2] != "Secondary" {
+		t.Fatal(r.PeerRoles)
+	}
 	v := r.Volumes[0]
 	if v.Number != 0 || v.Minor != 0 || v.Disk != "UpToDate" || v.Quorum != "yes" || v.Peers[2].Disk != "Diskless" || v.Peers[1].Replication != "Off" || r.Volumes[1].Quorum != "no" {
 		t.Fatal(r.Volumes)
+	}
+}
+
+func TestHAEventsOptionalPeerRole(t *testing.T) {
+	events := strings.NewReplacer("Connecting role:Unknown", "Connected role:Primary", "Connected role:Secondary", "Connected").Replace(haEvents)
+	inv, err := parseDRBDEvents(events)
+	if err != nil || len(inv.Resources[0].PeerRoles) != 1 || inv.Resources[0].PeerRoles[1] != "Primary" {
+		t.Fatal(inv, err)
+	}
+}
+
+func TestHAInventoryReceipts(t *testing.T) {
+	d := testDRBD(t, 1)
+	d.h.Data[1].Name = "b"
+	d.set.Source, d.set.Topology = 1, d.h.Digest()
+	s := &Server{config: ServerConfig{JailerBaseDir: d.dir, HA: d.h, HAHost: "b"}}
+	boot, err := hostBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := HARequest{Set: d.set, Name: "guest", InstanceID: uuid.NewString(), Generation: 2, OperationID: uuid.NewString()}
+	r := haRecord{Request: q, Step: "standby", Pending: "takeover", BootID: boot, Digest: "private-proof"}
+	dir := filepath.Join(s.haRoot(), d.set.ResourceID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.write(dir); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := lockHADir(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	resources := []HAResource{{Name: d.set.ResourceID}, {Name: "srv-../" + d.set.ResourceID}, {Name: "srv-" + uuid.NewString()}}
+	if got := s.observeHAReceipts(resources); len(got) != 0 {
+		t.Fatal(got)
+	}
+	resources = append(resources, HAResource{Name: d.name()})
+	want := HAReceipt{Step: "standby", Pending: true, CurrentBoot: true, Generation: 2, InstanceID: q.InstanceID, Source: 1, Topology: d.set.Topology}
+	want.OperationHash = sha256.Sum256([]byte(q.OperationID))
+	got := s.observeHAReceipts(resources)
+	if len(got) != 1 || got[d.set.ResourceID] != want {
+		t.Fatal(got)
+	}
+	data, err := json.Marshal(HAInventory{Receipts: got})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{boot, r.Digest, r.Pending, q.OperationID, q.Set.RequestID, q.Name} {
+		if strings.Contains(string(data), private) {
+			t.Fatal("inventory exposed private journal data")
+		}
+	}
+	if _, err := os.Stat(s.receiptDir(q.Name)); !os.IsNotExist(err) {
+		t.Fatal("observation created a receipt directory", err)
+	}
+	if err := os.MkdirAll(s.receiptDir(q.Name), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicColdJSON(s.haFencePath(q.Name), q.fence(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.Step, r.Pending, r.BootID = "owned", "", uuid.NewString()
+	if err := r.write(dir); err != nil {
+		t.Fatal(err)
+	}
+	want.Step, want.Pending, want.CurrentBoot, want.FenceOK = "owned", false, false, true
+	if got := s.observeHAReceipts(resources); got[d.set.ResourceID] != want {
+		t.Fatal(got)
+	}
+	s.config.HA = nil
+	if got := s.observeHAReceipts(resources); got != nil {
+		t.Fatal(got)
 	}
 }
 

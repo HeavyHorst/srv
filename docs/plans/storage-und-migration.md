@@ -918,6 +918,70 @@ Für die [bestehende Teststrategie](../reference/testing.md) `TestHAStateMachine
 
 Bei Replikationsverlust, suspendierten I/Os, fehlender Historie und festhängenden Operationen alarmieren. Aggregierte Metriken ohne VM-Namen, Einzelheiten in Status und Audit mit Akteur, Auftrag, Generation und Sperrgrund. Zunächst beide Runner aktualisieren, dann beide Dienste. Ohne passende Fähigkeiten keine Bindung. Vor Downgrade alle Ressourcen kontrolliert lösen und offene Belege klären. Ein älterer Daemon darf keinen Standby als normale VM starten.
 
+### 6.10. Phase 6.3e: Vom Testcluster zur ersten betreuten VM
+
+**Ziel ist die Freigabe einer einzelnen entbehrlichen VM, keine allgemeine Produktionsfreigabe.** Der Betreiber muss einen Alarm einordnen, einen Wechsel sicher abbrechen und die Anwendung auch nach Verlust beider Datenhosts aus einem Backup wiederherstellen können. DRBD entscheidet über laufende Schreibzugriffe. Weder Monitoring noch Backup oder `srv-front` vergeben Startrechte. Übernahme, Rejoin und Rückwechsel bleiben getrennte, manuell ausgelöste Vorgänge.
+
+#### 6.3e.1: Betriebsabläufe und Abbruchgrenzen festlegen
+
+Das [bisherige Runbook](../tasks/drbd-failover.md) beschreibt einen gemeinsamen Btrfs-Hostmount mit zwei Knoten und deaktiviertem Quorum. Es gilt **nicht** für die von srv verwalteten VM-Ressourcen. Die Anleitung separat kennzeichnen und in `docs/tasks/drbd-ha.md` den Drei-Knoten-Betrieb beschreiben. Von der [Konfiguration](../reference/configuration.md), den [SSH-Befehlen](../reference/ssh-commands.md) und dem Dokumentationsindex darauf verweisen. Die SSH-Referenz bleibt die Quelle der Befehlssyntax.
+
+1. Vor Aufnahme auf beiden Datenhosts Versionen, DRBD 9.2.21, Pool- und Thin-Metadatenreserve, Bootdateien, Netzidentität, Backup-Policy und Store-Identität abgleichen. Witness in eigener Ausfalldomäne prüfen. Managementzugang, Zuordnung der physischen Assets, Abschaltsperre und isolierten Boot des Rückkehrers ohne Gastnetz vorab erproben. Bei gemeinsamer Stromversorgung oder gemeinsamer Storage-Abhängigkeit den tatsächlich abgedeckten Ausfall benennen.
+2. Pro Ablauf Ausgangslage, ausführenden Knoten, Berechtigung, erwartete Belege, Abbruchpunkt und nächsten sicheren Schritt angeben. `ha plan`, `enable`, `switch`, `recover`, `takeover`, gestoppter und Live-Rejoin einschließlich `--live --stopped`, `disable` und `purge` auf die bestehenden Zustände abbilden. Bei verlorener Antwort zuerst `ha operation` beim annehmenden Host abfragen. Nur dokumentierte Wiederholungen mit derselben Request-ID zulassen.
+3. Hostweite Folgen vor Abschaltung auflisten: alle betroffenen VMs, auch normale Gäste, aktive Backups und bewusst gestoppte Dienste. Die Bestätigung der Abschaltung ersetzt keine Prüfung je Ressource. Bei fehlendem Beleg, divergierenden Generationen, unklarer Resync-Richtung oder abgelehnter regulärer Promotion beide Datenstände erhalten und eskalieren. Kein Force, kein automatischer Rückwechsel, keine manuelle Änderung der Runner-Journale.
+
+**Abnahme:** Eine zweite Person führt die Anleitung im isolierten Cluster ohne Kenntnis des Testtreibers aus. Sie erkennt im Gegenversuch, dass ein laufender Gast mit zwei aktuellen Datenkopien trotz fehlendem Witness weiterarbeiten kann, ein neuer Start aber gesperrt ist. Keine Anleitung darf zur Umgehung dieser Sperre führen.
+
+#### 6.3e.2: Status, Alarmierung und Audit aus denselben Beobachtungen ableiten
+
+Die vorhandene DRBD-Inventur, lokale HA-Aufträge und [Backup-Termine](../../internal/service/backup_schedule.go) auswerten. Die Einordnung im Service gemeinsam für Status und Metriken testen. Keine zweite Zustandsmaschine und kein schreibender Recovery-Aufruf beim Lesen. Die Startprüfung im Runner bleibt unabhängig und prüft unmittelbar vor dem Start erneut.
+
+| Beobachtung | Reaktion des Betriebs | Gegenprobe |
+| --- | --- | --- |
+| Unvereinbare Rollen oder Startbelege, suspendierte I/O, fehlendes Quorum auf dem aktiven Gerät, falsche Resync-Richtung | Sofort alarmieren, Änderungen stoppen, beide Sichtweisen sichern | Partition, alte SQLite-Kopie, zweiter Ausfall beim Rejoin |
+| Datenkopie fehlt, Witness fehlt oder eine Disk fällt aus | Verlust der Redundanz getrennt von Startfähigkeit und laufender I/O anzeigen | Nur Datenlink bzw. nur Witness trennen, einzelnes Volume abziehen |
+| Resync läuft oder Auftrag wartet auf Bestätigung | Phase, Alter, letzten Fortschritt und verbleibende KiB je Volume anzeigen. Bei Stillstand alarmieren, nicht bei bloßer Dauer | Gedrosselter Resync mit und ohne Fortschritt, verlorene Antwort |
+| Inventur fehlt, ist veraltet oder unvollständig | Zustand unbekannt melden, letzten Erfolg mit Alter ausgeben. Fehlende Messwerte nie als null interpretieren | Runner stoppen, Peer isolieren, Messquelle ausfallen lassen |
+| Sicherung oder Restore-Test überfällig | Fälligen Slot, Wartungsbedarf und letzten bestätigten Erfolg unterscheiden | Laufender Besitzer, unerreichbarer Store, beschädigter Chunk |
+
+Den bestehenden [Prometheus-Endpunkt](../../internal/service/metrics.go) erweitern. Nur lokale, zeitlich begrenzte Abfragen, keine synchronen SSH-Abfragen zu Peers im Scrape. Bei Ausfall der HA-Inventur andere Metriken weiterliefern und die fehlende Beobachtung separat melden. Nur feste Kategorien wie Rolle, Phase und Grund als Labels. VM-Namen, Request-IDs und Generationen gehören in den geschützten Status und das Audit. Keine Schlüssel, Proof-Inhalte oder Dump-Ausgaben protokollieren. Ereignisse außerhalb beider Datenhosts aufbewahren. Ein fehlender Scrape ist selbst ein Alarm.
+
+**Abnahme:** Mit kontrollierter Uhr frische, fehlende und veraltete Daten sowie legitime Wartephasen testen. Alarmregeln mit den realen Übergängen aus `ha-cluster` abgleichen. Für jede kritische Meldung einen Runbook-Einstieg und eine Entwarnungsbedingung angeben. Warnfristen für Stillstand und Poolreserve erst nach Messung auf dem Zielsystem festlegen.
+
+#### 6.3e.3: Wiederherstellung unabhängig vom ursprünglichen Besitzer nachweisen
+
+Vier Wege getrennt prüfen. Ein lokales VM-Backup vor der Bindung ist kein aktuelles Backup der laufenden HA-VM. Ein Directory-Store ist ein Ziel des Offsite-Formats und nur dann ausfallsicher, wenn sein Speicher unabhängig von beiden Hosts ist.
+
+| Weg | Versuch | Freigabekriterium |
+| --- | --- | --- |
+| Lokales VM-Backup | Sicherung vor `enable` und neu nach `disable` auf entbehrlichen, ungebundenen Instanzen zurückspielen | Jeweilige historische Daten stimmen. Kein In-place-Restore in eine aktive Bindung. `purge` nur nach neuer verifizierter Sicherung |
+| Directory | Lokales Verzeichnis für Einzelrestore und tatsächlich gemeinsam verfügbares Archiv für Besitzerwechsel testen | Gleicher Pfad auf zwei getrennten Disks genügt nicht. Falsche Store-ID oder fehlender Mount blockiert die betroffene Aktion |
+| SSH | Bestehenden `srv-store`-Test erweitern. Verbindung während Upload, Veröffentlichung und Restore trennen | Nur vollständige Backups sichtbar. Nach unklarer Antwort denselben Slot nachschlagen, keine zweite Veröffentlichung |
+| S3 | Gateway aus `test/qemu/backup.sh` im isolierten Testnetz nutzen. Fehlendes Objekt, falsche Berechtigung und unterbrochenes Lesen simulieren | Defekte Sicherung fällt beim Restore-Test auf. Vorherige gültige Sicherung bleibt nutzbar |
+
+Den [Runner-Stream](../../internal/vmrunner/ha_backup.go), die [HA-Aufnahme](../../internal/provision/ha_offsite.go) und bestehende Store-Treiber verwenden. Gemeinsamen Prüffall in `test/qemu/ha_cluster.py` je Transport wiederholen, ohne die gesamte Ausfallmatrix pro Store zu vervielfachen. Vor und nach `switch` sowie nach `takeover` dieselbe Backup-Reihe, genau einen Herausgeber pro Slot, Retention und fällige Restore-Tests prüfen. Der Standby darf weder sichern noch ausdünnen. Gleichzeitige Übergabe, Rejoin, Abbruch und Neustart dürfen keinen unvollständigen Satz veröffentlichen.
+
+**Abnahme:** Für jeden Store zuerst `backup restore-test`, dann auf einem frischen, vom ursprünglichen Cluster getrennten Host unter neuem Namen wiederherstellen. Root, angeschlossene und abgehängte Volumes, Größen, Zuordnung und Prüfsummen vor dem ersten Boot vergleichen. Btrfs-Images, Thin und Thick als Ausgangs- und Zieltypen abdecken. Keine HA-Bindung oder übernommene Netzwerkidentität, kein Autostart. Gastzugänge und eingebettete Anmeldedaten vor dem isolierten Start bereinigen. Datenbank hochfahren und extern bestätigte Transaktionen bis zum Sicherungspunkt prüfen. Restore-Zeit bis zur nutzbaren Anwendung messen.
+
+#### 6.3e.4: Aufnahmeverfahren nach gemessener Unterbrechung auswählen
+
+**Empfehlung für den ersten Piloten:** Den gestoppten Besitzer als Referenz behalten. Die Policy meldet den Bedarf, der Betreiber stoppt bewusst. Die gesamte Zeit bis zur erneuten Anwendungsbereitschaft messen, einschließlich der vollständigen DRBD-Lektüre und des Store-Zugriffs. Vor dem Versuch mit dem Betreiber maximal zulässige Unterbrechung, Sicherungsabstand und Wiederherstellungszeit festlegen. Passt das nicht, bleibt die VM außerhalb der Freigabe.
+
+Für kürzere Wartungsfenster zuerst einen vollständigen lokalen Zwischenstand aus dem bestehenden Stream erproben. Unter derselben Exklusivsperre alle Disks aus `/dev/drbd*` lesen, Größen und Abschlussbeleg prüfen und den vollständigen Satz dauerhaft abschließen. Erst danach den Gast freigeben und aus dem unveränderlichen Satz hochladen. Das spart die Wartezeit auf das entfernte Ziel, **nicht** den lokalen Vollscan. Vorher Platz für die logische Gesamtgröße reservieren. Lokale Kopie vor unbefugtem Zugriff schützen, an Ressource, Generation und Slot binden, nach Neustart unvollständige Sätze verwerfen und vor Veröffentlichung die Zuständigkeit erneut prüfen. Übergabe bis Abschluss oder bestätigtem Abbruch sperren.
+
+Falls selbst der lokale Vollscan zu lange dauert, braucht eine Live-Aufnahme einen eigenen Machbarkeitsnachweis vor jeder Integration: Gast-I/O anhalten und vollständig abschließen, einen gemeinsamen unveränderlichen Stand aller replizierten Geräte bilden, dann den Gast fortsetzen. Unter konkurrierenden Schreibvorgängen, Resync, Platzmangel und Abbruch an jeder Grenze die Konsistenz nachweisen. Weder `thin_delta` auf aktiven Backing-LVs noch das spätere Auslesen veränderlicher DRBD-Geräte ist ein zulässiger Ersatz. Keine Änderung des Gerätepfads, der Policy oder des Backupformats ohne eigene Entscheidung.
+
+**Messreihe:** Gleicher Datenbestand und gleiche Schreiblast auf Thin und Thick, jeweils 100 GiB logisch mit geringer und hoher Belegung. Lokales Ziel und gedrosseltes Netzwerk getrennt messen. Unterbrechung, gelesene und übertragene Bytes, temporären Spitzenbedarf, `fsync`-Latenz und Dauer bis zur verifizierten Veröffentlichung erfassen. Für die Wahl zählt der schlechteste beobachtete Fall neben dem Median. Wenn nur Wartungsbetrieb nachgewiesen ist, genau diese Einschränkung dokumentieren.
+
+#### 6.3e.5: Ausfallübung und Freigabe in Stufen
+
+1. **Im Repo:** [Teststrategie](../reference/testing.md) um die neuen Sperren und Diagnosen ergänzen. Policy-Matrix für alle in 6.8 genannten Operationen auf Besitzer, Standby und ungebundener Kontroll-VM prüfen. Go, Vet, Race, Zustandsmodell mit zweimaliger Recovery und gezielte Mutationen ausführen. Auf demselben Stand die 17 HA-Fälle, 100 Initialisierungen, DRBD-Suiten und Restore-Matrix mit getrennten Logs abnehmen. Keine verworfenen Fehlversuche in der Auswertung.
+2. **Im freigegebenen Labor:** Beide Richtungen mit echter unabhängiger Abschaltung, verhinderter Wiederinbetriebnahme und isoliertem Boot testen. Auch Ausfall des Managementpfads, vorherige Partition, Witness-Verlust und Fehler während Resync nachstellen. Aus einem externen Client Schreibbestätigungen und Anwendungsverfügbarkeit protokollieren. Gemäß 6.9 mindestens fünf Durchläufe je Szenario. Für eine erlaubte Übernahme dürfen keine bestätigten Transaktionen fehlen. Bei unklarem Stand ist die verweigerte Übernahme das erwartete Ergebnis. Backup-Restore separat am Sicherungszeitpunkt bewerten.
+3. **Zwei unabhängige Reviews:** Denselben Stand mit Messdaten prüfen lassen. Ein Review verfolgt Schreibberechtigung, Fencing, Versionswechsel und Rückweg. Das andere verfolgt Restore, Alarme, Ausfalltests und Bedienfehler. Befunde mit Regressionstest schließen und betroffene Versuche wiederholen. Ohne reale Abschaltprobe bleibt die Kennzeichnung „nur Labor“ bestehen.
+4. **Einzelpilot nach gesonderter Zustimmung:** Genau eine entbehrliche VM aufnehmen. Mindestens einen vollständigen Policy-Zyklus mit Restore-Test, einen geplanten Wechsel und die Rückkehr zum redundanten Zustand beobachten. Erst nach Auswertung mit dem Betreiber über weitere VMs entscheiden. Keine automatische Übernahme oder automatische Ausweitung.
+
+**Rückweg:** Bei widersprüchlichen Eigentumsbelegen, fehlenden Schreibbestätigungen oder unbrauchbarem Restore die Ausweitung stoppen. Keine Kopie verwerfen. Bei eindeutigem Besitzer und gesundem Satz die VM kontrolliert stoppen, `disable` mit aktueller Generation ausführen, lokale Rückkopie und Start prüfen, erneut stoppen und frisch sichern. Erst nach verifiziertem Restore und separater Freigabe `purge` ausführen. Bleibt die Eigentümerschaft ungeklärt, ausschließlich isoliert aus einem geprüften Backup wiederherstellen. Kein Downgrade mit offenen Aufträgen oder aktiven Bindungen.
+
 ## Tests, Messwerte und Rollout
 
 Die [Testübersicht](../reference/testing.md) beschreibt Voraussetzungen und Aufrufe. Zuerst `TestMigrationStateMachine` und `TestVolumeStateMachine` um laufende Runden, neue Disk-Zuordnungen und verlorene Antworten erweitern. Nach jedem simulierten Abbruch die Recovery zweimal ausführen und dieselben Besitzer, Daten und Sperren erwarten. Danach `go test ./...` und die betroffenen Pakete mit `-race` ausführen.

@@ -75,6 +75,10 @@ type s3Objects struct {
 }
 
 func openObjects(c Config) (objects, error) {
+	return openStoreObjects(c, true)
+}
+
+func openStoreObjects(c Config, createDirectory bool) (objects, error) {
 	s3 := c.Endpoint != "" || c.Region != "" || c.Bucket != "" || c.Prefix != "" || c.AccessKey != "" || c.SecretKey != "" || c.SessionToken != ""
 	if c.SSH != "" || c.Store != "" || c.IdentityFile != "" || c.KnownHosts != "" {
 		if c.Directory != "" || s3 {
@@ -86,8 +90,10 @@ func openObjects(c Config) (objects, error) {
 		if s3 {
 			return nil, errors.New("directory and S3 settings are mutually exclusive")
 		}
-		if err := os.MkdirAll(c.Directory, 0700); err != nil {
-			return nil, err
+		if createDirectory {
+			if err := os.MkdirAll(c.Directory, 0700); err != nil {
+				return nil, err
+			}
 		}
 		root, err := os.OpenRoot(c.Directory)
 		if err != nil {

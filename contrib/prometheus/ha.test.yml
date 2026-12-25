@@ -1,0 +1,80 @@
+rule_files: [ha.rules.yml]
+evaluation_interval: 30s
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'up{job="srv-ha",instance="b"}'
+        values: '1+0x5'
+      - series: 'srv_ha_bindings_up{job="srv-ha",instance="b"}'
+        values: '1+0x5'
+      - series: 'srv_ha_resources{job="srv",instance="a",reason="no_quorum"}'
+        values: '1+0x5'
+      - series: 'srv_ha_resources{job="srv-ha",instance="b",reason="awaiting_proof"}'
+        values: '1+0x5'
+      - series: 'up{job="srv-ha",instance="a"}'
+        values: '1 1 1 1 0 stale'
+      - series: 'srv_ha_bindings_up{job="srv-ha",instance="a"}'
+        values: '1 1 1 1 stale'
+      - series: 'srv_ha_inventory_up{job="srv-ha",instance="a"}'
+        values: '1 1 1 0 stale'
+      - series: 'srv_ha_resources{job="srv-ha",instance="a",reason="witness_missing"}'
+        values: '1 stale _ _ _'
+      - series: 'srv_ha_resources{job="srv-ha",instance="a",reason="receipt_conflict"}'
+        values: '_ 1 stale _ _'
+      - series: 'srv_ha_idle_limit_seconds{job="srv-ha",instance="a"}'
+        values: '60+0x4'
+      - series: 'srv_ha_resync_max_idle_seconds{job="srv-ha",instance="a"}'
+        values: '30 60 90 0 stale'
+    promql_expr_test:
+      - expr: 'count(ALERTS{alertstate="firing"}) by (alertname)'
+        eval_time: 0s
+        exp_samples:
+          - {labels: '{alertname="SrvHARedundancyLost"}', value: 1}
+      - expr: 'count(ALERTS{alertstate="firing"}) by (alertname)'
+        eval_time: 30s
+        exp_samples:
+          - {labels: '{alertname="SrvHAUnsafe"}', value: 1}
+      - expr: 'count(ALERTS{alertstate="firing"}) by (alertname)'
+        eval_time: 1m
+        exp_samples:
+          - {labels: '{alertname="SrvHANoProgress"}', value: 1}
+      - expr: 'count(ALERTS{alertstate="firing"}) by (alertname)'
+        eval_time: 90s
+        exp_samples:
+          - {labels: '{alertname="SrvHAObservationMissing"}', value: 1}
+      - expr: 'count(ALERTS{alertstate="firing"}) by (alertname)'
+        eval_time: 2m
+        exp_samples:
+          - {labels: '{alertname="SrvHAScrapeMissing"}', value: 1}
+      - expr: 'count(ALERTS{alertstate="firing"}) by (alertname)'
+        eval_time: 150s
+        exp_samples:
+          - {labels: '{alertname="SrvHAScrapeMissing"}', value: 1}
+  - interval: 30s
+    input_series:
+      - series: 'up{job="srv-ha",instance="a"}'
+        values: '1 1'
+      - series: 'up{job="srv-ha",instance="b"}'
+        values: '1 1'
+      - series: 'srv_ha_bindings_up{job="srv-ha",instance="a"}'
+        values: '1 1'
+      - series: 'srv_ha_bindings_up{job="srv-ha",instance="b"}'
+        values: '1 1'
+      - series: 'srv_ha_resources{job="srv-ha",instance="a",reason="recovery_required"}'
+        values: '1 stale'
+      - series: 'srv_ha_resources{job="srv-ha",instance="b",reason="backup_unknown"}'
+        values: '1 stale'
+      - series: 'srv_ha_pool_free_bytes{job="srv-ha",instance="a"}'
+        values: '99 100'
+      - series: 'srv_ha_pool_reserve_bytes{job="srv-ha",instance="a"}'
+        values: '100 100'
+    promql_expr_test:
+      - expr: 'count(ALERTS{alertstate="firing"}) by (alertname)'
+        eval_time: 0s
+        exp_samples:
+          - {labels: '{alertname="SrvHARecoveryRequired"}', value: 1}
+          - {labels: '{alertname="SrvHABackupAttention"}', value: 1}
+          - {labels: '{alertname="SrvHAPoolReserve"}', value: 1}
+      - expr: 'ALERTS{alertstate="firing"}'
+        eval_time: 30s
+        exp_samples: []

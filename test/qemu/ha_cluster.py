@@ -171,9 +171,15 @@ def run(base, guest, args, archive):
                     status['owner'] == owner and status['resource_id'] == resources[name], status)
             return status
 
+        def binding(status):
+            # Compare persistent state across retries, not sampling times or live DRBD counters.
+            return {k: v for k, v in status.items() if k != 'health'}
+
         def placement(owners):
             report = query('a', 'ha status')
             require(not report['blockers'] and not report.get('warnings'), report)
+            for host in ('a', 'b'):
+                action(host, 'ha-metrics')
             for node in report['nodes']:
                 expected = {'srv-' + resources[vm]: 'Primary' if owner == node['host'] else 'Secondary'
                             for vm, owner in owners.items()}
@@ -296,7 +302,10 @@ def run(base, guest, args, archive):
                         status['generation'] == generations['alpha'], status)
                 if replication:
                     require(status['rejoin_status'] == 'syncing' and len(status['volumes']) == 2 and
-                            status['volumes'][0]['replication'] == replication, status)
+                            status['volumes'][0]['replication'] == replication and
+                            status['health']['volumes'] == status['volumes'] and
+                            'wrong_direction' not in status['health']['issues'] and
+                            'without_progress_seconds' in status['volumes'][0], status)
 
             def replay_reserved(live_cmd, checkpoint):
                 # Roll back only the owner DB. The returning runner is already
@@ -397,7 +406,7 @@ def run(base, guest, args, archive):
                         # Recover the original start from the owner receipt even
                         # though the guest is gone and both journals are stale.
                         action(source, 'ha-rollback-alpha')
-                        require(after_restart(source, 'ha status alpha') == previous, previous)
+                        require(binding(after_restart(source, 'ha status alpha')) == binding(previous), previous)
                         action(target, 'ha-rollback-pre-live')
                         require(after_restart(target, 'ha status alpha')['phase'] == 'owned', request)
                         require('no rows' in ssh(target, operation, fail=True), request)
@@ -528,7 +537,7 @@ def run(base, guest, args, archive):
                 elif vm == 'alpha':
                     action(source, 'ha-rollback-alpha')
                     restored = after_restart(source, 'ha status alpha')
-                    require(restored == previous, restored)
+                    require(binding(restored) == binding(previous), restored)
                     require('no rows' in ssh(source, operation, fail=True), request)
                     require(query(target, operation) == interrupted, interrupted)
                 else:
@@ -606,7 +615,7 @@ def run(base, guest, args, archive):
                 fresh = str(uuid4())
                 ssh(target, prefix + fresh, fail=True)
                 for host, status, op in ((target, owner, receipt), (source, standby, peer)):
-                    require(status['operation_id'] == request and query(host, 'ha status ' + vm) == status, status)
+                    require(status['operation_id'] == request and binding(query(host, 'ha status ' + vm)) == binding(status), status)
                     require(query(host, operation) == op, op)
                     require('no rows' in ssh(host, 'ha operation ' + fresh, fail=True), fresh)
                 require(query(target, cmd) == receipt, receipt)
@@ -617,6 +626,12 @@ def run(base, guest, args, archive):
             action(source, 'ha-rollback-alpha')
             stale_owner = after_restart(source, 'ha status alpha')
             require(stale_owner['phase'] == 'owned' and stale_owner['generation'] == generation, stale_owner)
+            require({'role_conflict', 'receipt_conflict'} <= set(stale_owner['health']['issues']), stale_owner)
+            # The whole DB rolled back. Beta kept its generation but lost its rejoin receipt.
+            stale_peer = query(source, 'ha status beta')
+            require(stale_peer['generation'] == generation and stale_peer['phase'] == 'standby'
+                    and stale_peer['health']['issues'] == ['receipt_conflict'], stale_peer)
+            action(source, 'ha-metrics role_conflict:1 receipt_conflict:2')
             fenced(source, 'alpha')
             action(source, 'ha-current-db')
             require(after_restart(source, 'ha status alpha')['phase'] == 'standby', source)
@@ -928,7 +943,9 @@ def run(base, guest, args, archive):
             require('unexpected DRBD peer 2 state' in error, error)
             action('a', 'ha-data-quorum srv-' + resources['alpha'])
             inspect('a', 'alpha', 'stopped')
-            owned('a', 'alpha', 1)
+            health = owned('a', 'alpha', 1)['health']
+            require(health['issues'] == ['witness_missing'], health)
+            action('a', 'ha-metrics witness_missing:1')
             action('a', 'ha-manual-connect ' + link)
             action('a', 'ha-witness-ready ' + link)
             placement({'alpha': 'a', 'beta': 'b'})
@@ -1077,8 +1094,7 @@ def run(base, guest, args, archive):
 
         def scheduled(host, slot):
             deadline = time.monotonic() + 180
-            # Even read-only schedule queries take the exclusive SSH store
-            # lock. Polling during capture can block the subsequent drill.
+            # The manifest can become visible before the restore drill finishes.
             marker = f'msg="HA backup maintenance completed" instance=alpha slot={slot}'
             while marker not in logs[host].read_text(errors='replace'):
                 if time.monotonic() >= deadline:

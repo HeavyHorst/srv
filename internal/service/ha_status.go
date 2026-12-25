@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"srv/internal/store"
 	"srv/internal/vmrunner"
@@ -12,6 +13,10 @@ import (
 
 func (a *App) haBindingStatus(ctx context.Context, req commandRequest, op store.HAOperation, state string) (commandResult, error) {
 	phase, owner := op.Phase, "unknown"
+	inv := a.monitorInventory(ctx)
+	now := time.Now()
+	health := a.localHealth(op, inv, now)
+	a.haMonitor.observe(op, inv, &health, now)
 	var progress *liveRejoinProgress
 	if phase == "completed" {
 		phase = op.Step
@@ -22,7 +27,7 @@ func (a *App) haBindingStatus(ctx context.Context, req commandRequest, op store.
 		var b haBinding
 		if json.Unmarshal([]byte(op.Payload), &b) == nil && b.LiveRejoin != nil {
 			owner = op.Source
-			progress = a.liveRejoinStatus(ctx, op, b.Request.Set)
+			progress = a.liveRejoinStatus(inv, op, b.Request.Set, health.Volumes)
 		}
 	}
 	reason := ""
@@ -32,10 +37,11 @@ func (a *App) haBindingStatus(ctx context.Context, req commandRequest, op store.
 	case op.Action == "takeover" && phase == "recovery_required":
 		reason = "promotion_unconfirmed"
 	case phase == "standby" || phase == "awaiting_proof":
-		reason = a.standbyBlocker(ctx, op)
+		reason = a.standbyBlocker(inv, op)
 	}
 	if req.format == outputFormatJSON {
 		out := map[string]any{"name": op.Name, "configured": a.cfg.HA != nil, "phase": phase, "operation_id": op.ID, "resource_id": op.ResourceID, "generation": op.Generation, "step": op.Step, "owner": owner, "state": state}
+		out["health"] = health
 		if reason != "" {
 			out["takeover_status"] = reason
 		}
@@ -63,8 +69,19 @@ func (a *App) haBindingStatus(ctx context.Context, req commandRequest, op store.
 		if progress.blocking >= 0 {
 			fmt.Fprintf(&out, ", blocking_volume: %d", progress.blocking)
 		}
-		for _, v := range progress.volumes {
-			fmt.Fprintf(&out, "\n  volume %d: %s, remaining_kib: %v", v.Number, v.Replication, v.RemainingKiB)
+	}
+	fmt.Fprintf(&out, ", role: %s, issues: %v, observed_phase_seconds: %d, without_progress_seconds: %d", health.Role, health.Issues, health.Age, health.Idle)
+	if health.InventoryAge != nil {
+		fmt.Fprintf(&out, ", inventory_age_seconds: %d", *health.InventoryAge)
+	}
+	volumes := health.Volumes
+	if progress != nil {
+		volumes = progress.volumes
+	}
+	for _, v := range volumes {
+		fmt.Fprintf(&out, "\n  volume %d: %s, remaining_kib: %v", v.Number, v.Replication, v.RemainingKiB)
+		if v.Idle != nil {
+			fmt.Fprintf(&out, ", without_progress_seconds: %d", *v.Idle)
 		}
 	}
 	out.WriteByte('\n')
@@ -81,14 +98,18 @@ type rejoinVolume struct {
 	Number       int    `json:"number"`
 	Replication  string `json:"replication"`
 	RemainingKiB any    `json:"remaining_kib"`
+	Idle         *int64 `json:"without_progress_seconds,omitempty"`
 }
 
 // Show the local data link, never the witness bitmap. Only the runner can
 // confirm completion, even if every observed volume is already Established.
-func (a *App) liveRejoinStatus(ctx context.Context, op store.HAOperation, set vmrunner.HASet) *liveRejoinProgress {
-	p := &liveRejoinProgress{status: op.Step, blocking: -1, volumes: make([]rejoinVolume, len(set.Sizes))}
-	for i := range p.volumes {
-		p.volumes[i] = rejoinVolume{Number: i, Replication: "unknown", RemainingKiB: "unknown"}
+func (a *App) liveRejoinStatus(inv haObservation, op store.HAOperation, set vmrunner.HASet, volumes []rejoinVolume) *liveRejoinProgress {
+	p := &liveRejoinProgress{status: op.Step, blocking: -1, volumes: volumes}
+	if volumes == nil {
+		p.volumes = make([]rejoinVolume, len(set.Sizes))
+		for i := range p.volumes {
+			p.volumes[i] = rejoinVolume{Number: i, Replication: "unknown", RemainingKiB: "unknown"}
+		}
 	}
 	h := a.cfg.HA
 	if h == nil || h.Digest() != op.Topology || set.ResourceID != op.ResourceID || set.Source < 0 || set.Source > 1 || len(set.Sizes) == 0 {
@@ -99,7 +120,6 @@ func (a *App) liveRejoinStatus(ctx context.Context, op store.HAOperation, set vm
 	if a.cfg.Hostname == op.Target {
 		peer, expected = set.Source, "SyncTarget"
 	}
-	inv := a.localHAInventory(ctx, "")
 	if inv.Error != "" {
 		p.reason = inv.Error
 		return p
@@ -115,13 +135,6 @@ func (a *App) liveRejoinStatus(ctx context.Context, op store.HAOperation, set vm
 				continue
 			}
 			observed[v.Number] = v
-			vol := &p.volumes[v.Number]
-			if pv, ok := v.Peers[peer]; ok {
-				vol.Replication = pv.Replication
-			}
-			if kib, ok := v.OutOfSyncKiB[peer]; ok {
-				vol.RemainingKiB = kib
-			}
 		}
 		// Only the owner journals connecting. The returning runner may
 		// already be resyncing while its service still records isolated.
@@ -166,12 +179,12 @@ func (a *App) liveRejoinStatus(ctx context.Context, op store.HAOperation, set vm
 }
 
 // Local diagnostics only. These observations never grant a promotion.
-func (a *App) standbyBlocker(ctx context.Context, op store.HAOperation) string {
+func (a *App) standbyBlocker(inv haObservation, op store.HAOperation) string {
 	var b haBinding
 	if a.cfg.HA == nil || op.Topology != a.cfg.HA.Digest() || json.Unmarshal([]byte(op.Payload), &b) != nil || b.Request.Set.ResourceID != op.ResourceID || len(b.Request.Set.Sizes) == 0 {
 		return "history_missing"
 	}
-	for _, r := range a.localHAInventory(ctx, "").Resources {
+	for _, r := range inv.Resources {
 		if r.Name != "srv-"+op.ResourceID || len(r.Volumes) != len(b.Request.Set.Sizes) {
 			continue
 		}

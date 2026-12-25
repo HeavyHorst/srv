@@ -38,7 +38,7 @@ func (l liveRejoin) valid(owner int) bool {
 	return true
 }
 
-func (a *App) cmdHARejoin(ctx context.Context, actor string, req commandRequest) (commandResult, error) {
+func (a *App) cmdHARejoin(ctx context.Context, actor string, req commandRequest) (result commandResult, err error) {
 	args := req.args
 	if len(args) == 3 && args[2] == "--inventory" {
 		ops, err := a.store.HABindings(ctx)
@@ -76,12 +76,24 @@ func (a *App) cmdHARejoin(ctx context.Context, actor string, req commandRequest)
 	if err != nil || gen < 1 || e != nil || id == uuid.Nil || id.String() != args[6] {
 		return commandFailure(2, errors.New("expected positive generation and canonical request UUID"))
 	}
+	audit := haAudit{actor: actor, action: "rejoin", id: args[6], name: args[2], generation: gen}
+	if mode.live {
+		audit.action += "-live"
+	}
+	if mode.stopped {
+		audit.action += "-stopped"
+	}
+	if mode.connect {
+		audit.action += "-connect"
+	}
+	var op store.HAOperation
+	defer func() { a.logLocalHA(audit, op, err) }()
 	unlock := a.acquireInstance(args[2], false)
 	if unlock == nil {
 		return commandFailure(1, errors.New("instance_busy"))
 	}
 	defer unlock()
-	op, err := a.rejoin(ctx, args[2], gen, args[6], actor, mode)
+	op, err = a.rejoin(ctx, args[2], gen, args[6], actor, mode)
 	if err != nil {
 		return commandFailure(1, err)
 	}

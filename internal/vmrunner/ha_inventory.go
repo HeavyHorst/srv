@@ -3,6 +3,7 @@ package vmrunner
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,12 +24,26 @@ import (
 const haInventoryEndpoint = "/vm/ha-inventory-v1"
 
 type HAInventory struct {
-	Version        string       `json:"version"`
-	UsedMinors     []int        `json:"used_minors"`
-	UsedPorts      []int        `json:"used_ports"`
-	FreeBytes      int64        `json:"free_bytes"`
-	AllocationUnit int64        `json:"allocation_unit"`
-	Resources      []HAResource `json:"resources"`
+	Version        string               `json:"version"`
+	UsedMinors     []int                `json:"used_minors"`
+	UsedPorts      []int                `json:"used_ports"`
+	FreeBytes      int64                `json:"free_bytes"`
+	AllocationUnit int64                `json:"allocation_unit"`
+	Resources      []HAResource         `json:"resources"`
+	Receipts       map[string]HAReceipt `json:"receipts,omitempty"`
+}
+
+// HAReceipt is a local monitoring observation, not authorization to start a VM.
+type HAReceipt struct {
+	OperationHash [32]byte `json:"operation_hash"`
+	Step          string   `json:"step"`
+	Pending       bool     `json:"pending"`
+	CurrentBoot   bool     `json:"current_boot"`
+	Generation    int64    `json:"generation"`
+	InstanceID    string   `json:"instance_id"`
+	Source        int      `json:"source"`
+	FenceOK       bool     `json:"fence_ok"`
+	Topology      string   `json:"topology"`
 }
 
 type HAResource struct {
@@ -36,12 +52,23 @@ type HAResource struct {
 	Suspended   string           `json:"suspended"`
 	Volumes     []HAVolume       `json:"volumes"`
 	Connections map[int]string   `json:"connections"`
+	PeerRoles   map[int]string   `json:"peer_roles,omitempty"`
 	Paths       map[int][]HAPath `json:"paths"`
 }
 
 type HAPath struct {
 	Local string `json:"local"`
 	Peer  string `json:"peer"`
+}
+
+// ManagedID identifies a candidate even when the local journal is missing.
+// The reserved name alone never establishes ownership.
+func (r HAResource) ManagedID() string {
+	id, ok := strings.CutPrefix(r.Name, "srv-")
+	if !ok || !canonicalColdUUID(id) {
+		return ""
+	}
+	return id
 }
 
 type HAVolume struct {
@@ -121,8 +148,38 @@ func (s *Server) handleHAInventory(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
+	inv.Receipts = s.observeHAReceipts(inv.Resources)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(inv)
+}
+
+// Journals are replaced atomically. Never wait for an apply lock: DRBD,
+// journal and fence observations may legitimately describe different moments.
+func (s *Server) observeHAReceipts(resources []HAResource) map[string]HAReceipt {
+	node, err := s.haNode()
+	if err != nil || node == 2 {
+		return nil
+	}
+	boot, bootErr := hostBootID()
+	receipts := make(map[string]HAReceipt)
+	for _, resource := range resources {
+		id := resource.ManagedID()
+		if id == "" {
+			continue
+		}
+		r, err := readHARecord(filepath.Join(s.haRoot(), id))
+		if err != nil {
+			continue
+		}
+		q := r.Request
+		receipts[id] = HAReceipt{
+			OperationHash: sha256.Sum256([]byte(q.OperationID)),
+			Step:          r.Step, Pending: r.Pending != "", CurrentBoot: bootErr == nil && boot == r.BootID,
+			Generation: q.Generation, InstanceID: q.InstanceID, Source: q.Set.Source,
+			FenceOK: s.matchHAFence(q) == nil, Topology: q.Set.Topology,
+		}
+	}
+	return receipts
 }
 
 func haCapacity(ctx context.Context, target string) (int64, int64, error) {
@@ -282,7 +339,10 @@ func parseDRBDEvents(out string) (HAInventory, error) {
 			}
 			resources[name] = len(inv.Resources)
 			volumes[name] = make(map[int]int)
-			inv.Resources = append(inv.Resources, HAResource{Name: name, Role: fields["role"], Suspended: fields["suspended"], Connections: map[int]string{}, Paths: map[int][]HAPath{}, Volumes: []HAVolume{}})
+			inv.Resources = append(inv.Resources, HAResource{
+				Name: name, Role: fields["role"], Suspended: fields["suspended"],
+				Connections: map[int]string{}, PeerRoles: map[int]string{}, Paths: map[int][]HAPath{}, Volumes: []HAVolume{},
+			})
 			continue
 		}
 		if !exists {
@@ -310,6 +370,9 @@ func parseDRBDEvents(out string) (HAInventory, error) {
 				return HAInventory{}, errors.New("missing DRBD connection state")
 			}
 			r.Connections[peer] = fields["connection"]
+			if role := fields["role"]; role != "" {
+				r.PeerRoles[peer] = role
+			}
 		case "device":
 			minor, err := strconv.ParseUint(fields["minor"], 10, 20)
 			if err != nil || minors[int(minor)] || fields["disk"] == "" || fields["quorum"] != "yes" && fields["quorum"] != "no" {

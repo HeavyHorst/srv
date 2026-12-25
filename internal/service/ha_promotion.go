@@ -25,36 +25,38 @@ func (a *App) validTakeoverIntent(op store.HAOperation, b haBinding) bool {
 
 // Only a fresh, purpose-bound management proof reaches this path. Persist
 // the new generation before touching the VM or asking DRBD to change roles.
-func (a *App) promoteTakeover(ctx context.Context, op store.HAOperation, b haBinding, boot string) error {
+// Return the last committed generation even if a later step fails.
+func (a *App) promoteTakeover(ctx context.Context, op store.HAOperation, b haBinding, boot string) (int64, error) {
 	q := &b.Request
 	b.Previous, b.Release, b.Running = q.OperationID, "", false
 	q.OperationID, q.Action, q.TakeoverBoot = op.ID, "takeover", boot
 	q.Set.Source, q.Generation = 1-q.Set.Source, q.Generation+1
 	payload, err := json.Marshal(b)
 	if err != nil {
-		return err
+		return op.Generation, err
 	}
+	previous := op.Generation
 	if op.Phase == "recovery_required" {
 		if string(payload) != op.Payload {
-			return errors.New("takeover binding or boot changed")
+			return previous, errors.New("takeover binding or boot changed")
 		}
 		op, err = a.store.ResumeHATakeover(ctx, op)
 	} else {
 		op, err = a.store.PromoteHATakeover(ctx, op, string(payload))
 	}
 	if err != nil {
-		return err
+		return previous, err
 	}
 	if err := a.provisioner.MaterializeHA(ctx, op, b.Config, q.Disks); err != nil {
-		return a.recoveryHA(op, err)
+		return op.Generation, a.recoveryHA(op, err)
 	}
 	if err := a.takeoverReceipt(ctx, b); err != nil {
-		return a.recoveryHA(op, err)
+		return op.Generation, a.recoveryHA(op, err)
 	}
 	if err := a.advanceHA(ctx, &op, b, "owned", "completed"); err != nil {
-		return a.recoveryHA(op, err)
+		return op.Generation, a.recoveryHA(op, err)
 	}
-	return nil
+	return op.Generation, nil
 }
 
 func (a *App) takeoverReceipt(ctx context.Context, b haBinding) error {

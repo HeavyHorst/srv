@@ -16,6 +16,7 @@ import (
 )
 
 type haObservation struct {
+	receipts       map[string]vmrunner.HAReceipt
 	Host           string                `json:"host"`
 	Maintenance    bool                  `json:"maintenance,omitempty"`
 	ObservedAt     time.Time             `json:"observed_at"`
@@ -73,7 +74,12 @@ func (a *App) handleHAInventory(s gssh.Session, args []string) {
 	}
 	for _, peer := range h.Data {
 		if peer.Name != a.cfg.Hostname && peer.NodeID == string(who.Node.StableID) {
-			if json.MarshalWrite(s, a.localHAInventory(ctx, name)) == nil {
+			inv := a.localHAInventory(ctx, name)
+			// Older v1 peers reject unknown members. Keep local diagnostics local.
+			for i := range inv.Resources {
+				inv.Resources[i].PeerRoles = nil
+			}
+			if json.MarshalWrite(s, inv) == nil {
 				code = 0
 			}
 			return
@@ -111,11 +117,12 @@ func (a *App) localHAInventory(ctx context.Context, name string) haObservation {
 		}
 	}
 	if err != nil || !vmrunner.ValidHAVersion(inv.Version) {
-		a.log.Warn("HA inventory unavailable", "error", err)
+		a.log.Warn("HA inventory unavailable")
 		o.Error = "inventory_unavailable"
 		return o
 	}
 	o.ObservedAt = time.Now().UTC()
+	o.receipts = inv.Receipts
 	o.Version, o.Resources, o.FreeBytes = inv.Version, inv.Resources, inv.FreeBytes
 	o.AllocationUnit = inv.AllocationUnit
 	o.FreePorts = haFree(h.PortMin, h.PortMax, inv.UsedPorts)
@@ -137,7 +144,7 @@ func (a *App) remoteHAInventory(ctx context.Context, n config.HANode, name strin
 	var response haResponse
 	t := front.SSHTransport{Dial: a.migrationDial}
 	if err := t.HAInventory(ctx, host, haTopology(a.cfg.HA), name, &response); err != nil {
-		a.log.Warn("HA peer inventory failed", "host", n.Name, "error", err)
+		a.log.Warn("HA peer inventory failed", "host", n.Name)
 		return haObservation{Host: n.Name, Error: "peer_unavailable"}
 	}
 	var o haObservation

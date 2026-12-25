@@ -479,32 +479,42 @@ type statusRequest struct {
 }
 
 func scheduleStatus(ctx context.Context, batch []statusRequest, dry bool, rows []scheduleRow) {
-	s, err := offsite.Open(batch[0].p.Config)
+	cfg := batch[0].p.Config
+	var err error
 	var results map[string]offsite.SeriesResult
-	if err == nil && dry {
+	if dry {
 		var requests []offsite.Maintenance
 		for _, q := range batch {
 			requests = append(requests, maintenance(rows[q.index].Series, q.p))
 		}
-		results, err = s.MaintainBatch(ctx, requests, true, provision.ValidateOffsite)
-	} else if err == nil {
+		var s *offsite.Store
+		s, err = offsite.Open(cfg)
+		if err == nil {
+			results, err = s.MaintainBatch(ctx, requests, true, provision.ValidateOffsite)
+		}
+	} else {
 		var series []string
 		for _, q := range batch {
 			series = append(series, rows[q.index].Series)
 		}
-		results, err = s.SeriesStatuses(ctx, series)
+		results, err = offsite.ObserveSchedule(ctx, cfg, series)
 	}
 	now := time.Now()
 	for _, q := range batch {
 		row := &rows[q.index]
-		r := results[row.Series]
-		if err != nil || r.Err != nil {
+		r, ok := results[row.Series]
+		if err != nil || !ok || r.Err != nil && !errors.Is(r.Err, offsite.ErrPolicyConflict) {
 			row.Problem = "cannot read backup inventory or verify replacement"
 			continue
 		}
 		row.Last, row.Test = r.Latest.CreatedAt, r.LastTest
 		slot := q.p.Slot(now)
-		if r.Latest.Slot == slot {
+		covered, conflict := r.SlotCovered(slot, q.p.Hash)
+		if conflict != nil {
+			row.Problem = conflict.Error()
+			continue
+		}
+		if covered {
 			slot += int64(q.p.EveryHours) * 3600
 		} else if q.runningHA {
 			// Use the shared slot, not the local cache: the previous owner
@@ -512,7 +522,10 @@ func scheduleStatus(ctx context.Context, batch []statusRequest, dry bool, rows [
 			row.Problem = "HA backup due: stop the owner in a maintenance window"
 		}
 		row.Next = time.Unix(slot, 0).UTC()
-		if dry {
+		if r.Err != nil {
+			// A later manual backup can block retention, not erase coverage.
+			row.Problem = r.Err.Error()
+		} else if dry {
 			row.Preview = &r.Report
 		}
 	}

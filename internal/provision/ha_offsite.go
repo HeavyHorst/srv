@@ -49,14 +49,17 @@ func (p *Provisioner) haOffsite(ctx context.Context, expected model.Instance, fr
 		return nil, err
 	}
 	var b haEnvelope
-	var c haConfig
-	if json.Unmarshal([]byte(op.Payload), &b) != nil || json.Unmarshal(b.Config, &c) != nil || c.ID != inst.ID || c.Name != inst.Name || c.BackupSeries != inst.BackupSeries() || c.RootBytes != inst.RootFSSizeBytes {
-		return nil, errors.New("HA backup identity or series mismatch")
+	if json.Unmarshal([]byte(op.Payload), &b) != nil {
+		return nil, errors.New("invalid HA backup binding")
 	}
 	q := b.Request
+	policy, err := HABackupBinding(inst, q, b.Config)
+	if err != nil {
+		return nil, err
+	}
 	if p.cfg.HA == nil || op.Topology != p.cfg.HA.Digest() || q.Set.Topology != op.Topology ||
-		q.Set.ResourceID != op.ResourceID || q.Generation != op.Generation || q.Name != inst.Name || q.InstanceID != inst.ID ||
-		q.Set.ConfigHash != fmt.Sprintf("%x", sha256.Sum256(b.Config)) || len(q.Disks) == 0 || len(q.Disks) != len(q.Set.Sizes) ||
+		q.Set.ResourceID != op.ResourceID || q.Generation != op.Generation ||
+		len(q.Disks) == 0 || len(q.Disks) != len(q.Set.Sizes) ||
 		q.Set.Sizes[0] != inst.RootFSSizeBytes || q.Disks[0].ID != vmrunner.RootClaimID(inst.ID) {
 		return nil, errors.New("HA backup binding changed")
 	}
@@ -69,7 +72,18 @@ func (p *Provisioner) haOffsite(ctx context.Context, expected model.Instance, fr
 	if err := r.BackupHA(ctx, q, nil); err != nil {
 		return nil, errors.New("runner cannot confirm stopped HA owner")
 	}
-	return &haCapture{runner: r, q: q, inst: inst, policy: c.Boot.BackupPolicy}, nil
+	return &haCapture{runner: r, q: q, inst: inst, policy: policy}, nil
+}
+
+// HABackupBinding identifies the configured series even for a running guest.
+// It does not check ownership or authorize a capture.
+func HABackupBinding(inst model.Instance, q vmrunner.HARequest, data json.RawMessage) (string, error) {
+	var c haConfig
+	if json.Unmarshal(data, &c) != nil || c.ID != inst.ID || c.Name != inst.Name || c.BackupSeries != inst.BackupSeries() || c.RootBytes != inst.RootFSSizeBytes ||
+		q.Name != inst.Name || q.InstanceID != inst.ID || q.Set.ConfigHash != fmt.Sprintf("%x", sha256.Sum256(data)) {
+		return "", errors.New("HA backup identity or series mismatch")
+	}
+	return c.Boot.BackupPolicy, nil
 }
 
 func (p *Provisioner) CheckHAOffsitePolicy(ctx context.Context, inst model.Instance, hash string) error {

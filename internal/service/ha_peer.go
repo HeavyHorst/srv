@@ -67,6 +67,8 @@ func (a *App) handleHAApply(s gssh.Session, args []string) {
 		if n.Name == a.cfg.Hostname || n.NodeID != string(who.Node.StableID) {
 			continue
 		}
+		audit := haAudit{origin: "peer", actor: "node:" + n.NodeID, action: "unknown", reason: "invalid_request"}
+		defer func() { a.logHA(audit) }()
 		data, err := io.ReadAll(io.LimitReader(s, (1<<20)+1))
 		if err != nil || len(data) > 1<<20 {
 			return
@@ -77,12 +79,23 @@ func (a *App) handleHAApply(s gssh.Session, args []string) {
 		if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || b.Request.Set.Source < 0 || b.Request.Set.Source > 1 || haSender(b.Request) != source || b.Request.Set.Topology != h.Digest() {
 			return
 		}
+		q := b.Request
+		audit.name, audit.id, audit.generation = q.Name, q.OperationID, q.Generation
+		switch q.Action {
+		case "rejoin-preflight", "rejoin-probe", "rejoin-isolate", "rejoin-resume", "rejoin-connect", "rejoin-link", "rejoin-finish",
+			"takeover-check", "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge",
+			"switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby", "link", "acquire",
+			"confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "recover-reserve":
+			audit.action = q.Action
+		}
 		res, err := a.applyPeerHA(ctx, b)
 		if err != nil {
-			a.log.Warn("HA peer operation failed", "source", n.Name, "operation", b.Request.OperationID, "action", b.Request.Action, "error", err)
+			audit.reason = haErrorReason(err)
 			return
 		}
+		audit.reason = "reply_failed"
 		if json.NewEncoder(s).Encode(res) == nil {
+			audit.reason = "ok"
 			code = 0
 		}
 		return

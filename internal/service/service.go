@@ -58,6 +58,7 @@ type App struct {
 	migrationTickets   sync.Map // one-shot direct streams, owned by trusted frontend commands
 	haChallenges       sync.Map // operation ID to a single short-lived management challenge
 	migrationMetrics   migrationMetrics
+	haMonitor          haMonitor
 	transfers          transfer.Budget
 	migrationDial      func(context.Context, string, string) (net.Conn, error)
 	migrations         *front.Router
@@ -694,6 +695,12 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	if a.cfg.MetricsAddr != "" {
 		g.Go(func() error { return a.runMetrics(groupCtx) })
+		if a.cfg.HA != nil {
+			g.Go(func() error {
+				a.watchHABackups(groupCtx, offsite.StoresPath)
+				return nil
+			})
+		}
 	}
 	g.Go(func() error {
 		a.restoreInstances(groupCtx)

@@ -38,19 +38,28 @@ type haReport struct {
 
 func haAdminOnly(args []string) bool { return len(args) != 3 || args[1] != "status" }
 
+// Keep the operator's stderr, but do not persist arbitrary runner or peer
+// diagnostics in the generic SSH command audit's ErrorText.
+func haCommandResult(result commandResult, err error) (commandResult, error) {
+	if err != nil {
+		err = errors.New(haErrorReason(err))
+	}
+	return result, err
+}
+
 func (a *App) cmdHA(ctx context.Context, actor model.Actor, req commandRequest) (commandResult, error) {
 	args := req.args
 	if len(args) > 1 && args[1] == "rejoin" {
 		if !a.isAdmin(actor) || req.via != "" || a.cfg.HA == nil || a.cfg.IsWitness() || a.haMaintenance || a.cfg.HA.ManagementNodeID == "" {
 			return commandFailure(1, errors.New("HA rejoin requires direct administrator access on the surviving data host with fencing configured"))
 		}
-		return a.cmdHARejoin(ctx, actor.UserLogin, req)
+		return haCommandResult(a.cmdHARejoin(ctx, actor.UserLogin, req))
 	}
 	if len(args) > 1 && args[1] == "takeover" {
 		if !a.isAdmin(actor) || req.via != "" {
 			return commandFailure(1, errors.New("HA takeover requires direct administrator access"))
 		}
-		return a.cmdHATakeover(ctx, actor.UserLogin, req)
+		return haCommandResult(a.cmdHATakeover(ctx, actor.UserLogin, req))
 	}
 	if len(args) > 1 && (args[1] == "enable" || args[1] == "disable" || args[1] == "purge" || args[1] == "switch" || args[1] == "recover") {
 		if !a.isAdmin(actor) {
@@ -58,7 +67,7 @@ func (a *App) cmdHA(ctx context.Context, actor model.Actor, req commandRequest) 
 		}
 		op, err := a.changeHA(ctx, actor.UserLogin, args)
 		if err != nil {
-			return commandFailure(1, err)
+			return haCommandResult(commandFailure(1, err))
 		}
 		return haOperationResult(req, op)
 	}

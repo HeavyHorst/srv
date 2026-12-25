@@ -355,7 +355,9 @@ cold migration, host-qualified names, and `node list` across servers, see the
 ## DRBD inventory and planning
 
 Connect directly to a [configured data host](configuration.md#optional-drbd-inventory).
-These commands work without `srv-front`.
+These commands work without `srv-front`. Takeover and rejoin require direct
+admin access. Use the [three-node HA runbook (German)](../tasks/drbd-ha.md)
+for prerequisites, stop conditions and the witness outage drill.
 
 ```sh
 ssh a help ha
@@ -380,6 +382,14 @@ their own VM without querying peers. A matching DRBD resource name alone
 never establishes a binding. Admins can inspect a local journal entry with
 `ha operation ID`.
 
+For bound VMs, `ha status NAME` includes `health`: local DRBD role, `issues`,
+inventory age since last success (absent before first success), elapsed time
+since first observing the current step and time without observed progress.
+Each volume shows data-peer replication and remaining KiB (`unknown` when
+missing). During resync, `without_progress_seconds` is per volume. These
+timers restart with the service. The [HA alerts](../tasks/prometheus.md#managed-drbd-pairs)
+use the same local observations. A clear report never grants a start right.
+
 ### Provision and retire a replica set
 
 These admin commands run on the source host. Stop the VM first. Supply a
@@ -398,8 +408,10 @@ and backup series until `disable` retires the replicas. Both data hosts
 allocate fresh LVs. The witness stores no guest data.
 After the first sync the source copies and reads back every disk, including
 detached volumes. Budget for the full logical size, including holes. Only the
-current owner can start the VM. `start` requires the same host boot and a
-synchronized set.
+current owner can start the VM. A normal `start` requires the same host boot,
+a synchronized set and a connected diskless witness. A running VM with two
+current, connected data replicas can keep writing without the witness.
+Do not stop it to test a restart during an outage.
 
 Use fixed memory and matching boot files, network settings and policies.
 Raw devices, excluded disks, local integration bindings, Wazuh enrollment and
@@ -435,6 +447,7 @@ reachable. Use the current generation from `ha status NAME` and a fresh UUID.
 ```sh
 ssh a -- --json ha status pg
 ssh a ha switch pg --to b --generation 1 --request-id "$switch_id"
+ssh a ha operation "$switch_id"
 ssh b ha operation "$switch_id"
 ssh b -- --json ha status pg
 ```
@@ -470,7 +483,9 @@ on the copied guest disks before starting it. The restore does not scrub them.
 
 ### Prepare an emergency takeover
 
-**Keep the former owner powered off.** Automated rejoin is not available.
+**Keep the former owner powered off until the isolated rejoin procedure.**
+Rejoin is manual. An explicit rejection of normal DRBD promotion is a stop
+condition, not a lost reply. Preserve both copies and investigate.
 Use a disposable cluster to rehearse it. Configure [both assets and the management
 node](configuration.md#optional-drbd-inventory) before binding the VM. Connect
 directly to the standby as an administrator. Use the current generation and a

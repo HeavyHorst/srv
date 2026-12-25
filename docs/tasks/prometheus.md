@@ -20,6 +20,65 @@ host. A concurrent scrape, inventory or event query failure, or an expired
 eight-second collection budget returns HTTP 503. Missing live measurements
 are omitted, not reported as zero. No guest agent or Wazuh enrollment is needed.
 
+## Managed DRBD pairs
+
+Use a separate job named `srv-ha` with **both data hosts** as static targets.
+Keep those targets during maintenance. The witness and the isolated maintenance
+service do not run an exporter. Monitor the witness independently. If you use
+service discovery, also alert on each expected target disappearing: `up == 0`
+only catches a target that Prometheus still knows about.
+
+Load [ha.rules.yml](../../contrib/prometheus/ha.rules.yml) under `rule_files`.
+Test it with `promtool test rules contrib/prometheus/ha.test.yml`. Route
+critical alerts outside the pair. Use the [incident matrix](drbd-ha.md#ausfall--und-abbruchmatrix)
+for every alarm. An alert disappearing because its source failed is not recovery.
+
+| Alarm | Where to start and when to clear |
+| --- | --- |
+| `SrvHAScrapeMissing` | Check host power, maintenance marker, listener and target list. Clear after both expected scrapes return HA series. A timeout is never fencing evidence. |
+| `SrvHAObservationMissing` | Check SQLite, the local runner socket, DRBD and pool. Clear after fresh complete inventory and matching journals. A resource can be absent during provisioning or teardown. |
+| `SrvHAUnsafe` | Freeze changes. Save both `ha status NAME` reports, host inventory and audit. Clear only when one owner, current boot receipts, direction, quorum and unsuspended I/O agree. Confirm externally if a host is unavailable. |
+| `SrvHARedundancyLost` | Compare local disk, data peer and witness separately. Clear after all volumes are current and both links established. Resync temporarily reduces redundancy. |
+| `SrvHARecoveryRequired`, `SrvHANoProgress` | Read `ha operation ID` and inspect each volume. Check for an expected operator wait before retrying. Clear on confirmed completion or, for a stall, renewed progress on every affected volume. |
+| `SrvHABackupAttention` | Read `backup schedule` on the owner. Check policy, store identity, due slot and restore receipt. Arrange a stopped maintenance window if required. Clear after the shared store confirms both deadlines are covered. |
+| `SrvHAPoolReserve` | Check `lvs` data and metadata usage on both hosts. Clear after restoring measured headroom. |
+
+The last two **thresholds** (idle time and pool reserve) have no universal
+default. After measuring normal waits, throttled resync and peak allocation,
+provide recording rules `srv_ha_idle_limit_seconds` and `srv_ha_pool_reserve_bytes`
+with one sample per `job,instance`, for example `up{job="srv-ha"} * 0 + N`
+with the measured value in place of `N`. Until then those two alerts cannot fire.
+Monitor thin metadata separately. `srv_ha_pool_free_bytes` reports allocatable
+data bytes and disappears when the runner cannot confirm capacity.
+
+The scrape reads local bindings and a single local runner inventory (three
+seconds for the runner, four for HA). `srv_ha_bindings_up` and `srv_ha_inventory_up`
+report query success. A failed runner does not suppress ordinary VM series.
+Use `time() - srv_ha_inventory_last_success_timestamp_seconds` for the age of
+the last successful host query. `ha status NAME` tracks the last complete
+observation of that resource separately. Before
+first success the timestamp is absent. `srv_ha_bindings{role}` counts active
+bindings by local DRBD role or `unknown`. `srv_ha_resources{reason}` counts affected
+local bindings per category, including open phases (`pending`, `running`,
+`awaiting_proof`, `recovery_required`). A VM may have several reasons. Do not
+sum the two hosts to count VMs. Only nonempty categories appear.
+
+`srv_ha_resync_max_idle_seconds` tracks the longest wait for a new low in
+remaining KiB on any syncing volume. `srv_ha_operation_max_idle_seconds` tracks
+open operations since a step change or progress. Both start at first observation
+and reset on service restart. Missing counters do not mean zero remaining.
+The [backup schedule](offsite-backups.md#schedule-backups-and-retention) runs
+independently. With HA and metrics enabled, a background reader checks shared
+receipts every five minutes with a 30-second budget. Failed, missing, older
+than six minutes or pre-handoff results mean `backup_unknown`. No scrape
+contacts peers or backup stores. A receipt is not a new check of chunk contents.
+
+Forward structured `HA audit` events to storage outside both hosts. Correlate
+`origin`, `actor`, `action`, `name`, `operation`, `generation` (0 if unknown)
+and `reason`. A peer actor identifies the calling node. `ok` means the request
+was handled, not necessarily completed. Check the accepting journal, especially
+after `reply_failed`. Keep proof material and credentials out of incident notes.
+
 ## Per-VM series
 
 `vm` is the instance name. Counters can reset when a VM, TAP or cgroup is

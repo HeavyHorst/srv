@@ -6,8 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -56,6 +59,44 @@ func (c *maintenanceCounts) Get(ctx context.Context, key string, limit int64) ([
 	return c.directoryObjects.Get(ctx, key, limit)
 }
 
+func TestObserveScheduleS3(t *testing.T) {
+	ctx := t.Context()
+	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	local, err := Open(Config{Directory: t.TempDir(), EncryptionKey: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := local.Initialize(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /bucket/srv-store-v1", "GET /bucket/srv-series-v1":
+			b, err := local.Get(ctx, strings.TrimPrefix(r.URL.Path, "/bucket/"), 256)
+			if err != nil {
+				t.Error(err)
+			}
+			w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+			w.Write(b)
+		case "GET /bucket/":
+			if r.URL.Query().Get("prefix") != "manifests/" {
+				t.Errorf("unexpected listing: %s", r.URL)
+			}
+			fmt.Fprint(w, "<ListBucketResult/>")
+		default:
+			t.Errorf("unexpected observer request: %s %s", r.Method, r.URL)
+			w.WriteHeader(403)
+		}
+	}))
+	defer server.Close()
+	cfg := Config{Endpoint: server.URL, Region: "us-east-1", Bucket: "bucket", AccessKey: "access", SecretKey: "secret", EncryptionKey: key, StoreID: id}
+	status, err := ObserveSchedule(ctx, cfg, []string{gcVM(1), gcVM(2)})
+	if err != nil || len(status) != 2 {
+		t.Fatal(status, err)
+	}
+}
+
 func TestMaintenanceBatch(t *testing.T) {
 	ctx := t.Context()
 	cfg := Config{Directory: t.TempDir()}
@@ -69,9 +110,9 @@ func TestMaintenanceBatch(t *testing.T) {
 	}
 	counts := &maintenanceCounts{directoryObjects: s.objects.(*directoryObjects), lists: map[string]int{}}
 	s.objects = counts
-	check := func(manifests, receipts int, lists map[string]int) {
+	check := func(locks, manifests, receipts int, lists map[string]int) {
 		t.Helper()
-		if counts.locks != 1 || counts.manifests != manifests || counts.receipts != receipts || !maps.Equal(counts.lists, lists) {
+		if counts.locks != locks || counts.manifests != manifests || counts.receipts != receipts || !maps.Equal(counts.lists, lists) {
 			t.Fatalf("unexpected batch IO: %+v", counts)
 		}
 		counts.locks, counts.manifests, counts.receipts = 0, 0, 0
@@ -99,7 +140,11 @@ func TestMaintenanceBatch(t *testing.T) {
 	if err != nil || len(status) != len(ids) {
 		t.Fatal(status, err)
 	}
-	check(10, 5, map[string]int{"manifests/": 1})
+	check(1, 10, 5, map[string]int{"manifests/": 1})
+	if observed, err := s.observeSchedule(ctx, ids); err != nil || len(observed) != len(ids) {
+		t.Fatal(observed, err)
+	}
+	check(0, 10, 5, map[string]int{"manifests/": 1})
 	// Another host publishes after status. Neither preview nor execution may
 	// reuse an earlier lock's inventory or replacement decision.
 	latest := maintenanceGeneration(t, peer, "first", ids[0], "daily", 0, 9)
@@ -108,7 +153,7 @@ func TestMaintenanceBatch(t *testing.T) {
 		if err != nil || results[ids[0]].Latest.ID != latest.ID {
 			t.Fatal(results, err)
 		}
-		check(11, 5, map[string]int{"manifests/": 1, "indexes/": 1, "chunks/": 1, "parts/": 1})
+		check(1, 11, 5, map[string]int{"manifests/": 1, "indexes/": 1, "chunks/": 1, "parts/": 1})
 		for i, id := range ids {
 			r := results[id]
 			if !errors.Is(r.Err, map[int]error{3: ErrPolicyConflict, 4: failed}[i]) || r.LastTest.IsZero() != (dry || i == 4) {
@@ -129,7 +174,7 @@ func TestMaintenanceBatch(t *testing.T) {
 		if err != nil || len(present) != map[bool]int{true: 0, false: 4}[dry] || present[ids[4]] {
 			t.Fatal(present, err)
 		}
-		check(0, 0, map[string]int{"restore-tests/": 1})
+		check(1, 0, 0, map[string]int{"restore-tests/": 1})
 	}
 	if err := peer.Verify(ctx, old[4].ID, validateFixture); err != nil {
 		t.Fatal("failed series lost shared fallback", err)

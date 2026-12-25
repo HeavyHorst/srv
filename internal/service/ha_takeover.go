@@ -20,7 +20,7 @@ import (
 	"srv/internal/store"
 )
 
-func (a *App) cmdHATakeover(ctx context.Context, actor string, req commandRequest) (commandResult, error) {
+func (a *App) cmdHATakeover(ctx context.Context, actor string, req commandRequest) (result commandResult, err error) {
 	h, args := a.cfg.HA, req.args
 	if h == nil || h.ManagementNodeID == "" || a.cfg.IsWitness() || actor == "" {
 		return commandFailure(1, errors.New("HA takeover requires a data host with independent fencing configured"))
@@ -34,12 +34,18 @@ func (a *App) cmdHATakeover(ctx context.Context, actor string, req commandReques
 	if u, err := uuid.Parse(id); err != nil || u == uuid.Nil || u.String() != id {
 		return commandFailure(2, errors.New("expected a canonical operation UUID"))
 	}
+	audit := haAudit{actor: actor, action: "takeover-" + args[3][2:], name: name, id: id}
+	if !cancel && !reconcile {
+		audit.generation, _ = strconv.ParseInt(args[5], 10, 64)
+	}
+	var op store.HAOperation
+	defer func() { a.logLocalHA(audit, op, err) }()
 	unlock := a.acquireInstance(name, false)
 	if unlock == nil {
 		return commandFailure(1, errors.New("instance_busy"))
 	}
 	defer unlock()
-	op, err := a.store.HAForName(ctx, name)
+	op, err = a.store.HAForName(ctx, name)
 	if reconcile && err == nil && op.ID == id && op.Action == "takeover" && op.Source == a.cfg.Hostname && op.Topology == h.Digest() {
 		if op.Phase != "completed" {
 			op, err = a.reconcileTakeover(ctx, op)
@@ -196,6 +202,8 @@ func (a *App) handleHAFence(s gssh.Session, args []string) {
 		return
 	}
 	name, action, id := args[2], args[3], args[4]
+	audit := haAudit{origin: "fence", actor: "node:" + h.ManagementNodeID, action: action[2:], name: name, id: id, reason: "invalid_proof"}
+	defer func() { a.logHA(audit) }()
 	var proof fence.Proof
 	promote := action == "--takeover-challenge" || action == "--takeover-confirm"
 	confirm := action == "--confirm" || action == "--takeover-confirm"
@@ -207,13 +215,16 @@ func (a *App) handleHAFence(s gssh.Session, args []string) {
 	}
 	unlock := a.acquireInstance(name, false)
 	if unlock == nil {
+		audit.reason = "instance_busy"
 		return
 	}
 	defer unlock()
 	op, err := a.store.HAForName(ctx, name)
 	if err != nil || op.Action != "takeover" || op.ID != id || op.Phase != "awaiting_proof" && !(promote && op.Phase == "recovery_required") {
+		audit.reason = "binding_mismatch"
 		return
 	}
+	audit.generation = op.Generation
 	var pending pendingFence
 	if confirm {
 		var ok bool
@@ -224,6 +235,7 @@ func (a *App) handleHAFence(s gssh.Session, args []string) {
 	}
 	b, c, err := a.checkTakeover(ctx, op, true)
 	if err != nil {
+		audit.reason = "precondition_failed"
 		return
 	}
 	now := time.Now()
@@ -231,7 +243,9 @@ func (a *App) handleHAFence(s gssh.Session, args []string) {
 	if !confirm {
 		c.Nonce, c.IssuedUnix = rand.Text(), float64(now.UnixNano())/1e9
 		a.haChallenges.Store(id, pendingFence{c, now})
+		audit.reason = "reply_failed"
 		if jsonv2.MarshalWrite(s, c) == nil {
+			audit.reason = "ok"
 			code = 0
 		}
 		return
@@ -243,16 +257,18 @@ func (a *App) handleHAFence(s gssh.Session, args []string) {
 	if promote {
 		ctx, cancel := context.WithDeadline(ctx, pending.issued.Add(30*time.Second))
 		defer cancel()
-		err = a.promoteTakeover(ctx, op, b, c.BootID)
+		audit.generation, err = a.promoteTakeover(ctx, op, b, c.BootID)
 		step = "owned"
 	} else {
 		err = a.store.ConfirmHATakeover(ctx, op)
 	}
 	if err != nil {
-		a.log.Warn("HA fence operation failed", "operation", id, "error", err)
+		audit.reason = haErrorReason(err)
 		return
 	}
+	audit.reason = "reply_failed"
 	if jsonv2.MarshalWrite(s, map[string]string{"step": step}) == nil {
+		audit.reason = "ok"
 		code = 0
 	}
 }

@@ -1,0 +1,44 @@
+groups:
+  - name: srv-ha
+    rules:
+      - alert: SrvHAScrapeMissing
+        expr: (up{job="srv-ha"} == 0) or (up{job="srv-ha"} unless on(job,instance) srv_ha_bindings_up{job="srv-ha"}) or absent(up{job="srv-ha"}) or (count by(job) (up{job="srv-ha"}) < 2)
+        labels: {severity: critical}
+        annotations:
+          summary: Check data host reachability and exporter configuration. Do not promote.
+      - alert: SrvHAObservationMissing
+        expr: (srv_ha_bindings_up{job="srv-ha"} == 0) or (srv_ha_inventory_up{job="srv-ha"} == 0) or (srv_ha_resources{job="srv-ha",reason=~"history_missing|incomplete|receipt_missing|resource_missing"} > 0)
+        labels: {severity: warning}
+        annotations:
+          summary: Check the runner and local journal before making changes.
+      - alert: SrvHAUnsafe
+        expr: srv_ha_resources{job="srv-ha",reason=~"role_conflict|receipt_conflict|unbound_resource|io_suspended|no_quorum|wrong_direction"} > 0
+        labels: {severity: critical}
+        annotations:
+          summary: Stop changes and preserve both copies. Compare the two local views.
+      - alert: SrvHARedundancyLost
+        expr: srv_ha_resources{job="srv-ha",reason=~"local_disk|data_missing|witness_missing"} > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Inspect each disk and both links. Do not restart a running guest.
+      - alert: SrvHARecoveryRequired
+        expr: srv_ha_resources{job="srv-ha",reason="recovery_required"} > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Read the operation on the accepting host before any retry.
+      - alert: SrvHABackupAttention
+        expr: srv_ha_resources{job="srv-ha",reason=~"backup_due|restore_test_due|maintenance_required|backup_unknown|backup_unconfigured"} > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Check the shared backup schedule and the last successful restore test.
+      # Supply the two site-specific series after measuring the target hosts.
+      - alert: SrvHANoProgress
+        expr: (srv_ha_resync_max_idle_seconds{job="srv-ha"} > on(job,instance) srv_ha_idle_limit_seconds) or (srv_ha_operation_max_idle_seconds{job="srv-ha"} > on(job,instance) srv_ha_idle_limit_seconds)
+        labels: {severity: warning}
+        annotations:
+          summary: Check per-volume progress and outstanding confirmations.
+      - alert: SrvHAPoolReserve
+        expr: srv_ha_pool_free_bytes{job="srv-ha"} < on(job,instance) srv_ha_pool_reserve_bytes
+        labels: {severity: warning}
+        annotations:
+          summary: Check LVM data and metadata reserves before allocating more storage.

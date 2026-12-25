@@ -1,0 +1,351 @@
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"slices"
+	"sync"
+	"time"
+
+	"srv/internal/model"
+	"srv/internal/store"
+	"srv/internal/vmrunner"
+)
+
+// Observation history is deliberately process-local. It is never a start
+// credential. Only decreasing data-peer counters count as resync progress.
+type haMonitor struct {
+	sync.Mutex
+	lastInventory time.Time
+	history       map[string]haHistory
+	backups       map[string]haBackup
+}
+
+type haHistory struct {
+	id, phase, step                   string
+	since, changed, sampled, complete time.Time
+	volumes                           map[int]haCounter
+}
+
+type haCounter struct {
+	remaining uint64
+	changed   time.Time
+}
+
+type haHealth struct {
+	Role         string         `json:"role"`
+	Issues       []string       `json:"issues"`
+	Volumes      []rejoinVolume `json:"volumes,omitempty"`
+	Age          int64          `json:"observed_phase_seconds"`
+	Idle         int64          `json:"without_progress_seconds"`
+	InventoryAge *int64         `json:"inventory_age_seconds,omitempty"`
+}
+
+func (h *haHealth) flag(reason string) {
+	if !slices.Contains(h.Issues, reason) {
+		h.Issues = append(h.Issues, reason)
+	}
+}
+
+func (a *App) monitorInventory(ctx context.Context) haObservation {
+	if a.cfg.HA == nil {
+		return haObservation{Error: "inventory_unavailable"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return a.localHAInventory(ctx, "")
+}
+
+func (inv haObservation) fresh(now time.Time) bool {
+	return inv.Error == "" && !inv.ObservedAt.IsZero() && !inv.ObservedAt.After(now) && now.Sub(inv.ObservedAt) <= 30*time.Second
+}
+
+func (h *haHealth) physical(r vmrunner.HAResource) {
+	if r.Role != "Primary" && r.Role != "Secondary" {
+		h.flag("incomplete")
+		return
+	}
+	h.Role = r.Role
+	if r.PeerRoles[2] == "Primary" || r.Role == "Primary" && (r.PeerRoles[0] == "Primary" || r.PeerRoles[1] == "Primary") {
+		h.flag("role_conflict")
+	}
+	if r.Role == "Primary" {
+		if r.Suspended != "" && r.Suspended != "no" {
+			h.flag("io_suspended")
+		}
+		for _, v := range r.Volumes {
+			if v.Quorum == "no" {
+				h.flag("no_quorum")
+			}
+		}
+	}
+}
+
+func (a *App) localHealth(op store.HAOperation, inv haObservation, now time.Time) haHealth {
+	h := haHealth{Role: "unknown", Issues: []string{}}
+	if !inv.fresh(now) {
+		h.flag("inventory_unavailable")
+		return h
+	}
+	cfg := a.cfg.HA
+	for _, r := range inv.Resources {
+		if r.Name != "srv-"+op.ResourceID {
+			continue
+		}
+		h.physical(r)
+		var b haBinding
+		if cfg == nil || op.Topology != cfg.Digest() || json.Unmarshal([]byte(op.Payload), &b) != nil || b.Request.Set.ResourceID != op.ResourceID || len(b.Request.Set.Sizes) == 0 {
+			h.flag("history_missing")
+			return h
+		}
+		local := 0
+		if a.cfg.Hostname == cfg.Data[1].Name {
+			local = 1
+		}
+		peer := 1 - local
+		owner := op.Source == a.cfg.Hostname
+		primary := h.Role == "Primary"
+		for _, id := range []int{peer, 2} {
+			if r.Connections[id] == "Connected" && r.PeerRoles[id] != "Primary" && r.PeerRoles[id] != "Secondary" {
+				h.flag("incomplete")
+			}
+		}
+		// Switch reserves the future source before releasing the old one.
+		// During the handoff both nodes may legitimately be Secondary.
+		released := op.Action == "switch" && op.Step == "released"
+		prepared := op.Phase == "awaiting_proof"
+		rejoining := op.Action == "rejoin" && op.Phase != "completed"
+		if op.Phase == "completed" || prepared || released || rejoining && op.Step != "reserved" {
+			if primary != owner || op.Phase == "completed" && owner != (op.Step == "owned") {
+				h.flag("role_conflict")
+			}
+			id, step := op.ID, op.Step
+			if prepared {
+				id, step = b.Request.OperationID, "standby"
+			} else if released {
+				step = "standby"
+			}
+			proof, ok := inv.receipts[op.ResourceID]
+			stepOK := proof.Step == step
+			if rejoining {
+				stepOK = proof.Step == "isolated" || owner && proof.Step == "owned" || !owner && (proof.Step == "connecting" || proof.Step == "standby")
+			}
+			switch {
+			case !ok:
+				h.flag("receipt_missing")
+			case !proof.CurrentBoot || !proof.FenceOK || proof.Pending || !stepOK || proof.OperationHash != sha256.Sum256([]byte(id)) ||
+				proof.Generation != op.Generation || proof.InstanceID != op.InstanceID || proof.Topology != op.Topology ||
+				proof.Source != b.Request.Set.Source || (proof.Source == local) != owner:
+				h.flag("receipt_conflict")
+			}
+		}
+		if r.Suspended == "" || len(r.Volumes) != len(b.Request.Set.Sizes) || r.Connections[peer] == "" || r.Connections[2] == "" {
+			h.flag("incomplete")
+		}
+		if rejoining && owner && !primary {
+			h.flag("role_conflict")
+		}
+		if r.Connections[2] != "Connected" {
+			h.flag("witness_missing")
+		}
+		if r.Connections[peer] != "Connected" {
+			h.flag("data_missing")
+		}
+		h.Volumes = make([]rejoinVolume, len(b.Request.Set.Sizes))
+		for i := range h.Volumes {
+			h.Volumes[i] = rejoinVolume{Number: i, Replication: "unknown", RemainingKiB: "unknown"}
+		}
+		for _, v := range r.Volumes {
+			if v.Number < 0 || v.Number >= len(h.Volumes) || h.Volumes[v.Number].Replication != "unknown" {
+				h.flag("incomplete")
+				continue
+			}
+			pv := v.Peers[peer]
+			if w := v.Peers[2]; r.Connections[2] == "Connected" && (w.Disk != "Diskless" || w.Replication != "Established") {
+				h.flag("witness_missing")
+			}
+			if v.Quorum != "yes" && v.Quorum != "no" || v.Disk == "" || pv.Replication == "" || pv.Disk == "" {
+				h.flag("incomplete")
+			}
+			if v.Disk != "UpToDate" {
+				h.flag("local_disk")
+			}
+			if pv.Disk != "UpToDate" || pv.Replication != "Established" {
+				h.flag("data_missing")
+			}
+			vol := &h.Volumes[v.Number]
+			vol.Replication = pv.Replication
+			if kib, ok := v.OutOfSyncKiB[peer]; ok {
+				vol.RemainingKiB = kib
+			} else if r.Connections[peer] == "Connected" {
+				h.flag("incomplete")
+			}
+			if vol.syncing() {
+				source := pv.Replication == "SyncSource" || pv.Replication == "PausedSyncS"
+				if source != owner && (op.Action != "switch" || op.Phase == "completed" || released) || primary && !source {
+					h.flag("wrong_direction")
+				}
+			}
+		}
+		return h
+	}
+	if op.Action == "enable" && (op.Step == "staging" || op.Step == "reserved" || op.Step == "allocated") || op.Action == "disable" && (op.Step == "down" || op.Step == "retired") {
+		return h
+	}
+	h.flag("resource_missing")
+	return h
+}
+
+func (v rejoinVolume) syncing() bool {
+	switch v.Replication {
+	case "SyncSource", "SyncTarget", "PausedSyncS", "PausedSyncT":
+		return true
+	}
+	return false
+}
+
+func (m *haMonitor) observe(op store.HAOperation, inv haObservation, h *haHealth, now time.Time) {
+	m.Lock()
+	defer m.Unlock()
+	if m.history == nil {
+		m.history = make(map[string]haHistory)
+	}
+	p := m.history[op.ResourceID]
+	if now.Before(p.sampled) {
+		return
+	}
+	if p.id != op.ID || p.phase != op.Phase || p.step != op.Step {
+		p = haHistory{id: op.ID, phase: op.Phase, step: op.Step, since: now, changed: now, complete: p.complete, volumes: make(map[int]haCounter)}
+	}
+	if h.Role != "unknown" && !slices.Contains(h.Issues, "incomplete") && !slices.Contains(h.Issues, "history_missing") && !slices.Contains(h.Issues, "receipt_missing") {
+		p.complete = inv.ObservedAt
+	}
+	if !p.complete.IsZero() {
+		h.InventoryAge = new(int64(now.Sub(p.complete).Seconds()))
+	}
+	p.sampled = now
+	for i, v := range h.Volumes {
+		if !v.syncing() {
+			if v.Replication == "Established" {
+				if _, ok := p.volumes[i]; ok {
+					delete(p.volumes, i)
+					p.changed = now
+				}
+			}
+			continue
+		}
+		kib, ok := v.RemainingKiB.(uint64)
+		if !ok {
+			continue
+		}
+		c, seen := p.volumes[i]
+		if !seen || kib < c.remaining {
+			c.changed, p.changed = now, now
+			c.remaining = kib
+		}
+		p.volumes[i] = c
+		h.Volumes[i].Idle = new(int64(now.Sub(c.changed).Seconds()))
+	}
+	h.Age, h.Idle = int64(now.Sub(p.since).Seconds()), int64(now.Sub(p.changed).Seconds())
+	m.history[op.ResourceID] = p
+}
+
+func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricFamilies {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	out := metricFamilies{}
+	ops, err := a.store.HABindings(ctx)
+	if err != nil {
+		out.add("ha_bindings_up", "", 0)
+		return out
+	}
+	out.add("ha_bindings_up", "", 1)
+	inv := a.monitorInventory(ctx)
+	now := time.Now()
+	m := &a.haMonitor
+	if inv.fresh(now) {
+		out.add("ha_inventory_up", "", 1)
+		out.add("ha_pool_free_bytes", "", inv.FreeBytes)
+	} else {
+		out.add("ha_inventory_up", "", 0)
+	}
+	byID := make(map[string]*model.Instance)
+	for i := range instances {
+		byID[instances[i].ID] = &instances[i]
+	}
+	active := make(map[string]bool)
+	roles := make(map[string]int)
+	counts := make(map[string]int)
+	var stalled, waiting int64 = -1, -1
+	for _, op := range ops {
+		if op.Step == "retired" && op.Phase == "completed" {
+			continue
+		}
+		active[op.ResourceID] = true
+		h := a.localHealth(op, inv, now)
+		roles[h.Role]++
+		m.observe(op, inv, &h, now)
+		for _, reason := range h.Issues {
+			counts[reason]++
+		}
+		for _, v := range h.Volumes {
+			if v.Idle != nil {
+				stalled = max(stalled, *v.Idle)
+			}
+		}
+		if op.Phase != "completed" {
+			waiting = max(waiting, h.Idle)
+			switch op.Phase {
+			case "awaiting_proof", "recovery_required", "running", "pending":
+				counts[op.Phase]++
+			default:
+				counts["history_missing"]++
+			}
+		}
+		if a.monitorBackupOwner(op) {
+			m.backupIssues(op, byID[op.InstanceID], counts, now)
+		}
+	}
+	for _, r := range inv.Resources {
+		id := r.ManagedID()
+		if id == "" || active[id] {
+			continue
+		}
+		counts["unbound_resource"]++
+		if _, ok := inv.receipts[id]; !ok {
+			counts["receipt_missing"]++
+		}
+		var h haHealth
+		h.physical(r)
+		for _, issue := range h.Issues {
+			counts[issue]++
+		}
+	}
+	m.Lock()
+	for id := range m.history {
+		if !active[id] {
+			delete(m.history, id)
+		}
+	}
+	if inv.fresh(now) && inv.ObservedAt.After(m.lastInventory) {
+		m.lastInventory = inv.ObservedAt
+	}
+	if !m.lastInventory.IsZero() {
+		out.add("ha_inventory_last_success_timestamp_seconds", "", m.lastInventory.Unix())
+	}
+	m.Unlock()
+	for role, n := range roles {
+		out.add("ha_bindings", `role="`+role+`"`, n)
+	}
+	for reason, n := range counts {
+		out.add("ha_resources", `reason="`+reason+`"`, n)
+	}
+	if stalled >= 0 {
+		out.add("ha_resync_max_idle_seconds", "", stalled)
+	}
+	if waiting >= 0 {
+		out.add("ha_operation_max_idle_seconds", "", waiting)
+	}
+	return out
+}

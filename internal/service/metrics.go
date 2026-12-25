@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -102,6 +103,12 @@ func (a *App) collectMetrics(ctx context.Context) (metricFamilies, error) {
 	perVM := make([]metricFamilies, len(instances))
 	var group errgroup.Group
 	group.SetLimit(8)
+	var ha sync.WaitGroup
+	if a.cfg.HA != nil {
+		ha.Go(func() {
+			maps.Copy(metrics, a.haMetrics(ctx, instances))
+		})
+	}
 	for i, inst := range instances {
 		if ctx.Err() != nil {
 			break
@@ -112,6 +119,7 @@ func (a *App) collectMetrics(ctx context.Context) (metricFamilies, error) {
 		})
 	}
 	group.Wait()
+	ha.Wait()
 	for _, vm := range perVM {
 		for name, samples := range vm {
 			metrics[name] = append(metrics[name], samples...)

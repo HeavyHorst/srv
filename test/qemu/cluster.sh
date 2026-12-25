@@ -118,6 +118,7 @@ if [ -f /ha.template ]; then
     /front.test -test.v -test.run '^TestHAEnroll$' -test.timeout=45s
     read -r a b witness maintenance
     export SRV_HA_FILE=/run/ha.json
+    export SRV_METRICS_ADDR=127.0.0.1:9464
     manager=${source:?}
     test "$manager" != "$trusted"
     sed "s/ID_a/$a/;s/ID_b/$b/;s/ID_witness/$witness/;s/ID_manager/$manager/" /ha.template >"$SRV_HA_FILE"
@@ -366,6 +367,18 @@ fi
 exec /sbin/drbdsetup "$@"
 EOF
             chmod 700 /run/drbdsetup ;;
+        ha-metrics|ha-metrics\ *)
+            wget -T 10 -qO /run/metrics http://127.0.0.1:9464/metrics
+            grep '^srv_ha_' /run/metrics
+            grep -qx 'srv_ha_inventory_up 1' /run/metrics
+            grep -qx 'srv_ha_bindings_up 1' /run/metrics
+            if [ "$action" = ha-metrics ]; then
+                if grep '^srv_ha_resources' /run/metrics | grep -vE 'reason="(backup_|maintenance_required|restore_test_due)'; then exit 1; fi
+            else
+                for sample in ${action#* }; do
+                    grep -Fxq "srv_ha_resources{reason=\"${sample%:*}\"} ${sample#*:}" /run/metrics
+                done
+            fi ;;
         ha-live-identity\ *)
             pid=${action#* }
             ticks=$(awk '{print $22}' "/proc/$pid/stat")

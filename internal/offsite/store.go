@@ -107,6 +107,10 @@ func (c Config) CaptureOptions() CreateOptions {
 }
 
 func Open(c Config) (*Store, error) {
+	return openStore(c, true)
+}
+
+func openStore(c Config, createDirectory bool) (*Store, error) {
 	if len(c.DumpCommand) > 0 && !filepath.IsAbs(c.DumpCommand[0]) {
 		return nil, errors.New("dump_command requires an absolute executable path")
 	}
@@ -135,7 +139,7 @@ func Open(c Config) (*Store, error) {
 		return nil, errors.New("S3 backup stores require encryption_key")
 	}
 	var err error
-	s.objects, err = openObjects(c)
+	s.objects, err = openStoreObjects(c, createDirectory)
 	if err != nil {
 		return nil, err
 	}

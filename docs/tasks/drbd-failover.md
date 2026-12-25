@@ -1,5 +1,7 @@
 # Manuelle DRBD-Übernahme mit srv
 
+**Nur für den gemeinsamen Btrfs-Hostmount auf zwei Knoten mit `quorum off`.** Für von srv verwaltete VM-Ressourcen mit zwei Datenhosts und disklosem Witness gilt ausschließlich das [Drei-Knoten-Runbook](drbd-ha.md). Die Mount-, Dienst- und Rollenwechsel unten dort nicht ausführen.
+
 **B darf erst übernehmen, wenn A sicher nicht mehr schreiben oder Gäste betreiben kann und der Datenstand auf B geklärt ist.** Ein fehlgeschlagener Ping oder SSH-Zugriff reicht nicht. Im Zweifel bleibt B passiv.
 
 Dieses Runbook gilt für zwei vorbereitete Hosts mit DRBD 9, Protocol C, Single-Primary und manueller Übernahme. A ist der aktuell aktive Host, B der Standby. Die Rollen können wechseln. Es gibt kein automatisches Failback. Die Befehle sind mit dem `srv`-Code und der DRBD-Dokumentation abgeglichen, aber noch nicht auf dem Zielsystem erprobt.

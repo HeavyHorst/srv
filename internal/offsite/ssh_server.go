@@ -44,8 +44,26 @@ func readLine(r *bufio.Reader) (string, error) {
 	return string(b[:len(b)-1]), nil
 }
 
+// Unlocked sessions may only read the exact metadata used by their probe.
+func probeRequest(line string, observe bool) bool {
+	switch line {
+	case "end", "get srv-store-v1 256", "get " + identityKey + " 256":
+		return true
+	case "list manifests/":
+		return observe
+	}
+	a := strings.Split(line, " ")
+	if !observe || len(a) != 3 || a[0] != "get" {
+		return false
+	}
+	prefix, file, _ := strings.Cut(a[1], "/")
+	id, ok := strings.CutSuffix(file, ".json")
+	return ok && validGenerationID(id) && (prefix == "manifests" && a[2] == strconv.Itoa(maxVMManifest) ||
+		prefix == "restore-tests" && a[2] == "1024")
+}
+
 // ServeSSH binds a key to one existing directory. The client supplies only
-// the version, name and optional workload class or identity probe, never the role or path.
+// the version, name and optional workload class or probe, never the role or path.
 func ServeSSH(name, dir, role, command string, in io.Reader, out io.Writer) error {
 	ctx, err := transfer.StandaloneContext(context.Background())
 	if err != nil {
@@ -59,7 +77,7 @@ func serveSSH(ctx context.Context, name, dir, role, command string, in io.Reader
 		return errors.New("invalid SSH store command or role")
 	}
 	switch command {
-	case sshCommand + name, sshCommand + name + " identity":
+	case sshCommand + name, sshCommand + name + " identity", sshCommand + name + " observe":
 		ctx = transfer.WithPriority(ctx, transfer.Manual)
 	case sshCommand + name + " backup":
 		ctx = transfer.WithPriority(ctx, transfer.Backup)
@@ -81,8 +99,9 @@ func serveSSH(ctx context.Context, name, dir, role, command string, in io.Reader
 		return errors.New("SSH store requires a private directory owned by the store user")
 	}
 	d := &directoryObjects{root: root}
-	identityOnly := command == sshCommand+name+" identity"
-	if !identityOnly {
+	observe := command == sshCommand+name+" observe"
+	probe := observe || command == sshCommand+name+" identity"
+	if !probe {
 		unlock, err := d.Lock(ctx)
 		if err != nil {
 			fmt.Fprintln(out, "error lock")
@@ -101,8 +120,8 @@ func serveSSH(ctx context.Context, name, dir, role, command string, in io.Reader
 		if err != nil {
 			return err
 		}
-		if identityOnly && line != "end" && line != "get srv-store-v1 256" && line != "get "+identityKey+" 256" {
-			return errors.New("invalid SSH identity request")
+		if probe && !probeRequest(line, observe) {
+			return errors.New("invalid SSH probe request")
 		}
 		// A full batch has no pending files, but its renames still need a
 		// fence. Also cover older clients that publish without an explicit sync.

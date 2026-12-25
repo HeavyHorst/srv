@@ -78,6 +78,10 @@ Use either `TS_AUTHKEY` or `TS_CLIENT_ID`/`TS_CLIENT_SECRET` for the control-pla
 
 ## Optional DRBD inventory
 
+Before binding a VM, follow the [three-node HA runbook (German)](../tasks/drbd-ha.md)
+to check failure domains, backup store identity, fencing and isolated boot.
+The two-node shared host mount procedure does not apply to these resources.
+
 Set `SRV_HA_FILE` (or `--ha-file`) to the same JSON file on both data hosts
 and the diskless witness. Leave it unset to run a normal VM host without HA.
 Each `SRV_HOSTNAME` must match its own `name`. Array order fixes DRBD node IDs:

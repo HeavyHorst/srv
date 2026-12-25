@@ -113,6 +113,14 @@ func TestBackupScheduleInventory(t *testing.T) {
 	create := func(opts offsite.CreateOptions) offsite.Info {
 		t.Helper()
 		i, err := s.CreateSeries(ctx, vm.Name, opts, func(save offsite.SaveDisk, _ *offsite.DeltaWriter) (json.RawMessage, error) {
+			if opts.Slot != 0 {
+				// The writer has the publication lock but hasn't committed this slot.
+				rows := []scheduleRow{{Series: vm.ID}}
+				scheduleStatus(ctx, []statusRequest{{p: p}}, false, rows)
+				if row := rows[0]; row.Problem != "" || row.Next.Unix() != opts.Slot || row.Test.IsZero() {
+					t.Fatal("watcher during capture", row)
+				}
+			}
 			meta := fmt.Sprintf(`{"version":6,"exported_at":"2026-01-02T00:00:00Z","files":{"rootfs":"rootfs.img"},"instance":{"id":%q,"name":"queued","created_at":"2026-01-01T00:00:00Z","rootfs_size_bytes":4}}`, vm.ID)
 			return json.RawMessage(meta), save("rootfs", 4, func(_ context.Context, w io.Writer) error { _, err := io.WriteString(w, "disk"); return err })
 		})
@@ -167,13 +175,25 @@ func TestBackupScheduleInventory(t *testing.T) {
 	// another capture (the VM still cannot supply live disks).
 	slot := p.Slot(time.Now())
 	i := create(offsite.CreateOptions{SeriesID: vm.ID, Slot: slot, PolicyHash: p.Hash})
+	next := time.Unix(slot+int64(p.EveryHours)*3600, 0)
+	status := func(policy offsite.Assignment, dry bool) scheduleRow {
+		rows := []scheduleRow{{Series: vm.ID}}
+		scheduleStatus(ctx, []statusRequest{{p: policy, runningHA: true}}, dry, rows)
+		return rows[0]
+	}
 	cached := scheduledRun{store: result.ID, hash: p.Hash, job: "published", slot: slot, next: time.Now().Add(time.Hour)}
 	a.backupSchedule.set(vm.ID, cached)
 	other, err := offsite.Open(p.Config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := other.RestoreTest(ctx, i.ID, func(json.RawMessage) error { return context.Canceled }); err == nil {
+	if err := other.RestoreTest(ctx, i.ID, func(json.RawMessage) error {
+		// The drill holds the lock and has already revoked its receipt.
+		if row := status(p, false); row.Problem != "" || !row.Next.Equal(next) || !row.Test.IsZero() {
+			t.Fatal("watcher missed revocation", row)
+		}
+		return context.Canceled
+	}); err == nil {
 		t.Fatal("unexpected drill success")
 	}
 	if _, last, err := s.SeriesStatus(ctx, vm.ID); err != nil || !last.IsZero() {
@@ -191,7 +211,29 @@ func TestBackupScheduleInventory(t *testing.T) {
 	if !a.backupSchedule.get(vm.ID).next.IsZero() {
 		t.Fatal("explicit drill left stale cache")
 	}
-	create(offsite.CreateOptions{SeriesID: vm.ID})
+	manual := create(offsite.CreateOptions{SeriesID: vm.ID})
+	for _, dry := range []bool{false, true} {
+		row := status(p, dry)
+		if !row.Last.Equal(manual.CreatedAt) || !row.Next.Equal(next) || row.Test.IsZero() {
+			t.Fatal("manual backup hid scheduled slot", row)
+		}
+		if !dry && row.Problem != "" || dry && (row.Preview != nil || row.Problem != offsite.ErrPolicyConflict.Error()) {
+			t.Fatal("unexpected retention status", row)
+		}
+		changed := p
+		changed.Hash = "different"
+		if row := status(changed, dry); row.Problem != offsite.ErrSlotConflict.Error() || !row.Next.IsZero() || !row.Last.Equal(manual.CreatedAt) || row.Test.IsZero() {
+			t.Fatal("same slot under a different policy", row)
+		}
+	}
+	missing := p
+	missing.Config.Directory = filepath.Join(dir, "unavailable")
+	if row := status(missing, false); row.Problem == "" || !row.Next.IsZero() {
+		t.Fatal("reported coverage for unreachable store", row)
+	}
+	if _, err := os.Stat(missing.Config.Directory); !os.IsNotExist(err) {
+		t.Fatal("observer created a directory", err)
+	}
 	for range 3 {
 		if err := a.backupTick(ctx, path); err != nil {
 			t.Fatal(err)

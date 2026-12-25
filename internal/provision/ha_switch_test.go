@@ -228,6 +228,9 @@ func testHAMaterialize(t *testing.T, stage string) {
 		if _, err := p.Start(ctx, c.Name); err != nil || len(runner.starts) != 1 || runner.starts[0].HAGeneration != op.Generation {
 			t.Fatal("explicit takeover start", err)
 		}
+		if stage == "normal" {
+			testLiveBackupAfterTakeover(t, p, runner, c.Name)
+		}
 		return
 	}
 	advance("acquiring", "running")

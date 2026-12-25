@@ -4,8 +4,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,11 +22,239 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
 	"srv/internal/fence"
+	"srv/internal/store"
+	"srv/internal/vmrunner"
 	"tailscale.com/tsnet"
 )
+
+func TestHALiveBackupReservation(t *testing.T) {
+	storeID := os.Getenv("HA_BACKUP_STORE")
+	if storeID == "" {
+		t.Skip("HA host only")
+	}
+	ctx := t.Context()
+	db, err := store.Open("/disk/data/state/app.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	vm, err := db.GetInstance(ctx, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err := db.HAForName(ctx, vm.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct{ Request vmrunner.HARequest }
+	if err := json.Unmarshal([]byte(op.Payload), &payload); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := vmrunner.ObserveHALiveOwner(vm.StartRequestID, vm.StartBootID, vm.FirecrackerPID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := vmrunner.HALiveBackup{Binding: payload.Request, Owner: owner, JobID: uuid.NewString(), StoreID: storeID, SeriesID: vm.BackupSeries()}
+	c := vmrunner.NewClient("/run/runner.sock")
+	dir := "/disk/data/jailer/.ha-v1/" + op.ResourceID
+	path := dir + "/backup-v1.json"
+	read := func() []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	const saved = "/run/ha-orphan.json"
+	mode := os.Getenv("HA_BACKUP_MODE")
+	var orphan []byte
+	if mode == "recover" {
+		orphan, err = os.ReadFile(saved)
+		if err != nil || !bytes.Equal(orphan, read()) {
+			t.Fatal("runner restart changed orphan", err)
+		}
+	}
+	if err := c.LiveBackup(ctx, b, nil); err != nil {
+		t.Fatal(err)
+	}
+	if mode == "recover" {
+		if !bytes.Equal(orphan, read()) {
+			t.Fatal("probe changed orphan")
+		}
+	} else if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("probe wrote a reservation", err)
+	}
+	minors := b.Binding.Set.Nodes[b.Binding.Set.Source].Minors
+	disks := b.Binding.Disks
+	if mode == "directory" {
+		if len(disks) != 3 || disks[1].ID != "archive" || disks[1].Attached || disks[2].ID != "db" || !disks[2].Attached {
+			t.Fatal("expected detached archive and attached db")
+		}
+		// This process is neither the runner nor the verified Firecracker.
+		fd, err := os.OpenFile(fmt.Sprintf("/dev/drbd%d", minors[1]), os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.LiveBackup(ctx, b, nil)
+		if closeErr := fd.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if !errors.Is(err, vmrunner.ErrBlockRejected) || !strings.Contains(err.Error(), fmt.Sprintf("block device is in use by pid %d", os.Getpid())) {
+			t.Fatal("detached opener not identified", err)
+		}
+	} else if len(disks) != 2 {
+		t.Fatal("expected root and db")
+	}
+	const ram = "/disk/data/instances/alpha/ram-state"
+	if err := os.Mkdir(ram, 0700); err != nil {
+		t.Fatal(err)
+	}
+	err = c.LiveBackup(ctx, b, nil)
+	if removeErr := os.Remove(ram); removeErr != nil {
+		t.Fatal(removeErr)
+	}
+	if !errors.Is(err, vmrunner.ErrBlockRejected) || !strings.Contains(err.Error(), "requires absent RAM state") {
+		t.Fatal("missing RAM state fence", err)
+	}
+	for _, stale := range []func(*vmrunner.HALiveBackup){
+		func(q *vmrunner.HALiveBackup) { q.Binding.Generation++ },
+		func(q *vmrunner.HALiveBackup) { q.Owner.BootID = uuid.NewString() },
+		func(q *vmrunner.HALiveBackup) { q.Owner.Ticks++ },
+		func(q *vmrunner.HALiveBackup) { q.Binding.Set.ConfigHash = strings.Repeat("a", 64) },
+	} {
+		bad := b
+		stale(&bad)
+		if c.LiveBackup(ctx, bad, nil) == nil {
+			t.Fatal("stale owner accepted")
+		}
+	}
+	// Resolve each DRBD slave independently of the runner's LV journal.
+	rows, err := exec.CommandContext(ctx, "lvs", "--noheadings", "-o", "lv_kernel_major,lv_kernel_minor,vg_uuid,lv_uuid", "vg").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lvs := make(map[string]string)
+	for line := range strings.Lines(string(rows)) {
+		f := strings.Fields(line)
+		if len(f) != 4 {
+			t.Fatal("bad lvs row", line)
+		}
+		lvs[f[0]+":"+f[1]] = strings.ReplaceAll(f[2], "-", "") + ":" + f[3]
+	}
+	check := func() []byte {
+		t.Helper()
+		data := read()
+		var proof struct {
+			vmrunner.HALiveBackup
+			Phase   string
+			Origins []struct{ VG, UUID, Snapshot, Tag string }
+		}
+		if err := json.Unmarshal(data, &proof); err != nil || proof.Phase != "reserved" || proof.Owner != owner ||
+			proof.JobID != b.JobID || proof.ManifestID != b.ManifestID || proof.StoreID != storeID || proof.SeriesID != b.SeriesID ||
+			proof.Binding.Generation != b.Binding.Generation || len(proof.Origins) != len(disks) || len(proof.Binding.Disks) != len(disks) {
+			t.Fatal("incomplete reservation", err)
+		}
+		for i, origin := range proof.Origins {
+			disk := proof.Binding.Disks[i]
+			root := fmt.Sprintf("/sys/block/drbd%d/slaves/", minors[i])
+			slaves, err := os.ReadDir(root)
+			if err != nil || len(slaves) != 1 {
+				t.Fatal(root, slaves, err)
+			}
+			dev, err := os.ReadFile(root + slaves[0].Name() + "/dev")
+			if err != nil || lvs[strings.TrimSpace(string(dev))] != origin.VG+":"+origin.UUID ||
+				disk.ID != disks[i].ID || disk.Attached != disks[i].Attached || disk.Block.SizeBytes != b.Binding.Set.Sizes[i] ||
+				origin.Snapshot != fmt.Sprintf("srv-backup-%s-%d", b.JobID, i) || origin.Tag != "srv.backup."+b.JobID {
+				t.Fatal("wrong origin", i, origin, string(dev), err)
+			}
+		}
+		return data
+	}
+	waitReleased := func() {
+		t.Helper()
+		// Unlink precedes directory fsync and release of the resource lock.
+		resource, err := os.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resource.Close()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if _, err := os.Stat(path); os.IsNotExist(err) && unix.Flock(int(resource.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("reservation leaked after disconnect")
+			}
+		}
+	}
+	if mode == "recover" && !bytes.Equal(orphan, read()) {
+		t.Fatal("rejected probes changed orphan before replacement")
+	}
+	b.ManifestID = uuid.NewString()
+	client, cancel := context.WithCancel(ctx)
+	defer cancel()
+	err = c.LiveBackup(client, b, func(lease context.Context) error {
+		check()
+		// Resource contention alone does not prove lifecycle exclusion.
+		lock, err := os.Open(fmt.Sprintf("/disk/data/jailer/.start-receipts/%x/lock", sha256.Sum256([]byte(vm.Name))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != unix.EWOULDBLOCK {
+			t.Fatal("missing name lock", err)
+		}
+		other := b
+		other.JobID, other.ManifestID = uuid.NewString(), uuid.NewString()
+		if err := c.LiveBackup(lease, other, func(context.Context) error { t.Fatal("concurrent reservation"); return nil }); err == nil || !strings.Contains(err.Error(), "resource busy") {
+			t.Fatal("missing exclusion", err)
+		}
+		cancel()
+		waitReleased() // While the callback is still running, before Body.Close.
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal("client cancellation", err)
+	}
+	b.JobID, b.ManifestID = uuid.NewString(), uuid.NewString()
+	err = c.LiveBackup(ctx, b, func(lease context.Context) error {
+		data := check()
+		if mode != "crash" {
+			return nil
+		}
+		if err := os.WriteFile(saved, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		pid, err := strconv.Atoi(os.Getenv("HA_RUNNER_PID"))
+		if err != nil || pid <= 1 {
+			t.Fatal("invalid runner PID", pid, err)
+		}
+		if err := unix.Kill(pid, unix.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-lease.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("runner death did not cancel lease")
+		}
+		return nil
+	})
+	if mode == "crash" {
+		if err == nil || !strings.Contains(err.Error(), "lost HA backup reservation") {
+			t.Fatal("missing lease loss", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReleased()
+}
 
 // Enroll before generating the topology. srv reopens this exact tsnet state
 // and independently verifies its own stable ID and host key at startup.

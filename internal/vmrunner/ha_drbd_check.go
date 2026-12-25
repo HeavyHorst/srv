@@ -213,6 +213,11 @@ func (d haDRBD) checkEvents(out, phase string) error {
 	}
 	syncing := false
 	for i, v := range r.Volumes {
+		if phase == "backup-live" {
+			if kib, ok := v.OutOfSyncKiB[1-d.node]; !ok || kib != 0 {
+				return fmt.Errorf("DRBD volume %d has no confirmed zero out-of-sync count", i)
+			}
+		}
 		target := phase == "live-target" && targetReplication(v.Peers[d.set.Source].Replication)
 		localDisk := disk(d.node)
 		if target {
@@ -387,8 +392,12 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 			if err != nil || strings.TrimSpace(string(actual)) != fmt.Sprintf("%d:%d", unix.Major(st.Rdev), unix.Minor(st.Rdev)) {
 				return errors.New("DRBD backing device changed")
 			}
-			if err := d.lvs[i].checkUUID(slave); err != nil {
+			vg, err := d.lvs[i].backingVG(slave)
+			if err != nil {
 				return err
+			}
+			if d.backup != nil {
+				d.backup.addOrigin(i, vg, d.lvs[i].UUID)
 			}
 			if d.live || d.stopped {
 				// A userspace writer below DRBD would bypass its bitmap.
@@ -414,7 +423,11 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 			return err
 		}
 	}
-	out, err = blockCommand(ctx, "drbdsetup", "events2", "--now", d.name())
+	args := []string{"events2", "--now"}
+	if phase == "backup-live" {
+		args = append(args, "--statistics")
+	}
+	out, err = blockCommand(ctx, "drbdsetup", append(args, d.name())...)
 	if err != nil {
 		return err
 	}
@@ -422,11 +435,16 @@ func (d haDRBD) inspect(ctx context.Context, phase string) error {
 }
 
 func (lv haLV) checkUUID(root string) error {
+	_, err := lv.backingVG(root)
+	return err
+}
+
+func (lv haLV) backingVG(root string) (string, error) {
 	// DM reports LVM-<32-byte VG ID><32-byte LV ID> without dashes.
 	uuid, err := os.ReadFile(root + "/dm/uuid")
 	id := strings.TrimSpace(string(uuid))
 	if err != nil || len(id) != 68 || !strings.HasPrefix(id, "LVM-") || id[36:] != strings.ReplaceAll(lv.UUID, "-", "") {
-		return errors.New("DRBD backing LV UUID changed")
+		return "", errors.New("DRBD backing LV UUID changed")
 	}
-	return nil
+	return id[4:36], nil
 }

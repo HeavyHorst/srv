@@ -29,6 +29,7 @@ type haDRBD struct {
 	stopped bool
 	guest   *startReceipt
 	drives  ramDrives
+	backup  *haBackupIntent
 }
 
 func (d haDRBD) name() string { return "srv-" + d.set.ResourceID }

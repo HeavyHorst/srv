@@ -277,6 +277,10 @@ func (s *Server) matchHAFence(q HARequest) error {
 }
 
 func (s *Server) haOwned(ctx context.Context, req StartRequest, pinned bool) (HARequest, error) {
+	return s.inspectHAOwner(ctx, req, pinned, nil)
+}
+
+func (s *Server) inspectHAOwner(ctx context.Context, req StartRequest, pinned bool, live *haBackupIntent) (HARequest, error) {
 	node, err := s.haNode()
 	if err != nil {
 		return HARequest{}, err
@@ -317,6 +321,17 @@ func (s *Server) haOwned(ctx context.Context, req StartRequest, pinned bool) (HA
 		}
 	default:
 		return HARequest{}, errors.New("unexpected HA owner action")
+	}
+	if live != nil {
+		if err := matchBackupDisks(q, live.Binding); err != nil {
+			return HARequest{}, err
+		}
+		if err := s.bindLiveOwner(&d, live.Owner, q, boot); err != nil {
+			return HARequest{}, err
+		}
+		// Even after a takeover require two current copies and the witness.
+		d.live, phase = true, "backup-live"
+		d.backup = live
 	}
 	if err := d.inspect(ctx, phase); err != nil {
 		return HARequest{}, err

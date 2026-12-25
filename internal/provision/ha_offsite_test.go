@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -41,6 +42,173 @@ func (r *haStreamRunner) BackupHA(_ context.Context, q vmrunner.HARequest, consu
 		src = io.LimitReader(src, 2*512+256)
 	}
 	return errors.Join(consume(src), r.finalErr)
+}
+
+type liveBackupRunner struct {
+	*bootReportRunner
+	requests []vmrunner.HALiveBackup
+}
+
+func (r *liveBackupRunner) LiveBackup(ctx context.Context, b vmrunner.HALiveBackup, use func(context.Context) error) error {
+	r.requests = append(r.requests, b)
+	if use != nil {
+		return use(ctx)
+	}
+	return nil
+}
+
+func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootReportRunner, name string) {
+	ctx := t.Context()
+	vm, err := p.store.GetInstance(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.FirecrackerPID = os.Getpid()
+	if err := p.store.UpdateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	r := &liveBackupRunner{bootReportRunner: runner}
+	p.vmRunner = r
+	marker := filepath.Join(t.TempDir(), "dump")
+	cfg := offsite.Config{Directory: t.TempDir(), DumpCommand: []string{"/bin/sh", "-c", `echo dump > "$1"; echo data`, "sh", marker}}
+	s, err := offsite.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.StoreID, err = s.Initialize(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = offsite.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := offsite.CreateOptions{JobID: uuid.NewString()}
+	freeze := []string{"/bin/false"}
+	if _, err := p.CreateOffsite(ctx, vm, freeze, s, cfg.StoreID, opts); err == nil || !strings.Contains(err.Error(), "coordinated freeze unavailable") {
+		t.Fatal("live path not gated", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
+		t.Fatal("probe reached store or reserved")
+	}
+	h, err := p.haBackupOwner(ctx, vm, freeze)
+	if err != nil || h == nil || h.owner == nil {
+		t.Fatal(err)
+	}
+	stop := errors.New("stop before freeze")
+	use := func(context.Context) error {
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatal("reservation before dump", err)
+		}
+		return stop
+	}
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, uuid.NewString(), opts, use); err == nil || len(r.requests) != 2 {
+		t.Fatal("foreign store accepted", err)
+	}
+	noDump := func() {
+		t.Helper()
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("unexpected dump marker", err)
+		}
+	}
+	noDump()
+	identity := filepath.Join(cfg.Directory, "srv-series-v1")
+	if err := os.WriteFile(identity, []byte(uuid.NewString()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.requests = nil
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts, use); err == nil || !strings.Contains(err.Error(), "store identity mismatch") || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
+		t.Fatal("replaced store marker accepted", err)
+	}
+	noDump()
+	if err := os.WriteFile(identity, []byte(cfg.StoreID), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.requests = nil
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts, use); !errors.Is(err, stop) || len(r.requests) != 2 {
+		t.Fatal("reservation missing", err)
+	}
+	b := r.requests[1]
+	if b.JobID != opts.JobID || b.StoreID != cfg.StoreID || b.SeriesID != vm.BackupSeries() || b.ManifestID == "" || b.Owner != *h.owner || b.Binding.Generation != h.q.Generation {
+		t.Fatal("lost live backup identity", b)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a published slot without relying on live capture being enabled.
+	opts = offsite.CreateOptions{JobID: uuid.NewString(), Slot: 1, PolicyHash: strings.Repeat("a", 64)}
+	seed := opts
+	seed.SeriesID = vm.BackupSeries()
+	first, err := s.CreateFullSeries(ctx, name, cfg.StoreID, seed, func(_ offsite.Info, save offsite.SaveDisk) (json.RawMessage, error) {
+		meta := fmt.Sprintf(`{"instance":{"id":%q,"name":%q,"rootfs_size_bytes":512}}`, vm.ID, name)
+		return json.RawMessage(meta), save("rootfs", 512, func(_ context.Context, w io.Writer) error {
+			_, err := w.Write(make([]byte, 512))
+			return err
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	h.policy = opts.PolicyHash
+	r.requests = nil
+	if replay, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts, use); err != nil || replay.ID != first.ID || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
+		t.Fatal("live slot replay", replay, err)
+	}
+	noDump()
+	r.requests = nil
+	conflict := opts
+	conflict.PolicyHash = strings.Repeat("b", 64)
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, conflict, use); err == nil || len(r.requests) != 0 {
+		t.Fatal("changed HA policy reached runner", err)
+	}
+	noDump()
+	h.policy = conflict.PolicyHash
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, conflict, use); !errors.Is(err, offsite.ErrSlotConflict) || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
+		t.Fatal("published slot policy conflict", err)
+	}
+	noDump()
+	h.policy = opts.PolicyHash
+	opts.Slot++
+	r.requests = nil
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts, use); !errors.Is(err, stop) || len(r.requests) != 2 {
+		t.Fatal("fresh slot reservation missing", err)
+	}
+	for i, req := range r.requests {
+		if req.Slot != opts.Slot || req.PolicyHash != opts.PolicyHash || (req.ManifestID == "") != (i == 0) || req.ManifestID == first.ID {
+			t.Fatal("lost scheduled backup binding", req)
+		}
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	vm.StartRequestID = uuid.NewString()
+	if err := p.store.UpdateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	r.requests = nil
+	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts, use); err == nil || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
+		t.Fatal("stale start reached reservation", err)
+	}
+	if rows, err := s.List(ctx, name); err != nil || len(rows) != 1 || rows[0].ID != first.ID {
+		t.Fatal("published reservation", rows, err)
+	}
+}
+
+func TestHAOffsiteUnboundWithoutConfig(t *testing.T) {
+	p := volumeDestination(t)
+	p.cfg.HA = nil
+	p.vmRunner = vmrunner.NewClient(filepath.Join(t.TempDir(), "missing.sock"))
+	vm := provisionTestInstance(p.cfg, "guest", model.StateStopped, time.Now())
+	if err := p.store.CreateInstance(t.Context(), vm); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.CaptureOffsite(t.Context(), vm.Name, nil, nil); err == nil || !strings.Contains(err.Error(), "HA backup fence") {
+		t.Fatal("unbound VM without runner confirmation", err)
+	}
 }
 
 func TestHAOffsiteRoundTrip(t *testing.T) {

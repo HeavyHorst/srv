@@ -1,0 +1,225 @@
+package vmrunner
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"srv/internal/storage"
+)
+
+const haLiveBackupEndpoint = "/vm/ha-backup-live-v1"
+const haUnboundEndpoint = "/vm/ha-unbound-v1/"
+
+// A database restored from before enable knows nothing about this name's
+// HA placement. Its old local images must not become a new backup source.
+func (c *Client) CheckHAUnbound(ctx context.Context, name string) error {
+	if !validName.MatchString(name) {
+		return errors.New("invalid instance name")
+	}
+	return c.post(ctx, haUnboundEndpoint+name, struct{}{}, nil)
+}
+
+func (s *Server) handleHAUnbound(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !validName.MatchString(name) {
+		respondError(w, 400, errors.New("invalid HA unbound check"))
+		return
+	}
+	if _, err := os.Lstat(s.haFencePath(name)); !errors.Is(err, os.ErrNotExist) {
+		respondError(w, 409, errors.New("HA start fence present or unreadable"))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// An empty ManifestID is a read-only probe before taking the store lock.
+type HALiveBackup struct {
+	Binding                                          HARequest
+	Owner                                            HALiveOwner
+	JobID, SeriesID, StoreID, PolicyHash, ManifestID string
+	Slot                                             int64
+}
+
+func (b HALiveBackup) valid() bool {
+	hash, err := hex.DecodeString(b.PolicyHash)
+	return canonicalColdUUID(b.JobID) && canonicalColdUUID(b.SeriesID) && canonicalColdUUID(b.StoreID) &&
+		(b.ManifestID == "" || canonicalColdUUID(b.ManifestID)) && b.Slot >= 0 &&
+		(b.Slot == 0 && b.PolicyHash == "" || err == nil && len(hash) == 32) &&
+		canonicalColdUUID(b.Binding.Set.ResourceID) && b.Binding.Generation > 0 && b.Binding.Rejoin == nil &&
+		b.Owner.PID > 1 && b.Owner.Ticks != 0 && b.Owner.RequestID != "" && canonicalColdUUID(b.Owner.BootID)
+}
+
+type haBackupOrigin struct {
+	VG, UUID, Snapshot, Tag string
+}
+
+type haBackupIntent struct {
+	HALiveBackup
+	Phase   string
+	Origins []haBackupOrigin
+}
+
+func (b *haBackupIntent) addOrigin(i int, vg, id string) {
+	name := fmt.Sprintf("srv-backup-%s-%d", b.JobID, i)
+	b.Origins = append(b.Origins, haBackupOrigin{vg, id, name, "srv.backup." + b.JobID})
+}
+
+// The resource and name locks cover the entire request. A leftover reserved
+// record therefore has no live holder. Only this pre-LV phase is disposable.
+func (s *Server) recoverBackupIntent(dir string, probe bool) error {
+	path := filepath.Join(dir, "backup-v1.json")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var old haBackupIntent
+	if err := json.Unmarshal(data, &old); err != nil {
+		return err
+	}
+	// Only discard the exact format atomicColdJSON writes. This also rejects
+	// duplicate keys, missing fields and unknown future extensions.
+	canonical, err := json.Marshal(old)
+	if err != nil || !bytes.Equal(data, canonical) || old.Phase != "reserved" || !old.valid() ||
+		old.ManifestID == "" || old.Binding.Set.ResourceID != filepath.Base(dir) || len(old.Origins) != len(old.Binding.Disks) {
+		return errors.New("unknown HA backup state; manual recovery required")
+	}
+	node, err := s.haNode()
+	if err != nil || node != old.Binding.Set.Source || old.Binding.validate(s.config.HA, node) != nil {
+		return errors.New("invalid HA backup placement")
+	}
+	switch old.Binding.Action {
+	case "owned", "acquire", "recover-owner", "takeover":
+	default:
+		return errors.New("invalid HA backup owner action")
+	}
+	for i, origin := range old.Origins {
+		if len(origin.VG) != 32 || !haLVMID.MatchString(origin.UUID) || origin.Tag != "srv.backup."+old.JobID || origin.Snapshot != fmt.Sprintf("srv-backup-%s-%d", old.JobID, i) {
+			return errors.New("invalid HA backup origin receipt")
+		}
+	}
+	if probe {
+		return nil
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
+}
+
+// LiveBackup holds the reservation only for the lifetime of use. The reply
+// is not a token for a subsequent operation, nor permission to publish.
+func (c *Client) LiveBackup(ctx context.Context, b HALiveBackup, use func(context.Context) error) error {
+	if !b.valid() || (use == nil) != (b.ManifestID == "") {
+		return errors.New("invalid HA live backup binding")
+	}
+	ctx, stop := context.WithTimeout(ctx, time.Minute)
+	defer stop()
+	resp, err := c.postBlock(ctx, haLiveBackupEndpoint, b)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if use == nil {
+		return checkBackupEcho(resp.Body, b.JobID)
+	}
+	buf := make([]byte, len(b.ManifestID))
+	if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != b.ManifestID || resp.ContentLength >= 0 {
+		return errors.New("missing HA backup reservation")
+	}
+	// A lost runner or expired lock cancels the coordinator even if the
+	// caller is still connected to srv. There is no continuation on retry.
+	lease, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() {
+		_, _ = resp.Body.Read(make([]byte, 1))
+		cancel(errors.New("lost HA backup reservation"))
+	}()
+	return errors.Join(use(lease), context.Cause(lease))
+}
+
+func (s *Server) handleLiveBackup(w http.ResponseWriter, r *http.Request) {
+	var b HALiveBackup
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	d.DisallowUnknownFields()
+	if r.Method != http.MethodPost || d.Decode(&b) != nil || d.Decode(new(any)) != io.EOF || !b.valid() {
+		respondError(w, 400, errors.New("invalid live HA backup request"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+	defer cancel()
+	started := false
+	err := s.liveBackup(ctx, b, func() error {
+		started = true
+		if _, err := io.WriteString(w, b.ManifestID); err != nil {
+			return err
+		}
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if !started {
+		if err != nil {
+			respondError(w, 409, err)
+			return
+		}
+		_, _ = io.WriteString(w, b.JobID)
+	}
+}
+
+func (s *Server) liveBackup(ctx context.Context, b HALiveBackup, use func() error) error {
+	q := b.Binding
+	if _, err := haCopyLayout(q); err != nil {
+		return err
+	}
+	dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
+	lock, err := storage.OpenNoSymlinks(dir, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return fmt.Errorf("HA resource busy: %w", err)
+	}
+	ctx, unlock, err := s.lockNameInherited(storage.WithInheritedLock(ctx, lock), q.Name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, err := os.Lstat(s.ramStateDir(q.Name)); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("HA live backup requires absent RAM state")
+	}
+	intent := haBackupIntent{HALiveBackup: b, Phase: "reserved"}
+	req := StartRequest{Name: q.Name, InstanceID: q.InstanceID, HAResource: q.Set.ResourceID, HAGeneration: q.Generation}
+	current, err := s.inspectHAOwner(ctx, req, false, &intent)
+	if err != nil {
+		return err
+	}
+	// Persist the runner's own binding, never caller-supplied local LV paths.
+	intent.Binding = current
+	probe := b.ManifestID == ""
+	if err := s.recoverBackupIntent(dir, probe); err != nil || probe {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := atomicColdJSON(filepath.Join(dir, "backup-v1.json"), intent, 0600); err != nil {
+		return err
+	}
+	return errors.Join(use(), s.recoverBackupIntent(dir, false))
+}

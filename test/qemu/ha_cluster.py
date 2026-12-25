@@ -951,6 +951,8 @@ def run(base, guest, args, archive):
             def write(host):
                 ssh(host, 'start alpha')
                 proof(host, 'alpha')
+                if transport == 'directory' and host == 'b':
+                    action(host, 'ha-live-directory ' + store_id)
                 ssh(host, 'stop alpha')
 
             def clock(slot, *machines):
@@ -1130,6 +1132,12 @@ def run(base, guest, args, archive):
         proof('a', 'alpha')
         if takeover == 'a-b':
             return lose_owner('a', 'b', 'alpha', 1)
+        if not takeover:
+            action('a', 'ha-live-backup ' + store_id)
+            action('a', 'ha-probe-store ' + store_id)
+            probe = 'backup create alpha --store shared --freeze --wait'
+            error = ssh('a', probe, fail=True)
+            require('live HA owner verified; coordinated freeze unavailable' in error, error)
         # A conflicting path on B must reject a live handoff before A
         # stops or binds a new generation. Then retry with a fresh ID.
         pid = inspect('a', 'alpha', 'ready')['firecracker_pid']
@@ -1138,13 +1146,19 @@ def run(base, guest, args, archive):
         action('b', 'ha-unblock-target')
         owned('a', 'alpha', 1)
         require(inspect('a', 'alpha', 'ready')['firecracker_pid'] == pid, pid)
-        ssh('a', 'stop alpha')
         if not takeover:
             # Keep the data link and management network up. Quorum alone must
-            # not permit a fresh start while the witness link is missing.
+            # not permit a live reservation or fresh start without the witness.
             link = f'srv-{resources["alpha"]} 2'
             action('a', 'ha-live-disconnect ' + link)
             action('a', 'ha-data-quorum srv-' + resources['alpha'])
+            error = ssh('a', probe, fail=True)
+            require('runner cannot confirm synchronized live HA owner' in error, error)
+            action('a', 'ha-probe-clean')
+            action('a', 'disk-only-store ' + store_id)
+            require(inspect('a', 'alpha', 'ready')['firecracker_pid'] == pid, pid)
+        ssh('a', 'stop alpha')
+        if not takeover:
             error = ssh('a', 'start alpha', fail=True)
             require('unexpected DRBD peer 2 state' in error, error)
             action('a', 'ha-data-quorum srv-' + resources['alpha'])
@@ -1284,6 +1298,8 @@ def run(base, guest, args, archive):
         require(stale['phase'] == 'unbound', stale)
         inspect('a', 'alpha', 'stopped')
         fenced('a', 'alpha')
+        error = ssh('a', 'backup create alpha --store shared --wait', fail=True)
+        require('runner cannot confirm absence of HA backup fence' in error, error)
         action('a', 'ha-current-db')
         after_restart('a', 'list')
 

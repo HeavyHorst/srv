@@ -437,6 +437,7 @@ func (a *App) runOffsite(ctx context.Context, actor model.Actor, s *offsite.Stor
 	var imported bool
 	switch r.action {
 	case "create":
+		r.options.JobID = out.JobID
 		inst, err := a.store.GetInstance(ctx, r.name)
 		if err != nil || r.instanceID != "" && r.instanceID != inst.ID {
 			return errors.New("backup instance missing or replaced")

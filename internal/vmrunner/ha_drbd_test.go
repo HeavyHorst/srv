@@ -303,6 +303,25 @@ func TestHADRBDStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	syncing := strings.Replace(synced, "replication:Established peer-disk:UpToDate", "replication:SyncSource peer-disk:Inconsistent", 1)
+	stats := strings.ReplaceAll(synced, "peer-client:no", "peer-client:no out-of-sync:0")
+	if err := d.checkEvents(stats, "backup-live"); err != nil {
+		t.Fatal(err)
+	}
+	for _, rejected := range []string{synced, barrier, initial,
+		strings.Replace(stats, "out-of-sync:0", "", 1),
+		strings.Replace(stats, "out-of-sync:0", "out-of-sync:4", 1),
+		strings.Replace(stats, "out-of-sync:0", "out-of-sync:invalid", 1),
+		strings.Replace(stats, "replication:Established peer-disk:UpToDate", "replication:SyncSource peer-disk:Inconsistent", 1),
+		strings.Replace(stats, "suspended:no", "suspended:user", 1),
+		strings.Replace(stats, "quorum:yes", "quorum:no", 1),
+		strings.ReplaceAll(stats, "Connected", "Connecting"),
+		strings.Replace(stats, "role:Primary", "role:Secondary", 1),
+		strings.Replace(stats, "peer-disk:Diskless", "peer-disk:DUnknown", 1),
+	} {
+		if d.checkEvents(rejected, "backup-live") == nil {
+			t.Fatal("unsafe live backup", rejected)
+		}
+	}
 	if err := d.checkEvents(syncing, "live-source"); err != nil {
 		t.Fatal(err)
 	}

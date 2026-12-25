@@ -156,18 +156,10 @@ type OffsiteBlocked struct{ error }
 // CreateOffsite holds the caller's instance lock across capture, publication
 // and reference promotion. A replayed slot never calls the capture callback.
 func (p *Provisioner) CreateOffsite(ctx context.Context, inst model.Instance, freeze []string, s *offsite.Store, storeID string, opts offsite.CreateOptions) (offsite.Info, error) {
-	if ha, err := p.haOffsite(ctx, inst, freeze); err != nil {
+	if ha, err := p.haBackupOwner(ctx, inst, freeze); err != nil {
 		return offsite.Info{}, OffsiteBlocked{err}
 	} else if ha != nil {
-		if opts.Slot != 0 {
-			if err := ha.checkPolicy(opts.PolicyHash); err != nil {
-				return offsite.Info{}, OffsiteBlocked{err}
-			}
-		}
-		opts.SeriesID, opts.Incremental, opts.ImageMode = inst.BackupSeries(), false, "full"
-		return s.CreateSeries(ctx, inst.Name, opts, func(save offsite.SaveDisk, _ *offsite.DeltaWriter) (json.RawMessage, error) {
-			return ha.capture(ctx, save)
-		})
+		return p.createHAOffsite(ctx, ha, freeze, s, storeID, opts, nil)
 	}
 	if err := p.CheckOffsiteOwner(ctx, inst); err != nil {
 		return offsite.Info{}, OffsiteBlocked{err}

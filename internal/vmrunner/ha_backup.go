@@ -74,6 +74,18 @@ func (s *Server) handleHABackup(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, b.Nonce)
 }
 
+func matchBackupDisks(current, q HARequest) error {
+	if !reflect.DeepEqual(current.Set, q.Set) || len(current.Disks) != len(q.Disks) {
+		return errors.New("HA backup placement mismatch")
+	}
+	for i, disk := range current.Disks {
+		if disk.ID != q.Disks[i].ID || disk.Attached != q.Disks[i].Attached {
+			return errors.New("HA backup disk mismatch")
+		}
+	}
+	return nil
+}
+
 func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() io.Writer) (err error) {
 	q := b.Binding
 	if _, err := haCopyLayout(q); err != nil {
@@ -95,15 +107,7 @@ func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() i
 		if err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(current.Set, q.Set) || len(current.Disks) != len(q.Disks) {
-			return errors.New("HA backup placement mismatch")
-		}
-		for i, disk := range current.Disks {
-			if disk.ID != q.Disks[i].ID || disk.Attached != q.Disks[i].Attached {
-				return errors.New("HA backup disk mismatch")
-			}
-		}
-		return nil
+		return matchBackupDisks(current, q)
 	}
 	if err := verify(false); err != nil || b.Probe {
 		return err

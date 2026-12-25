@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,7 +107,16 @@ func TestBackupScheduleInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.provisioner, err = provision.New(loadServiceTestConfig(t, nil), a.log, st)
+	cfg := loadServiceTestConfig(t, nil)
+	cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/vm/ha-unbound-v1/queued" {
+			t.Errorf("unexpected runner request %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	a.provisioner, err = provision.New(cfg, a.log, st)
 	if err != nil {
 		t.Fatal(err)
 	}

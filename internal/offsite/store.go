@@ -61,6 +61,7 @@ func (i Info) Series() string {
 }
 
 type CreateOptions struct {
+	JobID                string
 	SeriesID, PolicyHash string
 	Slot                 int64
 	Incremental          bool
@@ -407,6 +408,24 @@ func (s *Store) Create(ctx context.Context, name string, capture func(SaveDisk) 
 }
 
 func (s *Store) CreateSeries(ctx context.Context, name string, opts CreateOptions, capture func(SaveDisk, *DeltaWriter) (json.RawMessage, error)) (Info, error) {
+	return s.createSeries(ctx, name, opts, func(_ Info, save SaveDisk, delta *DeltaWriter) (json.RawMessage, error) {
+		return capture(save, delta)
+	})
+}
+
+// CreateFullSeries binds an external capture to the actual store and the
+// newly allocated manifest. Slot replays never enter capture.
+func (s *Store) CreateFullSeries(ctx context.Context, name, storeID string, opts CreateOptions, capture func(Info, SaveDisk) (json.RawMessage, error)) (Info, error) {
+	if storeID != s.storeID {
+		return Info{}, errors.New("backup store identity mismatch")
+	}
+	opts.Incremental, opts.ImageMode = false, "full"
+	return s.createSeries(ctx, name, opts, func(info Info, save SaveDisk, _ *DeltaWriter) (json.RawMessage, error) {
+		return capture(info, save)
+	})
+}
+
+func (s *Store) createSeries(ctx context.Context, name string, opts CreateOptions, capture func(Info, SaveDisk, *DeltaWriter) (json.RawMessage, error)) (Info, error) {
 	if !validImageMode(opts.ImageMode) || opts.ImageMode == "delta" && s.storeID == "" {
 		return Info{}, errors.New("invalid image_mode or missing store_id")
 	}
@@ -475,7 +494,7 @@ func (s *Store) CreateSeries(ctx context.Context, name string, opts CreateOption
 			}
 		}
 		var err error
-		m.VM, err = capture(save, delta)
+		m.VM, err = capture(m.Info, save, delta)
 		if err != nil {
 			return err
 		}

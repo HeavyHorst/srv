@@ -21,7 +21,8 @@ func TestHAMaintenanceMux(t *testing.T) {
 	for _, path := range []string{
 		"/vm/start", "/vm/start-v2", "/vm/start-state-v1", "/vm/start-managed-v1", "/vm/start-root-lv-v1", haStartEndpoint,
 		"/vm/boot-artifacts-v1", "/vm/stop", "/vm/stop-state-v1", "/vm/cache-stop-v1", "/vm/metrics", "/pool/resize",
-		"/vm/cold-disk-v1", "/vm/migration-disk-v1", blockEndpoint, transferPath, haSourceEndpoint, haBackupEndpoint,
+		"/vm/cold-disk-v1", "/vm/migration-disk-v1", blockEndpoint, transferPath, haSourceEndpoint, haBackupEndpoint, haLiveBackupEndpoint,
+		haUnboundEndpoint + "demo",
 	} {
 		check(path, http.StatusNotFound)
 	}

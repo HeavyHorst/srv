@@ -476,6 +476,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/vm/storage-idle-v1", s.handleStorageIdle)
 	mux.HandleFunc(haSourceEndpoint, s.handleHASource)
 	mux.HandleFunc(haBackupEndpoint, s.handleHABackup)
+	mux.HandleFunc(haLiveBackupEndpoint, s.handleLiveBackup)
+	mux.HandleFunc("POST "+haUnboundEndpoint+"{name}", s.handleHAUnbound)
 	mux.HandleFunc(blockEndpoint, s.handleBlockVolume)
 	mux.HandleFunc(snapshotBlocksEndpoint, s.handleSnapshotBlocks)
 	mux.HandleFunc(backupBlocksEndpoint, s.handleBackupBlocks)

@@ -162,6 +162,19 @@ func (l HALiveOwner) matches(a *startReceipt, q HARequest, boot string) bool {
 		a.HostBootID == boot && l.BootID == boot && a.RequestID == l.RequestID && a.PID == l.PID && a.Ticks == l.Ticks
 }
 
+func (s *Server) bindLiveOwner(d *haDRBD, live HALiveOwner, q HARequest, boot string) error {
+	guest, err := s.activeReceipt(q.Name)
+	if err != nil || !live.matches(guest, q, boot) {
+		return errors.Join(err, errors.New("live HA start receipt mismatch"))
+	}
+	if err := s.validateRuntime(*guest); err != nil {
+		return err
+	}
+	d.guest = guest
+	d.drives, err = haBootDrives(StartRequest{InstanceID: q.InstanceID, Volumes: guest.Volumes}, q)
+	return err
+}
+
 func (r haRecord) matchesRejoin(q HARequest, proof *HARejoin, boot string) bool {
 	return (!r.LiveStopped || proof.Stopped) && reflect.DeepEqual(q, r.Request) && boot == r.BootID && r.Pending == "" &&
 		reflect.DeepEqual(proof.Live, r.LiveOwner) && (proof.Live == nil || proof.Previous == r.LivePrevious)
@@ -266,15 +279,7 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 			return zero, err
 		}
 		if d.live && node == q.Set.Source {
-			d.guest, err = s.activeReceipt(q.Name)
-			if err != nil || !live.matches(d.guest, q, boot) {
-				return zero, errors.Join(err, errors.New("live HA start receipt mismatch"))
-			}
-			if err := s.validateRuntime(*d.guest); err != nil {
-				return zero, err
-			}
-			d.drives, err = haBootDrives(StartRequest{InstanceID: q.InstanceID, Volumes: d.guest.Volumes}, q)
-			if err != nil {
+			if err := s.bindLiveOwner(&d, *live, q, boot); err != nil {
 				return zero, err
 			}
 		} else if err := s.storageIdleLocked(q.Name); err != nil {

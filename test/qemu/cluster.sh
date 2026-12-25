@@ -279,6 +279,10 @@ start_srv() {
 }
 start_srv "$1"
 echo NODE-UP
+live_backup_test() {
+    HA_BACKUP_STORE="${action#* }" HA_BACKUP_MODE="$1" HA_RUNNER_PID="$runner" \
+        /front.test -test.v -test.run '^TestHALiveBackupReservation$' -test.timeout=45s
+}
 origin_lv() {
     # Matrix origins have distinct sizes. Ignore retained snapshots and
     # don't trust a migration manifest to select the source LV.
@@ -548,6 +552,16 @@ EOF
                     cmp "$record" /run/incomplete-record
                 done
             fi ;;
+        ha-live-backup\ *)
+            live_backup_test crash
+            rc=0
+            wait "$runner" || rc=$?
+            test "$rc" = 137
+            rm /run/runner.sock
+            start_runner
+            live_backup_test recover
+            rm /run/ha-orphan.json ;;
+        ha-live-directory\ *) live_backup_test directory ;;
         ha-block-target) mkdir /disk/data/instances/alpha ;;
         ha-unblock-target) rmdir /disk/data/instances/alpha ;;
         ha-cut-before\ *|ha-cut-after\ *)
@@ -675,7 +689,7 @@ EOF
         ha-freeze)
             kill -STOP "$daemon"
             timeout 3 sh -c 'until grep -q "^State:.*T (stopped)" "/proc/$1/status"; do sleep .01; done' sh "$daemon" ;;
-        shared-store|shared-store\ *|disk-only-store\ *|full-store\ *)
+        shared-store|shared-store\ *|disk-only-store\ *|full-store\ *|ha-probe-store\ *)
             echo "$1" >/run/backup-host
             settings=
             if [ "$action" != shared-store ]; then
@@ -684,6 +698,9 @@ EOF
             dump=',"dump_command":["/bin/sh","-c","echo $SRV_BACKUP_VM $(cat /run/backup-host)"]'
             case "$action" in
                 disk-only-store\ *) dump= ;;
+                ha-probe-store\ *)
+                    settings="$settings\"freeze_command\":[\"/bin/touch\",\"/run/unexpected-freeze\"],"
+                    dump=',"dump_command":["/bin/touch","/run/unexpected-dump"]' ;;
                 full-store\ *) settings="$settings\"image_mode\":\"full\"," ;;
             esac
             case "$transport" in
@@ -698,6 +715,7 @@ EOF
             chmod 600 /etc/srv/stores.tmp
             mv /etc/srv/stores.tmp /etc/srv/backup-stores.json ;;
         backup-clock\ *) date -u -s "@${action#backup-clock }" ;;
+        ha-probe-clean) test ! -e /run/unexpected-freeze; test ! -e /run/unexpected-dump ;;
         enable-policy)
             echo '{"default":"hourly","policies":{"hourly":{"store":"shared","every_hours":1,"keep_days":30,"restore_test_days":7}}}' >/etc/srv/policies.tmp
             chmod 600 /etc/srv/policies.tmp

@@ -21,7 +21,7 @@ type liveHARunner interface {
 	CaptureHA(context.Context, vmrunner.HALiveBackup, func(context.Context) (func() error, error), func(time.Time, io.Reader) error) (time.Time, error)
 }
 
-func checkHAHook(argv []string) error {
+func CheckHAHook(argv []string) error {
 	if len(argv) < 2 || !slices.Contains(argv[1:], "--ha-v1") {
 		return errors.New("HA freeze command requires an explicit --ha-v1 argument")
 	}
@@ -31,7 +31,7 @@ func checkHAHook(argv []string) error {
 // Only the trusted store hook chooses the guest connection and mount paths.
 // The runner starts the optional stream only after a confirmed thaw.
 func CaptureHALive(ctx context.Context, c liveHARunner, b vmrunner.HALiveBackup, mac string, argv []string, consume func(time.Time, io.Reader) error) (time.Time, error) {
-	if err := checkHAHook(argv); err != nil {
+	if err := CheckHAHook(argv); err != nil {
 		return time.Time{}, err
 	}
 	q := b.Binding

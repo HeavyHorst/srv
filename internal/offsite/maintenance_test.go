@@ -191,12 +191,16 @@ func TestBatchRecheck(t *testing.T) {
 	counts := &maintenanceCounts{directoryObjects: s.objects.(*directoryObjects), lists: map[string]int{}}
 	var requests []Maintenance
 	var old []Info
-	var checks int
+	var checks, receiptChecks int
 	for i := range 2 {
 		id := gcVM(i)
 		old = append(old, maintenanceGeneration(t, s, "vm", id, "daily", 31, 1))
 		maintenanceGeneration(t, s, "vm", id, "daily", 0, 2)
 		requests = append(requests, Maintenance{Series: id, PolicyHash: "daily", KeepDays: 30, TestInterval: time.Hour, Recheck: func() error {
+			if counts.lists["parts/"] == 0 {
+				receiptChecks++
+				return nil
+			}
 			if counts.lists["parts/"] != 1 {
 				t.Fatal("recheck ran before the sweep finished listing objects")
 			}
@@ -209,8 +213,8 @@ func TestBatchRecheck(t *testing.T) {
 	}
 	s.objects = counts
 	results, err := s.MaintainBatch(ctx, requests, false, validateFixture)
-	if err != nil || checks != 2 {
-		t.Fatal(results, err, checks, counts)
+	if err != nil || checks != 2 || receiptChecks != 2 {
+		t.Fatal(results, err, checks, receiptChecks, counts)
 	}
 	for _, m := range old {
 		r := results[m.Series()]
@@ -220,6 +224,61 @@ func TestBatchRecheck(t *testing.T) {
 		if err := s.Verify(ctx, m.ID, validateFixture); err != nil {
 			t.Fatal("unpublished after failed recheck", err)
 		}
+	}
+}
+
+type guardedDeletes struct {
+	*directoryObjects
+	allowed bool
+	deleted []string
+}
+
+func (d *guardedDeletes) Delete(ctx context.Context, key string) error {
+	if !d.allowed {
+		return errors.New("delete without fresh approval")
+	}
+	d.allowed = false
+	d.deleted = append(d.deleted, key)
+	return d.directoryObjects.Delete(ctx, key)
+}
+
+func TestBatchRecheckEveryDelete(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(Config{Directory: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := gcVM(0)
+	for i, age := range []int{40, 31, 0} {
+		maintenanceGeneration(t, s, "vm", id, "daily", age, byte(i+1))
+	}
+	d := &guardedDeletes{directoryObjects: s.objects.(*directoryObjects)}
+	s.objects = d
+	changed := errors.New("ownership lost after unpublish")
+	blocked := true
+	checks := 0
+	m := Maintenance{Series: id, PolicyHash: "daily", KeepDays: 30, TestInterval: time.Hour, Recheck: func() error {
+		checks++
+		d.allowed = true
+		return nil
+	}, BeforeDelete: func() error {
+		if blocked && len(d.deleted) == 3 { // receipt and two manifests
+			return changed
+		}
+		d.allowed = true
+		return nil
+	}}
+	for range 2 {
+		results, err := s.MaintainBatch(ctx, []Maintenance{m}, false, validateFixture)
+		if err != nil || !errors.Is(results[id].Err, changed) || len(d.deleted) != 3 {
+			t.Fatal(results, err, d.deleted)
+		}
+	}
+	blocked = false
+	checks = 0
+	results, err := s.MaintainBatch(ctx, []Maintenance{m}, false, validateFixture)
+	if err != nil || results[id].Err != nil || len(d.deleted) < 5 || checks != 1 {
+		t.Fatal(results, err, d.deleted, checks)
 	}
 }
 

@@ -203,10 +203,10 @@ func TestPendingLiveRejoinLifecycle(t *testing.T) {
 			if policy, err := st.VMPolicy(ctx, vm.ID); err != nil || policy.RestartDue != 0 {
 				t.Fatal(policy, err)
 			}
-			if ha, eligible, err := a.scheduleOwner(ctx, got); err != nil || !ha || eligible {
-				t.Fatal("scheduled pending owner", ha, eligible, err)
+			if owner, eligible, err := a.scheduleOwner(ctx, got); err != nil || owner.ID == "" || eligible {
+				t.Fatal("scheduled pending owner", owner.ID, eligible, err)
 			}
-			if err := a.provisioner.CheckHAOffsitePolicy(ctx, got, "policy"); err == nil || !strings.Contains(err.Error(), "ownership") {
+			if err := a.provisioner.CheckHABackupMaintenance(ctx, got, "store", "policy"); err == nil || !strings.Contains(err.Error(), "ownership") {
 				t.Fatal("offsite backup not fenced", err)
 			}
 			for _, action := range []string{"start", "restart", "delete"} {

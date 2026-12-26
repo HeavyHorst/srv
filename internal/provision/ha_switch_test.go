@@ -109,6 +109,38 @@ func testHAMaterialize(t *testing.T, stage string) {
 	disks[1].Block.Token = ""
 	if !takeover {
 		begin()
+	} else {
+		original := verifyHASwitchStore
+		t.Cleanup(func() { verifyHASwitchStore = original })
+		unavailable := errors.New("archive unavailable")
+		calls := 0
+		verifyHASwitchStore = func(_ context.Context, name, policy string) error {
+			calls++
+			if name != c.Name || policy != c.Boot.BackupPolicy {
+				t.Fatal("wrong archive binding", name, policy)
+			}
+			return unavailable
+		}
+		if err := p.CheckHASwitch(ctx, data, disks); !errors.Is(err, unavailable) {
+			t.Fatal("planned switch must verify archive identity", err)
+		}
+		t.Cleanup(func() {
+			if calls != 1 {
+				t.Errorf("archive checks: got %d, want only the planned switch", calls)
+			}
+		})
+		if err := p.CheckHATakeover(ctx, op, data, disks); err != nil {
+			t.Fatal("takeover preparation with unavailable archive", err)
+		}
+		changed := c
+		changed.Boot.BackupPolicy = strings.Repeat("a", 64)
+		bad, err := json.Marshal(changed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.CheckHATakeover(ctx, op, bad, disks); err == nil || !strings.Contains(err.Error(), "backup policy differ") {
+			t.Fatal("expected local policy mismatch", err)
+		}
 	}
 	dir := filepath.Dir(guest.SerialLogPath)
 	if p.MaterializeHA(ctx, op, data, disks) == nil || absentPath(dir) != nil {
@@ -150,6 +182,9 @@ func testHAMaterialize(t *testing.T, stage string) {
 		op, err = p.store.BeginHATakeover(ctx, op, uuid.NewString(), "ops")
 		if err != nil || p.MaterializeHA(ctx, op, data, disks) == nil {
 			t.Fatal("expected fenced standby", err)
+		}
+		if err := p.CheckHATakeover(ctx, op, data, disks); err != nil {
+			t.Fatal("fencing preflight with unavailable archive", err)
 		}
 		checkReserved(limit)
 		q := vmrunner.HARequest{Name: c.Name, InstanceID: c.ID, Generation: op.Generation + 1, OperationID: op.ID, Disks: disks, TakeoverBoot: uuid.NewString(),

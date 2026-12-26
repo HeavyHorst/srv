@@ -23,6 +23,8 @@ tests:
         values: '_ 1 stale _ _'
       - series: 'srv_ha_resources{job="srv-ha",instance="b",reason="backup_recovery"}'
         values: '_ 1 stale _ _'
+      - series: 'srv_ha_publications_pending{job="srv-ha",instance="b"}'
+        values: '1 1 1 1 1 0'
       - series: 'srv_ha_idle_limit_seconds{job="srv-ha",instance="a"}'
         values: '60+0x4'
       - series: 'srv_ha_resync_max_idle_seconds{job="srv-ha",instance="a"}'
@@ -49,6 +51,7 @@ tests:
         eval_time: 2m
         exp_samples:
           - {labels: '{alertname="SrvHAScrapeMissing"}', value: 1}
+          - {labels: '{alertname="SrvHAPublicationPending"}', value: 1}
       - expr: 'count(ALERTS{alertstate="firing"}) by (alertname)'
         eval_time: 150s
         exp_samples:

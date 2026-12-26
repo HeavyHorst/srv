@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"srv/internal/model"
+	"srv/internal/provision"
 	"srv/internal/store"
 	"srv/internal/vmrunner"
 )
@@ -34,12 +35,18 @@ type haCounter struct {
 }
 
 type haHealth struct {
-	Role         string         `json:"role"`
-	Issues       []string       `json:"issues"`
-	Volumes      []rejoinVolume `json:"volumes,omitempty"`
-	Age          int64          `json:"observed_phase_seconds"`
-	Idle         int64          `json:"without_progress_seconds"`
-	InventoryAge *int64         `json:"inventory_age_seconds,omitempty"`
+	Role          string         `json:"role"`
+	Issues        []string       `json:"issues"`
+	BackupIssues  []string       `json:"backup_issues,omitempty"`
+	Volumes       []rejoinVolume `json:"volumes,omitempty"`
+	Age           int64          `json:"observed_phase_seconds"`
+	Idle          int64          `json:"without_progress_seconds"`
+	InventoryAge  *int64         `json:"inventory_age_seconds,omitempty"`
+	BackupPhase   string         `json:"backup_phase,omitempty"`
+	BackupSeconds *int64         `json:"backup_seconds,omitempty"`
+	Reserve       *int64         `json:"backup_min_reserve_bytes,omitempty"`
+	Cleanup       bool           `json:"backup_cleanup_pending,omitempty"`
+	TestedAge     *int64         `json:"tested_backup_age_seconds,omitempty"`
 }
 
 func (h *haHealth) flag(reason string) {
@@ -88,6 +95,17 @@ func (a *App) localHealth(op store.HAOperation, inv haObservation, now time.Time
 		h.flag("inventory_unavailable")
 		return h
 	}
+	proof, ok := inv.receipts[op.ResourceID]
+	if proof.BackupBlocked {
+		h.flag("backup_recovery")
+	}
+	h.BackupPhase, h.Cleanup = proof.BackupPhase, proof.BackupCleanup
+	if !proof.BackupStarted.IsZero() && !proof.BackupStarted.After(now) {
+		h.BackupSeconds = new(int64(now.Sub(proof.BackupStarted).Seconds()))
+	}
+	if proof.BackupReserveBytes > 0 || proof.BackupPhase == "streaming" {
+		h.Reserve = &proof.BackupReserveBytes
+	}
 	cfg := a.cfg.HA
 	for _, r := range inv.Resources {
 		if r.Name != "srv-"+op.ResourceID {
@@ -125,10 +143,6 @@ func (a *App) localHealth(op store.HAOperation, inv haObservation, now time.Time
 				id, step = b.Request.OperationID, "standby"
 			} else if released {
 				step = "standby"
-			}
-			proof, ok := inv.receipts[op.ResourceID]
-			if proof.BackupBlocked {
-				h.flag("backup_recovery")
 			}
 			stepOK := proof.Step == step
 			if rejoining {
@@ -264,6 +278,13 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 		return out
 	}
 	out.add("ha_bindings_up", "", 1)
+	var publishing map[string]bool
+	if paths, err := provision.HAPublicationJournals(a.cfg.StateDir()); err == nil {
+		publishing = provision.HAPublicationInstances(paths)
+		out.add("ha_publications_pending", "", len(paths))
+	} else {
+		out.add("ha_resources", `reason="backup_journal_unavailable"`, 1)
+	}
 	inv := a.monitorInventory(ctx)
 	now := time.Now()
 	m := &a.haMonitor
@@ -281,12 +302,34 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 	roles := make(map[string]int)
 	counts := make(map[string]int)
 	var stalled, waiting int64 = -1, -1
+	var longest, oldest, reserve int64 = -1, -1, -1
+	phases := make(map[string]int)
 	for _, op := range ops {
 		if op.Step == "retired" && op.Phase == "completed" {
 			continue
 		}
 		active[op.ResourceID] = true
 		h := a.localHealth(op, inv, now)
+		a.backupHealth(op, byID[op.InstanceID], &h, now, publishing[op.InstanceID])
+		for _, reason := range h.BackupIssues {
+			counts[reason]++
+		}
+		if h.TestedAge != nil {
+			oldest = max(oldest, *h.TestedAge)
+		}
+		if h.BackupSeconds != nil {
+			longest = max(longest, *h.BackupSeconds)
+		}
+		if h.Reserve != nil && (reserve < 0 || *h.Reserve < reserve) {
+			reserve = *h.Reserve
+		}
+		if h.Cleanup {
+			counts["backup_cleanup_pending"]++
+		}
+		switch h.BackupPhase {
+		case "reserved", "capturing", "streaming", "cleanup_pending", "publishing":
+			phases[h.BackupPhase]++
+		}
 		roles[h.Role]++
 		m.observe(op, inv, &h, now)
 		for _, reason := range h.Issues {
@@ -306,9 +349,6 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 				counts["history_missing"]++
 			}
 		}
-		if a.monitorBackupOwner(op) {
-			m.backupIssues(op, byID[op.InstanceID], counts, now)
-		}
 	}
 	for _, r := range inv.Resources {
 		id := r.ManagedID()
@@ -316,8 +356,10 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 			continue
 		}
 		counts["unbound_resource"]++
-		if _, ok := inv.receipts[id]; !ok {
+		if proof, ok := inv.receipts[id]; !ok {
 			counts["receipt_missing"]++
+		} else if proof.BackupBlocked {
+			counts["backup_recovery"]++
 		}
 		var h haHealth
 		h.physical(r)
@@ -340,6 +382,18 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 	m.Unlock()
 	for role, n := range roles {
 		out.add("ha_bindings", `role="`+role+`"`, n)
+	}
+	for phase, n := range phases {
+		out.add("ha_backups", `phase="`+phase+`"`, n)
+	}
+	if longest >= 0 {
+		out.add("ha_backup_max_duration_seconds", "", longest)
+	}
+	if oldest >= 0 {
+		out.add("ha_tested_backup_max_age_seconds", "", oldest)
+	}
+	if reserve >= 0 {
+		out.add("ha_backup_min_reserve_bytes", "", reserve)
 	}
 	for reason, n := range counts {
 		out.add("ha_resources", `reason="`+reason+`"`, n)

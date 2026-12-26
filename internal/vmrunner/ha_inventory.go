@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -35,16 +36,20 @@ type HAInventory struct {
 
 // HAReceipt is a local monitoring observation, not authorization to start a VM.
 type HAReceipt struct {
-	OperationHash [32]byte `json:"operation_hash"`
-	Step          string   `json:"step"`
-	Pending       bool     `json:"pending"`
-	CurrentBoot   bool     `json:"current_boot"`
-	Generation    int64    `json:"generation"`
-	InstanceID    string   `json:"instance_id"`
-	Source        int      `json:"source"`
-	FenceOK       bool     `json:"fence_ok"`
-	BackupBlocked bool     `json:"backup_blocked,omitempty"`
-	Topology      string   `json:"topology"`
+	OperationHash      [32]byte  `json:"operation_hash"`
+	Step               string    `json:"step"`
+	Pending            bool      `json:"pending"`
+	CurrentBoot        bool      `json:"current_boot"`
+	Generation         int64     `json:"generation"`
+	InstanceID         string    `json:"instance_id"`
+	Source             int       `json:"source"`
+	FenceOK            bool      `json:"fence_ok"`
+	BackupBlocked      bool      `json:"backup_blocked,omitempty"`
+	BackupPhase        string    `json:"backup_phase,omitempty"`
+	BackupStarted      time.Time `json:"backup_started,omitzero"`
+	BackupReserveBytes int64     `json:"backup_reserve_bytes,omitempty"`
+	BackupCleanup      bool      `json:"backup_cleanup,omitempty"`
+	Topology           string    `json:"topology"`
 }
 
 type HAResource struct {
@@ -174,13 +179,15 @@ func (s *Server) observeHAReceipts(resources []HAResource) map[string]HAReceipt 
 			continue
 		}
 		q := r.Request
-		receipts[id] = HAReceipt{
+		obs := HAReceipt{
 			OperationHash: sha256.Sum256([]byte(q.OperationID)),
 			Step:          r.Step, Pending: r.Pending != "", CurrentBoot: bootErr == nil && boot == r.BootID,
 			Generation: q.Generation, InstanceID: q.InstanceID, Source: q.Set.Source,
 			FenceOK: s.matchHAFence(q) == nil, Topology: q.Set.Topology,
-			BackupBlocked: s.backupBlocked(dir),
 		}
+		obs.BackupBlocked = s.backupBlocked(dir, &obs)
+		obs.BackupCleanup = obs.BackupBlocked || obs.BackupPhase == "cleanup_pending"
+		receipts[id] = obs
 	}
 	return receipts
 }

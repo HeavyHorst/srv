@@ -82,6 +82,11 @@ type App struct {
 type instanceLockEntry struct {
 	mu   sync.Mutex
 	refs int
+	// Protected by lockMu, not mu: stop must interrupt a blocked upload
+	// before it waits for the instance. IDs prevent reuse across replacement.
+	stops       map[string]int
+	backupID    string
+	abortBackup context.CancelFunc
 }
 
 type commandResult struct {
@@ -537,6 +542,10 @@ func (a *App) lockInstance(name string) func() {
 }
 
 func (a *App) acquireInstance(name string, wait bool) func() {
+	return a.acquireWithStop(name, wait, "")
+}
+
+func (a *App) acquireWithStop(name string, wait bool, stopID string) func() {
 	a.lockMu.Lock()
 	if a.locks == nil {
 		a.locks = make(map[string]*instanceLockEntry)
@@ -554,8 +563,22 @@ func (a *App) acquireInstance(name string, wait bool) func() {
 		a.lockMu.Unlock()
 	} else {
 		entry.refs++
+		if stopID != "" {
+			if entry.stops == nil {
+				entry.stops = make(map[string]int)
+			}
+			entry.stops[stopID]++
+			if entry.backupID == stopID && entry.abortBackup != nil {
+				entry.abortBackup()
+			}
+		}
 		a.lockMu.Unlock()
 		entry.mu.Lock()
+		if stopID != "" {
+			a.lockMu.Lock()
+			entry.stops[stopID]--
+			a.lockMu.Unlock()
+		}
 	}
 	return func() {
 		entry.mu.Unlock()
@@ -690,17 +713,37 @@ func (a *App) Run(ctx context.Context) error {
 		_ = listener.Close() // Cancellation may precede Serve registering its listener.
 		return nil
 	})
+	if !witness && a.cfg.HA != nil {
+		g.Go(func() error {
+			work, cancel := context.WithTimeout(groupCtx, time.Minute)
+			defer cancel()
+			if err := vmrunner.NewClient(a.cfg.VMRunnerSocketPath).RecoverHABackups(work); err != nil {
+				a.log.Warn("HA backup recovery incomplete; check runner receipts and guest thaw")
+			}
+			return nil
+		})
+	}
 	if !guests {
 		return g.Wait()
 	}
+	// A remote store must never delay the control plane or emergency takeover.
+	// CreateOffsite also reconciles its own series before admitting a writer.
+	g.Go(func() error {
+		work, cancel := context.WithTimeout(groupCtx, time.Minute)
+		defer cancel()
+		if err := a.provisioner.RecoverHAPublications(work, offsite.StoresPath); err != nil {
+			a.log.Warn("HA publication recovery incomplete; check local publication receipts and store locks")
+		}
+		return nil
+	})
 	if a.cfg.MetricsAddr != "" {
 		g.Go(func() error { return a.runMetrics(groupCtx) })
-		if a.cfg.HA != nil {
-			g.Go(func() error {
-				a.watchHABackups(groupCtx, offsite.StoresPath)
-				return nil
-			})
-		}
+	}
+	if a.cfg.HA != nil {
+		g.Go(func() error {
+			a.watchHABackups(groupCtx, offsite.StoresPath)
+			return nil
+		})
 	}
 	g.Go(func() error {
 		a.restoreInstances(groupCtx)
@@ -3599,7 +3642,15 @@ func (a *App) cmdStop(ctx context.Context, actor model.Actor, args []string, out
 		return commandResult{stderr: err.Error() + "\n", exitCode: 2}, err
 	}
 
-	unlock := a.lockInstance(args[1])
+	var expectedID string
+	if len(args) == 2 && !saveState && !cacheState && !resume && a.cfg.HA != nil {
+		visible, err := a.lookupVisibleInstance(ctx, actor, args[1])
+		if err != nil {
+			return missingInstanceResult("stop", args[1], err)
+		}
+		expectedID = visible.ID
+	}
+	unlock := a.acquireWithStop(args[1], true, expectedID)
 	defer func() {
 		unlock()
 		a.syncManagedGatewaysBestEffort()
@@ -3608,6 +3659,9 @@ func (a *App) cmdStop(ctx context.Context, actor model.Actor, args []string, out
 	current, err := a.lookupVisibleInstance(ctx, actor, args[1])
 	if err != nil {
 		return missingInstanceResult("stop", args[1], err)
+	}
+	if expectedID != "" && current.ID != expectedID {
+		return commandFailure(1, errors.New("instance replaced while waiting for stop"))
 	}
 	if offload {
 		// Never turn a cache request into a plain stop on an HA binding.

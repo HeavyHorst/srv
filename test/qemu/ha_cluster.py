@@ -93,6 +93,8 @@ def run(base, guest, args, archive):
             require(len(set(ids)) == 3, ids)
             for host in hosts:
                 nodes[host].advance(' '.join(ids))
+            if transport == 'directory' and epoch == 2:
+                nodes['b'].until('HA-THIN-INACTIVE ')
             for host in ('a', 'b'):
                 nodes[host].until('NODE-UP')
             for attempt in range(20):
@@ -962,6 +964,13 @@ def run(base, guest, args, archive):
                 owned(host, 'alpha', generation)
                 require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == pid, fault)
                 node.advance()
+            node.until('HA-CAPTURE-STOP ' + ledgers['alpha'][-1])
+            ssh(host, 'stop alpha')
+            inspect(host, 'alpha', 'stopped')
+            ssh(host, 'start alpha')
+            proof(host, 'alpha')
+            pid = inspect(host, 'alpha', 'ready')['firecracker_pid']
+            node.advance()
             node.until('DONE ' + cmd)
             action(host, 'ha-capture-crashes ' + store_id)
             owned(host, 'alpha', generation)
@@ -1043,8 +1052,49 @@ def run(base, guest, args, archive):
                 ssh(host, f'volume delete livecopy {volume} --confirm')
             ssh(host, 'delete livecopy')
             clean()
+            if transport == 'ssh':
+                # Both commands must finish while the relay is still withholding
+                # the first chunk, not because its 30s watchdog closed the pipe.
+                stream_probe('before')
+                ssh('store', 'arm hold-stop')
+                send(host, probe, 'upload')
+                ssh('store', 'wait-upload')
+                try:
+                    stream_probe('during ' + resources['alpha'])
+                    send(host, 'stop alpha', 'stop')
+                    deadline = time.monotonic() + 15
+                    replies = {}
+                    for _ in range(2):
+                        _, tag, data = client.until('RESULT ', timeout=deadline - time.monotonic()).split(' ', 2)
+                        replies[tag] = json.loads(data)
+                    require(replies['stop'][0] == '<nil>' and
+                            replies['upload'][0] == 'Process exited with status 1', replies)
+                finally:
+                    client.advance('resume-upload')
+                    require(ssh('store', 'disarm') == 'hold-stop', 'missed blocked upload')
+                inspect(host, 'alpha', 'stopped')
+                action(host, 'ha-stop-clean ' + resources['alpha'])
+                owned(host, 'alpha', generation)
+                require(manifests().keys() == rows.keys(), 'stop published a partial backup')
             action(host, 'disk-only-store ' + store_id)
             return saved
+
+        def reboot(epoch):
+            # Keep the control plane and backup store alive. Replace all three
+            # kernels and runners while preserving only each node's own disks.
+            for host in hosts:
+                action(host, 'ha-sync')
+            if epoch == 2 and not transport:
+                lose_owner('a', 'b', 'beta', 2)
+                action('b', 'ha-sync')
+            for host in hosts:
+                if nodes[host].proc.poll() is None:
+                    nodes[host].proc.kill()
+            for host in hosts:
+                require(nodes[host].proc.wait(timeout=10) == -9, host)
+            require(start_nodes(epoch) == ids, 'tsnet identity changed across reboot')
+            for host in ('a', 'b'):
+                action(host, 'disk-only-store ' + store_id)
 
         if transport:
             if transport == 'ssh':
@@ -1059,6 +1109,8 @@ def run(base, guest, args, archive):
                     if transport == 'directory':
                         live_capture(host, 'a', 2, 'ha-live-directory ' + store_id)
                     saved = live_backup(host, 2)
+                    if transport == 'ssh':
+                        return saved  # Already stopped during the upload.
                 ssh(host, 'stop alpha')
                 return saved
 
@@ -1128,6 +1180,25 @@ def run(base, guest, args, archive):
             require('does not grant local ownership' in error, error)
             live_id = write('b')
             live_acks = ledgers['alpha'].copy()
+            if transport == 'directory':
+                # Preserve the real thin PV across a kernel loss. vgchange
+                # skips the orphan, so /dev alone cannot prove its removal.
+                ssh('b', 'start alpha')
+                proof('b', 'alpha')
+                action('b', 'ha-capture-old-boot ' + store_id)
+                reboot(2)
+                action('b', 'ha-check-old-boot ' + resources['alpha'])
+                clock(slot, *hosts)
+                for host in ('a', 'b'):
+                    action(host, 'ha-policy')
+                    fenced(host, 'alpha')
+                change('b', 'alpha', 'recover alpha --generation 2', 2)
+                owned('b', 'alpha', 2)
+                rows = query('b', 'backup list alpha --store shared')['backups']
+                require({r['id'] for r in rows} == {first, live_id}, rows)
+                ssh('b', 'start alpha')
+                proof('b', 'alpha')
+                ssh('b', 'stop alpha')
             if transport == 'ssh':
                 ssh('store', 'arm publish')
             restart('b', slot + 3600, *hosts)
@@ -1314,24 +1385,13 @@ def run(base, guest, args, archive):
             require('generation' in stale or 'HA binding' in stale, stale)
             owned(peer, name, 2)
 
-        def reboot(epoch):
-            # Keep the control plane and backup store alive. Replace all three
-            # kernels and runners while preserving only each node's own disks.
-            for host in hosts:
-                action(host, 'ha-sync')
-            if epoch == 2:
-                lose_owner('a', 'b', 'beta', 2)
-                action('b', 'ha-sync')
-            for host in hosts:
-                if nodes[host].proc.poll() is None:
-                    nodes[host].proc.kill()
-            for host in hosts:
-                require(nodes[host].proc.wait(timeout=10) == -9, host)
-            require(start_nodes(epoch) == ids, 'tsnet identity changed across reboot')
-            for host in ('a', 'b'):
-                action(host, 'disk-only-store ' + store_id)
-
+        # On this boot even a guest that can write again is not a durable thaw
+        # receipt. The next kernel has no old Firecracker and can remove its LV.
+        ssh('b', 'start alpha')
+        proof('b', 'alpha')
+        action('b', 'ha-capture-old-boot ' + store_id)
         reboot(2)
+        action('b', 'ha-check-old-boot ' + resources['alpha'])
         for name, host, peer in pairs:
             fenced(host, name)
             fenced(peer, name)
@@ -1425,10 +1485,14 @@ def run(base, guest, args, archive):
         action('a', 'ha-current-db')
         after_restart('a', 'list')
 
-        # Bind the hourly policy at re-enable. Move the stopped VM within
-        # one slot, then require the new owner to publish the next slot.
+        # Bind the same live policy on both hosts before re-enable.
+        slot = (int(time.time()) // 3600 + 1) * 3600
+        for host in hosts:
+            action(host, f'backup-clock {slot + 60}')
         for host in ('a', 'b'):
-            action(host, 'ha-policy')
+            action(host, 'ha-live-before ' + identities['alpha'][2].split('/')[0])
+            action(host, 'ha-live-store ' + store_id)
+            action(host, 'ha-live-policy')
         old = resources.pop('alpha')
         plan = query('b', 'ha plan alpha --to a')
         require(not plan['blockers'] and plan['nodes'][0]['retained_instance_id'] == identities['alpha'][0], plan)
@@ -1436,18 +1500,54 @@ def run(base, guest, args, archive):
         require(resources['alpha'] != old, resources)
         owned('b', 'alpha', 1)
 
-        slot = (int(time.time()) // 3600 + 1) * 3600
-        for host in hosts:
-            action(host, f'backup-clock {slot + 60}')
-        published = scheduled('b', slot)
+        def live_slot(host, slot):
+            action(host, 'ha-live-before ' + identities['alpha'][2].split('/')[0])
+            ssh(host, 'start alpha')
+            proof(host, 'alpha')
+            pid = inspect(host, 'alpha', 'ready')['firecracker_pid']
+            result = scheduled(host, slot)
+            action(host, 'ha-policy-hooks 1')
+            action(host, f'ha-live-clean {resources["alpha"]} {ledgers["alpha"][-1]}')
+            require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == pid, pid)
+            return result
+
+        published = live_slot('b', slot)
+        previous = ledger_digest('alpha')
+        ssh('b', 'stop alpha')
+        # Changing only the target's policy must fail before ownership moves.
+        action('a', 'ha-policy')
+        error = ssh('b', f'ha switch alpha --to a --generation 1 --request-id {uuid4()}', fail=True)
+        require('switch-preflight node 0' in error, error)
+        owned('b', 'alpha', 1)
+        inspect('b', 'alpha', 'stopped')
+        action('a', 'ha-live-policy')
         change('b', 'alpha', 'switch alpha --to a --generation 1', 2)
         owned('a', 'alpha', 2)
+        inspect('a', 'alpha', 'stopped')
         standby = query('b', 'backup schedule')['instances']
         require(all(row['name'] != 'alpha' for row in standby), standby)
         require(scheduled('a', slot) == published, published)
+        action('a', 'ha-policy-hooks 0')
+
+        # A stopped owner can confirm an existing slot, not create the next.
+        scheduler_log['a'] = logs['a'].stat().st_size
         for host in hosts:
             action(host, f'backup-clock {slot + 3660}')
-        require(scheduled('a', slot + 3600) != published, published)
+        wait_log('a', 'msg="scheduled backup deferred" instance=alpha reason="live HA policy requires a running owner')
+        inspect('a', 'alpha', 'stopped')
+        action('a', 'ha-policy-hooks 0')
+        rows = query('a', 'backup list alpha --store shared')['backups']
+        require(not any(row.get('slot') == slot + 3600 for row in rows), rows)
+        following = live_slot('a', slot + 3600)
+        require(following != published, following)
+        action('b', 'ha-policy-hooks 1')
+        for saved, digest in ((published, previous), (following, ledger_digest('alpha'))):
+            ssh('a', f'backup restore {saved} livecopy --storage btrfs --store shared --wait')
+            restored_ledgers('a', 'livecopy', digest)
+            ssh('a', 'volume detach livecopy db')
+            ssh('a', 'volume delete livecopy db --confirm')
+            ssh('a', 'delete livecopy')
+        ssh('a', 'stop alpha')
         retire('a', 'alpha', 2)
         placement({})
         print('PASS ha-cluster', flush=True)

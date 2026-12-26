@@ -415,7 +415,7 @@ Do not stop it to test a restart during an outage.
 
 Use fixed memory and matching boot files, network settings and policies.
 Raw devices, excluded disks, local integration bindings, Wazuh enrollment and
-policies that require a live freeze block enablement. While bound, srv blocks
+freeze policies without an explicit `--ha-v1` hook block enablement. While bound, srv blocks
 local backups, storage changes, RAM snapshots, policy and integration changes,
 and automatic restarts. Replication does not protect against accidental deletion.
 
@@ -472,11 +472,12 @@ ssh b ha recover pg --generation 2 --request-id "$recover_id"
 ssh b start pg
 ```
 
-For offsite backups, schedule a maintenance window and stop the VM yourself.
-`backup schedule` reports a due backup on a running owner. It never stops the VM.
-Only the stopped owner can back up a bound VM. Both hosts must resolve the same
-policy and initialized store for scheduled backups. Each capture reads all
-DRBD devices in full, including detached disks. The store deduplicates chunks
+For [live offsite backups](../tasks/offsite-backups.md#live-backups-on-a-drbd-primary),
+run `backup create NAME --store STORE --freeze --wait` on the healthy Primary.
+Both hosts must resolve the same policy and initialized store for scheduled
+backups. A freeze policy waits for a running guest. Other policies wait for a
+stopped guest. The scheduler never changes guest state. Each capture reads
+the full logical contents of every disk, including detached disks. The store deduplicates chunks
 in the same backup series across switches. Restore under a different name.
 The new VM stays stopped and uses `external-only` networking. Check credentials
 on the copied guest disks before starting it. The restore does not scrub them.

@@ -138,13 +138,7 @@ func (a *App) checkTakeover(ctx context.Context, op store.HAOperation, requireAb
 		q.Generation != op.Generation || q.Set.ConfigHash != fmt.Sprintf("%x", sha256.Sum256(b.Config)) || op.Action != "takeover" && q.OperationID != op.ID {
 		return b, c, errors.New("standby binding changed")
 	}
-	var err error
-	if intent.Phase == "recovery_required" {
-		err = a.provisioner.CheckHATakeover(ctx, intent, b.Config, q.Disks)
-	} else {
-		err = a.provisioner.CheckHASwitch(ctx, b.Config, q.Disks)
-	}
-	if err != nil {
+	if err := a.provisioner.CheckHATakeover(ctx, intent, b.Config, q.Disks); err != nil {
 		return b, c, err
 	}
 	b.Request.Action = "takeover-check"

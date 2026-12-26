@@ -411,7 +411,7 @@ func TestHACapturePoolFence(t *testing.T) {
 		})
 		t.Fatal(err)
 	}
-	for _, phase := range []string{"capturing", "cleanup_pending", "released"} {
+	for _, phase := range []string{"capturing", "cleanup_pending", "missing-journal", "released"} {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "backup-v1.json")
 		if phase == "capturing" {
@@ -422,10 +422,13 @@ func TestHACapturePoolFence(t *testing.T) {
 			b := &haBackupIntent{Phase: "reserved"}
 			err := withHAPoolFence(dir, target, path, b, func() error {
 				b.Phase = "capturing"
-				if phase == "released" {
+				if phase == "missing-journal" {
 					return nil
 				}
 				b.Phase = phase
+				if phase == "released" {
+					b.Phase, b.Cleared = "cleanup_pending", true
+				}
 				return atomicColdJSON(path, b, 0600)
 			})
 			if phase == "released" {

@@ -277,7 +277,7 @@ func TestHAOffsiteRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if p.CheckHAOffsitePolicy(ctx, vm, "changed") == nil {
+	if p.CheckHABackupMaintenance(ctx, vm, "store", "changed") == nil {
 		t.Fatal("changed policy accepted")
 	}
 	first, err := create(1)

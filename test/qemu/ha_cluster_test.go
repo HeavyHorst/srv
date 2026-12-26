@@ -73,7 +73,6 @@ func TestHALiveBackupReservation(t *testing.T) {
 		}
 		return data
 	}
-	const saved = "/run/ha-orphan.json"
 	mode := os.Getenv("HA_BACKUP_MODE")
 	guest, _, _ := strings.Cut(vm.GuestAddr, "/")
 	hook := []string{"/run/ha-hook", guest, "--ha-v1"}
@@ -81,21 +80,13 @@ func TestHALiveBackupReservation(t *testing.T) {
 		captureCrash(t, c, b, vm.GuestMAC, hook, path, cut, mode)
 		return
 	}
-	var orphan []byte
-	if mode == "recover" {
-		orphan, err = os.ReadFile(saved)
-		if err != nil || !bytes.Equal(orphan, read()) {
-			t.Fatal("runner restart changed orphan", err)
-		}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("reservation survived runner startup", err)
 	}
 	if err := c.LiveBackup(ctx, b, nil); err != nil {
 		t.Fatal(err)
 	}
-	if mode == "recover" {
-		if !bytes.Equal(orphan, read()) {
-			t.Fatal("probe changed orphan")
-		}
-	} else if _, err := os.Stat(path); !os.IsNotExist(err) {
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("probe wrote a reservation", err)
 	}
 	minors := b.Binding.Set.Nodes[b.Binding.Set.Source].Minors
@@ -210,9 +201,6 @@ func TestHALiveBackupReservation(t *testing.T) {
 			}
 		}
 	}
-	if mode == "recover" && !bytes.Equal(orphan, read()) {
-		t.Fatal("rejected probes changed orphan before replacement")
-	}
 	b.ManifestID = uuid.NewString()
 	client, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -245,9 +233,6 @@ func TestHALiveBackupReservation(t *testing.T) {
 		if mode != "crash" {
 			return nil
 		}
-		if err := os.WriteFile(saved, data, 0600); err != nil {
-			t.Fatal(err)
-		}
 		pid, err := strconv.Atoi(os.Getenv("HA_RUNNER_PID"))
 		if err != nil || pid <= 1 {
 			t.Fatal("invalid runner PID", pid, err)
@@ -259,6 +244,9 @@ func TestHALiveBackupReservation(t *testing.T) {
 		case <-lease.Done():
 		case <-time.After(5 * time.Second):
 			t.Fatal("runner death did not cancel lease")
+		}
+		if !bytes.Equal(data, read()) {
+			t.Fatal("reservation changed before restart")
 		}
 		return nil
 	})
@@ -433,25 +421,34 @@ exec /sbin/lvcreate "$@"
 		if _, e := fmt.Scanln(&reply); e != nil || reply != "continue" || writeResult(t, dial(t, "7004")) != boot || writeResult(t, dial(t, "7007")) != boot {
 			t.Fatal("guest stopped during rejected handoff", reply, e)
 		}
-		// Manual recovery in this disposable VG only, after checking the receipt.
-		var proof struct{ Phase, JobID string }
-		if json.Unmarshal(read(), &proof) != nil || proof.JobID != b.JobID {
+		// Recovery must not bypass an open reader or a missing thaw receipt.
+		data := read()
+		if err := c.RecoverHABackups(ctx); err == nil || !bytes.Equal(data, read()) {
+			t.Fatal("unsafe recovery", fault, err)
+		}
+		var proof captureReceipt
+		if json.Unmarshal(data, &proof) != nil || proof.JobID != b.JobID {
 			t.Fatal("wrong recovery receipt")
 		}
 		if fault == "reader" {
 			if proof.Phase != "cleanup_pending" || reader == nil || reader.Close() != nil {
 				t.Fatal("unprotected reader", proof)
 			}
-			if out, e := exec.CommandContext(ctx, "lvremove", "-y", root).CombinedOutput(); e != nil {
-				t.Fatal(string(out), e)
+			for range 2 {
+				if err := c.RecoverHABackups(ctx); err != nil {
+					t.Fatal("reader closed but cleanup failed", err)
+				}
 			}
-		} else if proof.Phase != "capturing" {
-			t.Fatal("missing thaw fence", proof)
+			waitReleased()
+			if devices() != before {
+				t.Fatal("incomplete test recovery", fault)
+			}
+		} else {
+			if proof.Phase != "capturing" || len(proof.Origins) != len(disks) {
+				t.Fatal("missing thaw fence", proof)
+			}
+			proof.checkSnapshots(t, len(disks), len(disks), false)
 		}
-		if devices() != before {
-			t.Fatal("incomplete test recovery", fault)
-		}
-		clearCaptureFixture(t, path, b.JobID)
 	}
 	// Exercise the guest independently, with no host THAW or retry possible.
 	for _, test := range []struct{ name, port string }{{"disconnect", "7001"}, {"SIGKILL", "7002"}, {"foreign", "7000"}, {"expiry", "7000"}} {
@@ -501,10 +498,30 @@ exec /sbin/lvcreate "$@"
 			}
 		})
 	}
+	// Even after the watchdog deadline, the original guest still owns the
+	// uncertain cut. Only normal guest lifecycle operations may clear it.
+	var pending captureReceipt
+	if json.Unmarshal(read(), &pending) != nil || pending.Phase != "capturing" || pending.JobID != b.JobID || len(pending.Origins) != len(disks) {
+		t.Fatal("lost thaw fence disappeared before stop")
+	}
+	pending.checkSnapshots(t, len(disks), len(disks), false)
+	fmt.Println("HA-CAPTURE-STOP", boot)
+	var reply string
+	if _, err := fmt.Scanln(&reply); err != nil || reply != "continue" {
+		t.Fatal("missing guest restart", reply, err)
+	}
+	waitReleased()
+	files, err := filepath.Glob("/var/lib/srv-block/ha-capture-*.json")
+	if err != nil || len(files) != 0 || devices() != before {
+		t.Fatal("guest restart left snapshots or pool fences", files, err)
+	}
+	if next := writeResult(t, dial(t, "7004")); next == boot || writeResult(t, dial(t, "7007")) != next {
+		t.Fatal("guest did not restart with both writable disks", next)
+	}
 }
 
 // Only the disposable cluster fixture may clear an orphan after accounting
-// for all of its LVs. Production recovery is deliberately not automatic.
+// for all of its LVs and independently confirming guest writes.
 func clearCaptureFixture(t *testing.T, path, job string) {
 	t.Helper()
 	files, err := filepath.Glob("/var/lib/srv-block/ha-capture-*.json")
@@ -519,6 +536,12 @@ func clearCaptureFixture(t *testing.T, path, job string) {
 	if err := errors.Join(os.Remove(path), os.Remove(files[0])); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type captureReceipt struct {
+	vmrunner.HALiveBackup
+	Phase   string
+	Origins []struct{ Snapshot, SnapshotUUID string }
 }
 
 func captureCrash(t *testing.T, c *vmrunner.Client, b vmrunner.HALiveBackup, mac string, hook []string, path, cut, mode string) {
@@ -539,8 +562,8 @@ func captureCrash(t *testing.T, c *vmrunner.Client, b vmrunner.HALiveBackup, mac
 		}
 		tool, index, run := "lvcreate", 0, `/sbin/lvcreate "$@"`
 		switch cut {
-		case "pending":
-			index = -1 // The guest adapter cuts before forwarding FROZEN.
+		case "pending", "streaming":
+			index = -1 // Guest adapter or stream consumer kills the runner.
 		case "between":
 			index, run = 1, ":"
 		case "complete":
@@ -563,54 +586,105 @@ exec /sbin/%s "$@"
 			t.Fatal(err)
 		}
 		b.ManifestID = uuid.NewString()
-		at, err := provision.CaptureHALive(ctx, c, b, mac, hook, nil)
+		var consume func(time.Time, io.Reader) error
+		if cut == "streaming" {
+			consume = func(_ time.Time, stream io.Reader) error {
+				if _, err := io.CopyN(io.Discard, stream, 4096); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(saved, read(path), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := unix.Kill(pid, unix.SIGKILL); err != nil {
+					t.Fatal(err)
+				}
+				_, err := io.Copy(io.Discard, stream)
+				return err
+			}
+		}
+		at, err := provision.CaptureHALive(ctx, c, b, mac, hook, consume)
 		if err == nil || !at.IsZero() || os.Remove("/run/"+tool) != nil || !bytes.Equal(read(path), read(saved)) {
 			t.Fatal("capture survived cut", cut, at, err)
 		}
-		return
 	}
-	var proof struct {
-		vmrunner.HALiveBackup
-		Phase   string
-		Origins []struct{ Snapshot, SnapshotUUID string }
-	}
+	var proof captureReceipt
 	data := read(saved)
 	if json.Unmarshal(data, &proof) != nil || proof.Binding.Generation != b.Binding.Generation || proof.Owner != b.Owner || len(proof.Origins) != len(b.Binding.Disks) {
 		t.Fatal("different capture after restart", cut)
 	}
-	pool := "thick"
-	if len(b.Binding.Disks) == 3 {
-		pool = "thin"
+	phase := "capturing"
+	if cut == "cleanup" {
+		phase = "cleanup_pending"
+	} else if cut == "streaming" {
+		phase = "streaming"
 	}
-	inv, err := c.HAInventory(ctx, pool)
-	if err != nil || !inv.Receipts[b.Binding.Set.ResourceID].BackupBlocked {
-		t.Fatal("missing orphan alarm", cut, err)
-	}
-	if err := c.LiveBackup(ctx, b, nil); !errors.Is(err, vmrunner.ErrBlockRejected) || !bytes.Equal(read(path), data) {
-		t.Fatal("unprotected orphan", cut, err)
-	}
-	for _, port := range []string{"7004", "7007"} {
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(hook[1], port), 3*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		line, err := bufio.NewReader(conn).ReadString('\n')
-		conn.Close()
-		if err != nil || !strings.HasPrefix(line, "WRITTEN ") {
-			t.Fatal("guest still frozen", port, err)
-		}
-	}
-	if proof.Phase != map[bool]string{true: "cleanup_pending", false: "capturing"}[cut == "cleanup"] {
+	if proof.Phase != phase {
 		t.Fatal(cut, proof.Phase)
 	}
+	blocked := phase == "capturing"
+	if mode != "kill" {
+		pool := "thick"
+		if len(b.Binding.Disks) == 3 {
+			pool = "thin"
+		}
+		inv, err := c.HAInventory(ctx, pool)
+		receipt, ok := inv.Receipts[b.Binding.Set.ResourceID]
+		if err != nil || !ok || receipt.BackupBlocked != blocked {
+			t.Fatal("wrong recovery alarm", cut, receipt, err)
+		}
+		// Repeating the startup pass must reach the same decision.
+		if err := c.RecoverHABackups(ctx); (err != nil) != blocked {
+			t.Fatal("inconsistent second recovery", cut, err)
+		}
+		if blocked {
+			if err := c.LiveBackup(ctx, b, nil); !errors.Is(err, vmrunner.ErrBlockRejected) || !bytes.Equal(read(path), data) {
+				t.Fatal("unprotected orphan", cut, err)
+			}
+		} else {
+			files, err := filepath.Glob("/var/lib/srv-block/ha-capture-*.json")
+			if _, stat := os.Stat(path); !os.IsNotExist(stat) || err != nil || len(files) != 0 {
+				t.Fatal("recovery left a fence", cut, stat, files, err)
+			}
+		}
+		for _, port := range []string{"7004", "7007"} {
+			conn, err := net.DialTimeout("tcp", net.JoinHostPort(hook[1], port), 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			line, err := bufio.NewReader(conn).ReadString('\n')
+			conn.Close()
+			if err != nil || !strings.HasPrefix(line, "WRITTEN ") {
+				t.Fatal("guest still frozen", port, err)
+			}
+		}
+	}
 	n := len(proof.Origins)
-	recorded := map[string]int{"pending": 0, "created": 0, "between": 1, "complete": n - 1, "cleanup": n}[cut]
-	remaining := map[string]int{"pending": 0, "created": 1, "between": 1, "complete": n, "cleanup": n - 1}[cut]
+	recorded := map[string]int{"pending": 0, "created": 0, "between": 1, "complete": n - 1, "cleanup": n, "streaming": n}[cut]
+	remaining := map[string]int{"pending": 0, "created": 1, "between": 1, "complete": n, "cleanup": n - 1, "streaming": n}[cut]
+	if mode != "kill" && !blocked {
+		remaining = 0
+	}
+	proof.checkSnapshots(t, recorded, remaining, mode == "verify" && blocked)
+	if mode != "verify" {
+		return
+	}
+	if blocked {
+		clearCaptureFixture(t, path, proof.JobID)
+	}
+	if err := c.LiveBackup(ctx, b, nil); err != nil {
+		t.Fatal("recovery failed", err)
+	}
+	fmt.Println("HA-CAPTURE-RECOVERED", cut)
+}
+
+func (proof captureReceipt) checkSnapshots(t *testing.T, recorded, remaining int, remove bool) {
+	t.Helper()
+	ctx := t.Context()
 	for i, o := range proof.Origins {
 		known := i < recorded
 		if o.Snapshot != fmt.Sprintf("srv-backup-%s-%d", proof.JobID, i) || (o.SnapshotUUID != "") != known {
-			t.Fatal("wrong creation boundary", cut, o)
+			t.Fatal("wrong creation boundary", proof.Phase, o)
 		}
 		lv := "vg/" + o.Snapshot
 		if i >= remaining {
@@ -623,15 +697,12 @@ exec /sbin/%s "$@"
 		if err != nil || len(strings.TrimSpace(string(out))) != 38 || known && strings.TrimSpace(string(out)) != o.SnapshotUUID {
 			t.Fatal("orphan changed", lv, string(out), err)
 		}
-		if err := exec.CommandContext(ctx, "lvremove", "-y", lv).Run(); err != nil {
-			t.Fatal(err)
+		if remove {
+			if err := exec.CommandContext(ctx, "lvremove", "-y", lv).Run(); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	clearCaptureFixture(t, path, proof.JobID)
-	if err := c.LiveBackup(ctx, b, nil); err != nil {
-		t.Fatal("manual recovery failed", err)
-	}
-	fmt.Println("HA-CAPTURE-RECOVERED", cut)
 }
 
 // Enroll before generating the topology. srv reopens this exact tsnet state
@@ -965,7 +1036,7 @@ func TestHAStoreRelay(t *testing.T) {
 		}
 	}
 	forward(channel, line(server))
-	hold := string(fault) == "hold-publish"
+	hold := string(fault) == "hold-publish" || string(fault) == "hold-stop"
 	for {
 		request := line(client)
 		forward(in, request)
@@ -975,6 +1046,12 @@ func TestHAStoreRelay(t *testing.T) {
 		if hold && strings.HasPrefix(request, "put chunks/") {
 			// Stop the first chunk body, not the final index or manifest.
 			hold = false
+			if string(fault) == "hold-stop" {
+				// The uploader must disconnect without waiting for our reply.
+				if err := os.WriteFile(storeFault+".hit", fault, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := os.WriteFile(storeFault+".blocked", nil, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -986,6 +1063,9 @@ func TestHAStoreRelay(t *testing.T) {
 					t.Fatalf("live upload not released: %v", err)
 				}
 				time.Sleep(50 * time.Millisecond)
+			}
+			if string(fault) == "hold-stop" {
+				return
 			}
 		}
 		if strings.HasPrefix(request, "put ") {

@@ -173,14 +173,28 @@ func offsiteKey(inst model.Instance, id string) string {
 // a local lifecycle fence from a potentially sensitive remote error.
 type OffsiteBlocked struct{ error }
 
+func (p *Provisioner) ResolveHAPublication(ctx context.Context, inst model.Instance, s *offsite.Store, storeID string) error {
+	// Disabling HA does not change the series or resolve an ambiguous PUT.
+	if storeID != "" {
+		if err := p.resolveHAJournal(ctx, p.haPublishReceipt(storeID, inst.BackupSeries()), "", s); err != nil {
+			return OffsiteBlocked{errors.New("unresolved HA manifest publication; check the publication journal and store lock")}
+		}
+	}
+	return nil
+}
+
 // CreateOffsite holds the caller's instance lock across capture, publication
 // and reference promotion. A replayed slot never calls the capture callback.
 func (p *Provisioner) CreateOffsite(ctx context.Context, inst model.Instance, freeze []string, s *offsite.Store, storeID string, opts offsite.CreateOptions) (offsite.Info, error) {
-	// Disabling HA does not change the series or resolve an ambiguous PUT.
-	if storeID != "" {
-		if _, err := os.Lstat(p.haPublishReceipt(storeID, inst.BackupSeries())); !errors.Is(err, os.ErrNotExist) {
-			return offsite.Info{}, OffsiteBlocked{errors.New("unresolved HA manifest publication; reconcile the local publication receipt before retrying")}
+	if err := p.ResolveHAPublication(ctx, inst, s, storeID); err != nil {
+		return offsite.Info{}, err
+	}
+	// Recheck after taking the store lock, before even the dump command.
+	opts.CheckStore = func(id string) error {
+		if storeID != "" && storeID != id || id != "" && p.HAPublicationPending(id, inst.BackupSeries()) {
+			return OffsiteBlocked{errors.New("backup store changed or HA publication still pending")}
 		}
+		return nil
 	}
 	if ha, err := p.haBackupOwner(ctx, inst, freeze); err != nil {
 		return offsite.Info{}, OffsiteBlocked{err}

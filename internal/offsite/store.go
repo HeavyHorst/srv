@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -70,13 +71,18 @@ type CreateOptions struct {
 	Slot                 int64
 	Incremental          bool
 	ImageMode            string
-	Live                 *LivePublication `json:"-"`
+	Live                 *LivePublication   `json:"-"`
+	CheckPolicy          func() error       `json:"-"`
+	CheckStore           func(string) error `json:"-"`
 }
 
 // LivePublication requires both callbacks and a pinned store in CreateFullSeries.
 // Slot replays skip both. BeforePublish runs under the store lock.
 type LivePublication struct {
-	CapturedAt    func() time.Time
+	CapturedAt func() time.Time
+	// Record persists the digest of the final (possibly encrypted) envelope
+	// before the last owner and policy checks.
+	Record        func(Info, string) error
 	BeforePublish func(context.Context, Info) error
 	uncertain     []byte // exact envelope for one read-only reconciliation
 }
@@ -268,6 +274,11 @@ func (s *Store) publishManifest(ctx context.Context, m manifest, live *LivePubli
 		if err := s.checkMarkers(ctx, false); err != nil {
 			return err
 		}
+		if live.Record != nil {
+			if err := live.Record(m.Info, fmt.Sprintf("%x", sha256.Sum256(data))); err != nil {
+				return err
+			}
+		}
 		if err := live.BeforePublish(ctx, m.Info); err != nil {
 			return err
 		}
@@ -361,6 +372,11 @@ func (s *Store) read(ctx context.Context, id string) (m manifest, err error) {
 	if err != nil {
 		return m, err
 	}
+	return s.parseManifest(id, data)
+}
+
+func (s *Store) parseManifest(id string, data []byte) (m manifest, err error) {
+	k := manifestKey(id)
 	b, err := s.decode(k, data)
 	if err != nil {
 		return m, err
@@ -467,6 +483,15 @@ func (s *Store) CreateFullSeries(ctx context.Context, name, storeID string, opts
 		if storeID == "" || live.BeforePublish == nil || live.CapturedAt == nil {
 			return Info{}, errors.New("live publication requires store identity and both callbacks")
 		}
+		if opts.CheckPolicy != nil {
+			check := live.BeforePublish
+			live.BeforePublish = func(ctx context.Context, i Info) error {
+				if err := check(ctx, i); err != nil {
+					return err
+				}
+				return opts.CheckPolicy()
+			}
+		}
 		opts.Live = &live
 	}
 	opts.Incremental, opts.ImageMode = false, "full"
@@ -485,29 +510,35 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 	}
 	var committed Info
 	err := s.locked(ctx, true, func() error {
+		if opts.CheckStore != nil {
+			id := s.storeID
+			if id == "" {
+				// An unpinned alias can still point at a managed HA store.
+				var err error
+				id, err = s.identity(ctx)
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+			}
+			if err := opts.CheckStore(id); err != nil {
+				return err
+			}
+		}
 		var latest *manifest
 		if opts.Slot > 0 || incremental {
 			all, err := s.inventory(ctx)
 			if err != nil {
 				return err
 			}
-			for i := range all {
-				if all[i].Series() != opts.SeriesID {
-					continue
+			history := bySeries(all)[opts.SeriesID]
+			if opts.Slot > 0 {
+				committed, err = s.publishedSlotLocked(ctx, history, opts.Slot, opts.PolicyHash)
+				if err != nil || committed.ID != "" {
+					return err
 				}
-				if opts.Slot > 0 && all[i].Slot == opts.Slot {
-					if all[i].PolicyHash != opts.PolicyHash {
-						return ErrSlotConflict
-					}
-					if err := s.checkPresence(ctx, all[i]); err != nil {
-						return err
-					}
-					committed = all[i].Info
-					return nil
-				}
-				if incremental && latest == nil {
-					latest = &all[i]
-				}
+			}
+			if incremental && len(history) > 0 {
+				latest = history[0]
 			}
 		}
 		m := manifest{
@@ -566,6 +597,11 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 		}
 		if err := s.checkPresence(ctx, m); err != nil {
 			return err
+		}
+		if opts.CheckPolicy != nil && opts.Live == nil {
+			if err := opts.CheckPolicy(); err != nil {
+				return err
+			}
 		}
 		err = s.publishManifest(ctx, m, opts.Live)
 		if err == nil || errors.Is(err, ErrPublishUnknown) {

@@ -292,6 +292,9 @@ func (s *Server) inspectHAOwner(ctx context.Context, req StartRequest, pinned bo
 		return HARequest{}, err
 	}
 	dir := filepath.Join(s.haRoot(), req.HAResource)
+	if err := s.recoverBackupIntent(dir, true); err != nil {
+		return HARequest{}, fmt.Errorf("HA backup recovery required: %w", err)
+	}
 	r, err := readHARecord(dir)
 	if err != nil {
 		return HARequest{}, err
@@ -600,10 +603,13 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 	// Inspect the durable intent under the same resource lock as capture,
 	// before replay, journal writes or device commands. Fenced takeover
 	// does not depend on backup recovery.
-	if node != 2 && (rejoin || q.Action == "backup-check" || q.Action == "switch-check" ||
-		q.Action == "release" || q.Action == "switch-standby" || q.Action == "acquire" ||
-		q.Action == "restore" || q.Action == "demote" || q.Action == "down" || q.Action == "retire" || q.Action == "purge") {
-		if err := s.recoverBackupIntent(dir, true); err != nil {
+	if node != 2 && !strings.HasPrefix(q.Action, "takeover") {
+		if q.Action == "backup-check" {
+			err = s.recoverBackupIntent(dir, true)
+		} else {
+			err = s.reconcileBackup(ctx, dir, nil)
+		}
+		if err != nil {
 			return HAResult{}, fmt.Errorf("HA backup recovery required: %w", err)
 		}
 	}

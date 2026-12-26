@@ -46,6 +46,11 @@ func TestHAHealth(t *testing.T) {
 		return got
 	}
 	read(0)
+	proof.BackupPhase, proof.BackupStarted, proof.BackupReserveBytes = "streaming", base.Add(-37*time.Second), 8192
+	if h := read(0); h.BackupPhase != "streaming" || h.BackupSeconds == nil || *h.BackupSeconds != 37 || h.Reserve == nil || *h.Reserve != 8192 {
+		t.Fatal(h)
+	}
+	proof.BackupPhase, proof.BackupStarted, proof.BackupReserveBytes = "", time.Time{}, 0
 	proof.BackupBlocked = true
 	read(0, "backup_recovery")
 	proof.BackupBlocked = false
@@ -206,9 +211,24 @@ func TestHABackupFreshness(t *testing.T) {
 		reason string
 	}{{"a", 0, "restore_test_due"}, {"a", 7 * time.Minute, "backup_unknown"}, {"b", 0, "backup_unknown"}} {
 		counts := map[string]int{}
-		m.backupIssues(store.HAOperation{HAEnableRequest: store.HAEnableRequest{ID: tc.id}}, &model.Instance{State: model.StateStopped}, counts, now.Add(tc.delta))
+		m.backupIssues(store.HAOperation{HAEnableRequest: store.HAEnableRequest{ID: tc.id}}, &model.Instance{State: model.StateReady}, counts, now.Add(tc.delta))
 		if len(counts) != 1 || counts[tc.reason] != 1 {
 			t.Fatal(tc, counts)
 		}
+	}
+	a := App{cfg: config.Config{Hostname: "owner"}}
+	a.haMonitor.backups = map[string]haBackup{"a": {checked: now, next: now, testDue: now.Add(time.Hour), live: true, testedBackup: now.Add(-48 * time.Hour)}}
+	op := store.HAOperation{HAEnableRequest: store.HAEnableRequest{ID: "a", Source: "owner"}, Phase: "completed", Step: "owned"}
+	for _, state := range []string{model.StateReady, model.StateStopped} {
+		var h haHealth
+		a.backupHealth(op, &model.Instance{State: state}, &h, now, false)
+		if h.TestedAge == nil || *h.TestedAge != 172800 || len(h.Issues) != 0 || !slices.Contains(h.BackupIssues, "backup_due") || slices.Contains(h.BackupIssues, "maintenance_required") || slices.Contains(h.BackupIssues, "live_guest_required") != (state == model.StateStopped) {
+			t.Fatal(state, h)
+		}
+	}
+	var unknown haHealth
+	a.backupHealth(op, nil, &unknown, now, true)
+	if unknown.BackupPhase != "publishing" || !slices.Contains(unknown.BackupIssues, "backup_publication_pending") || !slices.Contains(unknown.BackupIssues, "backup_unknown") {
+		t.Fatal(unknown)
 	}
 }

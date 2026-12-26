@@ -218,6 +218,15 @@ EOF
     else
         # Activate origins, respecting the skip flag on inactive thin parents.
         lvm vgchange -ay vg
+        if [ "$transport" = directory ] && [ "$1" = b ]; then
+            # Before the runner starts, prove the same journalled snapshot
+            # survived in LVM but not in the new kernel's device mappings.
+            read -r snap uuid </disk/thin-cut
+            test ! -e "/dev/vg/$snap"
+            lvs --noheadings -o lv_uuid,lv_attr,pool_lv "vg/$snap" >/run/thin-cut
+            awk -v id="$uuid" '$1 == id && $2 ~ /^Vr..-....k$/ && $3 == "pool" {found=1} END {exit !found}' /run/thin-cut
+            echo HA-THIN-INACTIVE "$snap" "$uuid"
+        fi
     fi
     mkdir /var/lib/srv-block
     mount --bind /disk/srv-block /var/lib/srv-block
@@ -284,6 +293,7 @@ install_ha_hook() {
     cat >/run/ha-hook <<'EOF'
 #!/bin/sh
 test "$2" = --ha-v1 || exit 1
+if [ -f /run/policy-hooks ]; then echo "$1" >>/run/policy-hooks; fi
 if [ "${HA_CUT:-}" = pending ]; then
     /bin/busybox nc "$1" 7000 | while read -r line; do
         case "$line" in
@@ -585,11 +595,18 @@ EOF
             test "$rc" = 137
             rm /run/runner.sock
             start_runner
-            live_backup_test recover
-            rm /run/ha-orphan.json ;;
+            live_backup_test recover ;;
         ha-live-directory\ *) live_backup_test directory ;;
-        ha-capture-crashes\ *)
-            for cut in pending created between complete cleanup; do
+        ha-capture-crashes\ *|ha-capture-old-boot\ *)
+            cuts='pending created between complete cleanup streaming'
+            if [ "${action%% *}" = ha-capture-old-boot ]; then
+                # One UUID was journalled before the second lvcreate. Keep the
+                # same-boot thaw fence until the entire host kernel is gone.
+                cuts=between
+                lvs -a --noheadings -o lv_name,lv_uuid,lv_tags vg >/disk/pre-cut-lvs
+            fi
+            capture_inventory >/run/pre-cut
+            for cut in $cuts; do
                 export HA_CUT="$cut"
                 live_backup_test kill
                 rc=0
@@ -597,9 +614,30 @@ EOF
                 test "$rc" = 137
                 rm /run/runner.sock
                 start_runner
+                if [ "${action%% *}" = ha-capture-old-boot ]; then
+                    live_backup_test blocked
+                    if [ "$transport" = directory ]; then
+                        lvs --noheadings -o lv_name,lv_uuid,lv_attr,pool_lv vg >/run/thin-cut
+                        awk '$1 ~ /^srv-backup-.*-0$/ && $3 ~ /^Vr..a....k$/ && $4 == "pool" {print $1, $2; n++} END {exit n != 1}' /run/thin-cut >/disk/thin-cut
+                        read -r snap uuid </disk/thin-cut
+                        grep -Fq "\"Snapshot\":\"$snap\"" /run/cut-receipt
+                        grep -Fq "\"SnapshotUUID\":\"$uuid\"" /run/cut-receipt
+                    fi
+                    unset HA_CUT
+                    break
+                fi
                 live_backup_test verify
                 unset HA_CUT
+                capture_inventory >/run/post-cut
+                cmp /run/pre-cut /run/post-cut
             done ;;
+        ha-check-old-boot\ *)
+            test ! -e "/disk/data/jailer/.ha-v1/${action#* }/backup-v1.json"
+            test -z "$(find /var/lib/srv-block -name 'ha-capture-*.json')"
+            lvs -a --noheadings -o lv_name,lv_uuid,lv_tags vg >/run/post-cut-lvs
+            sort /disk/pre-cut-lvs >/run/pre-cut
+            sort /run/post-cut-lvs >/run/post-cut
+            cmp /run/pre-cut /run/post-cut ;;
         ha-block-target) mkdir /disk/data/instances/alpha ;;
         ha-unblock-target) rmdir /disk/data/instances/alpha ;;
         ha-cut-before\ *|ha-cut-after\ *)
@@ -707,10 +745,16 @@ EOF
                 mv /disk/current-db/app.db* /disk/data/state/
             fi
             start_srv "$1" ;;
-        ha-policy)
-            echo '{"default":"hourly","overrides":{"beta":"exclude","recovered":"exclude","livecopy":"exclude"},"policies":{"hourly":{"store":"shared","every_hours":1,"keep_days":30,"restore_test_days":7}}}' >/etc/srv/policies.tmp
+        ha-policy|ha-live-policy)
+            freeze=false
+            if [ "$action" = ha-live-policy ]; then
+                freeze=true
+                : >/run/policy-hooks
+            fi
+            echo '{"default":"hourly","overrides":{"beta":"exclude","recovered":"exclude","livecopy":"exclude"},"policies":{"hourly":{"store":"shared","every_hours":1,"keep_days":30,"restore_test_days":7,"freeze":'"$freeze"'}}}' >/etc/srv/policies.tmp
             chmod 600 /etc/srv/policies.tmp
             mv /etc/srv/policies.tmp /etc/srv/backup-policies.json ;;
+        ha-policy-hooks\ *) test "$(wc -l </run/policy-hooks)" = "${action#* }" ;;
         ha-restore\ *|ha-restore-stream\ *)
             restored=/disk/data/instances/${action#* }
             test "$(stat -c %s "$restored/disk/rootfs.img")" = $((80 << 20))
@@ -750,15 +794,17 @@ EOF
             if [ "${action%% *}" = ha-stream-during ]; then
                 grep -q '"Phase":"streaming"' "$intent"
             fi ;;
-        ha-live-clean\ *)
+        ha-live-clean\ *|ha-stop-clean\ *)
             args=${action#* }
             # A failed upload closes the stream before runner cleanup completes.
             timeout 15 sh -ec 'while [ -e "$1" ]; do sleep .05; done' sh "/disk/data/jailer/.ha-v1/${args%% *}/backup-v1.json"
             capture_inventory >/run/ha-after
             cmp /run/ha-before /run/ha-after
-            for port in 7004 7007; do
-                test "$(timeout 5 nc "$(cat /run/ha-guest)" "$port" </dev/null)" = "WRITTEN ${args#* }"
-            done ;;
+            if [ "${action%% *}" = ha-live-clean ]; then
+                for port in 7004 7007; do
+                    test "$(timeout 5 nc "$(cat /run/ha-guest)" "$port" </dev/null)" = "WRITTEN ${args#* }"
+                done
+            fi ;;
         shared-store|shared-store\ *|disk-only-store\ *|full-store\ *|ha-probe-store\ *|ha-live-store\ *|ha-witness-store\ *)
             echo "$1" >/run/backup-host
             settings=

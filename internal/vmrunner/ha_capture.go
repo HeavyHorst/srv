@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -317,19 +316,21 @@ func captureSet(ctx context.Context, intent *haBackupIntent, pin func(context.Co
 	if e := intent.releaseCapture(path, pinned, thawErr); e != nil {
 		return errors.Join(err, e)
 	}
-	if e := os.Remove(path); e != nil {
-		return errors.Join(err, e)
-	}
-	return errors.Join(err, ctx.Err(), syncDirectory(d.dir))
+	intent.Cleared = true // withHAPoolFence commits removal under the registry lock.
+	return errors.Join(err, ctx.Err())
 }
 
-// Leave the capturing record intact without a receipt. A failed journal
-// transition must not skip LV cleanup or authorize removal of the fence.
+// Without confirmed thaw close our readers, but leave the entire set fenced.
 func (intent *haBackupIntent) releaseCapture(path string, pinned []pinnedSnapshot, thawErr error) error {
-	if thawErr == nil {
-		thawErr = intent.markCleanup(path)
+	if thawErr != nil {
+		for _, pin := range pinned {
+			if pin.file != nil {
+				thawErr = errors.Join(thawErr, pin.file.Close())
+			}
+		}
+		return thawErr
 	}
-	return errors.Join(thawErr, closeHASnapshots(pinned))
+	return errors.Join(intent.markCleanup(path), closeHASnapshots(pinned))
 }
 
 func (intent *haBackupIntent) markCleanup(path string) error {

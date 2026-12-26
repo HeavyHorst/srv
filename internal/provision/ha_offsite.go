@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,6 +44,22 @@ func (p *Provisioner) haOffsite(ctx context.Context, expected model.Instance, fr
 }
 
 func (p *Provisioner) haBackupOwner(ctx context.Context, expected model.Instance, freeze []string) (*haCapture, error) {
+	mode := haStoppedCapture
+	if len(freeze) > 0 {
+		mode = haLiveCapture
+	}
+	return p.inspectHABackupOwner(ctx, expected, mode)
+}
+
+type haBackupMode int
+
+const (
+	haStoppedCapture haBackupMode = iota
+	haLiveCapture
+	haMaintenance
+)
+
+func (p *Provisioner) inspectHABackupOwner(ctx context.Context, expected model.Instance, mode haBackupMode) (*haCapture, error) {
 	op, err := p.localHA(ctx, expected)
 	if err == nil && op.ID == "" {
 		// Only in-process runners can lack this method. A production client
@@ -60,7 +79,7 @@ func (p *Provisioner) haBackupOwner(ctx context.Context, expected model.Instance
 		return nil, errors.New("HA backup owner changed or pending storage operation")
 	}
 	var owner *vmrunner.HALiveOwner
-	if len(freeze) == 0 {
+	if mode == haStoppedCapture || mode == haMaintenance && expected.State == model.StateStopped {
 		if inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
 			return nil, errors.New("HA backup requires the same stopped owner in a maintenance window")
 		}
@@ -71,8 +90,12 @@ func (p *Provisioner) haBackupOwner(ctx context.Context, expected model.Instance
 		if expected.State != inst.State || expected.StartRequestID != inst.StartRequestID || expected.StartBootID != inst.StartBootID || expected.FirecrackerPID != inst.FirecrackerPID || inst.StartRequestID == "" || inst.StartBootID == "" {
 			return nil, errors.New("live HA start identity changed")
 		}
-		if _, err := p.checkHAStart(ctx, inst, op); err != nil {
-			return nil, err
+		// Only a new live capture needs the full boot artifact comparison.
+		// Maintenance probes the actual running boot before each deletion.
+		if mode == haLiveCapture {
+			if _, err := p.checkHAStart(ctx, inst, op); err != nil {
+				return nil, err
+			}
 		}
 		live, err := vmrunner.ObserveHALiveOwner(inst.StartRequestID, inst.StartBootID, inst.FirecrackerPID)
 		if err != nil {
@@ -121,6 +144,149 @@ func (p *Provisioner) haBackupOwner(ctx context.Context, expected model.Instance
 
 var ErrHAPublishReceipt = errors.New("could not finalize the local HA publication receipt; check the receipt before retrying")
 
+type haPublication struct {
+	StoreID, JobID, SHA256 string
+	Manifest               offsite.Info
+}
+
+// Protect the lookup key too: a damaged manifest ID must never turn a
+// completed write into a convincing negative lookup.
+type haJournal struct {
+	Publication haPublication
+	Checksum    string
+}
+
+func (pub haPublication) journal() haJournal {
+	b, _ := json.Marshal(pub)
+	return haJournal{pub, fmt.Sprintf("%x", sha256.Sum256(b))}
+}
+
+// Lock the inode before making it visible, and hold it through PUT, any SSH
+// reconnect and final cleanup. Recovery never waits on an active writer.
+func writeHAJournal(path string, pub haPublication) (*os.File, error) {
+	f, err := os.CreateTemp(filepath.Dir(path), ".ha-publish-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(f.Name())
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		err = json.NewEncoder(f).Encode(pub.journal())
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err == nil {
+		err = os.Link(f.Name(), path) // no replacement of an unresolved receipt
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, storage.SyncPath(filepath.Dir(path))
+}
+
+func removeHAJournal(path string, f *os.File) error {
+	st, err := f.Stat()
+	current, e := os.Lstat(path)
+	if err != nil || e != nil || !os.SameFile(st, current) {
+		return ErrHAPublishReceipt
+	}
+	return errors.Join(os.Remove(path), storage.SyncPath(filepath.Dir(path)))
+}
+
+func (p *Provisioner) HAPublicationPending(storeID, series string) bool {
+	_, err := os.Lstat(p.haPublishReceipt(storeID, series))
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+// Include manual stores and receipts whose binding has since moved away.
+func HAPublicationJournals(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "ha-publish-") && strings.HasSuffix(entry.Name(), ".json") {
+			paths = append(paths, filepath.Join(dir, entry.Name()))
+		}
+	}
+	return paths, nil
+}
+
+func (p *Provisioner) RecoverHAPublications(ctx context.Context, storesPath string) error {
+	paths, result := HAPublicationJournals(p.cfg.StateDir())
+	for _, path := range paths {
+		if err := p.resolveHAJournal(ctx, path, storesPath, nil); err != nil {
+			result = errors.Join(result, fmt.Errorf("%s: %w", filepath.Base(path), err))
+		}
+	}
+	return result
+}
+
+// Journals are immutable once linked. Status can identify even a manual
+// publication while its writer holds the lock or the store is unavailable.
+func HAPublicationInstances(paths []string) map[string]bool {
+	ids := make(map[string]bool)
+	for _, path := range paths {
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			continue
+		}
+		pub, err := readHAJournal(f)
+		f.Close()
+		if err == nil && pub.Manifest.InstanceID != "" {
+			ids[pub.Manifest.InstanceID] = true
+		}
+	}
+	return ids
+}
+
+func (p *Provisioner) resolveHAJournal(ctx context.Context, path, storesPath string, s *offsite.Store) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return errors.New("HA publication writer active or journal lock unavailable")
+	}
+	pub, err := readHAJournal(f)
+	if err != nil {
+		return err
+	}
+	if s == nil {
+		s, err = offsite.OpenPublicationStore(storesPath, pub.StoreID)
+		if err != nil {
+			return err
+		}
+	}
+	if err := s.ResolvePublication(ctx, pub.StoreID, pub.Manifest, pub.SHA256); err != nil {
+		return fmt.Errorf("unresolved HA publication %s: %w", pub.Manifest.ID, err)
+	}
+	return removeHAJournal(path, f)
+}
+
+func readHAJournal(f *os.File) (haPublication, error) {
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Size() > 64<<10 {
+		return haPublication{}, errors.New("invalid HA publication journal file")
+	}
+	var j haJournal
+	b, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	if err != nil || int64(len(b)) != st.Size() || json.Unmarshal(b, &j) != nil || j != j.Publication.journal() {
+		return haPublication{}, errors.New("invalid or legacy HA publication journal")
+	}
+	pub := j.Publication
+	if filepath.Base(f.Name()) != "ha-publish-"+offsiteScope(pub.StoreID, pub.Manifest.SeriesID)+".json" || uuid.Validate(pub.JobID) != nil {
+		return haPublication{}, errors.New("HA publication scope mismatch")
+	}
+	return pub, nil
+}
+
 // The caller already holds the instance lock. Never reacquire it from the store callback.
 func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze []string, s *offsite.Store, storeID string, opts offsite.CreateOptions) (offsite.Info, error) {
 	if opts.Slot != 0 {
@@ -145,7 +311,7 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 	if err := r.LiveBackup(ctx, b, nil); err != nil {
 		return offsite.Info{}, OffsiteBlocked{errors.New("runner cannot confirm synchronized live HA owner")}
 	}
-	if err := checkHAHook(freeze); err != nil {
+	if err := CheckHAHook(freeze); err != nil {
 		return offsite.Info{}, OffsiteBlocked{err}
 	}
 	checkOwner := func(ctx context.Context) error {
@@ -159,26 +325,19 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 		return nil
 	}
 	var captured time.Time
-	var publishing bool
+	var publishing *os.File
 	journal := p.haPublishReceipt(storeID, opts.SeriesID)
 	opts.Live = &offsite.LivePublication{
 		CapturedAt: func() time.Time { return captured },
-		BeforePublish: func(ctx context.Context, info offsite.Info) error {
+		Record: func(info offsite.Info, digest string) error {
 			if captured.IsZero() || !info.CreatedAt.Equal(captured) || info.ID != b.ManifestID || info.InstanceID != h.inst.ID || info.SeriesID != b.SeriesID || info.PolicyHash != b.PolicyHash || info.Slot != b.Slot {
 				return errors.New("HA manifest does not match the completed capture")
 			}
-			f, err := os.OpenFile(journal, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-			if err != nil {
-				return err
-			}
-			publishing = true
-			err = json.NewEncoder(f).Encode(struct {
-				vmrunner.HALiveBackup
-				Captured time.Time
-			}{b, captured})
-			if err := errors.Join(err, f.Sync(), f.Close(), storage.SyncPath(p.cfg.StateDir())); err != nil {
-				return err
-			}
+			var err error
+			publishing, err = writeHAJournal(journal, haPublication{storeID, b.JobID, digest, info})
+			return err
+		},
+		BeforePublish: func(ctx context.Context, _ offsite.Info) error {
 			if err := checkOwner(ctx); err != nil {
 				return err
 			}
@@ -211,9 +370,12 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 		captured = at
 		return h.metadata(at)
 	})
-	if publishing && !errors.Is(err, offsite.ErrPublishUnknown) {
-		if cleanup := errors.Join(os.Remove(journal), storage.SyncPath(p.cfg.StateDir())); cleanup != nil {
-			err = errors.Join(err, ErrHAPublishReceipt, cleanup)
+	if publishing != nil {
+		defer publishing.Close()
+		if !errors.Is(err, offsite.ErrPublishUnknown) {
+			if cleanup := removeHAJournal(journal, publishing); cleanup != nil {
+				err = errors.Join(err, ErrHAPublishReceipt, cleanup)
+			}
 		}
 	}
 	return info, err
@@ -230,17 +392,9 @@ func HABackupBinding(inst model.Instance, q vmrunner.HARequest, data json.RawMes
 	return c.Boot.BackupPolicy, nil
 }
 
-func (p *Provisioner) CheckHAOffsitePolicy(ctx context.Context, inst model.Instance, hash string) error {
-	h, err := p.haOffsite(ctx, inst, nil)
-	if err != nil {
-		return err
-	}
-	return h.checkPolicy(hash)
-}
-
 func (h *haCapture) checkPolicy(hash string) error {
 	if h == nil || hash == "" || hash == "none" || hash == "exclude" || h.policy != hash {
-		return errors.New("HA backup policy changed or not enabled for stopped maintenance")
+		return errors.New("HA backup policy changed or not enabled")
 	}
 	return nil
 }

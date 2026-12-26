@@ -401,16 +401,17 @@ type firecrackerSocketClient struct {
 }
 
 type Server struct {
-	verification     migrationVerification
-	transfers        *transfer.Scheduler
-	limits           transfer.Limits
-	log              *slog.Logger
-	config           ServerConfig
-	haMaintenance    bool
-	start            StartFunc
-	stop             StopFunc
-	metrics          MetricsFunc
-	deleteMemoryPool DeleteMemoryPoolFunc
+	verification       migrationVerification
+	transfers          *transfer.Scheduler
+	limits             transfer.Limits
+	log                *slog.Logger
+	config             ServerConfig
+	haMaintenance      bool
+	haRecoveryRegistry blockRegistry
+	start              StartFunc
+	stop               StopFunc
+	metrics            MetricsFunc
+	deleteMemoryPool   DeleteMemoryPoolFunc
 
 	receives           storage.PayloadAdmission
 	startAdmission     sync.RWMutex
@@ -435,6 +436,7 @@ func NewServerWithHandlers(logger *slog.Logger, cfg ServerConfig, start StartFun
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	s := &Server{log: logger, config: cfg.normalized(), ramCacheSaving: map[string]int64{}}
+	s.haRecoveryRegistry = blockRegistry{blockDir, loadBlockState}
 	if start != nil {
 		s.start = start
 	} else {
@@ -455,6 +457,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(haInventoryEndpoint, s.handleHAInventory)
 	mux.HandleFunc(haApplyEndpoint, s.handleHAApply)
+	mux.HandleFunc("POST "+haBackupRecoveryEndpoint, s.handleHABackupRecovery)
 	mux.HandleFunc("/vm/start-result", s.handleStartResult)
 	if s.haMaintenance {
 		// systemd's ExecStop always asks for a drain. No guests were admitted.
@@ -515,6 +518,9 @@ func (s *Server) ServeUnix(ctx context.Context, socketPath, clientGroup string) 
 			return fmt.Errorf("transfer policy: %w", err)
 		}
 		s.recoverBlockSnapshots(ctx)
+	}
+	if err := s.recoverHABackups(ctx); err != nil {
+		s.log.Error("HA backup recovery incomplete", "err", err)
 	}
 	listener, err := listenUnixSocket(socketPath, clientGroup)
 	if err != nil {

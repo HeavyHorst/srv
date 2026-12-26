@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -23,7 +24,71 @@ import (
 	"srv/internal/vmrunner"
 )
 
+func TestHAStopInterruptsOnlyMatchingBackup(t *testing.T) {
+	a := App{cfg: loadServiceTestConfig(t, nil), store: newServiceTestStore(t)}
+	a.cfg.HA = &config.HA{}
+	vm := serviceTestInstance("guest", model.StateReady, time.Now())
+	if err := a.store.CreateInstance(t.Context(), vm); err != nil {
+		t.Fatal(err)
+	}
+	unlock := a.lockInstance(vm.Name)
+	work, done := a.interruptibleHABackup(t.Context(), vm)
+	if _, err := a.cmdStop(t.Context(), model.Actor{UserLogin: "other"}, []string{"stop", vm.Name}, outputFormatJSON); err == nil || work.Err() != nil {
+		t.Fatal("unauthorized stop affected backup", err, work.Err())
+	}
+	stopped := make(chan struct{})
+	go func() {
+		a.acquireWithStop(vm.Name, true, vm.ID)()
+		close(stopped)
+	}()
+	select {
+	case <-work.Done():
+	case <-time.After(3 * time.Second):
+		unlock()
+		t.Fatal("stop waited for the instance lock before interrupting the upload")
+	}
+	done()
+	// The waiting stop must also cover registration after its signal, but
+	// never a different VM with the same name.
+	work, done = a.interruptibleHABackup(t.Context(), vm)
+	if work.Err() != context.Canceled {
+		t.Error("missed queued stop")
+	}
+	done()
+	vm.ID = uuid.NewString()
+	work, done = a.interruptibleHABackup(t.Context(), vm)
+	if work.Err() != nil {
+		t.Error("stop affected replacement")
+	}
+	done()
+	unlock()
+	<-stopped
+}
+
+func TestBackupScheduleHALivePolicy(t *testing.T) {
+	var p offsite.Assignment
+	p.Config.FreezeCommand = []string{"/helper", "--ha-v1"}
+	if err := haLivePolicyError(p); err == nil || !strings.Contains(err.Error(), "freeze: true") {
+		t.Fatal("missing opt-in", err)
+	}
+	p.Freeze = true
+	if err := haLivePolicyError(p); err != nil {
+		t.Fatal(err)
+	}
+	for _, argv := range [][]string{nil, {"--ha-v1"}, {"/helper", "--ha-v1-extra"}, {"/helper", "run --ha-v1"}} {
+		p.Config.FreezeCommand = argv
+		if err := haLivePolicyError(p); err == nil || !strings.Contains(err.Error(), "--ha-v1") {
+			t.Fatal("accepted incompatible hook", argv, err)
+		}
+	}
+}
+
 func TestBackupScheduleHAWindow(t *testing.T) {
+	t.Run("stopped policy", func(t *testing.T) { testBackupScheduleHA(t, false) })
+	t.Run("live policy while stopped", func(t *testing.T) { testBackupScheduleHA(t, true) })
+}
+
+func testBackupScheduleHA(t *testing.T, freeze bool) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	s, err := offsite.Open(offsite.Config{Directory: dir})
@@ -35,10 +100,11 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "stores.json")
-	if err := os.WriteFile(path, []byte(fmt.Sprintf(`{"s":{"directory":%q,"store_id":%q}}`, dir, id)), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(`{"s":{"directory":%q,"store_id":%q,"freeze_command":["/bin/false","--ha-v1"]}}`, dir, id)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "backup-policies.json"), []byte(`{"default":"daily","policies":{"daily":{"store":"s","every_hours":24,"keep_days":30,"restore_test_days":7}}}`), 0600); err != nil {
+	policy := fmt.Sprintf(`{"default":"daily","policies":{"daily":{"store":"s","every_hours":24,"keep_days":30,"restore_test_days":7,"freeze":%t}}}`, freeze)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "backup-policies.json"), []byte(policy), 0600); err != nil {
 		t.Fatal(err)
 	}
 	plan, err := offsite.ReadSchedule(path)
@@ -51,7 +117,7 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var captures, probes atomic.Int32
+	var captures, probes, liveProbes atomic.Int32
 	var stopped atomic.Bool
 	streaming, abort := make(chan struct{}), make(chan struct{})
 	host := func(name string) *App {
@@ -75,6 +141,20 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 			case "/network/cleanup-v2":
 				w.WriteHeader(http.StatusNoContent)
 				return
+			case "/vm/ha-backup-live-v1":
+				var probe vmrunner.HALiveBackup
+				if json.NewDecoder(r.Body).Decode(&probe) != nil || probe.ManifestID != "" || probe.Owner.PID != os.Getpid() || probe.SeriesID != vm.ID || probe.StoreID != id || probe.PolicyHash != p.Hash {
+					t.Error("expected read-only owner probe", probe)
+					http.Error(w, "invalid probe", http.StatusBadRequest)
+					return
+				}
+				if unlock := a.acquireInstance(vm.Name, false); unlock != nil {
+					unlock()
+					t.Error("live maintenance without lock")
+				}
+				liveProbes.Add(1)
+				_, _ = io.WriteString(w, probe.JobID)
+				return
 			}
 			var b struct {
 				Nonce string
@@ -90,7 +170,7 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 			}
 			if b.Probe {
 				probes.Add(1)
-			} else if captures.Add(1) == 1 {
+			} else if captures.Add(1) == 1 && !freeze {
 				_, _ = io.WriteString(w, strings.Repeat("R", 256))
 				w.(http.Flusher).Flush()
 				close(streaming)
@@ -152,6 +232,77 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 	peer := advance(b, op, "reserved", "allocated", "configured", "ready", "standby")
 	op = advance(a, op, "reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
 	slot := p.Slot(time.Now())
+	if freeze {
+		// Only a manual direct stream is allowed while this owner is stopped.
+		s, err := offsite.Open(p.Config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unlock := a.lockInstance(vm.Name)
+		manual, err := a.provisioner.CreateOffsite(ctx, vm, nil, s, id, offsite.CreateOptions{})
+		unlock()
+		if err != nil || manual.Slot != 0 {
+			t.Fatal(manual, err)
+		}
+		if err := a.backupTick(ctx, path); err != nil {
+			t.Fatal(err)
+		}
+		if run := a.backupSchedule.get(vm.ID); run.slot != 0 || !strings.Contains(run.problem, "running owner") {
+			t.Fatal("stopped owner filled live slot", run)
+		}
+		if latest, tested, err := s.SeriesStatus(ctx, vm.ID); err != nil || latest.ID != manual.ID || tested.IsZero() || captures.Load() != 1 {
+			t.Fatal("expected only a drill of the manual backup", latest, tested, err)
+		}
+		before := probes.Load()
+		if err := a.backupTick(ctx, path); err != nil || probes.Load() != before {
+			t.Fatal("repeated expensive probe of unchanged blocked slot", err)
+		}
+		prev := a.backupSchedule.get(vm.ID)
+		prev.blockedSlot -= 86400
+		a.backupSchedule.set(vm.ID, prev)
+		if err := a.backupTick(ctx, path); err != nil || probes.Load() == before {
+			t.Fatal("backoff hid a new slot", err)
+		}
+		// Model a matching publication from a previous running owner.
+		key := "manifests/" + manual.ID + ".json"
+		data, err := s.Get(ctx, key, 1<<20)
+		var manifest map[string]json.RawMessage
+		if err != nil || json.Unmarshal(data, &manifest) != nil {
+			t.Fatal("cannot read manual backup", err)
+		}
+		manifest["slot"], _ = json.Marshal(slot)
+		manifest["policy_hash"], _ = json.Marshal(p.Hash)
+		data, err = json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Put(ctx, key, data); err != nil {
+			t.Fatal(err)
+		}
+		// An unresolved journal overrides backoff, even if a new capture
+		// would be forbidden. No daemon restart or guest hook is needed.
+		manual.Slot, manual.PolicyHash = slot, p.Hash
+		pub := struct {
+			StoreID, JobID, SHA256 string
+			Manifest               offsite.Info
+		}{id, uuid.NewString(), fmt.Sprintf("%x", sha256.Sum256(data)), manual}
+		body, _ := json.Marshal(pub)
+		journal, _ := json.Marshal(map[string]any{"Publication": pub, "Checksum": fmt.Sprintf("%x", sha256.Sum256(body))})
+		scope := uuid.NewSHA1(uuid.NameSpaceOID, []byte(id+":"+vm.BackupSeries())).String()
+		if err := os.MkdirAll(a.cfg.StateDir(), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(a.cfg.StateDir(), "ha-publish-"+scope+".json"), journal, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.backupTick(ctx, path); err != nil {
+			t.Fatal(err)
+		}
+		if run := a.backupSchedule.get(vm.ID); run.slot != slot || run.problem != "" || captures.Load() != 1 || liveProbes.Load() != 0 || a.provisioner.HAPublicationPending(id, vm.BackupSeries()) {
+			t.Fatal("did not recognize live slot while stopped", run)
+		}
+		return
+	}
 	var published string
 	// Repeat with the same slot already published. Pending ticks evict the
 	// local schedule, so only the shared store can prevent a second capture.
@@ -163,14 +314,18 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 		if err := a.store.UpdateInstance(ctx, running); err != nil {
 			t.Fatal(err)
 		}
-		before, attempts, jobs := probes.Load(), captures.Load(), len(a.backupJobs.jobs)
+		before, attempts := probes.Load(), captures.Load()
 		checkDeferred := func() {
 			t.Helper()
+			jobs, checks := len(a.backupJobs.jobs), liveProbes.Load()
 			if err := a.backupTick(ctx, path); err != nil {
 				t.Fatal(err)
 			}
-			if len(a.backupJobs.jobs) != jobs || probes.Load() != before || captures.Load() != attempts || a.backupSchedule.get(vm.ID) != (scheduledRun{}) {
-				t.Fatal("scheduled running owner", op.Step, op.Phase, captures.Load(), probes.Load())
+			if probes.Load() != before || captures.Load() != attempts {
+				t.Fatal("running owner used stopped path", op.Step, op.Phase, captures.Load(), probes.Load())
+			}
+			if op.Phase != "completed" && (len(a.backupJobs.jobs) != jobs || liveProbes.Load() != checks || a.backupSchedule.get(vm.ID) != (scheduledRun{})) {
+				t.Fatal("scheduled pending owner", op.Step, op.Phase)
 			}
 			if history, err := s.List(ctx, vm.Name); err != nil || len(history) != cycle || cycle == 1 && history[0].ID != published {
 				t.Fatal("changed published slot", op.Step, op.Phase, history, err)
@@ -184,7 +339,7 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 				if len(rows) != 0 {
 					t.Fatal("pending owner visible", op.Step, op.Phase, rows)
 				}
-			} else if len(rows) != 1 || strings.Contains(rows[0].Problem, "maintenance window") != (cycle == 0) {
+			} else if len(rows) != 1 || cycle == 0 && !strings.Contains(rows[0].Problem, "freeze: true") || cycle == 1 && rows[0].Problem != "" {
 				t.Fatal(rows)
 			}
 			// Visibility continues during rejoin even though capture is fenced.
@@ -228,6 +383,9 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkDeferred()
+		if liveProbes.Load() == 0 || cycle == 1 && a.backupSchedule.get(vm.ID).slot != slot {
+			t.Fatal("did not check shared slot on live owner", a.backupSchedule.get(vm.ID))
+		}
 		if got, err := a.provisioner.Stop(ctx, vm.Name); err != nil || got.State != model.StateStopped || !stopped.Load() {
 			t.Fatal("explicit stop", got.State, err)
 		}
@@ -260,7 +418,7 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 		if err := a.backupTick(ctx, path); err != nil {
 			t.Fatal(err)
 		}
-		if run := a.backupSchedule.get(vm.ID); run.problem != "" || run.slot != slot || captures.Load() != 2 || probes.Load()-before < 2 {
+		if run := a.backupSchedule.get(vm.ID); run.problem != "" || run.slot != slot || captures.Load() != 2 || cycle == 0 && probes.Load()-before < 2 {
 			t.Fatal(run, captures.Load(), probes.Load())
 		}
 		history, err := s.List(ctx, vm.Name)
@@ -350,11 +508,48 @@ func TestBackupScheduleHAWindow(t *testing.T) {
 	if history, err := s.List(ctx, vm.Name); err != nil || len(history) != 2 {
 		t.Fatal("standby pruned expired generation", history, err)
 	}
+	vm.State, vm.FirecrackerPID = model.StateReady, os.Getpid()
+	vm.StartRequestID, vm.StartBootID = uuid.NewString(), uuid.NewString()
+	if err := b.store.UpdateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	if rows := status(b); len(rows) != 1 || !rows[0].TestedBackup.Equal(past) || !rows[0].Last.Equal(replacement.CreatedAt) {
+		t.Fatal("latest upload is not the tested generation", rows)
+	}
+	// The slot is present but its portable metadata fails the restore drill.
+	// Repair it and retry maintenance without scheduling another capture.
+	key = "manifests/" + replacement.ID + ".json"
+	good, err := s.Get(ctx, key, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := strings.Replace(string(good), `"version":6`, `"version":-1`, 1)
+	if bad == string(good) {
+		t.Fatal("missing portable VM metadata")
+	}
+	if err := s.Put(ctx, key, []byte(bad)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.backupTick(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	failed := b.backupSchedule.get(vm.ID)
+	if failed.slot != slot || !strings.Contains(failed.problem, "restore-test") {
+		t.Fatal("missing failed restore test", failed)
+	}
+	if history, err := s.List(ctx, vm.Name); err != nil || len(history) != 2 {
+		t.Fatal("pruned after failed restore test", history, err)
+	}
+	if err := s.Put(ctx, key, good); err != nil {
+		t.Fatal(err)
+	}
+	b.backupSchedule.invalidate(id)
+	before = liveProbes.Load()
 	if err := b.backupTick(ctx, path); err != nil {
 		t.Fatal(err)
 	}
 	latest, drill, err := s.SeriesStatus(ctx, vm.ID)
-	if err != nil || !drill.After(tested) || latest.ID != replacement.ID || captures.Load() != 3 {
+	if err != nil || !drill.After(tested) || latest.ID != replacement.ID || captures.Load() != 3 || liveProbes.Load()-before < 3 || b.backupSchedule.get(vm.ID).job != failed.job {
 		t.Fatal("missing replacement restore test", latest, drill, err, b.backupSchedule.get(vm.ID))
 	}
 	if history, err := s.List(ctx, vm.Name); err != nil || len(history) != 1 || history[0].ID != latest.ID {

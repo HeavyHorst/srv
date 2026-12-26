@@ -520,6 +520,7 @@ func (s *Server) finishDeadReceiptLocked(r *startReceipt) (StartResponse, error)
 	if err := s.writeReceipt(*r); err != nil {
 		return StartResponse{}, err
 	}
+	s.recoverAfterHAStop(*r)
 	return StartResponse{Outcome: StartAbsent, Reason: "dead owned runtime cleaned"}, nil
 }
 
@@ -833,6 +834,7 @@ func (s *Server) stopReceiptLocked(ctx context.Context, r startReceipt, req Stop
 		return err
 	}
 	if r.State == "closed" {
+		s.recoverAfterHAStop(r) // Retry only the exact attempt's fenced backup.
 		return nil
 	} // Never name-clean a closed attempt, even if another runtime occupies it.
 	if r.HostBootID != boot {
@@ -967,7 +969,11 @@ func (s *Server) stopReceiptLocked(ctx context.Context, r startReceipt, req Stop
 	}
 	r.State = "closed"
 	r.CacheStopPhase = cacheStopIdle
-	return s.writeReceipt(r)
+	if err := s.writeReceipt(r); err != nil {
+		return err
+	}
+	s.recoverAfterHAStop(r)
+	return nil
 }
 
 // Legacy runtimes lack durable identity. Re-enumerate under the name lock and

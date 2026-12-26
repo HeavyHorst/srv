@@ -92,6 +92,14 @@ func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() i
 	if _, err := haCopyLayout(q); err != nil {
 		return err
 	}
+	if !canonicalColdUUID(q.Set.ResourceID) {
+		return errors.New("invalid HA backup resource")
+	}
+	if !b.Probe {
+		if err := s.recoverHAResource(ctx, filepath.Join(s.haRoot(), q.Set.ResourceID), nil); err != nil {
+			return err
+		}
+	}
 	ctx, unlock, err := s.lockNameInherited(ctx, q.Name)
 	if err != nil {
 		return err

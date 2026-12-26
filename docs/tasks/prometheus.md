@@ -40,7 +40,9 @@ for every alarm. An alert disappearing because its source failed is not recovery
 | `SrvHAUnsafe` | Freeze changes. Save both `ha status NAME` reports, host inventory and audit. Clear only when one owner, current boot receipts, direction, quorum and unsuspended I/O agree. Confirm externally if a host is unavailable. |
 | `SrvHARedundancyLost` | Compare local disk, data peer and witness separately. Clear after all volumes are current and both links established. Resync temporarily reduces redundancy. |
 | `SrvHARecoveryRequired`, `SrvHANoProgress` | Read `ha operation ID` and inspect each volume. Check for an expected operator wait before retrying. Clear on confirmed completion or, for a stall, renewed progress on every affected volume. |
-| `SrvHABackupAttention` | Read `backup schedule` on the owner. Check policy, store identity, due slot and restore receipt. Arrange a stopped maintenance window if required. Clear after the shared store confirms both deadlines are covered. |
+| `SrvHABackupAttention` | Read `backup schedule` on the owner. Check policy, store identity, due slot and restore receipt. `maintenance_required` means a stopped-only backup is due. `live_guest_required` means a live policy is waiting for the running owner. A restore test alone needs neither action. |
+| `SrvHABackupRecovery` | Check guest writes and the local snapshot journal. See the [recovery matrix](drbd-ha.md#ausfall-und-abbruchmatrix). Clear only after confirming thaw or guest exit and snapshot removal. |
+| `SrvHAPublicationPending` | A local publication receipt has remained outstanding for two minutes. Check the writer and store lock, including manual destinations and former owners. Never force an unlock based on this alarm. |
 | `SrvHAPoolReserve` | Check `lvs` data and metadata usage on both hosts. Clear after restoring measured headroom. |
 
 The last two **thresholds** (idle time and pool reserve) have no universal
@@ -50,6 +52,8 @@ with one sample per `job,instance`, for example `up{job="srv-ha"} * 0 + N`
 with the measured value in place of `N`. Until then those two alerts cannot fire.
 Monitor thin metadata separately. `srv_ha_pool_free_bytes` reports allocatable
 data bytes and disappears when the runner cannot confirm capacity.
+
+`srv_ha_backups` counts local jobs by phase. `srv_ha_backup_max_duration_seconds` and `srv_ha_backup_min_reserve_bytes` summarize open runner receipts. `srv_ha_tested_backup_max_age_seconds` measures the oldest tested recovery point across observed owners, not the time since the last drill. Missing samples do not imply a recent backup. Check `ha status NAME` for individual values. The coverage cache refreshes every five minutes.
 
 The scrape reads local bindings and a single local runner inventory (three
 seconds for the runner, four for HA). `srv_ha_bindings_up` and `srv_ha_inventory_up`
@@ -68,7 +72,7 @@ remaining KiB on any syncing volume. `srv_ha_operation_max_idle_seconds` tracks
 open operations since a step change or progress. Both start at first observation
 and reset on service restart. Missing counters do not mean zero remaining.
 The [backup schedule](offsite-backups.md#schedule-backups-and-retention) runs
-independently. With HA and metrics enabled, a background reader checks shared
+independently. With HA enabled, a background reader checks shared
 receipts every five minutes with a 30-second budget. Failed, missing, older
 than six minutes or pre-handoff results mean `backup_unknown`. No scrape
 contacts peers or backup stores. A receipt is not a new check of chunk contents.

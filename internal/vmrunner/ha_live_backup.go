@@ -66,12 +66,15 @@ type haBackupOrigin struct {
 
 type haBackupIntent struct {
 	HALiveBackup
-	Phase   string
-	Expires time.Time `json:",omitzero"`
-	Origins []haBackupOrigin
-	guard   *haDRBD
-	disks   []haCaptureDisk  // verified in-memory handles; never recovered for reading
-	pins    []pinnedSnapshot // transferred to the stream only after confirmed thaw
+	Phase        string
+	Expires      time.Time `json:",omitzero"`
+	Origins      []haBackupOrigin
+	Started      time.Time `json:",omitzero"`
+	ReserveBytes int64     `json:",omitempty"`
+	Cleared      bool      `json:",omitempty"`
+	guard        *haDRBD
+	disks        []haCaptureDisk  // verified in-memory handles; never recovered for reading
+	pins         []pinnedSnapshot // transferred to the stream only after confirmed thaw
 }
 
 func (b *haBackupIntent) addOrigin(i int, vg, id string) {
@@ -83,14 +86,17 @@ func (b *haBackupIntent) addOrigin(i int, vg, id string) {
 // record therefore has no live holder. Only this pre-LV phase is disposable.
 func (s *Server) recoverBackupIntent(dir string, probe bool) error {
 	path := filepath.Join(dir, "backup-v1.json")
-	data, err := os.ReadFile(path)
+	data, err := readBackupFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return unmatchedHAFence(blockDir, path)
 	}
 	if err != nil {
 		return err
 	}
 	if err := s.checkReservedBackup(dir, data); err != nil || probe {
+		return err
+	}
+	if err := unmatchedHAFence(blockDir, path); err != nil {
 		return err
 	}
 	if err := os.Remove(path); err != nil {
@@ -101,15 +107,31 @@ func (s *Server) recoverBackupIntent(dir string, probe bool) error {
 
 func (s *Server) checkReservedBackup(dir string, data []byte) error {
 	var old haBackupIntent
-	if err := json.Unmarshal(data, &old); err != nil {
+	if err := s.decodeBackup(dir, data, &old); err != nil {
+		return err
+	}
+	if old.Phase != "reserved" {
+		return errors.New("HA snapshot cleanup or guest thaw not confirmed")
+	}
+	return nil
+}
+
+func (s *Server) decodeBackup(dir string, data []byte, old *haBackupIntent) error {
+	if err := json.Unmarshal(data, old); err != nil {
 		return err
 	}
 	// Only discard the exact format atomicColdJSON writes. This also rejects
 	// duplicate keys, missing fields and unknown future extensions.
 	canonical, err := json.Marshal(old)
-	if err != nil || !bytes.Equal(data, canonical) || old.Phase != "reserved" || !old.Expires.IsZero() || !old.valid() ||
+	if err != nil || !bytes.Equal(data, canonical) || !old.valid() || old.ReserveBytes < 0 ||
+		(old.Phase == "reserved") != old.Expires.IsZero() || old.Cleared && old.Phase != "cleanup_pending" ||
 		old.ManifestID == "" || old.Binding.Set.ResourceID != filepath.Base(dir) || len(old.Origins) != len(old.Binding.Disks) {
 		return errors.New("unknown HA backup state; manual recovery required")
+	}
+	switch old.Phase {
+	case "reserved", "capturing", "streaming", "cleanup_pending":
+	default:
+		return errors.New("unknown HA backup phase")
 	}
 	node, err := s.haNode()
 	if err != nil || node != old.Binding.Set.Source || old.Binding.validate(s.config.HA, node) != nil {
@@ -120,48 +142,48 @@ func (s *Server) checkReservedBackup(dir string, data []byte) error {
 	default:
 		return errors.New("invalid HA backup owner action")
 	}
+	seen := make(map[string]bool)
 	for i, origin := range old.Origins {
-		if origin.SnapshotUUID != "" || len(origin.VG) != 32 || !haLVMID.MatchString(origin.UUID) || origin.Tag != "srv.backup."+old.JobID || origin.Snapshot != fmt.Sprintf("srv-backup-%s-%d", old.JobID, i) {
+		if origin.SnapshotUUID != "" && (old.Phase == "reserved" || !haLVMID.MatchString(origin.SnapshotUUID) || seen[origin.SnapshotUUID] || origin.SnapshotUUID == origin.UUID || i > 0 && old.Origins[i-1].SnapshotUUID == "") ||
+			old.Phase == "streaming" && origin.SnapshotUUID == "" || seen[origin.UUID] || origin.VG != old.Origins[0].VG || len(origin.VG) != 32 || !haLVMID.MatchString(origin.UUID) || origin.Tag != "srv.backup."+old.JobID || origin.Snapshot != fmt.Sprintf("srv-backup-%s-%d", old.JobID, i) {
 			return errors.New("invalid HA backup origin receipt")
 		}
+		seen[origin.UUID], seen[origin.SnapshotUUID] = true, true
 	}
 	return nil
 }
 
 // LVM waiters inherit the lock and can outlive the runner. Only suppress
 // an in-progress cut until its durable deadline, never wait for the lock.
-func (s *Server) backupBlocked(dir string) bool {
+func (s *Server) backupBlocked(dir string, obs *HAReceipt) bool {
 	path := filepath.Join(dir, "backup-v1.json")
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return false
+		return unmatchedHAFence(blockDir, path) != nil
 	}
 	lock, err := storage.OpenNoSymlinks(dir, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return true
 	}
 	defer lock.Close()
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
-		if !errors.Is(err, unix.EWOULDBLOCK) {
-			return true
-		}
-		data, err := os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return false
-		}
-		var intent haBackupIntent
-		if err != nil || json.Unmarshal(data, &intent) != nil {
-			return true
-		}
-		switch intent.Phase {
-		case "reserved":
-			return s.checkReservedBackup(dir, data) != nil
-		case "capturing", "streaming", "cleanup_pending":
-			return !time.Now().Before(intent.Expires)
-		default:
-			return true
-		}
+	busy := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+	data, err := readBackupFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
 	}
-	return s.recoverBackupIntent(dir, true) != nil
+	var intent haBackupIntent
+	if err != nil || json.Unmarshal(data, &intent) != nil {
+		return true
+	}
+	switch intent.Phase {
+	case "reserved", "capturing", "streaming", "cleanup_pending":
+		obs.BackupPhase, obs.BackupStarted, obs.BackupReserveBytes = intent.Phase, intent.Started, intent.ReserveBytes
+	default:
+		return true
+	}
+	if intent.Phase == "reserved" {
+		return s.checkReservedBackup(dir, data) != nil
+	}
+	return !errors.Is(busy, unix.EWOULDBLOCK) || !time.Now().Before(intent.Expires)
 }
 
 // LiveBackup holds the reservation only for the lifetime of use. The reply
@@ -240,7 +262,13 @@ func (s *Server) liveBackup(ctx context.Context, b HALiveBackup, use func(contex
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("HA resource busy: %w", err)
 	}
-	ctx, unlock, err := s.lockNameInherited(storage.WithInheritedLock(ctx, lock), q.Name)
+	ctx = storage.WithInheritedLock(ctx, lock)
+	if b.ManifestID != "" {
+		if err := s.reconcileBackup(ctx, dir, nil); err != nil {
+			return err
+		}
+	}
+	ctx, unlock, err := s.lockNameInherited(ctx, q.Name)
 	if err != nil {
 		return err
 	}
@@ -248,7 +276,7 @@ func (s *Server) liveBackup(ctx context.Context, b HALiveBackup, use func(contex
 	if _, err := os.Lstat(s.ramStateDir(q.Name)); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("HA live backup requires absent RAM state")
 	}
-	intent := haBackupIntent{HALiveBackup: b, Phase: "reserved"}
+	intent := haBackupIntent{HALiveBackup: b, Phase: "reserved", Started: time.Now().UTC()}
 	req := StartRequest{Name: q.Name, InstanceID: q.InstanceID, HAResource: q.Set.ResourceID, HAGeneration: q.Generation}
 	current, err := s.inspectHAOwner(ctx, req, false, &intent)
 	if err != nil {

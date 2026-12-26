@@ -28,6 +28,7 @@ func (s *Server) streamHACapture(ctx context.Context, w http.ResponseWriter, b *
 	}
 	ctx, stop := context.WithDeadline(ctx, b.Expires)
 	defer stop()
+	persisted, lastWrite := b.ReserveBytes, time.Now()
 	check := func(ctx context.Context) error {
 		if err := fence.verify(blockDir); err != nil {
 			return err
@@ -46,6 +47,15 @@ func (s *Server) streamHACapture(ctx context.Context, w http.ResponseWriter, b *
 		}
 		if err := checkHACapacity(ctx, s.haRoot(), d.set, b.disks); err != nil {
 			return err
+		}
+		// Probes are serialized. Checkpoint new lows at most once a minute;
+		// markCleanup always flushes the final minimum after the monitor joins.
+		b.ReserveBytes = min(b.ReserveBytes, b.disks[0].remaining)
+		if b.ReserveBytes < persisted && time.Since(lastWrite) >= time.Minute {
+			if err := atomicColdJSON(fence.Journal, b, 0600); err != nil {
+				return err
+			}
+			persisted, lastWrite = b.ReserveBytes, time.Now()
 		}
 		for i, disk := range b.disks {
 			_, status, err := disk.status(ctx)

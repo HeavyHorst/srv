@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -144,7 +145,7 @@ func TestImageModeLimits(t *testing.T) {
 		`{"store_id":"managed","image_mode":"full"}`: {ImageMode: "full", Incremental: true},
 	} {
 		var cfg Config
-		if err := json.Unmarshal([]byte(raw), &cfg); err != nil || cfg.CaptureOptions() != want {
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil || !reflect.DeepEqual(cfg.CaptureOptions(), want) {
 			t.Fatal(raw, cfg.CaptureOptions(), err)
 		}
 	}

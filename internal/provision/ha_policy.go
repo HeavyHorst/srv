@@ -20,7 +20,9 @@ func haBackupPolicy(path, name string) (string, error) {
 		return "exclude", nil
 	}
 	if a.Freeze {
-		return "", errors.New("HA backup requires a stopped VM and cannot freeze a running guest")
+		if err := CheckHAHook(a.Config.FreezeCommand); err != nil {
+			return "", err
+		}
 	}
 	return a.Hash, nil
 }

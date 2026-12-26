@@ -12,6 +12,7 @@ import (
 	"srv/internal/model"
 	"srv/internal/offsite"
 	"srv/internal/provision"
+	"srv/internal/store"
 	"srv/internal/transfer"
 )
 
@@ -23,10 +24,13 @@ type scheduleState struct {
 }
 
 type scheduledRun struct {
-	hash, store  string
-	slot         int64
-	next         time.Time
-	job, problem string
+	hash, store         string
+	slot                int64
+	next                time.Time
+	job, problem        string
+	owner, blockedState string
+	generation          int64
+	blockedSlot         int64
 }
 
 // A full client can revoke a receipt even if the drill never returns success.
@@ -116,16 +120,16 @@ func (a *App) runBackupSchedule(ctx context.Context, path string) {
 
 // Standbys and unfinished handoffs have no local schedule, even if a VM
 // record remains on the old host after a switch.
-func (a *App) scheduleOwner(ctx context.Context, inst model.Instance) (ha, eligible bool, err error) {
+func (a *App) scheduleOwner(ctx context.Context, inst model.Instance) (store.HAOperation, bool, error) {
 	binding, err := a.store.HAReservation(ctx, inst.Name)
 	if err != nil || binding == "" {
-		return false, err == nil, err
-	}
-	if inst.State != model.StateReady && (inst.State != model.StateStopped || inst.FirecrackerPID != 0) {
-		return true, false, nil
+		return store.HAOperation{}, err == nil, err
 	}
 	op, err := a.store.HAForName(ctx, inst.Name)
-	return true, op.ID == binding && op.InstanceID == inst.ID && op.Source == a.cfg.Hostname && op.Phase == "completed" && op.Step == "owned", err
+	if inst.State != model.StateReady && (inst.State != model.StateStopped || inst.FirecrackerPID != 0) {
+		return op, false, err
+	}
+	return op, op.ID == binding && op.InstanceID == inst.ID && op.Source == a.cfg.Hostname && op.Phase == "completed" && op.Step == "owned", err
 }
 
 func (a *App) backupTick(ctx context.Context, path string) error {
@@ -151,20 +155,28 @@ func (a *App) backupTick(ctx context.Context, path string) error {
 		if p.Name == "exclude" {
 			continue
 		}
-		ha, eligible, e := a.scheduleOwner(ctx, inst)
+		op, eligible, e := a.scheduleOwner(ctx, inst)
 		if e != nil {
 			return e
 		}
-		// Only the operator opens a stopped maintenance window.
-		if !eligible || ha && inst.State != model.StateStopped {
+		if !eligible {
 			continue
 		}
 		live[inst.ID] = true
 		prev := a.backupSchedule.get(inst.ID)
 		now := time.Now()
+		ha := op.ID != ""
+		if prev.owner != op.ID || prev.generation != op.Generation || ha && a.provisioner.HAPublicationPending(p.Config.StoreID, inst.BackupSeries()) {
+			prev = scheduledRun{}
+		}
+		if ha {
+			if err == nil && prev.hash == p.Hash && prev.blockedState == inst.State && prev.blockedSlot == p.Slot(now) && now.Before(prev.next) {
+				continue
+			}
+		}
 		sameSlot := err == nil && prev.hash == p.Hash && prev.slot == p.Slot(now)
 		if sameSlot && now.Before(prev.next) {
-			if prev.problem != "" || ha {
+			if prev.problem != "" {
 				continue
 			}
 			// Another host can revoke a drill. One listing per store lets
@@ -183,7 +195,7 @@ func (a *App) backupTick(ctx context.Context, path string) error {
 				continue
 			}
 		}
-		run := scheduledRun{hash: p.Hash, store: p.Config.StoreID}
+		run := scheduledRun{hash: p.Hash, store: p.Config.StoreID, owner: op.ID, generation: op.Generation}
 		if sameSlot {
 			run = prev
 		} else if err == nil {
@@ -196,7 +208,9 @@ func (a *App) backupTick(ctx context.Context, path string) error {
 			// Serialize the whole drill and sweep against switch, not just
 			// the last recheck. Never hold locks for two guests together.
 			if unlock := a.acquireInstance(inst.Name, false); unlock != nil {
-				a.maintainScheduled(ctx, path, []scheduledVM{vm}, true)
+				work, done := a.interruptibleHABackup(ctx, inst)
+				a.maintainScheduled(work, path, []scheduledVM{vm}, true)
+				done()
 				unlock()
 			}
 		} else {
@@ -258,6 +272,10 @@ func (a *App) runScheduled(ctx context.Context, path string, inst model.Instance
 	case <-j.done:
 	}
 	if j.final.Error != "" {
+		if j.final.blocked != "" {
+			run.blockedSlot, run.blockedState = slot, inst.State
+			run.next = time.Now().Add(5 * time.Minute)
+		}
 		return errors.New(j.final.Error)
 	}
 	run.slot = slot
@@ -270,22 +288,73 @@ func checkPolicy(path, name string, expected offsite.Assignment) error {
 		return errors.New("backup schedule unavailable")
 	}
 	current, err := plan.Resolve(path, name)
-	if err != nil || current.Hash != expected.Hash || current.Config.CaptureOptions() != expected.Config.CaptureOptions() {
+	got, want := current.Config.CaptureOptions(), expected.Config.CaptureOptions()
+	if err != nil || current.Hash != expected.Hash || got.Incremental != want.Incremental || got.ImageMode != want.ImageMode {
 		return errors.New("backup policy changed; retry next tick")
 	}
 	return nil
 }
 
+func haLivePolicyError(p offsite.Assignment) error {
+	if !p.Freeze {
+		return errors.New("live HA backup requires freeze: true and a --ha-v1 freeze_command")
+	}
+	return provision.CheckHAHook(p.Config.FreezeCommand)
+}
+
 func (a *App) scheduledCapture(ctx context.Context, s *offsite.Store, inst model.Instance, r offsiteRequest, out *backupResult) error {
-	if err := checkPolicy(r.storesPath, r.name, *r.policy); err != nil {
+	r.options.CheckPolicy = func() error { return checkPolicy(r.storesPath, r.name, *r.policy) }
+	if err := r.options.CheckPolicy(); err != nil {
 		return err
 	}
 	if err := a.checkBackupStart(ctx, inst); err != nil {
 		return err
 	}
+	op, eligible, err := a.scheduleOwner(ctx, inst)
+	ha := op.ID != ""
+	if err != nil || !eligible {
+		return errors.New("cannot confirm backup ownership")
+	}
+	recheck := func() error {
+		if ha {
+			if err := a.provisioner.CheckHABackupMaintenance(ctx, inst, r.storeID, r.policy.Hash); err != nil {
+				return err
+			}
+		} else if err := a.provisioner.CheckSeriesOwner(ctx, inst); err != nil {
+			return err
+		}
+		return r.options.CheckPolicy()
+	}
+	var blocked error
+	if ha && inst.State == model.StateReady {
+		blocked = haLivePolicyError(*r.policy)
+	} else if ha && r.policy.Freeze {
+		blocked = errors.New("live HA policy requires a running owner; use a manual backup while stopped")
+	}
+	if blocked != nil {
+		// The previous owner may already have covered the slot. Never run a
+		// dump or a guest hook just to find out, nor trust the status cache.
+		if err := a.provisioner.ResolveHAPublication(ctx, inst, s, r.storeID); err != nil {
+			return err
+		}
+		if err := recheck(); err != nil {
+			return err
+		}
+		m := maintenance(inst.BackupSeries(), *r.policy)
+		m.TestOnly, m.Recheck = true, recheck
+		info, rawErr := s.PublishedSlot(ctx, m.Series, r.options.Slot, r.policy.Hash, &m, provision.ValidateOffsite)
+		if rawErr == nil && info.ID == "" {
+			out.blocked = "maintenance_required"
+			if inst.State == model.StateStopped {
+				out.blocked = "live_guest_required"
+			}
+			return errors.Join(blocked, r.options.CheckPolicy())
+		}
+		return errors.Join(out.created(info, rawErr), r.options.CheckPolicy())
+	}
 	info, rawErr := a.provisioner.CreateOffsite(ctx, inst, r.freezeCommand, s, r.storeID, r.options)
 	captureErr := out.created(info, rawErr)
-	if err := checkPolicy(r.storesPath, r.name, *r.policy); err != nil {
+	if err := r.options.CheckPolicy(); err != nil {
 		return errors.Join(captureErr, err)
 	}
 	if errors.Is(rawErr, offsite.ErrUnlock) || errors.Is(rawErr, offsite.ErrPublishUnknown) || errors.Is(rawErr, provision.ErrThawUnconfirmed) {
@@ -294,10 +363,13 @@ func (a *App) scheduledCapture(ctx context.Context, s *offsite.Store, inst model
 	// A blocked live capture must not suppress a due test of an existing
 	// generation. Only a successful capture authorizes retention.
 	if captureErr != nil {
-		if err := a.provisioner.CheckSeriesOwner(ctx, inst); err != nil {
-			return captureErr
+		if err := recheck(); err != nil {
+			return errors.Join(captureErr, err)
 		}
-		err := s.TestDue(ctx, inst.BackupSeries(), time.Duration(r.policy.TestDays)*24*time.Hour, provision.ValidateOffsite)
+		m := maintenance(inst.BackupSeries(), *r.policy)
+		m.TestOnly, m.Recheck = true, recheck
+		results, err := s.MaintainBatch(ctx, []offsite.Maintenance{m}, false, provision.ValidateOffsite)
+		err = errors.Join(err, results[m.Series].Err)
 		return errors.Join(captureErr, backupResult{Action: "restore-test"}.storeError(err, false))
 	}
 	return nil
@@ -321,10 +393,22 @@ func maintenance(series string, p offsite.Assignment) offsite.Maintenance {
 // Never hold a batch of instance locks during remote reads. Recheck the
 // assignment after queued captures and before retiring any generation.
 func (a *App) maintainScheduled(ctx context.Context, path string, batch []scheduledVM, haLocked bool) {
+	started := time.Now()
 	var requests []offsite.Maintenance
 	var pending []scheduledVM
 	for _, vm := range batch {
 		m := maintenance(vm.inst.BackupSeries(), vm.p)
+		if haLocked {
+			// Switch and lifecycle mutations require our instance lock. Check
+			// the local binding and on-disk policy without spawning a runner.
+			m.BeforeDelete = func() error {
+				op, err := a.store.HAForName(ctx, vm.inst.Name)
+				if err != nil || op.ID != vm.run.owner || op.Generation != vm.run.generation || op.InstanceID != vm.inst.ID || op.Source != a.cfg.Hostname || op.Phase != "completed" || op.Step != "owned" {
+					return errors.New("HA backup ownership changed")
+				}
+				return checkPolicy(path, vm.inst.Name, vm.p)
+			}
+		}
 		m.Recheck = func() error {
 			if !haLocked {
 				unlock := a.acquireInstance(vm.inst.Name, false)
@@ -341,7 +425,7 @@ func (a *App) maintainScheduled(ctx context.Context, path string, batch []schedu
 				return err
 			}
 			if haLocked {
-				if err := a.provisioner.CheckHAOffsitePolicy(ctx, current, vm.p.Hash); err != nil {
+				if err := a.provisioner.CheckHABackupMaintenance(ctx, current, vm.p.Config.StoreID, vm.p.Hash); err != nil {
 					return err
 				}
 			} else if err := a.provisioner.CheckSeriesOwner(ctx, current); err != nil {
@@ -350,6 +434,9 @@ func (a *App) maintainScheduled(ctx context.Context, path string, batch []schedu
 			return checkPolicy(path, current.Name, vm.p)
 		}
 		if err := m.Recheck(); err != nil {
+			if haLocked {
+				a.logHA(haAudit{origin: "scheduler", action: "backup-maintenance", name: vm.inst.Name, id: vm.run.owner, generation: vm.run.generation, reason: "maintenance_blocked", duration: time.Since(started)})
+			}
 			a.recordSchedule(ctx, vm.inst, vm.run, err)
 			continue
 		}
@@ -392,6 +479,9 @@ func (a *App) maintainScheduled(ctx context.Context, path string, batch []schedu
 		}
 		vm.run.next = next
 		a.recordSchedule(ctx, vm.inst, vm.run, problem)
+		if haLocked {
+			a.logHA(haAudit{origin: "scheduler", action: "backup-maintenance", name: vm.inst.Name, id: vm.run.owner, generation: vm.run.generation, reason: haErrorReason(problem), duration: time.Since(started)})
+		}
 		if haLocked && problem == nil {
 			a.log.Info("HA backup maintenance completed", "instance", vm.inst.Name, "slot", vm.run.slot)
 		}
@@ -399,16 +489,17 @@ func (a *App) maintainScheduled(ctx context.Context, path string, batch []schedu
 }
 
 type scheduleRow struct {
-	Name    string          `json:"name"`
-	Series  string          `json:"series_id"`
-	Policy  string          `json:"policy"`
-	Store   string          `json:"store,omitempty"`
-	Job     string          `json:"job_id,omitempty"`
-	Last    time.Time       `json:"last_backup,omitzero"`
-	Test    time.Time       `json:"last_restore_test,omitzero"`
-	Next    time.Time       `json:"next_backup,omitzero"`
-	Problem string          `json:"problem,omitempty"`
-	Preview *offsite.Report `json:"preview,omitempty"`
+	Name         string          `json:"name"`
+	Series       string          `json:"series_id"`
+	Policy       string          `json:"policy"`
+	Store        string          `json:"store,omitempty"`
+	Job          string          `json:"job_id,omitempty"`
+	Last         time.Time       `json:"last_backup,omitzero"`
+	Test         time.Time       `json:"last_restore_test,omitzero"`
+	TestedBackup time.Time       `json:"tested_backup,omitzero"`
+	Next         time.Time       `json:"next_backup,omitzero"`
+	Problem      string          `json:"problem,omitempty"`
+	Preview      *offsite.Report `json:"preview,omitempty"`
 }
 
 func (a *App) showBackupSchedule(ctx context.Context, path string, dry bool, format outputFormat) (commandResult, error) {
@@ -427,7 +518,7 @@ func (a *App) showBackupSchedule(ctx context.Context, path string, dry bool, for
 			if inst.KindName() != model.KindVM {
 				continue
 			}
-			ha, eligible, err := a.scheduleOwner(ctx, inst)
+			op, eligible, err := a.scheduleOwner(ctx, inst)
 			if err != nil {
 				return commandFailure(1, err)
 			}
@@ -441,7 +532,7 @@ func (a *App) showBackupSchedule(ctx context.Context, path string, dry bool, for
 					row.Job, row.Problem = r.job, r.problem
 				}
 				id := p.Config.StoreID
-				batches[id] = append(batches[id], statusRequest{len(rows), p, ha && inst.State == model.StateReady})
+				batches[id] = append(batches[id], statusRequest{len(rows), p, op.ID != "" && inst.State == model.StateReady})
 			}
 			if err != nil {
 				row.Problem = err.Error()
@@ -464,7 +555,7 @@ func (a *App) showBackupSchedule(ctx context.Context, path string, dry bool, for
 		return t.UTC().Format(time.RFC3339)
 	}
 	for _, r := range rows {
-		fmt.Fprintf(&b, "%s policy=%s store=%s series=%s last=%s restore-test=%s next=%s job=%s %s\n", r.Name, r.Policy, r.Store, r.Series, stamp(r.Last), stamp(r.Test), stamp(r.Next), r.Job, r.Problem)
+		fmt.Fprintf(&b, "%s policy=%s store=%s series=%s last=%s restore-test=%s tested-backup=%s next=%s job=%s %s\n", r.Name, r.Policy, r.Store, r.Series, stamp(r.Last), stamp(r.Test), stamp(r.TestedBackup), stamp(r.Next), r.Job, r.Problem)
 		if r.Preview != nil {
 			fmt.Fprintf(&b, "  would expire: %v\n", r.Preview.Expired)
 		}
@@ -507,7 +598,7 @@ func scheduleStatus(ctx context.Context, batch []statusRequest, dry bool, rows [
 			row.Problem = "cannot read backup inventory or verify replacement"
 			continue
 		}
-		row.Last, row.Test = r.Latest.CreatedAt, r.LastTest
+		row.Last, row.Test, row.TestedBackup = r.Latest.CreatedAt, r.LastTest, r.TestedBackup
 		slot := q.p.Slot(now)
 		covered, conflict := r.SlotCovered(slot, q.p.Hash)
 		if conflict != nil {
@@ -516,10 +607,10 @@ func scheduleStatus(ctx context.Context, batch []statusRequest, dry bool, rows [
 		}
 		if covered {
 			slot += int64(q.p.EveryHours) * 3600
-		} else if q.runningHA {
-			// Use the shared slot, not the local cache: the previous owner
-			// may already have published this backup before switching.
-			row.Problem = "HA backup due: stop the owner in a maintenance window"
+		} else if q.runningHA && row.Problem == "" {
+			if err := haLivePolicyError(q.p); err != nil {
+				row.Problem = err.Error()
+			}
 		}
 		row.Next = time.Unix(slot, 0).UTC()
 		if r.Err != nil {

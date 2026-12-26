@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"srv/internal/model"
+	"srv/internal/provision"
 	"srv/internal/store"
 	"srv/internal/vmrunner"
 )
@@ -16,6 +18,11 @@ func (a *App) haBindingStatus(ctx context.Context, req commandRequest, op store.
 	inv := a.monitorInventory(ctx)
 	now := time.Now()
 	health := a.localHealth(op, inv, now)
+	paths, err := provision.HAPublicationJournals(a.cfg.StateDir())
+	if err != nil {
+		health.BackupIssues = append(health.BackupIssues, "backup_journal_unavailable")
+	}
+	a.backupHealth(op, &model.Instance{State: state}, &health, now, provision.HAPublicationInstances(paths)[op.InstanceID])
 	a.haMonitor.observe(op, inv, &health, now)
 	var progress *liveRejoinProgress
 	if phase == "completed" {
@@ -73,6 +80,21 @@ func (a *App) haBindingStatus(ctx context.Context, req commandRequest, op store.
 	fmt.Fprintf(&out, ", role: %s, issues: %v, observed_phase_seconds: %d, without_progress_seconds: %d", health.Role, health.Issues, health.Age, health.Idle)
 	if health.InventoryAge != nil {
 		fmt.Fprintf(&out, ", inventory_age_seconds: %d", *health.InventoryAge)
+	}
+	if len(health.BackupIssues) != 0 {
+		fmt.Fprintf(&out, ", backup_issues: %v", health.BackupIssues)
+	}
+	if health.BackupPhase != "" || health.Cleanup {
+		fmt.Fprintf(&out, ", backup_phase: %s, backup_cleanup_pending: %t", health.BackupPhase, health.Cleanup)
+	}
+	if health.BackupSeconds != nil {
+		fmt.Fprintf(&out, ", backup_seconds: %d", *health.BackupSeconds)
+	}
+	if health.Reserve != nil {
+		fmt.Fprintf(&out, ", backup_min_reserve_bytes: %d", *health.Reserve)
+	}
+	if health.TestedAge != nil {
+		fmt.Fprintf(&out, ", tested_backup_age_seconds: %d", *health.TestedAge)
 	}
 	volumes := health.Volumes
 	if progress != nil {

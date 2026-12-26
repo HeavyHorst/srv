@@ -46,7 +46,7 @@ func (s *Store) Purge(ctx context.Context, instanceID string, dryRun bool) (Repo
 		}
 		// A previous purge may have stopped after unpublishing the last
 		// manifest. Finish collecting its objects even on an empty retry.
-		return s.sweep(ctx, live, &r, nil)
+		return s.sweep(ctx, live, &r, nil, nil)
 	})
 	return r, err
 }
@@ -113,12 +113,12 @@ func (s *Store) Vacuum(ctx context.Context, days int, dryRun bool, validate func
 				return err
 			}
 		}
-		return s.sweep(ctx, live, &r, nil)
+		return s.sweep(ctx, live, &r, nil, nil)
 	})
 	return r, err
 }
 
-func (s *Store) sweepBatch(ctx context.Context, all []manifest, r *Report, recheck func() error) error {
+func (s *Store) sweepBatch(ctx context.Context, all []manifest, r *Report, recheck, beforeDelete func() error) error {
 	expired := make(map[string]bool, len(r.Expired))
 	for _, id := range r.Expired {
 		expired[id] = true
@@ -131,7 +131,7 @@ func (s *Store) sweepBatch(ctx context.Context, all []manifest, r *Report, reche
 			}
 		}
 	}
-	return s.sweep(ctx, live, r, recheck)
+	return s.sweep(ctx, live, r, recheck, beforeDelete)
 }
 
 func (s *Store) mark(ctx context.Context, m manifest, live map[string]bool) error {
@@ -180,7 +180,7 @@ func (d *directoryObjects) fenceManifests() error {
 }
 
 // Validate the entire retained set before deleting even the first manifest.
-func (s *Store) sweep(ctx context.Context, live map[string]bool, r *Report, recheck func() error) error {
+func (s *Store) sweep(ctx context.Context, live map[string]bool, r *Report, recheck, beforeDelete func() error) error {
 	var remove []string
 	for _, prefix := range []string{"indexes/", "chunks/", "parts/"} {
 		keys, err := s.objects.List(ctx, prefix)
@@ -225,8 +225,16 @@ func (s *Store) sweep(ctx context.Context, live map[string]bool, r *Report, rech
 			return err
 		}
 	}
+	removeOne := func(key string) error {
+		if beforeDelete != nil {
+			if err := beforeDelete(); err != nil {
+				return err
+			}
+		}
+		return s.Delete(ctx, key)
+	}
 	for _, id := range r.Expired {
-		if err := s.Delete(ctx, manifestKey(id)); err != nil {
+		if err := removeOne(manifestKey(id)); err != nil {
 			return err
 		}
 	}
@@ -238,7 +246,7 @@ func (s *Store) sweep(ctx context.Context, live map[string]bool, r *Report, rech
 		}
 	}
 	for _, k := range remove {
-		if err := s.Delete(ctx, k); err != nil {
+		if err := removeOne(k); err != nil {
 			return err
 		}
 	}

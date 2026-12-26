@@ -20,6 +20,7 @@ type testReceipt struct {
 	Generation   string    `json:"generation"`
 	TestedAt     time.Time `json:"tested_at"`
 	SweepPending bool      `json:"sweep_pending,omitempty"`
+	createdAt    time.Time // Derived from the tested manifest, never from the receipt itself.
 }
 
 func receiptKey(series string) string { return "restore-tests/" + series + ".json" }
@@ -60,14 +61,16 @@ type Maintenance struct {
 	TestInterval       time.Duration
 	TestOnly           bool         // A blocked capture authorizes a due drill, never retention.
 	Recheck            func() error // Revalidate expiration authority just before deletion.
+	BeforeDelete       func() error // Local revocation check while holding the HA instance lock.
 }
 
 type SeriesResult struct {
-	Latest   Info
-	LastTest time.Time
-	Report   Report // Expired is per series; object counts describe the shared sweep.
-	Err      error
-	slots    map[int64]string
+	Latest       Info
+	LastTest     time.Time
+	TestedBackup time.Time
+	Report       Report // Expired is per series; object counts describe the shared sweep.
+	Err          error
+	slots        map[int64]string
 }
 
 var ErrPolicyConflict = errors.New("latest backup has a missing or conflicting policy")
@@ -75,6 +78,9 @@ var ErrPolicyConflict = errors.New("latest backup has a missing or conflicting p
 // SlotCovered reports scheduled coverage from a status or preview, independent
 // of a newer manual generation. Conflicting publications never count as success.
 func (r SeriesResult) SlotCovered(slot int64, policy string) (bool, error) {
+	if errors.Is(r.Err, ErrSlotConflict) {
+		return false, ErrSlotConflict
+	}
 	hash, found := r.slots[slot]
 	if found && (hash == "" || hash != policy) {
 		return false, ErrSlotConflict
@@ -82,19 +88,71 @@ func (r SeriesResult) SlotCovered(slot int64, policy string) (bool, error) {
 	return found, nil
 }
 
-func scheduledSlots(history []*manifest) map[int64]string {
+// PublishedSlot checks a handover without starting a dump or capture. Unlike
+// ObserveSchedule it checks the referenced objects under the publication lock.
+// A blocked capture may request a due drill from the same inventory, never GC.
+func (s *Store) PublishedSlot(ctx context.Context, series string, slot int64, policy string, drill *Maintenance, validate func(json.RawMessage) error) (Info, error) {
+	if !validGenerationID(series) || slot <= 0 {
+		return Info{}, errors.New("invalid backup series or slot")
+	}
+	var found Info
+	err := s.locked(ctx, false, func() error {
+		all, err := s.inventory(ctx)
+		if err != nil {
+			return err
+		}
+		history := bySeries(all)[series]
+		found, err = s.publishedSlotLocked(ctx, history, slot, policy)
+		if err != nil || found.ID != "" || drill == nil {
+			return err
+		}
+		if !drill.TestOnly || drill.Series != series || drill.TestInterval <= 0 || drill.Recheck == nil || validate == nil {
+			return errors.New("invalid backup slot drill")
+		}
+		var result SeriesResult
+		s.prepareSeries(ctx, history, *drill, false, validate, &result)
+		return result.Err
+	})
+	return found, err
+}
+
+// A visible manifest can be the result of a rename followed by a failed
+// directory sync. Confirm uniqueness first, then fence the visible generation.
+func (s *Store) publishedSlotLocked(ctx context.Context, history []*manifest, slot int64, policy string) (Info, error) {
+	var found *manifest
+	for _, m := range history {
+		if m.Slot != slot {
+			continue
+		}
+		if found != nil || m.PolicyHash != policy {
+			return Info{}, ErrSlotConflict
+		}
+		found = m
+	}
+	if found == nil {
+		return Info{}, ctx.Err()
+	}
+	if err := s.checkPresence(ctx, *found); err != nil {
+		return Info{}, err
+	}
+	if err := s.syncFiles(); err != nil {
+		return Info{}, err
+	}
+	return found.Info, ctx.Err()
+}
+
+func scheduledSlots(history []*manifest) (map[int64]string, error) {
 	slots := make(map[int64]string)
 	for _, m := range history {
 		if m.Slot == 0 {
 			continue
 		}
-		if hash, ok := slots[m.Slot]; ok && hash != m.PolicyHash {
-			slots[m.Slot] = ""
-		} else {
-			slots[m.Slot] = m.PolicyHash
+		if _, ok := slots[m.Slot]; ok {
+			return nil, ErrSlotConflict
 		}
+		slots[m.Slot] = m.PolicyHash
 	}
-	return slots
+	return slots, nil
 }
 
 // Preserve newest-first order within this inventory only.
@@ -136,6 +194,7 @@ func (s *Store) seriesState(ctx context.Context, history []*manifest) (manifest,
 	}
 	for _, m := range history {
 		if m.ID == receipt.Generation && !receipt.TestedAt.Before(m.CreatedAt) {
+			receipt.createdAt = m.CreatedAt
 			return latest, receipt, nil
 		}
 	}
@@ -214,7 +273,8 @@ func (s *Store) readStatuses(ctx context.Context, results map[string]SeriesResul
 			continue
 		}
 		m, receipt, err := s.seriesState(ctx, groups[id])
-		results[id] = SeriesResult{Latest: m.Info, LastTest: receipt.TestedAt, Err: err, slots: scheduledSlots(groups[id])}
+		slots, slotErr := scheduledSlots(groups[id])
+		results[id] = SeriesResult{Latest: m.Info, LastTest: receipt.TestedAt, TestedBackup: receipt.createdAt, Err: errors.Join(err, slotErr), slots: slots}
 	}
 	return ctx.Err()
 }
@@ -286,7 +346,9 @@ func (s *Store) maintainBatch(ctx context.Context, requests []Maintenance, dryRu
 		}
 		recheck := func() error {
 			for _, p := range requests {
-				if !dryRun && p.Recheck != nil && len(results[p.Series].Report.Expired) > 0 {
+				// A resumed sweep can have orphaned objects but no remaining
+				// expired manifests. Its authority still has to be current.
+				if _, ok := pending[p.Series]; ok && !dryRun && p.Recheck != nil {
 					if err := p.Recheck(); err != nil {
 						return err
 					}
@@ -300,7 +362,23 @@ func (s *Store) maintainBatch(ctx context.Context, requests []Maintenance, dryRu
 			}
 			return ctx.Err()
 		}
-		err = s.sweepBatch(ctx, all, &shared, recheck)
+		var beforeDelete func() error
+		for _, p := range requests {
+			if plan, ok := pending[p.Series]; ok && p.BeforeDelete != nil {
+				// HA maintenance holds exactly one guest lock. Never batch
+				// other series under its deletion authority.
+				if len(requests) != 1 {
+					return errors.New("per-object maintenance requires a single series")
+				}
+				beforeDelete = func() error {
+					if !plan.deadline.IsZero() && !time.Now().Before(plan.deadline) {
+						return errors.New("restore-test became due during sweep")
+					}
+					return p.BeforeDelete()
+				}
+			}
+		}
+		err = s.sweepBatch(ctx, all, &shared, recheck, beforeDelete)
 		for id, plan := range pending {
 			r := results[id]
 			r.Report.Indexes, r.Report.Chunks = shared.Indexes, shared.Chunks
@@ -319,11 +397,13 @@ func (s *Store) maintainBatch(ctx context.Context, requests []Maintenance, dryRu
 func (s *Store) prepareSeries(ctx context.Context, history []*manifest, p Maintenance, drillConflicts bool, validate func(json.RawMessage) error, r *SeriesResult) *pendingSweep {
 	latest, receipt, err := s.seriesState(ctx, history)
 	r.Latest, r.LastTest, r.Err = latest.Info, receipt.TestedAt, err
+	r.TestedBackup = receipt.createdAt
 	if err != nil || latest.ID == "" {
 		return nil
 	}
-	if r.Report.DryRun {
-		r.slots = scheduledSlots(history)
+	r.slots, r.Err = scheduledSlots(history)
+	if r.Err != nil {
+		return nil
 	}
 	if !p.TestOnly && latest.PolicyHash != p.PolicyHash {
 		r.Err = ErrPolicyConflict
@@ -346,14 +426,23 @@ func (s *Store) prepareSeries(ctx context.Context, history []*manifest, p Mainte
 	if due || len(expired) > 0 {
 		var record *testReceipt
 		if !r.Report.DryRun {
+			// checkLocked first deletes the prior restore receipt.
+			if p.Recheck != nil {
+				if err := p.Recheck(); err != nil {
+					r.Err = err
+					return nil
+				}
+			}
 			record = &receipt
 			r.LastTest = time.Time{} // No confirmed receipt until checkLocked succeeds.
+			r.TestedBackup = time.Time{}
 		}
 		if err := s.checkLocked(ctx, latest, due, validate, record); err != nil {
 			r.Err = fmt.Errorf("check replacement %s: %w", latest.ID, err)
 			return nil
 		}
 		r.LastTest = receipt.TestedAt
+		r.TestedBackup = receipt.createdAt
 	} else if !receipt.SweepPending {
 		return nil
 	}
@@ -385,7 +474,7 @@ func (s *Store) checkLocked(ctx context.Context, m manifest, drill bool, validat
 			return err
 		}
 		if receipt != nil {
-			*receipt = testReceipt{Series: m.Series(), Generation: m.ID, TestedAt: time.Now().UTC()}
+			*receipt = testReceipt{Series: m.Series(), Generation: m.ID, TestedAt: time.Now().UTC(), createdAt: m.CreatedAt}
 		}
 	} else if err := s.verifyDisks(ctx, m); err != nil {
 		return err

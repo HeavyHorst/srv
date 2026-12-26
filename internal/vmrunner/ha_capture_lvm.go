@@ -33,7 +33,7 @@ func checkHAPoolFence(dir, target string) error {
 type haPoolReservation struct{ Target, Journal, JobID string }
 
 func (f haPoolReservation) verify(dir string) error {
-	data, err := os.ReadFile(haPoolFence(dir, f.Target))
+	data, err := readBackupFile(haPoolFence(dir, f.Target))
 	want, marshalErr := json.Marshal(f)
 	if err != nil || marshalErr != nil || !bytes.Equal(data, want) {
 		return errors.Join(err, marshalErr, errors.New("HA capture fence changed"))
@@ -46,22 +46,22 @@ func withHAPoolFence(dir, target, journal string, intent *haBackupIntent, use fu
 		return err
 	}
 	path := haPoolFence(dir, target)
-	if err := atomicColdJSON(path, haPoolReservation{target, journal, intent.JobID}, 0600); err != nil {
+	fence := haPoolReservation{target, journal, intent.JobID}
+	if err := atomicColdJSON(path, fence, 0600); err != nil {
 		return err
 	}
 	err := use()
 	if intent.pins != nil {
 		return err // finishHAStream releases the fence under a fresh registry lock.
 	}
-	// Even an aborted cut may have completed teardown. Only the live owner
-	// may release the fence, after durable intent removal or before capture.
+	if intent.Cleared {
+		return errors.Join(err, fence.clear(dir, intent))
+	}
 	if intent.Phase != "reserved" {
-		if _, e := os.Lstat(journal); !errors.Is(e, os.ErrNotExist) {
-			return errors.Join(err, e, errors.New("HA capture fence retained"))
-		}
-		if e := syncDirectory(filepath.Dir(journal)); e != nil {
-			return errors.Join(err, e)
-		}
+		return errors.Join(err, errors.New("HA capture fence retained"))
+	}
+	if e := fence.verify(dir); e != nil {
+		return errors.Join(err, e)
 	}
 	return errors.Join(err, os.Remove(path), syncDirectory(dir))
 }
@@ -120,6 +120,7 @@ func (r blockRegistry) withHACapacity(ctx context.Context, haRoot string, intent
 		if err := checkHACapacity(ctx, haRoot, d.set, disks); err != nil {
 			return err
 		}
+		intent.ReserveBytes = disks[0].remaining
 		journal := filepath.Join(d.dir, "backup-v1.json")
 		started := false
 		pin := func(ctx context.Context) ([]pinnedSnapshot, error) {
@@ -130,6 +131,7 @@ func (r blockRegistry) withHACapacity(ctx context.Context, haRoot string, intent
 			if err := checkHACapacity(ctx, haRoot, d.set, disks); err != nil {
 				return nil, err
 			}
+			intent.ReserveBytes = min(intent.ReserveBytes, disks[0].remaining)
 			for _, disk := range disks {
 				if _, err := haReplicaUUID(ctx, disk.origin, d.set.RequestID); err != nil {
 					return nil, err
@@ -167,23 +169,19 @@ func (r blockRegistry) finishHAStream(ctx context.Context, b *haBackupIntent) er
 		if err := errors.Join(err, verifyHAOrigins(ctx, b.disks)); err != nil {
 			return err
 		}
-		if err := os.Remove(journal); err != nil {
-			return err
-		}
-		if err := syncDirectory(b.guard.dir); err != nil {
-			return err
-		}
-		return errors.Join(os.Remove(haPoolFence(r.dir, fence.Target)), syncDirectory(r.dir))
+		return fence.clear(r.dir, b)
 	})
 }
 
 type haCaptureDisk struct {
-	origin  blockClaim
-	receipt *haBackupOrigin
-	cow     int64
+	origin   blockClaim
+	receipt  *haBackupOrigin
+	cow      int64
+	inactive bool // recovery only: activation-skipped thin snapshot, no mapper
 	// The first disk retains the common pool binding and pre-cut reserve.
-	pool    thinPool
-	reserve int64
+	pool      thinPool
+	reserve   int64
+	remaining int64
 }
 
 // Use a single VG report for both the volume count and the rows. A partial
@@ -346,6 +344,9 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 			disks[i].cow = need
 		}
 	}
+	// Remaining physical headroom after all promised writes, including
+	// the operating margin we require to stay free.
+	disks[0].remaining = free + disks[0].reserve
 	return nil
 }
 
@@ -448,15 +449,36 @@ func (d haCaptureDisk) remove(ctx context.Context, claims blockClaims) error {
 		if err != nil {
 			return err
 		}
-		if err := status.healthy(); err != nil || status.attr[5] != '-' {
+		if d.inactive {
+			if status.attr != inactiveHAThin {
+				return errors.New("inactive HA snapshot changed before removal")
+			}
+		} else if err := status.healthy(); err != nil || status.attr[5] != '-' {
 			return errors.Join(err, errors.New("unsafe or busy HA snapshot"))
 		}
 		snap.Identity = status.identity
 		if err := claims.available(snap); err != nil {
 			return err
 		}
-		vg, _, _ := strings.Cut(snap.Target, "/")
-		selection := fmt.Sprintf("vg_name=%s && lv_name=%s && lv_uuid=%s && origin_uuid=%s && lv_tags={%s,srv.%s} && lv_descendants=[] && lv_device_open=0", vg, o.Snapshot, o.SnapshotUUID, o.UUID, o.Tag, snap.Block.Token)
+		vg, pool, _ := strings.Cut(snap.Target, "/")
+		selection := fmt.Sprintf("vg_name=%s && lv_name=%s && lv_uuid=%s && origin_uuid=%s && lv_tags={%s,srv.%s} && lv_descendants=[]", vg, o.Snapshot, o.SnapshotUUID, o.UUID, o.Tag, snap.Block.Token)
+		if d.inactive {
+			maps, err := haMapperReport(ctx)
+			if err != nil {
+				return err
+			}
+			if err := verifyBackupMapper(maps, d.origin, "L--w", false, ""); err != nil {
+				return err
+			}
+			if err := verifyBackupMapper(maps, snap, "", false, ""); err != nil {
+				return err
+			}
+			// An inactive device has no open count. Require inactivity again
+			// inside LVM's lock, including the exact unopened attr and pool.
+			selection += " && lv_active_locally=0 && lv_attr=" + inactiveHAThin + " && pool_lv=" + pool
+		} else {
+			selection += " && lv_device_open=0"
+		}
 		if _, err := blockCommand(ctx, "lvremove", "-y", "--select", selection); err != nil {
 			return err
 		}
@@ -464,12 +486,16 @@ func (d haCaptureDisk) remove(ctx context.Context, claims blockClaims) error {
 	return nil
 }
 
+func haMapperReport(ctx context.Context) (string, error) {
+	return blockCommand(ctx, "dmsetup", "info", "-c", "--noheadings", "--separator", ":", "-o", "name,uuid,attr")
+}
+
 func verifyHAOrigins(ctx context.Context, disks []haCaptureDisk) error {
 	volumes, err := disks[0].inventory(ctx)
 	if err != nil {
 		return err
 	}
-	report, err := blockCommand(ctx, "dmsetup", "info", "-c", "--noheadings", "--separator", ":", "-o", "name,uuid,attr")
+	report, err := haMapperReport(ctx)
 	if err != nil {
 		return err
 	}

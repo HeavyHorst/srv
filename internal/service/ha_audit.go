@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"regexp"
+	"time"
 
 	"github.com/google/uuid"
 	"srv/internal/store"
@@ -16,6 +17,7 @@ type haAudit struct {
 	actor, origin, action, name, id string
 	generation                      int64
 	reason                          string
+	duration                        time.Duration
 }
 
 var haAuditName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
@@ -34,8 +36,12 @@ func (a *App) logHA(e haAudit) {
 	if e.reason != "ok" {
 		log = a.log.Warn
 	}
-	log("HA audit", "origin", e.origin, "actor", e.actor, "action", e.action,
-		"name", e.name, "operation", e.id, "generation", e.generation, "reason", e.reason)
+	fields := []any{"origin", e.origin, "actor", e.actor, "action", e.action,
+		"name", e.name, "operation", e.id, "generation", e.generation, "reason", e.reason}
+	if e.duration > 0 {
+		fields = append(fields, "duration_ms", e.duration.Milliseconds())
+	}
+	log("HA audit", fields...)
 }
 
 func haErrorReason(err error) string {

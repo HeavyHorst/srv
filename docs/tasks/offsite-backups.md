@@ -115,7 +115,11 @@ exec ssh -T -o BatchMode=yes mysql01-freeze /usr/local/bin/srv-backup-freeze --h
 
 Run `ssh srv backup create mysql01 --store remote --freeze --wait` on the healthy Primary. List attached disks in guest order. srv includes detached volumes in the backup without asking the guest to freeze them. Both replicas must be current and the witness connected. Use the same srv and runner build and the HA-aware guest helper. A legacy hook cannot authorize this operation.
 
-The guest resumes writes before the upload. Allow enough pool space for a complete rewrite and enough bandwidth to read all disks within 30 minutes. Deduplication still applies. The backup timestamp records the disk cut. If publication is unconfirmed, keep the reported ID and follow the [HA recovery procedure](drbd-ha.md#ausfall-und-abbruchmatrix) before retrying. Scheduled HA backups still require a stopped owner. Keep the existing policy unchanged.
+The guest resumes writes before the upload. Allow enough pool space for a complete rewrite and enough bandwidth to read all disks within 30 minutes. Deduplication still applies. The backup timestamp records the disk cut. If publication is unconfirmed, keep the reported ID and follow the [HA recovery procedure](drbd-ha.md#ausfall-und-abbruchmatrix) before retrying.
+
+For scheduled live backups, configure `"freeze": true` and the same `--ha-v1` hook on both data hosts **before enabling HA**. Changing an existing policy or its hook changes the binding and can prevent a switch. Test the manual command first. A stopped owner can confirm an existing live slot, but cannot fill a new one. For a manual backup while stopped, omit `--freeze`. Policies without freeze still require a stopped owner for a new capture. The scheduler never starts or stops a guest.
+
+`stop NAME` interrupts an upload. After a restart, srv checks outstanding publications under the store lock. It never resumes a partial disk stream or removes a stale S3 lock automatically. A confirmed slot follows the VM to its new owner. Restore tests and retention run separately without freezing the guest. A failed drill prevents expiration. In `backup schedule`, compare `tested-backup` (the capture time of the tested generation) with `restore-test` (when the test ran) and `last` (the newest upload).
 
 ## Restore to a new VM
 
@@ -176,7 +180,9 @@ Schedule status and HA monitoring can see a new manifest before its restore test
 
 `ssh srv backup schedule --dry-run` checks replacement data and previews expiration. A scheduled restore test writes and rereads one temporary disk at a time, including the first run. Allow space for the largest disk in the service's temporary directory. The test does not boot a guest. Expiration requires a current successful test and a full check of the replacement. srv retains the newest generation, generations without the matching policy fingerprint and backups of VMs no longer scheduled. Check for retained history after changing policies. `purge` remains a separate administrative decision.
 
-After capture, srv groups maintenance by store. It checks the owner and policy again before expiration and sweeps unused objects once for the batch. If store maintenance fails, srv retries it after 15 minutes or at the next slot, whichever comes first. A maintenance retry in the same slot skips the completed upload.
+For ordinary VMs, srv groups maintenance by store and sweeps unused objects once per batch. For HA, srv locks one VM at a time so a planned handoff cannot overlap a restore test or cleanup. It verifies the runner before cleanup and checks local ownership and policy before each deletion. If store maintenance fails, srv retries it after 15 minutes or at the next slot, whichever comes first. A maintenance retry in the same slot skips the completed upload.
+
+If a running VM requires a maintenance window or a live policy needs a running guest, srv can still test an existing backup. It waits five minutes before checking the same blocked slot again. A change of owner, guest state, policy or slot, or a pending publication journal for this series and store, bypasses that delay.
 
 Migration requires both hosts to agree on the store identity, alias, policy and hooks. Each host uses its own credentials. Only a confirmed migration carries the series forward. A pending migration start grant defers scheduled capture. Restores and names reused after deletion start new series. When retrying a direct migration, repeat the original storage selection, including `--storage` if specified.
 

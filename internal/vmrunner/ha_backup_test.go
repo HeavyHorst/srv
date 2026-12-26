@@ -282,7 +282,8 @@ func TestHACaptureJournal(t *testing.T) {
 			}
 			cleaned := false
 			before := time.Now().UTC()
-			pin := pinnedSnapshot{finish: func() error {
+			reader := haCaptureReader{strings.NewReader(""), make(chan struct{})}
+			pin := pinnedSnapshot{file: reader, finish: func() error {
 				cleaned = true
 				got := read()
 				if mode == "confirmed" {
@@ -295,7 +296,12 @@ func TestHACaptureJournal(t *testing.T) {
 				return nil
 			}}
 			err = intent.releaseCapture(journal, []pinnedSnapshot{pin}, thawErr)
-			if !cleaned || (err == nil) != (mode == "confirmed") {
+			select {
+			case <-reader.closed:
+			default:
+				t.Fatal("snapshot reader retained")
+			}
+			if cleaned != (mode != "unconfirmed") || (err == nil) != (mode == "confirmed") || mode == "unconfirmed" && read().Phase != "capturing" {
 				t.Fatal(cleaned, err)
 			}
 		})

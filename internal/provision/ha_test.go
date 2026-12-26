@@ -103,8 +103,14 @@ func TestHABackupPolicy(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "backup-policies.json"), []byte(freeze), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := haBackupPolicy(path, "scheduled"); err == nil || !strings.Contains(err.Error(), "stopped VM") {
-		t.Fatal("expected a stopped-only policy", err)
+	if _, err := haBackupPolicy(path, "scheduled"); err == nil || !strings.Contains(err.Error(), "--ha-v1") {
+		t.Fatal("accepted a legacy freeze hook", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"remote":{"directory":"/backups","store_id":"14d397c4-8ec1-4391-b0aa-bbfc048179cb","freeze_command":["/bin/freeze","--ha-v1"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if live, err := haBackupPolicy(path, "scheduled"); err != nil || len(live) != 64 || live == hash {
+		t.Fatal("live policy did not get a distinct binding", live, err)
 	}
 }
 

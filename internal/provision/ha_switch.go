@@ -17,6 +17,8 @@ import (
 	"srv/internal/vmrunner"
 )
 
+var verifyHASwitchStore = verifyHABackupPolicy
+
 func (p *Provisioner) CheckHASwitch(ctx context.Context, data []byte, disks []vmrunner.HADisk) error {
 	var c haTarget
 	if err := p.checkHASwitch(ctx, data, disks, &c, nil); err != nil {
@@ -24,19 +26,19 @@ func (p *Provisioner) CheckHASwitch(ctx context.Context, data []byte, disks []vm
 	}
 	// Verify the remote archive before admission. Never hold admissionMu
 	// across remote I/O or depend on the archive after the owner releases.
-	return verifyHABackupPolicy(ctx, c.Name, c.Boot.BackupPolicy)
+	return verifyHASwitchStore(ctx, c.Name, c.Boot.BackupPolicy)
 }
 
-// CheckHATakeover is the read-only preflight for a fresh proof after interruption.
+// CheckHATakeover checks the local policy binding even when the archive is
+// unreachable. Only an interrupted promotion may reuse a published tree.
 func (p *Provisioner) CheckHATakeover(ctx context.Context, op store.HAOperation, data []byte, disks []vmrunner.HADisk) error {
+	if op.Phase == "completed" && op.Step == "standby" || op.Action == "takeover" && op.Phase == "awaiting_proof" {
+		return p.checkHASwitch(ctx, data, disks, &haTarget{}, nil)
+	}
 	if op.Action != "takeover" || op.Phase != "recovery_required" || op.Step != "promoting" {
 		return errors.New("no interrupted HA takeover")
 	}
-	var c haTarget
-	if err := p.checkHAMaterialization(ctx, op, data, disks, &c); err != nil {
-		return err
-	}
-	return verifyHABackupPolicy(ctx, c.Name, c.Boot.BackupPolicy)
+	return p.checkHAMaterialization(ctx, op, data, disks, &haTarget{})
 }
 
 // PrepareHASwitch serializes the final capacity check and the caller's

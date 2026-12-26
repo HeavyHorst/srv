@@ -30,7 +30,7 @@ groups:
         expr: srv_ha_resources{job="srv-ha",reason="backup_recovery"} > 0
         labels: {severity: critical}
         annotations:
-          summary: Verify guest thaw and inspect the local snapshot journal before retrying.
+          summary: Inspect the snapshot journal. Without a thaw receipt, confirm guest exit before cleanup.
       - alert: SrvHABackupAttention
         expr: srv_ha_resources{job="srv-ha",reason=~"backup_due|restore_test_due|maintenance_required|backup_unknown|backup_unconfigured|backup_policy_mismatch|live_guest_required"} > 0
         labels: {severity: warning}
@@ -42,7 +42,12 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: Check the local publication journal and store lock. Do not force an unlock.
-      # Supply the two site-specific series after measuring the target hosts.
+      # Supply site-specific thresholds after measuring the target hosts.
+      - alert: SrvHABackupReserve
+        expr: srv_ha_backup_min_reserve_bytes{job="srv-ha"} < on(job,instance) srv_ha_backup_reserve_bytes
+        labels: {severity: warning}
+        annotations:
+          summary: Check snapshot growth and remaining upload time on the owner.
       - alert: SrvHANoProgress
         expr: (srv_ha_resync_max_idle_seconds{job="srv-ha"} > on(job,instance) srv_ha_idle_limit_seconds) or (srv_ha_operation_max_idle_seconds{job="srv-ha"} > on(job,instance) srv_ha_idle_limit_seconds)
         labels: {severity: warning}

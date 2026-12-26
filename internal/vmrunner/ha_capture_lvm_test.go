@@ -274,7 +274,8 @@ func TestHACaptureConcurrentPools(t *testing.T) {
 			b, disks := captureLVMFixture(t, "thin")
 			d := testDRBD(t, 0)
 			d.live, d.h.Data[0].Pool = true, "fast"
-			d.lvs, d.set.Sizes = d.lvs[:1], d.set.Sizes[:1]
+			d.lvs, d.set.Sizes = d.lvs[:1], []int64{32 << 20} // leave room for DRBD metadata
+			b.Phase, b.Binding.Set = "reserved", d.set
 			b.guard, b.Origins = &d, b.Origins[:1]
 			disk := disks[0]
 			disk.origin.Block.Token = "ha-" + d.set.ResourceID + "-0"

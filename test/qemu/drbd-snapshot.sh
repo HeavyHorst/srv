@@ -14,13 +14,22 @@ else
     echo 'activation { udev_sync=0 udev_rules=0 monitoring=0 }
 backup { backup=0 archive=0 }' >/etc/lvm/lvm.conf
     if grep -qw srv.boot=thin /proc/cmdline; then kind=thin; else kind=thick; fi
+    if [ -e /load-mib ] && [ "$node" = a ]; then
+        test "$(cat /sys/block/vdb/serial)" = srv-test-store
+        modprobe ext4
+        mkdir /bench
+        mount -t ext4 -o discard /dev/vdb /bench
+    fi
     if grep -qw srv.cut=live-return /proc/cmdline; then
         lvm vgchange -ay vg
     else
         vgcreate vg /dev/vda
-        if [ "$kind" = thin ]; then lvcreate --type thin-pool -L 768M -c 64K -n pool vg; fi
+        pool=768M
+        if [ -e /load-mib ] && [ -e /large ]; then pool=106G; fi
+        if [ "$kind" = thin ]; then lvcreate --type thin-pool -L "$pool" -c 64K -n pool vg; fi
         set -- 128M 64M 32M
         if [ -e /large ]; then set -- 16G 64G 20G; fi
+        if [ -e /load-mib ] && [ -e /large ]; then set -- 8G 84G 8G; fi
         i=0
         for size do
             if [ "$kind" = thin ]; then lvcreate -V "$size" -T vg/pool -n d$i
@@ -34,6 +43,7 @@ backup { backup=0 archive=0 }' >/etc/lvm/lvm.conf
 fi
 snap() {
     if [ "$kind" = thin ]; then opt=-K; else opt=-L${2:-16M}; fi
+    if [ "$kind" = thick ] && [ -e /load-mib ] && [ -e /large ]; then opt=-L3G; fi
     origin=vg/d$1
     if [ "$cmd" = partial ] && [ "$1" = 1 ]; then origin=vg/missing-d1; fi
     lvcreate -y -s -pr "$opt" -n s"$1" "$origin" 3>&-
@@ -86,6 +96,19 @@ while read -r cmd; do
             if [ "$cmd" = crash-boot ]; then await PREFIX; else await READY; fi ;;
         accept\ *) echo "$cmd" >&3; await READY ;;
         run\ *) echo "$cmd" >&3 ;;
+        load) total=$(cat /load-mib); loaded=0
+            while [ "$loaded" -lt "$total" ]; do
+                step=$((total-loaded)); if [ "$step" -gt 128 ]; then step=128; fi
+                loaded=$((loaded+step)); echo "load $step" >&3; await "LOADED $loaded"
+            done ;;
+        stats) grep '^cpu ' /proc/stat
+            for i in 0 1 2; do cat /sys/block/drbd$i/stat; done
+            dmsetup status ;;
+        save\ *) /snap-store $cmd 3>&- ;;
+        recover-store) /snap-store restore 3>&-
+            echo stop | /fc --no-api --config-file /restore-a.json >/tmp/restored 2>&1 || { tail /tmp/restored; exit 1; }
+            grep '^SNAP-READY ' /tmp/restored || { tail /tmp/restored; exit 1; }
+            rm /bench/copy0 /bench/copy1 /bench/copy2 ;;
         freeze\ *) echo "$cmd" >&3; await "FROZEN ${cmd#* }" ;;
         thaw\ *) echo "$cmd" >&3; await "THAW ${cmd#* }" ;;
         timeout\ *) await "TIMEOUT ${cmd#* }" ;;

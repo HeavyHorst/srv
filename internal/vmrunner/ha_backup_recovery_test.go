@@ -3,6 +3,9 @@ package vmrunner
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -40,22 +43,147 @@ func TestHABackupRecoveryRPC(t *testing.T) {
 	}
 }
 
+var recoveryIDs = [...]string{captureID, "Snap02" + captureID[6:]}
+
+func backupRecoveryFixture(t *testing.T) (*haBackupIntent, haDRBD, HARequest) {
+	t.Helper()
+	b, disks := captureLVMFixture(t, "thin")
+	d := testDRBD(t, 0)
+	d.h.Data[0].Name, d.h.Data[0].Pool = "owner", "fast"
+	d.h.PortMin, d.h.PortMax, d.h.MinorMax = 7789, 7791, 5
+	q := haCopyFixture()
+	d.set.Sizes, d.set.Topology, d.set.ConfigHash = q.Set.Sizes, d.h.Digest(), strings.Repeat("a", 64)
+	q.Set, q.Action, q.OperationID, q.Generation = d.set, "acquire", uuid.NewString(), 2
+	for i, disk := range disks {
+		token := "ha-" + q.Set.ResourceID + "-" + strconv.Itoa(i)
+		t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INVENTORY"), disk.origin.Block.Token, token))
+		t.Setenv("MAPS", strings.ReplaceAll(os.Getenv("MAPS"), strings.ReplaceAll(disk.origin.Block.Token, "-", "--"), strings.ReplaceAll(token, "-", "--")))
+		d.lvs[i] = haLV{Path: "/dev/vg/srv-" + token, UUID: disk.receipt.UUID, Size: disk.origin.Block.SizeBytes}
+		t.Setenv("STATUS"+strconv.Itoa(i), fmt.Sprintf("%s:%s:%s:srv-%s:%s,srv.%s:thin:Vri-a-tz--:0:67108864:", captureVG, recoveryIDs[i], disk.receipt.UUID, token, disk.receipt.Tag, disk.origin.SnapshotToken))
+	}
+	t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INVENTORY"), "srv.request.test", "srv.request."+q.Set.RequestID))
+	// Keep the origin-only reports and build both single-snapshot reports
+	// as well as the complete set. Each bit denotes one surviving LV.
+	for mask := range 4 {
+		rows := strings.Split(os.Getenv("INVENTORY"), "\n")
+		maps := os.Getenv("MAPS")
+		for i, o := range b.Origins {
+			if mask&(1<<i) == 0 {
+				continue
+			}
+			id := recoveryIDs[i]
+			tags := o.Tag + ",srv." + disks[i].origin.SnapshotToken
+			rows[i] += o.Snapshot
+			rows = append(rows, fmt.Sprintf("%s:2:%s:%s:thin:67108864:Vri-a-tz--:%s:%s:", captureVG, o.Snapshot, id, o.UUID, tags))
+			maps += "\nvg-" + strings.ReplaceAll(o.Snapshot, "-", "--") + ":LVM-" + o.VG + strings.ReplaceAll(id, "-", "") + ":L--r"
+		}
+		t.Setenv("INV"+strconv.Itoa(mask), strings.ReplaceAll(strings.Join(rows, "\n"), ":2:", ":"+strconv.Itoa(len(rows))+":"))
+		t.Setenv("MAPS"+strconv.Itoa(mask), maps)
+	}
+	// Apply only the UUIDs actually selected by the fake lvremove. A single
+	// removal must not make the other snapshot disappear from either report.
+	prefix := `#!/bin/sh
+mask=$PRESENT
+if [ -f "$LOG" ]; then
+    while read -r cmd; do
+        case "$cmd" in
+            *"lv_uuid=` + recoveryIDs[0] + ` "*) mask=$((mask & ~1));;
+            *"lv_uuid=` + recoveryIDs[1] + ` "*) mask=$((mask & ~2));;
+        esac
+    done < "$LOG"
+    case "$mask" in
+        0) INVENTORY=$INV0; MAPS=$MAPS0;;
+        1) INVENTORY=$INV1; MAPS=$MAPS1;;
+        2) INVENTORY=$INV2; MAPS=$MAPS2;;
+    esac
+fi
+case "$*" in
+    *"vg/` + b.Origins[0].Snapshot + `") [ $((mask & 1)) != 0 ] || exit 5; STATUS=$STATUS0;;
+    *"vg/` + b.Origins[1].Snapshot + `") [ $((mask & 2)) != 0 ] || exit 5; STATUS=$STATUS1;;
+esac
+`
+	for _, tool := range []string{"lvs", "dmsetup"} {
+		file := filepath.Join(os.Getenv("PATH"), tool)
+		script, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(prefix+string(script)), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b, d, q
+}
+
+func setRecoveryLVs(t testing.TB, mask int) {
+	t.Helper()
+	t.Setenv("LOG", filepath.Join(t.TempDir(), "log"))
+	t.Setenv("PRESENT", strconv.Itoa(mask))
+	t.Setenv("INVENTORY", os.Getenv("INV"+strconv.Itoa(mask)))
+	t.Setenv("MAPS", os.Getenv("MAPS"+strconv.Itoa(mask)))
+}
+
+// A blocked recovery must preserve both files byte for byte, including
+// the absence of a fence before reservation or after its release.
+func recoveryEvidence(t testing.TB, journal, fence string) map[string]string {
+	t.Helper()
+	files := make(map[string]string)
+	for _, path := range []string{journal, fence} {
+		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[path] = string(data)
+	}
+	return files
+}
+
+func checkRecoveryRemovals(t testing.TB, removed int) string {
+	t.Helper()
+	data, err := os.ReadFile(os.Getenv("LOG"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	log := string(data)
+	for i, id := range recoveryIDs {
+		want := removed >> i & 1
+		if strings.Count(log, "lv_uuid="+id+" ") != want {
+			t.Fatalf("wrong HA snapshot removal count for %s: want %d, log %q", id, want, log)
+		}
+	}
+	if strings.Count(log, "remove ") != bits.OnesCount(uint(removed)) || removed == 0 && log != "" {
+		t.Fatalf("unexpected HA recovery commands: %q", log)
+	}
+	return log
+}
+
+func writeRecoveryOwner(s *Server, b *haBackupIntent, q HARequest, owner HALiveOwner, state string) error {
+	b.Binding, b.Owner = q, owner
+	b.SeriesID, b.ManifestID, b.StoreID = uuid.NewString(), uuid.NewString(), uuid.NewString()
+	b.Started, b.ReserveBytes = time.Now().UTC().Add(-time.Hour), 42<<20
+	if err := os.MkdirAll(s.receiptDir(q.Name), 0700); err != nil {
+		return err
+	}
+	if err := atomicColdJSON(s.haFencePath(q.Name), q.fence(), 0600); err != nil {
+		return err
+	}
+	return s.writeReceipt(startReceipt{StartResultRequest: StartResultRequest{q.Name, q.InstanceID, owner.RequestID, owner.BootID}, State: state, Digest: strings.Repeat("a", 64), PID: owner.PID, Ticks: owner.Ticks, HAResource: q.Set.ResourceID, HAGeneration: q.Generation})
+}
+
 func TestHABackupReconcile(t *testing.T) {
 	for _, mode := range []string{"previous-boot", "streaming", "dead", "live", "reader", "foreign", "mapper", "uuid-missing", "claimed", "fence", "journal", "start-fence", "locked", "removed", "cleared", "reserved",
+		"foreign-second", "unjournaled-second", "removed-mapper",
 		"inactive", "inactive-name", "inactive-id", "inactive-reader", "inactive-claim", "inactive-tag", "inactive-uuid", "inactive-write", "inactive-status", "inactive-no-skip", "inactive-size", "stop", "resolved", "replay", "stale-stop"} {
 		t.Run(mode, func(t *testing.T) {
-			b, disks := captureLVMFixture(t, "thin")
-			d := testDRBD(t, 0)
-			d.h.Data[0].Name, d.h.Data[0].Pool = "owner", "fast"
-			d.h.PortMin, d.h.PortMax, d.h.MinorMax = 7789, 7791, 5
+			b, d, q := backupRecoveryFixture(t)
 			s := NewServer(nil, ServerConfig{JailerBaseDir: d.dir, HA: d.h, HAHost: "owner"})
 			if mode == "stop" || mode == "resolved" {
 				s, _, _ = newRunnerShutdownTestServer(t)
 				s.config.HA, s.config.HAHost = d.h, "owner"
 			}
-			q := haCopyFixture()
-			d.set.Sizes, d.set.Topology, d.set.ConfigHash = q.Set.Sizes, d.h.Digest(), strings.Repeat("a", 64)
-			q.Set, q.Action, q.OperationID, q.Generation = d.set, "acquire", uuid.NewString(), 2
 			must := func(err error) {
 				t.Helper()
 				if err != nil {
@@ -64,8 +192,6 @@ func TestHABackupReconcile(t *testing.T) {
 			}
 			dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
 			must(os.MkdirAll(dir, 0700))
-			must(os.MkdirAll(s.receiptDir(q.Name), 0700))
-			must(atomicColdJSON(s.haFencePath(q.Name), q.fence(), 0600))
 			boot, err := hostBootID()
 			must(err)
 			pid := os.Getpid()
@@ -75,7 +201,7 @@ func TestHABackupReconcile(t *testing.T) {
 			owner, err := ObserveHALiveOwner(uuid.NewString(), boot, pid)
 			must(err)
 			inactive := strings.HasPrefix(mode, "inactive")
-			if mode == "previous-boot" || inactive {
+			if mode == "previous-boot" || mode == "unjournaled-second" || inactive {
 				owner.BootID = uuid.NewString()
 			}
 			if mode == "dead" || mode == "resolved" || mode == "replay" {
@@ -85,34 +211,32 @@ func TestHABackupReconcile(t *testing.T) {
 			if mode == "replay" {
 				state = "closed"
 			}
-			must(s.writeReceipt(startReceipt{StartResultRequest: StartResultRequest{q.Name, q.InstanceID, owner.RequestID, owner.BootID}, State: state, Digest: strings.Repeat("a", 64), PID: owner.PID, Ticks: owner.Ticks, HAResource: q.Set.ResourceID, HAGeneration: q.Generation}))
-			b.Binding, b.Owner = q, owner
-			b.SeriesID, b.ManifestID, b.StoreID = uuid.NewString(), uuid.NewString(), uuid.NewString()
-			b.Started, b.Expires, b.ReserveBytes = time.Now().UTC().Add(-time.Hour), time.Now().UTC().Add(-time.Minute), 42<<20
+			must(writeRecoveryOwner(s, b, q, owner, state))
+			b.Expires = time.Now().UTC().Add(-time.Minute)
 			b.Phase = "cleanup_pending"
 			b.Origins[0].SnapshotUUID = captureID
+			present := 1
 			switch mode {
 			case "previous-boot", "live", "dead", "stop", "resolved", "replay", "inactive":
 				b.Phase = "capturing"
+			case "unjournaled-second":
+				b.Phase, present = "capturing", 3
+			case "foreign-second":
+				b.Origins[1].SnapshotUUID, present = recoveryIDs[1], 3
 			case "streaming":
 				b.Phase = "streaming"
-				b.Origins[1].SnapshotUUID = "Snap02" + captureID[6:]
+				b.Origins[1].SnapshotUUID = recoveryIDs[1]
+			case "removed", "removed-mapper":
+				present = 0
 			case "cleared":
-				b.Cleared = true
+				b.Cleared, present = true, 0
 			case "reserved":
+				present = 0
 				b.Phase, b.Expires, b.Origins[0].SnapshotUUID = "reserved", time.Time{}, ""
 			case "uuid-missing":
 				b.Origins[0].SnapshotUUID = ""
 			case "start-fence":
 				must(os.Remove(s.haFencePath(q.Name)))
-			}
-			for i, disk := range disks {
-				token := "ha-" + q.Set.ResourceID + "-" + strconv.Itoa(i)
-				for _, key := range []string{"INVENTORY", "STATUS"} {
-					t.Setenv(key, strings.ReplaceAll(os.Getenv(key), disk.origin.Block.Token, token))
-				}
-				t.Setenv("MAPS", strings.ReplaceAll(os.Getenv("MAPS"), strings.ReplaceAll(disk.origin.Block.Token, "-", "--"), strings.ReplaceAll(token, "-", "--")))
-				d.lvs[i] = haLV{Path: "/dev/vg/srv-" + token, UUID: disk.receipt.UUID, Size: disk.origin.Block.SizeBytes}
 			}
 			r := haRecord{Request: q, BootID: owner.BootID, Step: "owned", LVs: d.lvs}
 			if mode == "journal" {
@@ -146,18 +270,16 @@ func TestHABackupReconcile(t *testing.T) {
 			if mode == "claimed" || mode == "inactive-claim" {
 				claims["other"] = blockClaim{Name: "other", Identity: "dm/uuid:" + id}
 			}
-			if mode == "mapper" {
-				id += "-foreign"
+			setRecoveryLVs(t, present)
+			switch mode {
+			case "mapper":
+				t.Setenv("MAPS", strings.Replace(os.Getenv("MAPS"), id, id+"-foreign", 1))
+			case "removed-mapper":
+				t.Setenv("MAPS", os.Getenv("MAPS")+"\nrenamed:"+id+"-cow:L--w")
+			case "foreign-second":
+				t.Setenv("STATUS1", strings.Replace(os.Getenv("STATUS1"), recoveryIDs[1], "Snap03"+captureID[6:], 1))
 			}
-			inv := strings.ReplaceAll(os.Getenv("INVENTORY"), "srv.request.test", "srv.request."+q.Set.RequestID)
-			t.Setenv("AFTER", inv)
-			t.Setenv("AFTER_MAPS", os.Getenv("MAPS"))
-			absent := mode == "cleared" || mode == "removed" || mode == "reserved"
-			if !absent {
-				inv = strings.ReplaceAll(inv, ":2:", ":3:")
-				inv = strings.Replace(inv, ":\n", ":"+o.Snapshot+"\n", 1) + "\n" + captureVG + ":3:" + o.Snapshot + ":" + captureID + ":thin:67108864:Vri-a-tz--:" + o.UUID + ":" + o.Tag + ",srv." + disks[0].origin.SnapshotToken + ":"
-				t.Setenv("MAPS", os.Getenv("MAPS")+"\nvg-"+strings.ReplaceAll(o.Snapshot, "-", "--")+":"+id+":L--r")
-			}
+			inv := os.Getenv("INVENTORY")
 			if mode == "reader" {
 				inv = strings.Replace(inv, "Vri-a-tz--", "Vri-aotz--", 1)
 			}
@@ -165,8 +287,8 @@ func TestHABackupReconcile(t *testing.T) {
 				inv = strings.Replace(inv, captureID, "Snap03"+captureID[6:], 1)
 			}
 			if inactive {
-				maps, attr := os.Getenv("AFTER_MAPS"), "Vri---tz-k"
-				status := os.Getenv("STATUS")
+				maps, attr := os.Getenv("MAPS0"), "Vri---tz-k"
+				status := os.Getenv("STATUS0")
 				switch mode {
 				case "inactive-name":
 					maps += "\nvg-" + strings.ReplaceAll(o.Snapshot, "-", "--") + ":foreign:L--r"
@@ -190,15 +312,9 @@ func TestHABackupReconcile(t *testing.T) {
 					status = strings.Replace(status, "Vri-a-tz--:0:", attr+"::", 1)
 				}
 				t.Setenv("MAPS", maps)
-				t.Setenv("STATUS", status)
+				t.Setenv("STATUS0", status)
 			}
 			t.Setenv("INVENTORY", inv)
-			for _, tool := range []string{"lvs", "dmsetup"} {
-				file := filepath.Join(os.Getenv("PATH"), tool)
-				script, err := os.ReadFile(file)
-				must(err)
-				must(os.WriteFile(file, []byte("#!/bin/sh\nif [ -f \"$LOG\" ]; then INVENTORY=$AFTER; MAPS=$AFTER_MAPS; fi\n"+string(script)), 0700))
-			}
 			ctx := t.Context()
 			lock, err := lockHADir(ctx, dir)
 			must(err)
@@ -253,28 +369,31 @@ func TestHABackupReconcile(t *testing.T) {
 			if mode == "stale-stop" {
 				stopped = &startReceipt{StartResultRequest: StartResultRequest{q.Name, q.InstanceID, uuid.NewString(), boot}, State: "closed", PID: pid, Ticks: owner.Ticks, HAResource: q.Set.ResourceID, HAGeneration: q.Generation}
 			}
-			ok := absent || mode == "streaming" || mode == "previous-boot" || mode == "dead" || mode == "inactive" || mode == "stop" || mode == "resolved" || mode == "replay"
+			ok := mode == "cleared" || mode == "removed" || mode == "reserved" || mode == "streaming" || mode == "previous-boot" || mode == "dead" || mode == "inactive" || mode == "stop" || mode == "resolved" || mode == "replay"
+			fence := haPoolFence(registry.dir, target)
+			var want map[string]string
+			if !ok {
+				want = recoveryEvidence(t, path, fence)
+				if len(want) != 2 {
+					t.Fatal("missing HA recovery journal or fence before replay")
+				}
+			}
 			for range 2 {
 				err := s.reconcileBackup(ctx, dir, stopped)
 				if (err == nil) != ok || mode == "locked" && !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatal(err)
 				}
-				for _, file := range []string{path, haPoolFence(registry.dir, target)} {
-					if _, err := os.Stat(file); os.IsNotExist(err) != ok {
-						t.Fatal(file, err)
-					}
+				if !maps.Equal(recoveryEvidence(t, path, fence), want) {
+					t.Fatal("unexpected HA recovery journal or fence after replay")
 				}
 			}
-			log, _ := os.ReadFile(os.Getenv("LOG"))
-			if ok && !absent {
-				if strings.Count(string(log), "remove ") != 1 || !strings.Contains(string(log), "lv_uuid="+captureID) {
-					t.Fatal(string(log))
-				}
-				if inactive && !strings.Contains(string(log), "lv_active_locally=0 && lv_attr=Vri---tz-k && pool_lv=thin") {
-					t.Fatal(string(log))
-				}
-			} else if len(log) != 0 {
-				t.Fatal(string(log))
+			removed := 0
+			if ok {
+				removed = present
+			}
+			log := checkRecoveryRemovals(t, removed)
+			if mode == "inactive" && !strings.Contains(log, "lv_active_locally=0 && lv_attr=Vri---tz-k && pool_lv=thin") {
+				t.Fatal(log)
 			}
 		})
 	}

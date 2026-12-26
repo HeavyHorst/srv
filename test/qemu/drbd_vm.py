@@ -36,8 +36,13 @@ def prepare(args, base, root, libraries):
                        env={**os.environ, 'CGO_ENABLED': '0'}, check=True)
         if args.snapshot_large:
             (root / 'large').touch()
+        if args.snapshot_load:
+            subprocess.run(['go', 'build', '-o', root / 'snap-store', Path(__file__).with_name('drbd_snap_store.go')],
+                           env={**os.environ, 'CGO_ENABLED': '0'}, check=True)
+            (root / 'load-mib').write_text(str(8 if args.snapshot_load == 'smoke' else int(args.snapshot_load)*1024))
     subprocess.run(['mkfs.ext4', '-q', '-F', '-d', inner, root / 'runner.img', '16M'], check=True)
-    subprocess.run(['mkfs.ext4', '-q', '-F', '-d', inner, root / 'root.img', '64M'], check=True)
+    large_load = args.snapshot_load and args.snapshot_large
+    subprocess.run(['mkfs.ext4', '-q', '-F', '-d', inner, root / 'root.img', '256M' if large_load else '64M'], check=True)
     subprocess.run(['mkfs.ext4', '-q', '-F', root / 'data.img', '32M'], check=True)
     for node in ('a', 'b'):
         layouts = {'image': ['/disk/root.img'], 'direct': ['/dev/drbd0', '/dev/drbd1']}
@@ -55,13 +60,15 @@ def prepare(args, base, root, libraries):
                            for i, (name, path) in enumerate(zip(('rootfs', 'data'), paths))],
             }
             if args.live_snapshot and layout == 'direct':
+                if large_load:
+                    config['boot-source']['boot_args'] += ' snap.large=1'
                 if args.snapshot_faults:
                     config['boot-source']['boot_args'] += ' snap.extra=1'
                 for drive in config['drives']:
                     drive['io_engine'] = 'Async'
                 (root / f'direct-{node}.json').write_text(json.dumps(config))
                 for i, drive in enumerate(config['drives']):
-                    drive['path_on_host'] = f'/tmp/copy{i}'
+                    drive['path_on_host'] = ('/bench' if args.snapshot_load else '/tmp') + f'/copy{i}'
                 (root / f'restore-{node}.json').write_text(json.dumps(config))
                 continue
             (root / f'{layout}-{node}.json').write_text(json.dumps(config))

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash/crc64"
 	"io"
+	mrand "math/rand/v2"
 	"os"
 	"os/exec"
 	"slices"
@@ -85,7 +86,7 @@ type position struct {
 // Never rewrite a sector containing an earlier acknowledged transaction.
 type sector [512]byte
 
-const journalBytes = 32 << 20
+var journalBytes int64 = 32 << 20
 
 var crc = crc64.MakeTable(crc64.ECMA)
 
@@ -107,7 +108,7 @@ func recoverRows(db *sqlite, raw *os.File, crash bool, input *bufio.Scanner) pos
 	db.send(`CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY, token TEXT NOT NULL);
 SELECT seq,token FROM journal ORDER BY seq;`)
 	last := position{0, "empty"}
-	// The pilot reserves the first 32 MiB of the RAW disk for the journal.
+	// The RAW journal precedes the random-write area on both original and restore.
 	r := bufio.NewReaderSize(io.LimitReader(raw, journalBytes), 128<<10)
 	var tail position
 	for line := db.next(); line != "done"; line = db.next() {
@@ -171,7 +172,7 @@ SELECT seq,token FROM journal ORDER BY seq;`)
 	return last
 }
 
-func commit(db *sqlite, raw *os.File, seq int64) position {
+func commit(db *sqlite, raw *os.File, seq int64, blocks int64) position {
 	if seq > journalBytes/int64(len(sector{})) {
 		panic("RAW journal full")
 	}
@@ -181,11 +182,30 @@ func commit(db *sqlite, raw *os.File, seq int64) position {
 	start := time.Now()
 	db.send(fmt.Sprintf("INSERT INTO journal VALUES(%d,'%s');", seq, p.token))
 	db.expect("done")
+	var fsync time.Duration
+	if blocks > 0 {
+		// The external ACK token determines both offset and payload for restore.
+		var block [4096]byte
+		var seed [32]byte
+		copy(seed[:], token[:])
+		_, err := io.ReadFull(mrand.NewChaCha8(seed), block[:])
+		must(err)
+		offset := int64(binary.LittleEndian.Uint64(token[:]) % uint64(blocks))
+		_, err = raw.WriteAt(block[:], journalBytes+offset*4096)
+		must(err)
+		t := time.Now()
+		must(raw.Sync())
+		fsync = time.Since(t)
+	}
 	p.write(raw, p.record())
 	elapsed := time.Since(start)
 	var now unix.Timespec
 	must(unix.ClockGettime(unix.CLOCK_MONOTONIC, &now))
-	fmt.Printf("SNAP-ACK %d %s %d %d\n", seq, p.token, elapsed.Microseconds(), now.Nano()/1000)
+	if blocks > 0 {
+		fmt.Printf("SNAP-ACK %d %s %d %d %d\n", seq, p.token, elapsed.Microseconds(), now.Nano()/1000, fsync.Nanoseconds())
+	} else {
+		fmt.Printf("SNAP-ACK %d %s %d %d\n", seq, p.token, elapsed.Microseconds(), now.Nano()/1000)
+	}
 	return p
 }
 
@@ -258,6 +278,9 @@ func main() {
 	must(unix.Mount("proc", "/proc", "proc", 0, ""))
 	cmdline, err := os.ReadFile("/proc/cmdline")
 	must(err)
+	if slices.Contains(strings.Fields(string(cmdline)), "snap.large=1") {
+		journalBytes = 512 << 20
+	}
 	root, err := os.Open("/")
 	must(err)
 	disk, err := os.Open("/dev/vda")
@@ -279,11 +302,29 @@ func main() {
 	}()
 	var ticks <-chan time.Time
 	var interval time.Duration
+	var blocks int64
+	fill := mrand.NewChaCha8([32]byte{1})
 	for {
 		select {
 		case cmd := <-commands:
 			arg, value, _ := strings.Cut(cmd, " ")
 			switch arg {
+			case "load":
+				mib, err := strconv.Atoi(value)
+				must(err)
+				if ticks != nil || mib < 1 || mib > 128 {
+					panic("invalid load")
+				}
+				buf := make([]byte, 1<<20)
+				for range mib {
+					_, err = io.ReadFull(fill, buf)
+					must(err)
+					_, err = raw.WriteAt(buf, journalBytes+blocks*4096)
+					must(err)
+					blocks += 256
+				}
+				must(raw.Sync())
+				fmt.Println("SNAP-LOADED", blocks/256)
 			case "run":
 				ms, err := strconv.ParseUint(value, 10, 32)
 				must(err)
@@ -309,7 +350,7 @@ func main() {
 				panic("unknown command: " + cmd)
 			}
 		case <-ticks:
-			last = commit(db, raw, last.seq+1)
+			last = commit(db, raw, last.seq+1, blocks)
 			ticks = time.After(interval)
 		}
 	}

@@ -77,9 +77,13 @@ type haBackupIntent struct {
 	pins         []pinnedSnapshot // transferred to the stream only after confirmed thaw
 }
 
+func (b *haBackupIntent) snapshotNameTag(i int) (string, string) {
+	return fmt.Sprintf("srv-backup-%s-%d", b.JobID, i), "srv.backup." + b.JobID
+}
+
 func (b *haBackupIntent) addOrigin(i int, vg, id string) {
-	name := fmt.Sprintf("srv-backup-%s-%d", b.JobID, i)
-	b.Origins = append(b.Origins, haBackupOrigin{VG: vg, UUID: id, Snapshot: name, Tag: "srv.backup." + b.JobID})
+	name, tag := b.snapshotNameTag(i)
+	b.Origins = append(b.Origins, haBackupOrigin{VG: vg, UUID: id, Snapshot: name, Tag: tag})
 }
 
 // The resource and name locks cover the entire request. A leftover reserved
@@ -144,8 +148,9 @@ func (s *Server) decodeBackup(dir string, data []byte, old *haBackupIntent) erro
 	}
 	seen := make(map[string]bool)
 	for i, origin := range old.Origins {
+		name, tag := old.snapshotNameTag(i)
 		if origin.SnapshotUUID != "" && (old.Phase == "reserved" || !haLVMID.MatchString(origin.SnapshotUUID) || seen[origin.SnapshotUUID] || origin.SnapshotUUID == origin.UUID || i > 0 && old.Origins[i-1].SnapshotUUID == "") ||
-			old.Phase == "streaming" && origin.SnapshotUUID == "" || seen[origin.UUID] || origin.VG != old.Origins[0].VG || len(origin.VG) != 32 || !haLVMID.MatchString(origin.UUID) || origin.Tag != "srv.backup."+old.JobID || origin.Snapshot != fmt.Sprintf("srv-backup-%s-%d", old.JobID, i) {
+			old.Phase == "streaming" && origin.SnapshotUUID == "" || seen[origin.UUID] || origin.VG != old.Origins[0].VG || len(origin.VG) != 32 || !haLVMID.MatchString(origin.UUID) || origin.Tag != tag || origin.Snapshot != name {
 			return errors.New("invalid HA backup origin receipt")
 		}
 		seen[origin.UUID], seen[origin.SnapshotUUID] = true, true

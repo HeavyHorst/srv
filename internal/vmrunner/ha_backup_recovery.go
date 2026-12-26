@@ -182,23 +182,9 @@ func (s *Server) reconcileBackup(ctx context.Context, dir string, stopped *start
 	}
 	return registry.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		pool := s.config.HA.Data[q.Set.Source].Pool
-		disks := make([]haCaptureDisk, len(r.LVs))
-		for i, lv := range r.LVs {
-			c, err := haReplicaClaim(p, pool, q.Set, i)
-			if err != nil {
-				return err
-			}
-			o := &b.Origins[i]
-			minimum, err := haReplicaSize(q.Set.Sizes[i], 1)
-			if err != nil || lv.Size < minimum || lv.UUID != o.UUID || lv.Path != "/dev/"+c.lv() {
-				return errors.New("HA backup replica changed")
-			}
-			c.Identity = "dm/uuid:LVM-" + o.VG + strings.ReplaceAll(o.UUID, "-", "")
-			c.Block.SizeBytes, c.SnapshotToken = lv.Size, strings.TrimPrefix(o.Snapshot, "srv-")
-			if err := claims.available(c); err != nil {
-				return err
-			}
-			disks[i] = haCaptureDisk{origin: c, receipt: o}
+		disks, err := b.bindReplicas(p, claims, pool, r.LVs)
+		if err != nil {
+			return err
 		}
 		f := haPoolReservation{disks[0].origin.Target, path, b.JobID}
 		_, stat := os.Lstat(haPoolFence(registry.dir, f.Target))
@@ -348,9 +334,16 @@ func (b *haBackupIntent) cleanupLVs(ctx context.Context, disks []haCaptureDisk, 
 	return verifyHAOrigins(ctx, disks)
 }
 
+func (c blockClaim) mapperName() string {
+	return strings.ReplaceAll(strings.ReplaceAll(c.lv(), "-", "--"), "/", "-")
+}
+
 func verifyBackupMapper(report string, c blockClaim, attr string, classic bool, suffix string) error {
-	name := strings.ReplaceAll(strings.ReplaceAll(c.lv(), "-", "--"), "/", "-")
+	name := c.mapperName()
 	id := strings.TrimPrefix(c.Identity, "dm/uuid:")
+	if id == "" && (attr != "" || classic) {
+		return errors.New("missing HA mapper identity")
+	}
 	found, internal := false, false
 	for row := range strings.Lines(report) {
 		n, rest, _ := strings.Cut(strings.TrimSpace(row), ":")
@@ -362,7 +355,7 @@ func verifyBackupMapper(report string, c blockClaim, attr string, classic bool, 
 			found = true
 		case classic && n == name+suffix && u == id+suffix && a == "L--w" && !internal:
 			internal = true
-		case n == name || strings.HasPrefix(n, name+"-") || strings.HasPrefix(u, id):
+		case n == name || strings.HasPrefix(n, name+"-") || id != "" && strings.HasPrefix(u, id):
 			return errors.New("unexpected HA backup mapper")
 		}
 	}

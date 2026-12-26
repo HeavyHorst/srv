@@ -25,6 +25,15 @@ class MutationAuditTest(unittest.TestCase):
         skipped = [("skip", "TestGuard/tap", "")] + self.passed[1:]
         self.assertIsNotNone(self.check(self.start + skipped, baseline=True))
 
+    def test_hegel_requires_failure_not_trace(self):
+        trace = ("output", "TestGuard/tap", "Draw 1: invalid proof committed\n")
+        self.assertIsNotNone(self.check(self.start + [trace] + self.failed))
+        for prefix in ("failure", "failure in worker 2"):
+            failure = ("output", "TestGuard/tap", f"{prefix}: invalid proof committed\n")
+            self.assertIsNone(self.check(self.start + [trace, failure] + self.failed))
+            unrelated = ("output", "TestGuard/tap", "failure in worker 1: store unavailable\n")
+            self.assertIsNotNone(self.check(self.start + [failure, unrelated] + self.failed))
+
     def test_failure_requires_only_the_target_assertion(self):
         self.assertIsNone(self.check(self.start + [self.assertion] + self.failed))
         unrelated = ("output", "TestGuard/tap", "cleanup_test.go:42: database unavailable")

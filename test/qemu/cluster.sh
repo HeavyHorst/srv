@@ -218,7 +218,7 @@ EOF
     else
         # Activate origins, respecting the skip flag on inactive thin parents.
         lvm vgchange -ay vg
-        if [ "$transport" = directory ] && [ "$1" = b ]; then
+        if [ "$transport" = directory ] && [ "$1" = b ] && [ "${maintenance:-}" != maintenance ]; then
             # Before the runner starts, prove the same journalled snapshot
             # survived in LVM but not in the new kernel's device mappings.
             read -r snap uuid </disk/thin-cut
@@ -326,10 +326,26 @@ origin_lv() {
         awk -v size="$1" '$1 ~ /^srv-/ && $2 == size && NF == 2 {print $1}')
     test -b "/dev/vg/$lv"
 }
-if [ -f /restore-mode ]; then . /ha-disks.sh; fi
+if [ -f /restore-mode ]; then
+    . /ha-disks.sh
+    . /ha-exhaust.sh
+fi
 while read -r action; do
     case "$action" in
+        ha-hash-cut) ha_hash_cut ;;
+        ha-disks\ cut)
+            rm /run/lvremove
+            test "$(wc -l </run/cut-hashes)" = 3
+            cat /run/cut-hashes ;;
         ha-disks\ *) ha_disks ${action#* } ;;
+        ha-stream-exhaust\ *) ha_stream_exhaust "${action#* }" ;;
+        ha-publication\ *)
+            grep -Fq "\"id\":\"${action#* }\"" /disk/data/state/ha-publish-*.json
+            cp /disk/data/state/ha-publish-*.json /run/pending-publication ;;
+        ha-publication-blocked) cmp /run/pending-publication /disk/data/state/ha-publish-*.json ;;
+        ha-publication-resolved)
+            timeout 30 sh -ec 'while [ -e "$1" ]; do sleep .1; done' sh /disk/data/state/ha-publish-*.json
+            test -z "$(find /disk/data/state -name 'ha-publish-*.json')" ;;
         mark-archive)
             # The first sector precedes the ext4 superblock. No guest has this LV attached.
             origin_lv $((24 << 20))
@@ -528,13 +544,19 @@ EOF
                 grep -q "^exists device .* volume:$volume .* disk:UpToDate .* quorum:yes" /run/data-state
                 grep -q "^exists peer-device .* peer-node-id:1 .* volume:$volume replication:Established peer-disk:UpToDate " /run/data-state
             done ;;
-        ha-witness-ready\ *)
+        ha-witness-ready\ *|ha-stream-reconnected\ *)
             args=${action#* }
+            count=2
+            state=Diskless
+            if [ "${action%% *}" = ha-stream-reconnected ]; then
+                count=3
+                if [ "${args#* }" != 2 ]; then state=UpToDate; fi
+            fi
             timeout 15 sh -ec '
                 until drbdsetup events2 --now "$1" >/run/witness-state &&
-                    [ "$(grep -c "^exists peer-device .* peer-node-id:$2 .* replication:Established peer-disk:Diskless " /run/witness-state)" = 2 ]; do
+                    [ "$(grep -c "^exists peer-device .* peer-node-id:$2 .* replication:Established peer-disk:$3 " /run/witness-state)" = "$4" ]; do
                     sleep .1
-                done' sh "${args% *}" "${args#* }" ;;
+                done' sh "${args% *}" "${args#* }" "$state" "$count" ;;
         ha-live-unthrottle\ *)
             args=${action#* }
             drbdsetup peer-device-options "${args% *}" "${args#* }" 0 --resync-rate=32M ;;
@@ -794,10 +816,19 @@ EOF
             if [ "${action%% *}" = ha-stream-during ]; then
                 grep -q '"Phase":"streaming"' "$intent"
             fi ;;
+        ha-stream-pressure\ *)
+            # A foreign thin promise consumes the remaining rewrite budget
+            # without allocating guest blocks or forcing real I/O errors.
+            intent=/disk/data/jailer/.ha-v1/${action#* }/backup-v1.json
+            grep -q '"Phase":"streaming"' "$intent"
+            lvcreate -y -V 768M -T vg/pool -n pressure
+            timeout 15 sh -ec 'while [ -e "$1" ]; do sleep .05; done' sh "$intent"
+            lvremove -fy vg/pressure ;;
         ha-live-clean\ *|ha-stop-clean\ *)
             args=${action#* }
             # A failed upload closes the stream before runner cleanup completes.
             timeout 15 sh -ec 'while [ -e "$1" ]; do sleep .05; done' sh "/disk/data/jailer/.ha-v1/${args%% *}/backup-v1.json"
+            test -z "$(find /var/lib/srv-block -name 'ha-capture-*.json')"
             capture_inventory >/run/ha-after
             cmp /run/ha-before /run/ha-after
             if [ "${action%% *}" = ha-live-clean ]; then
@@ -822,7 +853,10 @@ EOF
                     dump= ;;
                 ha-witness-store\ *)
                     settings="$settings\"freeze_command\":[\"/bin/sh\",\"-c\",\"touch /run/unexpected-freeze\",\"--ha-v1\"],"
-                    dump=',"dump_command":["/bin/touch","/run/unexpected-dump"]' ;;
+                    # The restore matrix binds a disk-only policy. Adding a dump
+                    # would change its hash before the runner can check DRBD.
+                    dump=
+                    if [ ! -f /restore-mode ]; then dump=',"dump_command":["/bin/touch","/run/unexpected-dump"]'; fi ;;
                 full-store\ *) settings="$settings\"image_mode\":\"full\"," ;;
             esac
             case "$transport" in

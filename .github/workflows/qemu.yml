@@ -60,7 +60,12 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        suite: [backup, lifecycle, orb-cold, cluster, drbd-vm, ha-cluster, ha-restore]
+        suite: [backup, lifecycle, orb-cold, cluster, drbd-vm, ha-cluster]
+        include:
+          - suite: ha-restore
+            live: 0
+          - suite: ha-restore
+            live: 1
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,6 +82,7 @@ jobs:
           fc=/opt/srv-ci/$(cat contrib/firecracker/revision)-x86_64
           (cd "$fc" && sha256sum -c SHA256SUMS)
           if [[ '${{ matrix.suite }}' == ha-restore ]]; then
+            export SRV_HA_LIVE_POLICY='${{ matrix.live }}'
             for store in directory ssh s3; do
               SRV_HA_RESTORE="$store" python3 test/qemu/run.py ha-cluster --kernel "$kernel" \
                 --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs "logs/$store" \
@@ -94,6 +100,15 @@ jobs:
           if [[ '${{ matrix.suite }}' == drbd-vm ]]; then
             python3 test/qemu/run.py drbd-runner --init-stress 3 --kernel "$kernel" \
               --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs/init-stress
+            for check in load faults; do
+              case "$check" in
+                load) extra=(--snapshot-load smoke) ;;
+                faults) extra=(--snapshot-faults primary) ;;
+              esac
+              python3 test/qemu/run.py drbd-vm "${extra[@]}" --kernel "$kernel" \
+                --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs "logs/snapshot-$check" \
+                --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141
+            done
           fi
           if [[ '${{ matrix.suite }}' == ha-cluster ]]; then
             for direction in a-b b-a; do
@@ -118,7 +133,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: qemu-${{ matrix.suite }}-serial-logs
+          name: qemu-${{ matrix.suite }}-${{ strategy.job-index }}-serial-logs
           path: logs/
 
   release-gate:

@@ -4,8 +4,10 @@ from pathlib import Path
 import hashlib
 import json
 import math
+import queue
 import re
 import shutil
+import subprocess
 import threading
 import time
 
@@ -59,9 +61,78 @@ def dist(values):
     return [round(vals[math.ceil(len(vals)*q)-1], 2) for q in (.5, .95, .99, 1)]
 
 
-def bench(a, b, source, sizes, cycles, label, interval):
+def counters(a, live=False):
+    lines = call(a, 'stats').splitlines()
+    cpu = list(map(int, next(x for x in lines if x.startswith('cpu ')).split()[1:9]))
+    disks = [list(map(int, x.split())) for x in lines if re.fullmatch(r'[0-9 ]+', x)]
+    require(len(disks) == 3, lines)
+    snapshots = [x for x in lines if re.match(r'vg-s[012]: ', x)]
+    require(len(snapshots) == (3 if live else 0) and not any('Invalid' in x for x in snapshots), lines)
+    return sum(cpu), cpu[3]+cpu[4], *(sum(d[i] for d in disks) for i in (0, 3, 4, 7))
+
+
+def usage(a, before, live=False):
+    total, idle, reads, read_ms, writes, write_ms = [y-x for x, y in zip(before, counters(a, live))]
+    return dict(cpu_pct=round(100*(total-idle)/total, 2) if total else None,
+                reads=reads, drbd_read_ms=round(read_ms/reads, 3) if reads else None,
+                writes=writes, drbd_write_ms=round(write_ms/writes, 3) if writes else None)
+
+
+def store_call(a, cmd, timeout):
+    # Timestamp progress as it arrives, not when the shell finishes cleanup.
+    a.advance(cmd)
+    while True:
+        try:
+            line = a.lines.get(timeout=timeout)
+        except queue.Empty:
+            raise RuntimeError(('store stalled', cmd)) from None
+        require(line not in (None, 'SRV-FAIL'), cmd)
+        if line == 'DONE '+cmd:
+            return
+        yield time.monotonic_ns(), line
+
+
+def save_store(a, sizes, live):
+    before = counters(a, live)
+    cmd = ('save live ' if live else 'save stopped ')+sizes
+    start = time.monotonic_ns()
+    result = list(store_call(a, cmd, 35))
+    end = time.monotonic_ns()
+    require(result and result[-1][1] == 'STORE-SAVED', result[-5:])
+    stats = usage(a, before, live)
+    stats['MiB/s'] = round(sum(map(int, sizes.split()))/2048*1e9/(end-start), 2)
+    stats['read'] = start, end
+    # Large streams report every 128 MiB. Exclude command startup and publication
+    # from the overlap proof; small smoke disks may emit no progress at all.
+    progress = [t for t, line in result if line.startswith('STORE save ')]
+    if live and len(progress) >= 2:
+        stats['stream'] = progress[0], progress[-1]
+    return stats
+
+
+def recover_store(a, rows, seq, token):
+    digest = hashlib.sha256()
+    for _, row in rows[:seq]:
+        digest.update(row[2].encode())
+    start = time.monotonic_ns()
+    markers = [(t, line) for t, line in store_call(a, 'recover-store', 900)
+               if line.startswith(('STORE-', 'SNAP-READY '))]
+    end = time.monotonic_ns()
+    require([line for _, line in markers] == [f'STORE-ACKS {digest.hexdigest()}', 'STORE-VERIFIED',
+                                             'STORE-RESTORED', f'SNAP-READY {seq} {token}'], markers)
+    _, verified, purged, ready = [t for t, _ in markers]
+    print('RESTORE', markers[-1][1], 'seconds', round((verified-start+ready-purged)/1e9, 3),
+          'verify_inclusive_s', round((verified-start)/1e9, 3), 'boot_s', round((ready-purged)/1e9, 3),
+          'purge_s', round((purged-verified)/1e9, 3), 'unlink_s', round((end-ready)/1e9, 3), flush=True)
+
+
+def bench(a, b, source, sizes, cycles, label, interval, load, endurance):
     from concurrent.futures import ThreadPoolExecutor
     require(call(a, 'boot').splitlines()[-1] == 'SNAP-READY 0 empty', label)
+    if load:
+        mib = 8 if load == 'smoke' else int(load)*1024
+        require(call(a, 'load').endswith(f'SNAP-LOADED {mib}'), label)
+        before = counters(a)
     rows, samples = [], []
     ready, done = threading.Event(), threading.Event()
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -69,10 +140,16 @@ def bench(a, b, source, sizes, cycles, label, interval):
         try:
             require(ready.wait(5), 'observer not ready')
             call(a, f'run {interval}')
-            time.sleep(2)
+            time.sleep(5 if load else 2)
+            if load:
+                print(label, 'baseline', usage(a, before), flush=True)
+                before = counters(a)
             baseline = len(rows)
             require(baseline >= 2, 'missing external ACKs')
-            measure(a, b, source, sizes, cycles, label, rows, samples)
+            copies = 1 if load and load != 'smoke' and not endurance else min(5, cycles)
+            measure(a, b, source, sizes, cycles, label, rows, samples, load, copies if sizes else 0)
+            if load:
+                print(label, 'series', usage(a, before), flush=True)
             call(a, 'stop')
             drain(a.acks)
         finally:
@@ -81,6 +158,16 @@ def bench(a, b, source, sizes, cycles, label, interval):
     with a.acks.with_suffix('.timings.log').open('w') as f:
         json.dump(dict(label=label, baseline=baseline, samples=samples, rows=rows), f)
     require([int(row[1]) for _, row in rows] == list(range(1, len(rows)+1)), 'ACK gap or duplicate')
+    if load:
+        for name, batch in [('baseline', rows[:baseline]), ('series', rows[baseline:])]:
+            print(label, name, 'fsync_ms', dist(int(row[5])/1e6 for _, row in batch),
+                  'ack_ms', dist((y[0]-x[0])/1e6 for x, y in zip(batch, batch[1:])), flush=True)
+    # A stopped guest has no write interval. One control per backend and fill suffices.
+    stopped = False
+    if load and (interval == 0 or endurance or load == 'smoke'):
+        print(label, 'stopped', save_store(a, sizes, False), flush=True)
+        recover_store(a, rows, len(rows), rows[-1][1][2])
+        stopped = True
     gaps = [y[0]-x[0] for x, y in zip(rows, rows[1:])]
     guest = [(int(y[1][4])-int(x[1][4]))/1000 for x, y in zip(rows, rows[1:])]
     cuts = [gaps[s['seq']-1]/1e6 for s in samples]
@@ -92,13 +179,15 @@ def bench(a, b, source, sizes, cycles, label, interval):
             print(label, phase, 'ms', dist((y-x)/1e6 for x, y in spans), 'ack_ms', dist(g/1e6 for g in peaks))
     def rate(batch):
         return round((len(batch)-1)*1e9/(batch[-1][0]-batch[0][0]), 2)
-    print('RESULT', label, len(rows), 'cut_ack', dist(cuts), 'restores', sum('read' in s for s in samples),
+    restored = sum('restored' in s for s in samples)
+    print('RESULT', label, len(rows), 'cut_ack', dist(cuts), 'restores', restored,
           'guest_ms', dist(guest), 'external_ms', dist(g/1e6 for g in gaps),
           'tx/s baseline,series', rate(rows[:baseline]), rate(rows[baseline-1:]),
           'max_ns', max(gaps), 'gaps_at_least_1s', sum(g >= 10**9 for g in gaps), flush=True)
+    return restored, stopped
 
 
-def measure(a, b, source, sizes, cycles, label, rows, samples):
+def measure(a, b, source, sizes, cycles, label, rows, samples, load, copies):
     def latest():
         row = rows[-1][1]
         return int(row[1]), row[2]
@@ -109,7 +198,6 @@ def measure(a, b, source, sizes, cycles, label, rows, samples):
             require(time.monotonic() < deadline, ('no ACK after', boundary))
             time.sleep(.001)
 
-    restored = 0
     for i in range(cycles):
         require(healthy(call(a, 'status')) and healthy(call(b, 'status')), 'unsynchronized')
         start = time.monotonic_ns()
@@ -121,30 +209,50 @@ def measure(a, b, source, sizes, cycles, label, rows, samples):
         end = time.monotonic_ns()
         sample = dict(seq=seq, freeze=(start, end))
         follow(end)
-        copy = sizes and restored < 5
-        if copy:
-            start = time.monotonic_ns()
-            require(call(source, 'copy '+sizes).endswith('ARCHIVE'), 'incomplete copy')
-            sample['read'] = start, time.monotonic_ns()
+        if i < copies:
+            if load:
+                sample.update(save_store(a, sizes, True))
+            else:
+                start = time.monotonic_ns()
+                require(call(source, 'copy '+sizes).endswith('ARCHIVE'), 'incomplete copy')
+                sample['read'] = start, time.monotonic_ns()
             follow(sample['read'][1])
+            if load:
+                require(load == 'smoke' or 'stream' in sample, 'missing stream progress')
+                lo, hi = sample.get('stream', sample['read'])
+                sample['stream_acks'] = sum(lo < t < hi for t, _ in rows[seq:])
+                if load != 'smoke' or hi-lo >= 10**9:
+                    require(sample['stream_acks'], ('no ACK during save', label, i))
         health = call(source, 'health')
         require('Invalid' not in health and len(re.findall(r'^vg-s[012]: ', health, re.M)) == 3, health)
         drop = time.monotonic_ns()
         call(source, 'drop')
         sample['drop'] = drop, time.monotonic_ns()
+        if load:
+            sample['hold_ms'] = round((sample['drop'][1]-end)/1e6, 2)
+            reserve = []
+            for line in health.splitlines():
+                if ' snapshot ' in line or ' thin-pool ' in line:
+                    # The last ratio is COW sectors or thin data blocks (not metadata).
+                    used, total = re.findall(r'(\d+)/(\d+)', line)[-1]
+                    reserve.append((int(total)-int(used)) * (65536 if ' thin-pool ' in line else 512))
+            require(reserve and min(reserve) > 0, health)
+            sample['free_bytes'] = reserve
         follow(sample['drop'][1])
         samples.append(sample)
         print(label, i, sample, flush=True)
-        if copy:
-            result = call(source, 'restore')
-            require(result == f'SNAP-READY {seq} {token}', (seq, token, result))
-            restored += 1
-            print('RESTORE', result, flush=True)
-    require(restored == (min(5, cycles) if sizes else 0), ('restore count', restored))
+        if 'read' in sample:
+            if load:
+                recover_store(a, rows, seq, token)
+            else:
+                result = call(source, 'restore')
+                require(result == f'SNAP-READY {seq} {token}', (seq, token, result))
+                print('RESTORE', result, flush=True)
+            sample['restored'] = seq
 
 
 def parse_ack(line):
-    require(re.fullmatch(rb'SNAP-ACK [1-9]\d* [0-9a-f]{32} \d+ \d+', line), line)
+    require(re.fullmatch(rb'SNAP-ACK [1-9]\d* [0-9a-f]{32} \d+ \d+(?: \d+)?', line), line)
     return line.decode().split()
 
 
@@ -366,16 +474,29 @@ def faults(a, b, witness, launch, kind, role, sizes):
 
 def run_snapshots(base, guest, args, archive):
     digest = hashlib.sha256()
-    for name in ('drbd_snapshot.py', 'drbd_snap_guest.go', 'drbd-snapshot.sh', 'drbd_vm.py', 'run.py'):
+    for name in ('drbd_snapshot.py', 'drbd_snap_guest.go', 'drbd_snap_store.go', 'drbd-snapshot.sh', 'drbd_vm.py', 'run.py'):
         digest.update(Path(__file__).with_name(name).read_bytes())
     print('SNAPSHOT SOURCE', digest.hexdigest(), flush=True)
     cases = [(n, interval, role) for n in (1, 2) for interval in (100, 0)
              for role in (('primary', 'secondary') if n == 1 else ('secondary', 'primary'))]
+    if args.snapshot_load:
+        cases = [(args.snapshot_load, interval, 'primary') for interval in (100, 0)]
     for kind in ('thin', 'thick'):
         for n, interval, role in ([(0, 0, args.snapshot_faults)] if args.snapshot_faults else cases):
             label = f'{kind}-{role}-{interval}-{n}'
             with ExitStack() as stack:
-                run_case(base, guest, args, archive, kind, label, role, interval, stack)
+                result = run_case(base, guest, args, archive, kind, label, role, interval, stack)
+            if args.snapshot_faults:
+                continue
+            if not args.snapshot_load:
+                expected = (0 if args.snapshot_large else min(5, args.live_snapshot), False)
+            elif n == 'smoke':
+                expected = (2, True)
+            elif args.snapshot_endurance:
+                expected = (5, True)
+            else:
+                expected = (1, interval == 0)
+            require(result == expected, (label, 'live/stopped restores', result, expected))
 
 
 def run_case(base, guest, args, archive, kind, label, role, interval, stack):
@@ -386,8 +507,15 @@ def run_case(base, guest, args, archive, kind, label, role, interval, stack):
             path.parent.mkdir(exist_ok=True)
             if not returning:
                 with path.open('wb') as f:
-                    f.truncate((102 if args.snapshot_large and kind == 'thick' else 1) << 30)
+                    large = 112 if args.snapshot_load else 102 if kind == 'thick' else 1
+                    f.truncate((large if args.snapshot_large else 1) << 30)
             disks.append(path)
+            if node == 'a' and args.snapshot_load:
+                store = base / 'store'
+                with store.open('wb') as f:
+                    f.truncate((208 if args.snapshot_large else 1) << 30)
+                subprocess.run(['mkfs.ext4', '-q', '-F', '-m', '0', store], check=True)
+                disks.append(store)
         suffix = '-return' if returning else ''
         log = base / f'{label}-{node}{suffix}.log'
         host = stack.enter_context(guest(args, archive, log, 'quorum-'+node,
@@ -410,7 +538,8 @@ def run_case(base, guest, args, archive, kind, label, role, interval, stack):
     if args.snapshot_faults:
         faults(a, b, w, launch, kind, role, sizes)
         return
-    bench(a, b, a if role == 'primary' else b, None if args.snapshot_large else sizes,
-          args.live_snapshot, label, interval)
+    result = bench(a, b, a if role == 'primary' else b, None if args.snapshot_large and not args.snapshot_load else sizes,
+                   args.live_snapshot, label, interval, args.snapshot_load, args.snapshot_endurance)
     for host in (a, b, w):
         host.advance('finish')
+    return result

@@ -157,7 +157,7 @@ func TestLiveManifestSyncFailure(t *testing.T) {
 	opts := CreateOptions{Live: &LivePublication{CapturedAt: time.Now, BeforePublish: func(context.Context, Info) error { return nil }}}
 	i, err := s.CreateFullSeries(t.Context(), "vm", s.storeID, opts, liveDisk)
 	if i.ID == "" || d.writes != 1 || !errors.Is(err, ErrPublishUnknown) || !errors.Is(err, d.syncErr) {
-		t.Fatal(i, d.writes, err)
+		t.Fatalf("unexpected publication: id=%q writes=%d err=%v", i.ID, d.writes, err)
 	}
 }
 

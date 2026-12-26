@@ -44,12 +44,13 @@ for every alarm. An alert disappearing because its source failed is not recovery
 | `SrvHABackupRecovery` | Check guest writes and the local snapshot journal. See the [recovery matrix](drbd-ha.md#ausfall-und-abbruchmatrix). Clear only after confirming thaw or guest exit and snapshot removal. |
 | `SrvHAPublicationPending` | A local publication receipt has remained outstanding for two minutes. Check the writer and store lock, including manual destinations and former owners. Never force an unlock based on this alarm. |
 | `SrvHAPoolReserve` | Check `lvs` data and metadata usage on both hosts. Clear after restoring measured headroom. |
+| `SrvHABackupReserve` | Compare the lowest recorded snapshot reserve with the peak write rate times remaining upload time. Supply `srv_ha_backup_reserve_bytes` per `job,instance`. The recorded minimum can stay low until cleanup. Check the local journal before another capture. |
 
-The last two **thresholds** (idle time and pool reserve) have no universal
+The thresholds for idle time, pool reserve and backup reserve have no universal
 default. After measuring normal waits, throttled resync and peak allocation,
-provide recording rules `srv_ha_idle_limit_seconds` and `srv_ha_pool_reserve_bytes`
+provide recording rules `srv_ha_idle_limit_seconds`, `srv_ha_pool_reserve_bytes` and `srv_ha_backup_reserve_bytes`
 with one sample per `job,instance`, for example `up{job="srv-ha"} * 0 + N`
-with the measured value in place of `N`. Until then those two alerts cannot fire.
+with the measured value in place of `N`. Each alert needs its corresponding rule to fire.
 Monitor thin metadata separately. `srv_ha_pool_free_bytes` reports allocatable
 data bytes and disappears when the runner cannot confirm capacity.
 

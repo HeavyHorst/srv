@@ -71,7 +71,7 @@ Use `HEGEL_STATISTICS=1` and `go test -v` to see the percentage of cases that
 exercised each event. The fast profile runs 40 store cases and 20 service
 cases with up to four contenders and four duplicate retries.
 
-Five storage models check generated operations against expected data or ownership:
+The storage models check generated operations against expected data or ownership:
 
 | Model | What must hold |
 | --- | --- |
@@ -80,6 +80,8 @@ Five storage models check generated operations against expected data or ownershi
 | `TestMigrationStateMachine` | At most one host can start the guest. Live rounds preserve the confirmed parent across lost acknowledgements and database reopens. A stale commit cannot override an abort or a failed budget check. |
 | `TestBackupGCStateMachine` | Purging one VM or expiring a generation keeps every referenced object readable. A successful sweep removes unreachable objects. |
 | `TestHAStateMachine` | Interrupt switches, recoveries and live rejoins at journal boundaries on both hosts. Reopen both databases twice. At most one host owns the VM. A pending live rejoin preserves the original process but blocks a restart after guest exit. |
+| `TestHABackupStateMachine` | Interrupt capture and cleanup at eleven boundaries. Replay recovery twice. An empty snapshot inventory alone cannot prove that the guest resumed writes. |
+| `TestHAPublicationStateMachine` | Interrupt publication at five boundaries. Reconcile the journal against the actual manifest bytes and replay the same policy slot without publishing twice. |
 
 The models use small local files, SQLite and a simulated block runner. They
 exercise operation order. QEMU covers real device access, process death and
@@ -93,8 +95,8 @@ on failure. To repeat the inputs, use the same revision and seed:
 
 ```bash
 SRV_LIFECYCLE_SEED=20261211 go test -v -count=1 -timeout=55m \
-  ./internal/{store,service,provision,offsite} \
-  -run '^Test((Lifecycle|Restore|Volume|Migration|BackupGC|HA)StateMachine|ConcurrentCacheStopLifecycle)$'
+  ./internal/{store,service,provision,offsite,vmrunner} \
+  -run '^Test((Lifecycle|Restore|Volume|Migration|BackupGC|HA|HABackup|HAPublication)StateMachine|ConcurrentCacheStopLifecycle)$'
 ```
 
 The seed controls generated inputs, not goroutine scheduling. The workflow
@@ -300,6 +302,29 @@ needs neither root nor KVM. QEMU has no external NIC.
   Both tests switch to B, reboot all three kernels, recover B and switch
   back to A. Neither test uses a tailnet.
 
+  Run `drbd-vm --snapshot-load smoke` and `drbd-vm --snapshot-faults primary`
+  separately with the same kernel and Firecracker arguments. CI runs both.
+  For the lab runs replace `smoke` with `5` or `80` (GiB of seeded data).
+  Allow 448 GiB free in `/var/tmp` and enough physical space on the host.
+  Each run uses three disks totaling 100 GiB before DRBD metadata. For each
+  backend (Thin, Thick) and write delay (100 ms, zero), the pilot takes 100
+  snapshots, streams the first set through the full offsite writer and
+  compares all three restored SHA-256 digests before boot. It also reconstructs
+  the expected 4 KiB overwrites from the seeded data and journal, matches the
+  journal tokens to external ACKs and checks the detached archive marker.
+  Large streams must see a guest ACK between progress reports. The zero-delay
+  case also restores a stopped backup. Across both fills this gives 800 cuts,
+  eight live restores and four stopped controls. Add `--snapshot-endurance`
+  to each large run for five live restores and one stopped control per case
+  (48 restores total). Smoke still restores both cuts and a stopped control
+  per case on smaller disks.
+  The pilot measures native snapshots; `ha-cluster` tests the srv coordinator.
+  `RESTORE` reports verification and the control boot separately from store
+  purge and removal of the restored images. `seconds` excludes both cleanups.
+  Timing arrays report median, p95, p99 and maximum. `fsync_ms` covers the
+  random 4 KiB overwrite. External ACK gaps include the SQLite and RAW journal
+  commits and the configured delay. One second is a reference, not a deadline.
+
   `ha-cluster` exercises the SSH commands over a private test tailnet without
   srv-front. Two VMs move in opposite directions. The test compares guest
   writes against an external ledger, races a start against a handoff, drops
@@ -337,9 +362,14 @@ needs neither root nor KVM. QEMU has no external NIC.
   Use the same kernel, DRBD modules and Firecracker arguments as `drbd-vm`,
   plus the OpenSSH tools from `cluster`.
 
-  The `ha-restore` CI job runs `ha-cluster` once per `SRV_HA_RESTORE` value.
-  Leave takeover, live and fault overrides unset. Each run switches from A to B,
-  powers off B, takes over on A and advances the guest clocks by 31 days.
+  Two `ha-restore` CI jobs each run `ha-cluster` once per `SRV_HA_RESTORE` value.
+  Leave takeover, live rejoin and fault overrides unset. Both runs switch from A
+  to B, power off B and take over on A. With `SRV_HA_LIVE_POLICY=1`, the test
+  checks that a covered slot never freezes the guest twice and that a new slot
+  waits for the missing replica to rejoin. The isolated importer runs
+  `restore-test` on the first two slots, then restores the third, compares all
+  three disks with the source snapshots and boots the VM to check SQLite.
+  The default run advances the guest clocks by 31 days.
   The scheduler must reuse each published slot, expire the old backups and
   run the next restore test. The importer starts with an empty disk and a new
   network after both data hosts and the witness have shut down.
@@ -350,7 +380,9 @@ needs neither root nor KVM. QEMU has no external NIC.
   | `ssh` | Btrfs → Thin | Local backups before enable, after disable and at purge, interrupted upload and import, lost manifest acknowledgement |
   | `s3` | Thick → Btrfs | VersityGW, rejected request, short read, missing index and writer crash before manifest publication |
 
-  The driver records the detached volume's digest before enabling HA. After an
+  The driver records the detached volume's digest before enabling HA. For a live
+  restore, the reference hashes cover the guest-visible bytes of each source
+  snapshot before removal, excluding DRBD metadata. After an
   interrupted SSH import, the destination must have no VM, instance directory
   or extra LV before retrying the same name. The S3 test removes the stale
   lock in the disposable gateway only after the writer disconnects and all
@@ -766,7 +798,9 @@ budget or projected writes, keep a terminal fence active, skip grant revocation 
 and let another peer consume the start grant. The audit also checks
 migration and deletion policy and verifies that
 only srv's explicit create refusal (exit status 3) releases a `creating` fence
-in the dispatcher. The original worktree is not modified.
+in the dispatcher. HA backup mutants skip LV cleanup, ignore a changed policy
+or manifest, bypass the owner and thaw checks, or accept a stream without a
+release receipt. The original worktree is not modified.
 
 ## Benchmarks
 

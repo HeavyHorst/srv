@@ -2025,6 +2025,13 @@ func cleanupJailedRuntimePaths(hostPaths instanceRuntimePaths, jailerPaths jaile
 	if err := os.RemoveAll(jailerPaths.WorkspaceDir); err != nil && !os.IsNotExist(err) {
 		errs = append(errs, fmt.Errorf("remove jailer workspace %s: %w", jailerPaths.WorkspaceDir, err))
 	}
+	// Persist the unlinks before closing the start receipt. Otherwise a power
+	// loss can leave a closed receipt and an unowned path that blocks rejoin.
+	for _, path := range []string{hostPaths.SocketPath, jailerPaths.WorkspaceDir} {
+		if err := syncDirectory(filepath.Dir(path)); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Errorf("sync runtime cleanup for %s: %w", path, err))
+		}
+	}
 	return errors.Join(errs...)
 }
 

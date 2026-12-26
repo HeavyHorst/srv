@@ -74,6 +74,10 @@ tests:
         values: '99 100'
       - series: 'srv_ha_pool_reserve_bytes{job="srv-ha",instance="a"}'
         values: '100 100'
+      - series: 'srv_ha_backup_min_reserve_bytes{job="srv-ha",instance="b"}'
+        values: '49 50'
+      - series: 'srv_ha_backup_reserve_bytes{job="srv-ha",instance="b"}'
+        values: '50 50'
     promql_expr_test:
       - expr: 'count(ALERTS{alertstate="firing"}) by (alertname)'
         eval_time: 0s
@@ -81,6 +85,7 @@ tests:
           - {labels: '{alertname="SrvHARecoveryRequired"}', value: 1}
           - {labels: '{alertname="SrvHABackupAttention"}', value: 1}
           - {labels: '{alertname="SrvHAPoolReserve"}', value: 1}
+          - {labels: '{alertname="SrvHABackupReserve"}', value: 1}
       - expr: 'ALERTS{alertstate="firing"}'
         eval_time: 30s
         exp_samples: []

@@ -17,20 +17,14 @@ import (
 	"srv/internal/offsite"
 )
 
-func TestRecoverHAPublications(t *testing.T) {
-	ctx := t.Context()
-	p, _ := volumeBackupFixture(t)
-	vm := provisionTestInstance(p.cfg, "image", model.StateStopped, time.Now())
-	vm.ID, vm.RootFSSizeBytes = uuid.NewString(), 512
-	if err := p.store.CreateInstance(ctx, vm); err != nil {
-		t.Fatal(err)
-	}
-	cfg := offsite.Config{Directory: t.TempDir(), EncryptionKey: base64.StdEncoding.EncodeToString(make([]byte, 32))}
+func haPublicationStore(t testing.TB, cfg offsite.Config) (*offsite.Store, offsite.Config, string) {
+	t.Helper()
+	cfg.Directory = t.TempDir()
 	s, err := offsite.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.StoreID, err = s.Initialize(ctx)
+	cfg.StoreID, err = s.Initialize(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,9 +34,24 @@ func TestRecoverHAPublications(t *testing.T) {
 	}
 	stores := filepath.Join(t.TempDir(), "stores.json")
 	b, err := json.Marshal(map[string]offsite.Config{"archive": cfg})
-	if err != nil || os.WriteFile(stores, b, 0600) != nil {
-		t.Fatal("write store config", err)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := os.WriteFile(stores, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return s, cfg, stores
+}
+
+func TestRecoverHAPublications(t *testing.T) {
+	ctx := t.Context()
+	p, _ := volumeBackupFixture(t)
+	vm := provisionTestInstance(p.cfg, "image", model.StateStopped, time.Now())
+	vm.ID, vm.RootFSSizeBytes = uuid.NewString(), 512
+	if err := p.store.CreateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	s, cfg, stores := haPublicationStore(t, offsite.Config{EncryptionKey: base64.StdEncoding.EncodeToString(make([]byte, 32))})
 	path := p.haPublishReceipt(cfg.StoreID, vm.BackupSeries())
 	pending := func() bool { return p.HAPublicationPending(cfg.StoreID, vm.BackupSeries()) }
 	recoverPending := func() {
@@ -58,6 +67,7 @@ func TestRecoverHAPublications(t *testing.T) {
 		CapturedAt: time.Now,
 		Record: func(i offsite.Info, digest string) error {
 			pub = haPublication{cfg.StoreID, uuid.NewString(), digest, i}
+			var err error
 			writer, err = writeHAJournal(path, pub)
 			return err
 		},

@@ -1087,6 +1087,10 @@ def main():
     parser.add_argument('--live-rejoin', type=int, metavar='REPEATS', help='drbd-vm: live fault matrix plus N benchmark rounds (0 for faults only)')
     parser.add_argument('--live-snapshot', type=int, metavar='CYCLES', help='drbd-vm: native LVM snapshot pilot per host and backend')
     parser.add_argument('--snapshot-large', action='store_true', help='use fresh sparse 100 GiB volumes for the snapshot pilot')
+    parser.add_argument('--snapshot-load', choices=('smoke', '5', '80'),
+                        help='Primary offsite benchmark: small CI case or GiB written on 100 GiB disks')
+    parser.add_argument('--snapshot-endurance', action='store_true',
+                        help='with --snapshot-load 5 or 80: five live restores and a stopped control per case')
     parser.add_argument('--snapshot-faults', choices=('primary', 'secondary'), help='instead of timing, interrupt snapshots on this replica')
     parser.add_argument('--series-root', choices=('btrfs', 'thin'),
                         help='cluster: root storage for the offsite migration and recovery series (default btrfs)')
@@ -1097,6 +1101,13 @@ def main():
     parser.add_argument('--block-verify', choices=('full', 'shadow', 'incremental', 'alternate'),
                         help='migration benchmark: verification mode (default full); alternate runs full then incremental per case and repeat')
     args = parser.parse_args()
+    if args.snapshot_endurance and args.snapshot_load not in ('5', '80'):
+        parser.error('--snapshot-endurance requires --snapshot-load 5 or 80')
+    if args.snapshot_load:
+        if args.snapshot_large or args.snapshot_faults or args.live_snapshot is not None:
+            parser.error('--snapshot-load runs separately from the snapshot pilot')
+        args.snapshot_large = args.snapshot_load != 'smoke'
+        args.live_snapshot = 100 if args.snapshot_large else 2
     if args.snapshot_faults:
         if args.snapshot_large or args.live_snapshot is not None:
             parser.error('--snapshot-faults runs separately from the timing matrix')
@@ -1138,6 +1149,13 @@ def main():
     args.diagnosed = False
     with cluster_slot(args.mode), tempfile.TemporaryDirectory(prefix='srv-qemu-', dir=scratch) as tmp:
         base = Path(tmp)
+        if args.snapshot_load:
+            # Two 112 GiB PVs, 208 GiB for store and restore, 16 GiB headroom.
+            required = 448 if args.snapshot_large else 5
+            fs = os.statvfs(base)
+            free = fs.f_bavail * fs.f_frsize >> 30
+            if free < required:
+                parser.error(f'--snapshot-load needs {required} GiB free in {scratch}, found {free} GiB')
         try:
             if args.mode in ('orb-cold', 'cluster', 'ha-cluster', 'lifecycle', 'backup', 'drbd-vm'):
                 if not args.firecracker or not args.guest_kernel:

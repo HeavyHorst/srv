@@ -121,6 +121,8 @@ For scheduled live backups, configure `"freeze": true` and the same `--ha-v1` ho
 
 `stop NAME` interrupts an upload. After a restart, srv checks outstanding publications under the store lock. It never resumes a partial disk stream or removes a stale S3 lock automatically. A confirmed slot follows the VM to its new owner. Restore tests and retention run separately without freezing the guest. A failed drill prevents expiration. In `backup schedule`, compare `tested-backup` (the capture time of the tested generation) with `restore-test` (when the test ran) and `last` (the newest upload).
 
+For the first HA rollout, [test manual capture and rollback](drbd-ha.md#live-backups-im-labor-einführen-und-zurücknehmen) on a disposable VM before binding a scheduled policy. A restore test alone cannot establish guest bootability or application consistency. Keep the original host and its replica inaccessible to the recovery guest.
+
 ## Restore to a new VM
 
 Configure the same store and key on the recovery host. Choose an unused name:

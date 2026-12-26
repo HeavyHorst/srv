@@ -1100,8 +1100,42 @@ Im [Scheduler](../../internal/service/backup_schedule.go) und [Monitoring](../..
 
 1. **Modell und Regressionen.** Hegel und Mutationen für doppelte Anfragen, alte Boots, fehlende Abschlussbelege, verlorene Antworten und Recovery vor und nach jedem Übergang. Go- und Race-Tests für konkurrierende Besitzerwechsel, Abbruch bei blockiertem Stream und Store-Sperrfolge. Gestoppte HA-Backups, bestehende Freeze-Hooks und normale LVM-VMs unverändert testen.
 2. **Echter HA-Cluster.** [6.3e.3](../../test/qemu/ha_cluster.py) mit laufendem Primary ergänzen. Directory, gedrosseltes SSH und S3, manuell und per Policy, vor und nach Switch und Notübernahme. Upload blockieren und weitere Gastbestätigungen nachweisen. Ausfall während Anlage, Upload, Abbau und Manifest-Readback, voller Thin-Pool, Thick-Überlauf, Witness-Ausfall, Partition und Live-Rejoin. Kein Teilsatz, keine verlorene bestätigte Transaktion, höchstens ein Manifest pro Slot. Auf unabhängigem Host ohne Zugriff auf die Originale alle Disks vergleichen und booten. Abschlussmarker muss vorhanden sein, Folgemarker fehlen.
-3. **Last im Labor.** 100 GiB logisch mit 5 und 80 GiB reproduzierbarer Belegung auf Thin und Thick, geringe und gesättigte Last, zufällige 4-KiB-Writes und Überschreibungen. Pro Kernkombination 100 Aufnahme-/Abbauzyklen und fünf vollständige Offsite-Restores. Gegen dieselbe VM ohne Backup und den gestoppten Direktstream messen: ACK-Verteilung einschließlich Ausreißern, Gast-`fsync` p95/p99, DRBD-Latenz, Durchsatz, CPU, Reserve und Haltezeit. Kleine Fälle in CI, große erst nach Platzprüfung. Eine Sekunde bleibt Richtwert. Datenverlust, falsche Veröffentlichung, unkontrolliertes Einfrieren oder unsicherer Abbau sperren die Freigabe.
+3. **Last im Labor.** 100 GiB logisch mit 5 und 80 GiB reproduzierbarer Belegung auf Thin und Thick, geringe und gesättigte Last, zufällige 4-KiB-Writes und Überschreibungen. Pro Kombination 100 Aufnahme-/Abbauzyklen und ein vollständiger Live-Restore. Pro Backend und Belegung genügt ein gestoppter Vergleich, da der Gast dann nicht mehr schreibt. Insgesamt 800 Zyklen und zwölf Restores. Der optionale Langzeittest `--snapshot-endurance` behält fünf Live-Restores und einen gestoppten Vergleich pro Kombination bei. Gegen dieselbe VM ohne Backup und den gestoppten Direktstream messen: ACK-Verteilung einschließlich Ausreißern, Gast-`fsync` p95/p99, DRBD-Latenz, Durchsatz, CPU, Reserve und Haltezeit. Kleine Fälle in CI, große erst nach Platzprüfung. Eine Sekunde bleibt Richtwert. Datenverlust, falsche Veröffentlichung, unkontrolliertes Einfrieren oder unsicherer Abbau sperren die Freigabe.
 4. **Rollout.** Zwei unabhängige Reviews zu Geräte-/Gastkonsistenz und Recovery/Store. [Betriebshandbuch](../tasks/drbd-ha.md), [Backup-Anleitung](../tasks/offsite-backups.md) und Alarmregeln vor Freigabe aktualisieren. Beide Datenhosts und Gast-Helfer zuerst aktualisieren. Eine Test-VM manuell sichern, isoliert wiederherstellen, Besitzer wechseln und wiederholen. Erst dann die gebundene Policy auf beiden Hosts kontrolliert aktivieren. Bei geändertem Policy-Hash keine bestehende HA-Bindung still umdeuten. Für den Rückweg neue Live-Aufträge sperren, laufende Aufträge und unklare Manifeste klären, Rest-LVs prüfen und den gestoppten Direktstream nachweisen. Kein Umbau laufender VMs und kein Downgrade mit offenen Belegen.
+
+###### Abnahmestand im QEMU-Labor
+
+Der Importhost hatte beim Restore keinen Zugriff auf die beiden Datenhosts oder den Witness. Die Zeit beginnt nach `backup restore-test` und endet mit der SQL-Prüfung im gestarteten Gast. Jeder Wert ist ein Einzellauf, keine garantierte Wiederanlaufzeit.
+
+| Store | Gestoppte Sicherung | Live, manuell | Live, per Policy nach Rejoin |
+| --- | ---: | ---: | ---: |
+| Directory | 11,204 s | 12,730 s | 11,915 s |
+| SSH | 11,229 s | 12,056 s | 12,148 s |
+| S3 | 8,898 s | 12,205 s | 11,922 s |
+
+Der Policy-Test wechselt den Besitzer von A nach B und schaltet B nach dem zweiten Backup hart aus. A übernimmt, verschiebt aber die nächste Live-Sicherung, bis B wieder synchron ist. Der Importhost prüft die ersten beiden Sicherungen mit `restore-test`. Beim dritten Backup vergleicht er vor dem Boot alle drei Disks mit den Prüfsummen der Quell-Snapshots.
+
+Beim blockierten SSH-Upload dauerte der Stop 3,087 s. Nach getrenntem Witness, unterbrochenem Datenlink oder erschöpfter Thin-Schreibreserve entfernte der Runner den Satz, während der Upload noch blockiert war. Der SSH-Test füllte außerdem den Thin-Pool und provozierte einen Thick-COW-Überlauf. Beim ungültigen Thick-Snapshot blieb die Sperre bis zum manuellen Eingriff bestehen. Der Test prüft in jedem Fehlerfall neue Schreibbestätigungen für Root- und Datenbankdisk und den unveränderten Manifestbestand.
+
+Die [Lastmatrix](../reference/testing.md) ist ein separates Freigabekriterium. Die vier Reihen mit 80 GiB Belegung stehen für einen eigenen Testhost aus. Der erste Lauf in der verschachtelten QEMU-Umgebung wurde vor Abschluss des Restores abgebrochen und zählt nicht zur Abnahme. Die folgenden 5-GiB-Messungen stammen aus dem früheren Testlauf. Seine Restorezeiten enthalten noch das Löschen der Store-Objekte und der Testdisks. Der überarbeitete Test misst beides separat und prüft zusätzlich die Nutzdaten gegen die bestätigten Schreibvorgänge.
+
+Für Thin mit 5 GiB Belegung und 100 ms Schreibpause lagen beim Wechsel zur kürzeren Matrix bereits zwei vollständige Live-Restores vor. Bei beiden stimmten die drei Disk-Prüfsummen sowie Transaktion und Token mit dem jeweiligen Schnitt überein. Die externe Folge von 14.001 Schreibbestätigungen war lückenlos. Beide Messungen decken **eine** Kombination ab. Die 100 kurzen Aufnahmezyklen laufen dafür in einer separaten Messreihe.
+
+| Schnitt | Freeze bis Thaw | Sicherung | Logischer Durchsatz | Restore mit Prüfung und Boot |
+| --- | ---: | ---: | ---: | ---: |
+| 30 | 550 ms | 778,86 s | 131,47 MiB/s | 968,66 s |
+| 6.901 | 537 ms | 832,14 s | 123,05 MiB/s | 991,80 s |
+
+**Schreiblatenz bei 5 GiB Belegung.** Alle vier Reihen mit je 100 Schnitten sind abgeschlossen. Der Pilot führt den Restore auf demselben QEMU-Datenhost aus, während der ursprüngliche Gast weiterschreibt. Bei Thin mit 100 ms Schreibpause liefen die Restores separat (siehe oben).
+
+| Backend | Schreibpause | Längste ACK-Lücke am Schnitt | Längste ACK-Lücke der Reihe | Lücken ≥ 1 s im Restore-Fenster / insgesamt |
+| --- | ---: | ---: | ---: | ---: |
+| Thin | 100 ms | 0,97 s | 0,97 s | separat / 0 |
+| Thin | 0 ms | 1,06 s | 12,06 s | 84 / 88 |
+| Thick | 100 ms | 0,97 s | 16,73 s | 74 / 75 |
+| Thick | 0 ms | 1,11 s | 10,04 s | 78 / 79 |
+
+236 der 242 Lücken ab einer Sekunde lagen zwischen dem ersten Snapshot-Abbau und dem nächsten Freeze. In diesem Zeitfenster liefen Restore, Prüfsummenvergleich und Kontrollboot. Auch im Gast selbst dauerte die längste Transaktion bis zu 16,72 s. Ob gemeinsam genutzte I/O-Ressourcen die Ausreißer verursachen, bleibt offen. Diese Messung belegt keine entsprechende Pause beim Restore auf einem anderen Host.
 
 <details>
 <summary>Zurückgestellt: zusätzlicher Mapper oberhalb von DRBD (kein Teil der Umsetzung)</summary>

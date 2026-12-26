@@ -57,6 +57,7 @@ def prepare_cluster(base, root, bench, large, *, ha=False):
     if ha:
         shutil.copy2(Path(__file__).with_name('ha-guest.sh'), inner / 'boot')
         shutil.copy2(Path(__file__).with_name('ha-disks.sh'), root / 'ha-disks.sh')
+        shutil.copy2(Path(__file__).with_name('ha-exhaust.sh'), root / 'ha-exhaust.sh')
         if os.environ.get('SRV_HA_RESTORE') in ('ssh', 'directory', 's3'):
             from run import libraries, tool
             # Keep the restore guest login-free. Only the outer hosts get
@@ -65,12 +66,11 @@ def prepare_cluster(base, root, bench, large, *, ha=False):
                     {'bin/busybox', 'sbin/init', 'etc/inittab', 'boot'}, 'unexpected HA guest files')
             shutil.copy2(tool('sqlite3'), inner / 'sqlite3')
             libraries(inner / 'sqlite3', inner)
-        if not os.environ.get('SRV_HA_TAKEOVER'):
-            for binary, source in [('srv-backup-freeze', './cmd/srv-backup-freeze'),
-                                   ('flush-error', './test/qemu/ha_flush_error.go')]:
-                subprocess.run(['go', 'build', '-o', inner / binary, source],
-                               cwd=Path(__file__).resolve().parents[2], check=True,
-                               env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'})
+        for binary, source in [('srv-backup-freeze', './cmd/srv-backup-freeze'),
+                               ('flush-error', './test/qemu/ha_flush_error.go')]:
+            subprocess.run(['go', 'build', '-o', inner / binary, source],
+                           cwd=Path(__file__).resolve().parents[2], check=True,
+                           env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'})
         if os.environ.get('SRV_HA_LIVE') == '1':
             (inner / 'ha-live').touch()
         if os.environ.get('SRV_HA_FAULT') == 'partition':

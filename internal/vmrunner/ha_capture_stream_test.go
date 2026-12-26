@@ -115,7 +115,10 @@ func TestHACaptureStream(t *testing.T) {
 				}
 				return err
 			})
-			if (err == nil) != (mode == "ok") || at.IsZero() != (err != nil) || err == nil && at != captured || consumed != (mode != "wrong-start") || ctx.Err() != nil {
+			if err == nil && mode != "ok" {
+				t.Fatal("accepted HA stream:", mode)
+			}
+			if err != nil && mode == "ok" || at.IsZero() != (err != nil) || err == nil && at != captured || consumed != (mode != "wrong-start") || ctx.Err() != nil {
 				t.Fatal(at, err, consumed, ctx.Err())
 			}
 		})

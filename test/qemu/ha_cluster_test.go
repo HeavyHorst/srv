@@ -299,9 +299,36 @@ func TestHALiveBackupReservation(t *testing.T) {
 			inventory("dmsetup", "info", "-c", "--noheadings", "-o", "name,uuid")
 	}
 	before := devices()
+	// Exhaust the admission budget, not the guest's writable blocks. Thin
+	// promises count even before allocation; thick COW needs free VG extents.
+	args := []string{"-l", "100%FREE", "vg"}
+	if mode == "directory" {
+		args = []string{"-V", "768M", "-T", "vg/pool"}
+	}
+	if out, err := exec.CommandContext(ctx, "lvcreate", append([]string{"-y", "-n", "pressure"}, args...)...).CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	b.JobID, b.ManifestID = uuid.NewString(), uuid.NewString()
+	at, err := c.CaptureHA(ctx, b, func(context.Context) (func() error, error) {
+		return nil, errors.New("unexpected freeze under pressure")
+	}, nil)
+	if out, e := exec.CommandContext(ctx, "lvremove", "-fy", "vg/pressure").CombinedOutput(); e != nil {
+		t.Fatal(e, string(out))
+	}
+	want := "lost HA operating reserve"
+	if mode == "directory" {
+		want = "insufficient HA snapshot reserve"
+	}
+	if !at.IsZero() || !errors.Is(err, vmrunner.ErrBlockRejected) || !strings.Contains(err.Error(), want) {
+		t.Fatal("capture did not reject storage pressure before freeze", at, err)
+	}
+	waitReleased()
+	if devices() != before || writeResult(t, dial(t, "7007")) != boot {
+		t.Fatal("storage pressure left devices or blocked guest writes")
+	}
 	b.JobID, b.ManifestID = uuid.NewString(), uuid.NewString()
 	started := time.Now()
-	at, err := provision.CaptureHALive(ctx, c, b, vm.GuestMAC, hook, nil)
+	at, err = provision.CaptureHALive(ctx, c, b, vm.GuestMAC, hook, nil)
 	if err != nil || at.Before(started.Add(-time.Second)) || at.After(time.Now()) {
 		t.Fatal("native HA capture", at, err)
 	}
@@ -949,6 +976,8 @@ func storeCommand(command string) ([]byte, error) {
 		return exec.Command("date", "-u", "-s", "@"+arg).CombinedOutput()
 	case "arm":
 		return nil, os.WriteFile(storeFault, []byte(arg), 0600)
+	case "readback-hit":
+		return os.ReadFile(storeFault + ".hit")
 	case "wait-upload":
 		for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 			if _, err := os.Stat(storeFault + ".blocked"); !os.IsNotExist(err) {
@@ -960,6 +989,19 @@ func storeCommand(command string) ([]byte, error) {
 		// Only the isolated VersityGW fixture, after all writers are off.
 		return nil, os.Remove("/disk/s3/backups/qemu/.lock")
 	case "disarm":
+		// The monitor may abort before the relay observes resume-upload.
+		if fault, err := os.ReadFile(storeFault); err == nil && string(fault) == "hold-monitor" {
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				if hit, _ := os.ReadFile(storeFault + ".hit"); string(hit) == "hold-monitor" {
+					break
+				}
+				if time.Now().After(deadline) {
+					return nil, errors.New("relay did not acknowledge upload release")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
 		if err := os.Remove(storeFault); err != nil {
 			return nil, err
 		}
@@ -1036,7 +1078,8 @@ func TestHAStoreRelay(t *testing.T) {
 		}
 	}
 	forward(channel, line(server))
-	hold := string(fault) == "hold-publish" || string(fault) == "hold-stop"
+	hold := string(fault) == "hold-publish" || string(fault) == "hold-stop" || string(fault) == "hold-monitor"
+	fresh := strings.HasPrefix(string(fault), "get manifests/")
 	for {
 		request := line(client)
 		forward(in, request)
@@ -1067,6 +1110,12 @@ func TestHAStoreRelay(t *testing.T) {
 			if string(fault) == "hold-stop" {
 				return
 			}
+			if string(fault) == "hold-monitor" {
+				// A relay timeout must not masquerade as a monitor abort.
+				if err := os.WriteFile(storeFault+".hit", fault, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 		}
 		if strings.HasPrefix(request, "put ") {
 			// Cut a fresh chunk, or the index if all chunks deduplicate.
@@ -1077,6 +1126,15 @@ func TestHAStoreRelay(t *testing.T) {
 			}
 		}
 		reply := line(server)
+		if string(fault) == "readback" && strings.HasPrefix(request, "put manifests/") && reply == "ok\n" {
+			// Break only this manifest's readback, including on a new lock.
+			// Persist the target before closing the first session; only the
+			// fresh confirmation may mark the fault as exercised.
+			fault = []byte("get " + strings.Fields(request)[1] + " ")
+			if err := os.WriteFile(storeFault, fault, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if (string(fault) == "publish" || string(fault) == "hold-publish") && strings.HasPrefix(request, "put manifests/") && reply == "ok\n" {
 			break // srv-store committed; do not forward its acknowledgement.
 		}
@@ -1088,6 +1146,14 @@ func TestHAStoreRelay(t *testing.T) {
 			}
 		} else if strings.HasPrefix(reply, "data ") {
 			cut := string(fault) == "restore" && strings.HasPrefix(request, "get chunks/")
+			if strings.HasPrefix(string(fault), "get manifests/") && strings.HasPrefix(request, string(fault)) {
+				body(channel, server, strings.Fields(reply)[1], true)
+				if !fresh {
+					return
+				}
+				fault = []byte("readback")
+				break
+			}
 			body(channel, server, strings.Fields(reply)[1], cut)
 			if cut {
 				break

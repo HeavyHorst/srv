@@ -81,11 +81,41 @@ func (r blockRegistry) runHACapture(ctx context.Context, root string, b *haBacku
 	return errors.Join(err, r.finishHAStream(context.WithoutCancel(ctx), b), ctx.Err())
 }
 
+// Capture and recovery must bind the same replica paths and device identities.
+// Only recovery can encounter a snapshot whose UUID is already journalled.
+func (b *haBackupIntent) bindReplicas(p blockPolicy, claims blockClaims, pool string, lvs []haLV) ([]haCaptureDisk, error) {
+	set := b.Binding.Set
+	if len(lvs) == 0 || len(lvs) != len(b.Origins) || len(lvs) != len(set.Sizes) {
+		return nil, errors.New("incomplete HA backup replica set")
+	}
+	disks := make([]haCaptureDisk, len(lvs))
+	for i, lv := range lvs {
+		c, err := haReplicaClaim(p, pool, set, i)
+		if err != nil {
+			return nil, err
+		}
+		o := &b.Origins[i]
+		name, tag := b.snapshotNameTag(i)
+		minimum, err := haReplicaSize(set.Sizes[i], 1)
+		if err != nil || lv.Size < minimum || lv.UUID != o.UUID || lv.Path != "/dev/"+c.lv() ||
+			o.Snapshot != name || o.Tag != tag || b.Phase == "reserved" && o.SnapshotUUID != "" {
+			return nil, errors.New("HA backup replica changed")
+		}
+		c.Identity = "dm/uuid:LVM-" + o.VG + strings.ReplaceAll(o.UUID, "-", "")
+		c.Block.SizeBytes, c.SnapshotToken = lv.Size, strings.TrimPrefix(o.Snapshot, "srv-")
+		if err := claims.available(c); err != nil {
+			return nil, err
+		}
+		disks[i] = haCaptureDisk{origin: c, receipt: o}
+	}
+	return disks, nil
+}
+
 // Serialize outstanding HA promises and allocations through the cut. After
 // thaw, reserveCapacity and allocators see the fence under the registry lock.
 func (r blockRegistry) withHACapacity(ctx context.Context, haRoot string, intent *haBackupIntent, use haCaptureCut) error {
 	d := intent.guard
-	if d == nil || !d.live || d.node != d.set.Source || len(d.lvs) == 0 || len(d.lvs) != len(intent.Origins) || len(d.lvs) != len(d.set.Sizes) {
+	if d == nil || !d.live || d.node != d.set.Source || intent.Phase != "reserved" || len(d.lvs) != len(d.set.Sizes) {
 		return errors.New("missing HA capture binding")
 	}
 	root, err := storage.OpenNoSymlinks(haRoot, unix.O_RDONLY|unix.O_DIRECTORY)
@@ -99,23 +129,9 @@ func (r blockRegistry) withHACapacity(ctx context.Context, haRoot string, intent
 	}
 	ctx = storage.WithInheritedLock(ctx, root)
 	return r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
-		disks := make([]haCaptureDisk, len(d.lvs))
-		for i, lv := range d.lvs {
-			c, err := haReplicaClaim(p, d.h.Data[d.node].Pool, d.set, i)
-			if err != nil {
-				return err
-			}
-			o := &intent.Origins[i]
-			if lv.Path != "/dev/"+c.lv() || lv.UUID != o.UUID || o.SnapshotUUID != "" || o.Snapshot != fmt.Sprintf("srv-backup-%s-%d", intent.JobID, i) || o.Tag != "srv.backup."+intent.JobID {
-				return errors.New("HA snapshot binding changed")
-			}
-			c.Identity = "dm/uuid:LVM-" + o.VG + strings.ReplaceAll(o.UUID, "-", "")
-			c.Block.SizeBytes = lv.Size
-			c.SnapshotToken = strings.TrimPrefix(o.Snapshot, "srv-")
-			if err := claims.available(c); err != nil {
-				return err
-			}
-			disks[i] = haCaptureDisk{origin: c, receipt: o}
+		disks, err := intent.bindReplicas(p, claims, d.h.Data[d.node].Pool, d.lvs)
+		if err != nil {
+			return err
 		}
 		if err := checkHACapacity(ctx, haRoot, d.set, disks); err != nil {
 			return err
@@ -467,10 +483,7 @@ func (d haCaptureDisk) remove(ctx context.Context, claims blockClaims) error {
 			if err != nil {
 				return err
 			}
-			if err := verifyBackupMapper(maps, d.origin, "L--w", false, ""); err != nil {
-				return err
-			}
-			if err := verifyBackupMapper(maps, snap, "", false, ""); err != nil {
+			if err := d.verifyOriginOnlyMappers(maps, snap); err != nil {
 				return err
 			}
 			// An inactive device has no open count. Require inactivity again
@@ -488,6 +501,13 @@ func (d haCaptureDisk) remove(ctx context.Context, claims blockClaims) error {
 
 func haMapperReport(ctx context.Context) (string, error) {
 	return blockCommand(ctx, "dmsetup", "info", "-c", "--noheadings", "--separator", ":", "-o", "name,uuid,attr")
+}
+
+func (d haCaptureDisk) verifyOriginOnlyMappers(report string, snap blockClaim) error {
+	if err := verifyBackupMapper(report, d.origin, "L--w", false, ""); err != nil {
+		return err
+	}
+	return verifyBackupMapper(report, snap, "", false, "")
 }
 
 func verifyHAOrigins(ctx context.Context, disks []haCaptureDisk) error {
@@ -521,29 +541,14 @@ func (d haCaptureDisk) verifyOrigin(ctx context.Context, volumes map[string]haCa
 			return errors.New("HA snapshot or descendant still present")
 		}
 	}
-	mapper := func(c blockClaim) string { return strings.ReplaceAll(strings.ReplaceAll(c.lv(), "-", "--"), "/", "-") }
-	origin, snap := mapper(d.origin), mapper(d.origin.snapshotLV())
-	originID := strings.TrimPrefix(d.origin.Identity, "dm/uuid:")
-	snapID := "LVM-" + o.VG + strings.ReplaceAll(o.SnapshotUUID, "-", "")
-	found := false
-	for row := range strings.Lines(report) {
-		name, rest, _ := strings.Cut(strings.TrimSpace(row), ":")
-		id, attr, ok := strings.Cut(rest, ":")
-		if !ok || name == "" || name == snap || strings.HasPrefix(name, snap+"-") || o.SnapshotUUID != "" && strings.HasPrefix(id, snapID) ||
-			strings.HasPrefix(name, origin+"-") || strings.HasPrefix(id, originID+"-") {
-			return errors.New("cannot confirm HA snapshot mapper removal")
-		}
-		if name == origin || id == originID {
-			if found || name != origin || id != originID || attr != "L--w" {
-				return errors.New("unexpected HA origin mapper state")
-			}
-			found = true
-		}
+	snap := d.origin.snapshotLV()
+	if o.SnapshotUUID != "" {
+		snap.Identity = "dm/uuid:LVM-" + o.VG + strings.ReplaceAll(o.SnapshotUUID, "-", "")
 	}
-	if !found {
-		return errors.New("missing HA origin mapper")
+	if err := d.verifyOriginOnlyMappers(report, snap); err != nil {
+		return err
 	}
-	status, err := blockCommand(ctx, "dmsetup", "status", "--noflush", origin)
+	status, err := blockCommand(ctx, "dmsetup", "status", "--noflush", d.origin.mapperName())
 	if err != nil {
 		return err
 	}

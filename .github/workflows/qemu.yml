@@ -81,14 +81,11 @@ jobs:
           kernel=$(readlink -e /vmlinuz)
           fc=/opt/srv-ci/$(cat contrib/firecracker/revision)-x86_64
           (cd "$fc" && sha256sum -c SHA256SUMS)
-          if [[ '${{ matrix.suite }}' == ha-restore ]]; then
+          if [[ '${{ matrix.suite }}' == ha-* ]]; then
             export SRV_HA_LIVE_POLICY='${{ matrix.live }}'
-            for store in directory ssh s3; do
-              SRV_HA_RESTORE="$store" python3 test/qemu/run.py ha-cluster --kernel "$kernel" \
-                --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs "logs/$store" \
-                --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141
-            done
-            exit 0
+            exec bash test/qemu/ha-matrix.sh '${{ matrix.suite }}' logs --kernel "$kernel" \
+              --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox \
+              --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141
           fi
           extra=()
           if [[ '${{ matrix.suite }}' == lifecycle ]]; then
@@ -108,25 +105,6 @@ jobs:
               python3 test/qemu/run.py drbd-vm "${extra[@]}" --kernel "$kernel" \
                 --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs "logs/snapshot-$check" \
                 --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141
-            done
-          fi
-          if [[ '${{ matrix.suite }}' == ha-cluster ]]; then
-            for direction in a-b b-a; do
-              for scenario in stopped live isolated syncing partition device stale owner-loss; do
-                live=0
-                fault=''
-                exit_at=''
-                case "$scenario" in
-                  live) live=1 ;;
-                  isolated|syncing) live=1; exit_at=$scenario ;;
-                  partition|device|stale) fault=$scenario ;;
-                  owner-loss) live=1; fault=$scenario ;;
-                esac
-                SRV_HA_TAKEOVER="$direction" SRV_HA_LIVE="$live" SRV_HA_LIVE_EXIT="$exit_at" SRV_HA_FAULT="$fault" \
-                  python3 test/qemu/run.py ha-cluster --kernel "$kernel" \
-                  --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs "logs/$direction-$scenario" \
-                  --firecracker "$fc/firecracker" --guest-kernel /opt/srv-ci/vmlinux-6.1.141
-              done
             done
           fi
 

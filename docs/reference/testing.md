@@ -105,7 +105,8 @@ also accepts a seed when started manually.
 ## Provision policy matrix
 
 ```bash
-go test ./internal/provision -run '^TestProvisionPolicyMatrix$' -count=1
+go test ./internal/provision -run '^Test(HA)?ProvisionPolicyMatrix$' -count=1
+go test ./internal/service -run '^TestBackupScheduleHA(Window|LivePolicy)$' -count=1
 ```
 
 Exhaustively combines migration phase (none/preparing/prepared/completed/aborted),
@@ -115,6 +116,67 @@ tombstones, and receipts. Interrupted `preparing` retries are exercised with the
 matching token/target and with a changed binding. The preparing/prepared/completed
 plus importing combinations are unreachable through the public import path and are
 skipped.
+
+`TestHAProvisionPolicyMatrix` exercises the owner, the former owner on standby
+with its original LV claims, and an unbound LVM control. It checks RAM save,
+cache and discard, root and volume growth, attach, detach, fsck, kernel upgrade,
+cold storage, migration, local backup, restore and deletion. A refusal must name
+the relevant HA restriction and leave the VM, volumes and binding unchanged.
+The control must reach the normal result using runner doubles. Scheduler tests
+check that the standby cannot claim the next backup slot.
+
+## HA acceptance
+
+Use one unchanged checkout and record the revision, local diff, kernel, DRBD
+and Firecracker versions with the logs. Run the Go suite, vet, race detector,
+the nine nightly models with a recorded seed, `python3 test/mutation_audit.py`,
+`go test -tags srv_qemu_ha_runner ./test/qemu` and
+`promtool test rules contrib/prometheus/ha.test.yml`. Check the event coverage
+in the nightly workflow. `TestHAStateMachine` reopens both stores twice and
+checks journal ownership and pending fences. It cannot prove a kernel decision.
+`TestHABootRequiresFenceAndOwnership`, `TestHABootDriveOrder` and
+`TestHARetiredStandbyFence` check runner access and disk selection. Run those
+fence tests and `TestHAStartFenceRestartAndStaleDatabase` on the proposed
+previous build too. A version without those checks is not a rollback target.
+`TestPowerOffOnce` checks the persistent marker and fresh observation. The
+takeover cluster checks promotion recovery, guest writes and the actual disk
+contents. A missing observation is not a successful check.
+
+The nested CI jobs and local drills share [ha-matrix.sh](../../test/qemu/ha-matrix.sh).
+With the QEMU prerequisites below, set `kernel`, `modules`, `fc` (Firecracker
+binary) and `guest_kernel` to absolute paths. Use a fresh directory per attempt:
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+echo "$out"
+base=(--kernel "$kernel" --modules "$modules" --busybox /bin/busybox)
+nested=("${base[@]}" --firecracker "$fc" --guest-kernel "$guest_kernel")
+check() {
+  local name=$1
+  shift
+  python3 -Bu test/qemu/run.py "$@" --logs "$out/$name" 2>&1 | tee "$out/$name.log"
+}
+check drbd drbd "${base[@]}"
+check runner drbd-runner "${base[@]}"
+check stress drbd-runner --init-stress 100 "${base[@]}"
+check vm drbd-vm "${nested[@]}"
+check rejoin drbd-vm --live-rejoin 0 "${nested[@]}"
+check smoke drbd-vm --snapshot-load smoke "${nested[@]}"
+check faults drbd-vm --snapshot-faults primary "${nested[@]}"
+bash test/qemu/ha-matrix.sh ha-cluster "$out/cluster" "${nested[@]}"
+for live in 0 1; do
+  SRV_HA_LIVE_POLICY=$live bash test/qemu/ha-matrix.sh ha-restore "$out/restore-$live" "${nested[@]}"
+done
+```
+
+Require 17 cluster passes (regular plus eight scenarios in both directions)
+and three passes per restore mode. Each matrix writes `results`, a driver log
+per case and a separate directory of guest logs. Keep failed attempts. Check
+`HA-DRAIN` against the ledger, not the sum of successive `HA-TX` counters.
+For timeouts correlate `HA-TIME`, serial logs and `diagnostics.log` before
+retrying. A successful restore proves the recorded backup cut, not the last
+write before failover. QEMU cannot certify [physical fencing or authorize a pilot](../tasks/drbd-ha.md#vom-labor-zum-einzelpilot).
 
 ## Process-crash matrices
 

@@ -10,16 +10,20 @@ import (
 
 type managedColdRunner struct {
 	*rootRunner
-	phase string
-	fail  bool
-	want  vmrunner.BlockVolume
+	phase   string
+	fail    bool
+	want    vmrunner.BlockVolume
+	actions []string
 }
 
 func (r *managedColdRunner) ColdDisk(_ context.Context, q vmrunner.ColdRequest) (vmrunner.ColdStatus, error) {
+	r.actions = append(r.actions, q.Action)
 	if q.Root == nil || *q.Root != r.want || q.ExpectedDisk.UUID != "" {
 		return vmrunner.ColdStatus{}, errors.New("wrong cold root binding")
 	}
 	switch q.Action {
+	case "purge":
+		return vmrunner.ColdStatus{Phase: "hot"}, nil
 	case "offload":
 		r.phase = "cold"
 	case "hydrate":

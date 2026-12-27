@@ -21,6 +21,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTANTS = [
     {
+        "name": "ha-standby-cold-access",
+        "file": "internal/provision/cold_disk.go",
+        "old": "if err := p.store.CheckHAFence(ctx, name); err != nil {",
+        "new": "if err := p.store.CheckHAFence(ctx, name); err != nil && action != \"status\" {",
+        "package": "./internal/provision",
+        "test": "TestHAProvisionPolicyMatrix/standby/status",
+        "assertion": r'unexpected cold storage actions: \[status\]\ngot <nil>, want "instance \\"demo\\" is fenced by HA operation [0-9a-f-]+"',
+    },
+    {
         "name": "ha-init-legacy-runner",
         "file": "internal/service/ha_change.go",
         "old": "node != 2 && !res.WitnessFirst",

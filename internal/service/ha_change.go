@@ -168,6 +168,20 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 	}
 	var fresh bool
 	if action == "enable" {
+		// Check both runners before binding the request or taking a backup.
+		// Reserve checks again in case a runner changed after inventory.
+		preflight, cancel := context.WithTimeout(ctx, 20*time.Second)
+		local := a.localHAInventory(preflight, "")
+		peer := a.remoteHAInventory(preflight, h.Data[1-source], name)
+		cancel()
+		for _, n := range []haObservation{local, peer} {
+			if n.Error != "" {
+				return op, fmt.Errorf("HA blocked: %s:%s", n.Host, n.Error)
+			}
+			if !n.WitnessFirst {
+				return op, fmt.Errorf("%s: HA runner lacks witness-first initialization", n.Host)
+			}
+		}
 		op, fresh, err = a.store.BeginHAEnable(ctx, store.HAEnableRequest{ID: id, Actor: actor, InstanceID: inst.ID, Name: name, Source: a.cfg.Hostname, Target: target, Topology: h.Digest()})
 		b.Request.Set.ResourceID = op.ResourceID
 	} else {

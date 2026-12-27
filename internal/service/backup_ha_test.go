@@ -201,6 +201,17 @@ func testBackupScheduleHA(t *testing.T, freeze bool) {
 	if err := a.store.CreateInstance(ctx, vm); err != nil {
 		t.Fatal(err)
 	}
+	if err := a.store.UpdateRootFS(ctx, &vm, model.RootFSBinding{Pool: "thin", Token: uuid.NewString()}, "", vm.RootFSSizeBytes); err != nil {
+		t.Fatal(err)
+	}
+	checkOwner := func(step string, scheduled bool) {
+		t.Helper()
+		got, ok, err := a.scheduleOwner(ctx, vm)
+		if err != nil || got.Step != step || ok != scheduled {
+			t.Fatalf("schedule owner: step=%q scheduled=%v err=%v; want %q, %v", got.Step, ok, err, step, scheduled)
+		}
+	}
+	checkOwner("", true)
 	op, _, err := a.store.BeginHAEnable(ctx, store.HAEnableRequest{ID: uuid.NewString(), Actor: "admin", Name: vm.Name, InstanceID: vm.ID, Source: "a", Target: "b", Topology: a.cfg.HA.Digest()})
 	if err != nil {
 		t.Fatal(err)
@@ -231,6 +242,7 @@ func testBackupScheduleHA(t *testing.T, freeze bool) {
 	}
 	peer := advance(b, op, "reserved", "allocated", "configured", "ready", "standby")
 	op = advance(a, op, "reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
+	checkOwner("owned", true)
 	slot := p.Slot(time.Now())
 	if freeze {
 		// Only a manual direct stream is allowed while this owner is stopped.
@@ -440,6 +452,8 @@ func testBackupScheduleHA(t *testing.T, freeze bool) {
 		t.Fatal(err)
 	}
 	peer = advance(b, peer, "prepared")
+	// The original LV claim is local to a, not part of the handoff.
+	vm.RootFSBinding = model.RootFSBinding{}
 	if err := b.store.MaterializeHA(ctx, peer, vm, store.VMPolicy{}); err != nil {
 		t.Fatal(err)
 	}
@@ -454,6 +468,7 @@ func testBackupScheduleHA(t *testing.T, freeze bool) {
 	checkSkipped(b)
 	advance(a, op, "releasing", "released", "standby")
 	advance(b, peer, "acquiring", "owned")
+	checkOwner("standby", false)
 	checkSkipped(a)
 	// The new host has no local cache, but the previous owner filled this slot.
 	vm.State = model.StateReady

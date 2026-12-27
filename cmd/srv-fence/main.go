@@ -91,7 +91,7 @@ func run(ctx context.Context, input io.Reader, action, asset string, blocked boo
 			return nil, errors.New("power-off outcome unknown; check-off before any further action")
 		}
 		// A command receipt is not proof. Require a new observation after it returns.
-		status, err := c.check(ctx, "off", false, float64(time.Now().Unix()))
+		status, err := c.check(ctx, "off", false, float64(time.Now().UnixNano())/1e9)
 		if err != nil {
 			return nil, fmt.Errorf("power-off unconfirmed; do not retry automatically: %w", err)
 		}

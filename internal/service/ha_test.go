@@ -215,7 +215,7 @@ func TestHAFenceRejectsOtherAdminNode(t *testing.T) {
 
 func TestHAPlanOverSSH(t *testing.T) {
 	ctx := t.Context()
-	var wrongID, oldRunner, oldWitness, busy atomic.Bool
+	var wrongID, oldRunner, oldWitness, busy, legacyPeer atomic.Bool
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := tailcfg.StableNodeID("id-a")
 		if wrongID.Load() {
@@ -240,7 +240,7 @@ func TestHAPlanOverSSH(t *testing.T) {
 			if json.NewDecoder(r.Body).Decode(&q) != nil || q.Pool != "thin" && q.Pool != "thick" {
 				t.Error("unexpected pool", q)
 			}
-			_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", AllocationUnit: 4 << 20, UsedMinors: []int{9, 10}, UsedPorts: []int{7789, 7789, 8000}, FreeBytes: 6 << 30, Resources: []vmrunner.HAResource{}})
+			_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", WitnessFirst: q.Pool == "thin" || !legacyPeer.Load(), AllocationUnit: 4 << 20, UsedMinors: []int{9, 10}, UsedPorts: []int{7789, 7789, 8000}, FreeBytes: 6 << 30, Resources: []vmrunner.HAResource{}})
 		case "/vm/ha-source-v1":
 			if busy.Load() {
 				http.Error(w, "active runtime", http.StatusConflict)
@@ -316,6 +316,11 @@ func TestHAPlanOverSSH(t *testing.T) {
 		t.Fatal(got)
 	}
 	oldRunner.Store(false)
+	legacyPeer.Store(true)
+	if got := plan().Blockers; !slices.Equal(got, []string{"b:missing_witness_first"}) {
+		t.Fatal(got)
+	}
+	legacyPeer.Store(false)
 	oldWitness.Store(true)
 	if got := plan().Blockers; !slices.Equal(got, []string{"w:invalid_inventory"}) {
 		t.Fatal(got)
@@ -424,7 +429,7 @@ func TestHAResourceWarnings(t *testing.T) {
 
 func TestHAPlanLimits(t *testing.T) {
 	r := haReport{Target: "b", Witness: "w", Volumes: []haDisk{{SizeBytes: 1 << 30}, {SizeBytes: 1 << 30}}, Nodes: [3]haObservation{
-		{Host: "a", AllocationUnit: 4 << 20, FreeBytes: 2088 << 20, FreePorts: 1, FreeMinors: 2}, {Host: "b", AllocationUnit: 64 << 20, FreeBytes: 2112 << 20, FreeMinors: 2}, {Host: "w", FreePorts: 1, FreeMinors: 1},
+		{Host: "a", WitnessFirst: true, AllocationUnit: 4 << 20, FreeBytes: 2088 << 20, FreePorts: 1, FreeMinors: 2}, {Host: "b", WitnessFirst: true, AllocationUnit: 64 << 20, FreeBytes: 2112 << 20, FreeMinors: 2}, {Host: "w", FreePorts: 1, FreeMinors: 1},
 	}}
 	r.checkNodes()
 	if !slices.Equal(r.Blockers, []string{"b:insufficient_space", "b:no_free_port", "w:insufficient_minors"}) {

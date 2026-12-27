@@ -71,14 +71,15 @@ func TestPowerOffOnce(t *testing.T) {
 			t.Setenv("OUTCOME", outcome)
 			c := config{Asset: "chassis-A", StateDir: stateDir(t), Probe: script(t, "probe", `
 power=on
-stamp=$(date +%s)
+stamp=$(date +%s.%N)
 if [ -s "$CALLS" ] && [ "$OUTCOME" != still-on ]; then
     power=off
-    if [ "$OUTCOME" = cached ]; then stamp=$((stamp-10)); fi
+    if [ "$OUTCOME" = cached ]; then stamp=$(cat "$CALLS.stamp"); fi
 fi
 echo '{"asset":"chassis-A","power":"'$power'","restart_inhibited":true,"observed_unix":'$stamp'}'
 `), Command: script(t, "command", `
 echo "$1" >>"$CALLS"
+date +%s.%N >"$CALLS.stamp"
 echo 'not a proof'
 [ "$OUTCOME" != uncertain ]
 `)}

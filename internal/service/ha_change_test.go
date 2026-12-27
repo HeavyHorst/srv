@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -47,6 +48,7 @@ func TestHACoordination(t *testing.T) {
 		t.Run("failure-"+fail, func(t *testing.T) {
 			ctx := t.Context()
 			h := &config.HA{Data: [2]config.HANode{{Name: "a", NodeID: "id-a"}, {Name: "b", NodeID: "id-b"}}, Witness: config.HANode{Name: "w"}}
+			h.Data[0].Pool, h.Data[1].Pool = "fast", "bulk"
 			h.ManagementNodeID, h.Data[0].Asset, h.Data[1].Asset = "manager", "rack-a", "rack-b"
 			var fromStandby atomic.Bool
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +62,8 @@ func TestHACoordination(t *testing.T) {
 			kernel := filepath.Join(t.TempDir(), "kernel")
 			writeSparseServiceTestFile(t, kernel, 4096)
 			var boots, plans, checks, purges atomic.Int32
+			var applies atomic.Int32
+			var upgraded atomic.Bool
 			var backupBlocked atomic.Bool
 			var effects atomic.Int32
 			var reconciles atomic.Int32
@@ -71,8 +75,12 @@ func TestHACoordination(t *testing.T) {
 				cfg.Hostname = n.Name
 				cfg.OutboundInterface = "fixture0"
 				cfg.VMNetworkCIDR = "172.28.0.0/16"
+				legacy := fail == "old-peer" && node == 0 || fail == "old-local" && node == 1
 				cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
+					case "/vm/ha-inventory-v1":
+						_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", WitnessFirst: !legacy || upgraded.Load(), AllocationUnit: 4096, UsedMinors: []int{}, UsedPorts: []int{}, Resources: []vmrunner.HAResource{}})
+						return
 					case "/vm/start-result":
 						// Purge's local backup also resolves the old start after retirement.
 						if reconciles.Add(1) == 1 {
@@ -113,6 +121,7 @@ func TestHACoordination(t *testing.T) {
 					if node == 2 && (q.Name != "" || q.InstanceID != "" || len(q.Disks) > 0) || node == 0 && q.Disks[0].Block.Token != "" {
 						t.Error("private disk state leaked")
 					}
+					applies.Add(1)
 					if q.Action == "bootstrap" {
 						boots.Add(1)
 					}
@@ -163,7 +172,6 @@ func TestHACoordination(t *testing.T) {
 					steps["link"] = "linked"
 					steps["recover-up"], steps["recover-check"] = "recover-up", "recover-check"
 					steps["recover-owner"], steps["recover-standby"] = "owned", "standby"
-					legacy := fail == "old-peer" && node == 0 || fail == "old-local" && node == 1
 					_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: steps[q.Action], BootID: "boot", Digest: "verified", WitnessFirst: q.Action == "reserve" && !legacy})
 				})
 				cfg.NetHelperSocketPath = cfg.VMRunnerSocketPath
@@ -220,9 +228,29 @@ func TestHACoordination(t *testing.T) {
 				}
 				return
 			}
-			op, err := a.changeHA(ctx, "ops", strings.Fields("ha enable db --to a --request-id "+id))
-			if strings.HasPrefix(fail, "old-") && (err == nil || !strings.Contains(err.Error(), "lacks witness-first initialization")) {
-				t.Fatal("missing witness-first capability not rejected at reserve")
+			args := strings.Fields("ha enable db --to a --request-id " + id)
+			op, err := a.changeHA(ctx, "ops", args)
+			if strings.HasPrefix(fail, "old-") {
+				if err == nil || !strings.Contains(err.Error(), "lacks witness-first initialization") || applies.Load() != 0 {
+					t.Fatal("legacy runner not rejected before apply", err, applies.Load())
+				}
+				if backups, err := a.provisioner.ListBackups(ctx, inst.Name); err != nil || len(backups) != 0 {
+					t.Fatal("legacy runner created a backup", backups, err)
+				}
+				for _, app := range apps[:2] {
+					if _, err := app.store.HAOperation(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+						t.Fatal("legacy runner bound request", err)
+					}
+					if reservation, err := app.store.HAReservation(ctx, inst.Name); err != nil || reservation != "" {
+						t.Fatal("legacy runner reserved name", reservation, err)
+					}
+				}
+				// Retry the same ID after upgrade, then race a downgrade at reserve.
+				upgraded.Store(true)
+				op, err = a.changeHA(ctx, "ops", args)
+				if err == nil || !strings.Contains(err.Error(), "lacks witness-first initialization") {
+					t.Fatal("missing witness-first capability not rejected at reserve")
+				}
 			}
 			if fail != "" && err == nil || fail == "" && err != nil {
 				t.Fatal(err)

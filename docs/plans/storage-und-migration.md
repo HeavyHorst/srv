@@ -1263,6 +1263,28 @@ Die [Service-Tests](../../internal/service/backup_ha_test.go) und Runner-Tests u
 
 **Rückweg:** Bei widersprüchlichen Eigentumsbelegen, fehlenden Schreibbestätigungen oder unbrauchbarem Restore die Ausweitung stoppen. Keine Kopie verwerfen. Bei eindeutigem Besitzer und gesundem Satz die VM kontrolliert stoppen, `disable` mit aktueller Generation ausführen, lokale Rückkopie und Start prüfen, erneut stoppen und frisch sichern. Erst nach verifiziertem Restore und separater Freigabe `purge` ausführen. Bleibt die Eigentümerschaft ungeklärt, ausschließlich isoliert aus einem geprüften Backup wiederherstellen. Kein Downgrade mit offenen Aufträgen oder aktiven Bindungen.
 
+##### Softwareabnahme am 26./27. Dezember 2026: nur Labor
+
+Der Testcluster lief mit DRBD 9.2.21, Kernel 6.12.122 und Firecracker in QEMU. Die 51 Policy-Fälle, neun Zustandsmodelle mit je 500 Fällen (Seed 42), 56 Mutationen, Alarmregeln und die Start- und Standby-Sperren des Vorgängerstands bestanden. Beide Serien mit jeweils 100 frischen Ressourcen erreichten `owned` und bestätigten `purge` auf allen drei Knoten.
+
+Alle 17 Clusterfälle bestanden nach beiden Reviews in einem zusammenhängenden Lauf von 94 Minuten. Die acht Fälle mit kontrolliertem Schreibende lieferten zusammen 1.925 Transaktionen. Die aus Boot-ID und Sequenznummern berechneten Prüfsummen stimmten mit beiden Journalen überein, die 64 Disk-Prüfsummen paarweise. Bei der Rückkehr zur lokalen VM unterschied der Test einen älteren, lesbaren Stand von der frischen Sicherung. Die importierte Kopie blieb beim Vergleich beider Journale gestoppt.
+
+Der separate Live-Rejoin-Test brach zunächst bei 94,21 % Resync nach 150 Sekunden ab. Nur wenn die Summe der ausstehenden Daten auf beiden Disks einen neuen Tiefstand erreicht, verlängert der Test die Frist auf höchstens 300 Sekunden insgesamt. Ein Nachlauf bekam innerhalb von zwei Stunden keinen QEMU-Platz. Der nächste bestand in beiden Richtungen (A → B: 4.017, B → A: 4.247 Transaktionen), einschließlich Gaststopp, Besitzer- und Zielverlust sowie UUID-Wechsel beim Verbindungsaufbau. Die Fristen im Produkt blieben unverändert.
+
+Die Zeiten messen jeweils einen Restore bis zur SQL-Prüfung auf einem separaten Host. Sie sind keine garantierten Wiederanlaufzeiten.
+
+| Store | Gestoppt | Live, manuell | Live, Policy |
+| --- | ---: | ---: | ---: |
+| Verzeichnis | 11,163 s | 12,220 s | 12,398 s |
+| SSH | 11,269 s | 11,976 s | 14,117 s |
+| S3 | 8,790 s | 12,123 s | 11,921 s |
+
+**Fehlversuche und Nachläufe:** Der erste reguläre Clusterfall erwartete nach `disable` noch das HA-Netzprofil. Nach Korrektur bestand der komplette Fall. Der während der Ausführung geänderte Shell-Treiber brach nach dem letzten Szenario mit einem Syntaxfehler ab. Die erste Auswertung mit dem korrigierten Einzelfall ergab 1.926 Transaktionen. Beide Reviews beanstandeten den mehrdeutigen Erfolgsmarker. Der Treiber prüft jetzt Richtung und Szenario exakt. Er wies vertauschte Abbruchpunkte, eine falsche Richtung und einen fremden Erfolgsmarker zurück. Für den anschließenden 17er-Lauf wurden Patch und Dateiprüfsummen lokal archiviert und nach dem Lauf abgeglichen. Die sechs Restore-Läufe stammen aus der ersten Serie; ihre Protokolle bestanden die erneute Auswertung. Für die früheren Einzelläufe liegt kein vollständiges Dateimanifest vor.
+
+Die Mutationsprüfung brauchte korrigierte Fixtures, passende Untertestnamen und das normale CI-Profil ohne Nightly-Seed. Beim Race-Lauf reichte der freie Platz im parallel genutzten `tmpfs` nicht aus. Auf der Orb-Disk traten ein Paket-Timeout, Modellfehler ohne Diagnose und ein Timeout der Gastbereitschaft auf. Die betroffenen Pakete `store` und `provision` bestanden anschließend seriell im freien `tmpfs`. Die Ursache der Modellfehler auf der Orb-Disk bleibt ungeklärt.
+
+Die physische Abschaltprobe, die große Lastmatrix und der gesondert freizugebende Einzelpilot stehen aus. Die Softwareabnahme erlaubt keine automatische Übernahme.
+
 ## Tests, Messwerte und Rollout
 
 Die [Testübersicht](../reference/testing.md) beschreibt Voraussetzungen und Aufrufe. Zuerst `TestMigrationStateMachine` und `TestVolumeStateMachine` um laufende Runden, neue Disk-Zuordnungen und verlorene Antworten erweitern. Nach jedem simulierten Abbruch die Recovery zweimal ausführen und dieselben Besitzer, Daten und Sperren erwarten. Danach `go test ./...` und die betroffenen Pakete mit `-race` ausführen.

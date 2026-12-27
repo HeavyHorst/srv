@@ -43,6 +43,8 @@ Zeit, Admin, annehmenden Host, VM, Ressourcen-ID, Generation, Boot-IDs, Auftrag,
 
 Bei `enable`, `disable`, `recover` und `purge` liefert die identische Anfrage nur den vorhandenen Beleg. Nur bei eindeutigem `failed` durch den lokalen Backup-Schritt vor jedem Replikateingriff bei `enable` oder `purge` die Ursache beheben und mit **neuer** ID beginnen. Vor einem Downgrade Bindungen geordnet lösen und offene Belege klären.
 
+**Auch nach `purge` kann der frühere Besitzer gesperrt bleiben.** Vor jedem Versionsrückschritt auf beiden Hosts die lokale Inventur, zurückbehaltene Instanzen und unterhalb des konfigurierten Jailer-Basisverzeichnisses `.start-receipts/*/ha-start-fence-v1` als root prüfen. Bei unvollständiger Inventur, einer solchen Sperre oder verbliebenen Standby-Disks keinen älteren Dienst oder Runner installieren oder starten. Keine Belege löschen. Ein SQLite-Rollback mit aktuellem Runner simuliert keinen Binärwechsel. Versionen ohne nachgewiesene Unterstützung für die Startsperre bleiben ausgeschlossen.
+
 ## Ausfall- und Abbruchmatrix
 
 | Beobachtung | Entscheidung |
@@ -96,3 +98,27 @@ Nur im isolierten Testcluster. Die zweite Person erhält dieses Runbook, die Zug
 4. Nur die Testsperren entfernen. W wieder `Connected` und `Diskless`, Datenkopien für alle Volumes synchron und I/O frei? Erst dann `ssh a start probe` als Positivkontrolle ausführen. Anwendung, fortlaufende Commit-Liste und Alarmverlauf prüfen, `probe` wieder stoppen. Bei Abweichungen Belege sichern und keine Freigabe erteilen.
 
 Bestanden erst mit unabhängigem Protokoll über weiterlaufende Schreibvorgänge, abgewiesenen Neustart und erfolgreiche Positivkontrolle. Die Übung ist keine Abnahme der physischen Abschaltung, des isolierten Rejoins oder einer Wiederherstellung nach Verlust beider Datenhosts.
+
+## Vom Labor zum Einzelpilot
+
+**Nur Labor.** Die [Softwareabnahme](../reference/testing.md#ha-acceptance) prüft die Entscheidungen von srv. Der Testtreiber kann QEMU beenden, aber weder die Verkabelung des Abschalthooks noch die Neustartsperre eines physischen Hosts bestätigen. Für die folgende Übung sind getrennte Testhardware und eine ausdrückliche Abschaltfreigabe nötig.
+
+Pro Richtung und Szenario mindestens fünf frische Läufe mit derselben Last wie auf einer lokalen LV-VM durchführen. Vor jedem Lauf beide Kopien, Witness, Management, Netzwerk und externe Startliste prüfen. Eine zweite Person protokolliert auch abgebrochene Versuche. Nach jeder Störung erst wieder mit bestätigter Redundanz beginnen. Bei ungeklärter Historie den Versuch isoliert beenden, beide Kopien behalten und für den nächsten Versuch einen neuen Testsatz verwenden.
+
+Vor der ersten Störung beide `srv-ha`-Ziele und die standortspezifischen [Alarmgrenzen](prometheus.md) prüfen. Pro `job,instance` muss jeweils ein Wert für `srv_ha_idle_limit_seconds`, `srv_ha_pool_reserve_bytes` und `srv_ha_backup_reserve_bytes` vorliegen. Für Datenlinkverlust, suspendierte I/O, fehlende Historie und ausbleibenden Fortschritt Zustellung und Entwarnung beim Empfänger protokollieren. Fehlende Grenzwerte oder ausgebliebene Zustellung sperren die Freigabe.
+
+| Störung | Nachweis für diesen Lauf |
+| --- | --- |
+| Harter Ausfall bei laufenden Schreibvorgängen | Physische Abschaltung und gesperrten Neustart unabhängig bestätigen. [Notübernahme](#notübernahme-von-a-auf-b), isolierten Boot und Rejoin durchführen. Vor dem Öffnen des Gastnetzes die Startliste prüfen. |
+| Management vor der Abschaltung unerreichbar oder Antwort nach der Abschaltung verloren | Ohne gültige Probe kein Start. Nach Rückkehr des Managements nur den Zustand prüfen, den Abschaltvorgang nicht wiederholen. |
+| Vorherige Datenpartition mit bestätigten Solo-Schreibvorgängen | Keine Übernahme der veralteten Kopie, auch wenn sie lokal `UpToDate` meldet. |
+| Witness fehlt | Die Gegenprobe aus der Abnahme durch eine zweite Person durchführen. Ohne bestätigtes Quorum keine Übernahme. |
+| Neuer Besitzer fällt während des Resyncs aus | Keinen automatischen Rückwechsel zulassen. Unvollständige Kopie nicht starten. Belege beider Hosts sichern. |
+
+Der externe Client speichert Transaktions-ID und Inhalt nach jedem bestätigten Commit außerhalb des Clusters. Nach einer zulässigen Übernahme alle bestätigten Einträge abgleichen, nach gestopptem Abgleich alle Disks vergleichen. Unbestätigte Schreibvorgänge separat ausweisen. Beim unabhängigen Restore gilt der Sicherungszeitpunkt, nicht der Ausfallzeitpunkt.
+
+Für den Vollvergleich benötigt der Storage-Betrieb vorab ein separat freigegebenes Verfahren, das bei gestopptem Gast unveränderliche Abbilder beider Replikate liefert. Je Disk die logische Größe und SHA-256 über alle Gastbytes einschließlich Nullbereichen, ohne DRBD-Metadaten, mit Ressourcen-ID, Generation und Disk-ID protokollieren. Abgehängte Disks einschließen. Diese Laborvoraussetzung ist offen. Ohne sie bleibt die Abnahme gesperrt. Weder `UpToDate` noch der direkte LV-Zugriff des Wegwerf-Testtreibers ersetzen das Verfahren.
+
+Je Versuch Build, DRBD-Version, Hardware, Richtung, Generation, Boot-IDs, Störung, erwartete und tatsächliche Entscheidung, Alarme und Belegpfade erfassen. Mit derselben Client-Uhr Zeitpunkt der Störung, letzte und erste erfolgreiche HTTP-Anfrage, Gastbereitschaft, Beginn und Ende von Bedienung und Abschaltung festhalten. `fsync`-Latenz, Durchsatz vor und während des Resyncs sowie physischen Platzbedarf mit dem lokalen Lauf vergleichen. Keine Zeit für eine verweigerte Übernahme als Wiederanlaufzeit werten.
+
+Erst nach bestandenen Übungen, zwei unabhängigen Reviews und gesonderter Zustimmung genau eine entbehrliche VM aufnehmen. Einen vollständigen Policy-Zyklus mit isoliertem Restore-Test, geplanten Wechsel und erneute Redundanz belegen. Weitere VMs brauchen eine neue Entscheidung. Bei fehlender Bestätigung, widersprüchlichem Besitz oder unbrauchbarem Restore sofort anhalten. Nur bei eindeutigem Besitzer und gesundem Satz stoppen, `disable` mit aktueller Generation durchführen, lokale Rückkopie und Gaststart prüfen, erneut stoppen und frisch sichern. Erst nach erfolgreichem isoliertem Restore und separater Freigabe `purge` ausführen. Bei ungeklärtem Besitz ausschließlich isoliert aus geprüftem Backup wiederherstellen. Kein Downgrade bei aktiven Bindungen oder offenen Aufträgen.

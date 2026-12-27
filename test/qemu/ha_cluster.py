@@ -58,7 +58,14 @@ def run(base, guest, args, archive):
             nodes[host].advance(cmd)
             nodes[host].until('DONE ' + cmd)
 
+        # checkPowerOff checks exactly one hook effect per invocation. Count
+        # invocations too: each race gets a new, disposable management journal.
+        power_off = []
+
         def send(host, cmd, tag='admin'):
+            if cmd.startswith(('check-power-off ', 'fence power-off ')):
+                power_off.append(cmd)
+                require(len(power_off) == 1, power_off)
             print(host, cmd, flush=True)
             client.advance(f'{tag} {host} {cmd}')
 
@@ -207,15 +214,68 @@ def run(base, guest, args, archive):
         def backup(host):
             return backup_id(ssh(host, 'backup create alpha --store shared --wait'))
 
-        def restored_ledgers(host, name, saved, probes=None):
+        def read_ledgers(host, name, probes=None):
             cmd = ('ha-restore-stream ' if probes else 'ha-restore ') + name
             nodes[host].advance(cmd)
+            actual = []
             for i in range(2):
-                require(nodes[host].until('HA-RESTORED ').split()[1] == saved, 'restored ledger differs')
+                actual.append(nodes[host].until('HA-RESTORED ').split()[1])
                 if probes:
                     digest = nodes[host].until('HA-STREAM-RESTORED ').split()[1]
                     require(digest == probes[i], (name, i, digest, probes))
             nodes[host].until('DONE ' + cmd)
+            return actual
+
+        def restored_ledgers(host, name, saved, probes=None):
+            actual = read_ledgers(host, name, probes)
+            require(actual == [saved, saved], (host, name, actual, saved))
+
+        def compare_replicas(name):
+            digests = []
+            command = 'ha-compare ' + resources[name]
+            for host in ('a', 'b'):
+                nodes[host].advance(command)
+                for volume in range(2):
+                    digest = nodes[host].until(f'HA-COMPARE {volume} ').split()[-1]
+                    require(re.fullmatch('[0-9a-f]{64}', digest), digest)
+                    digests.append(digest)
+                nodes[host].until('DONE ' + command)
+            require(digests[:2] == digests[2:], (name, digests))
+
+        def check_return(host, name, stale=None):
+            status = query(host, 'ha status ' + name)
+            require(status['phase'] == 'unbound', status)
+            ssh(host, 'start ' + name)
+            proof(host, name)
+            ssh(host, 'stop ' + name)
+            inspect(host, name, 'stopped')
+            expected = ledger_digest(name)
+            saved = backup_id(ssh(host, f'backup create {name} --store shared --wait'))
+            require(not stale or saved != stale[0], saved)
+
+            # Never boot the import. Read both journals on scratch copies,
+            # not on the returned disks or the retained DRBD volumes.
+            for backup in ([stale[0], saved] if stale else [saved]):
+                ssh(host, f'backup restore {backup} livecopy --storage btrfs --store shared --wait')
+                vm = query(host, 'inspect livecopy')['instance']
+                # Only the older cut was made under HA. A fresh backup after
+                # disable preserves the ordinary VM's host network mode.
+                network = 'host' if backup == saved else 'external-only'
+                require(vm['state'] == 'stopped' and vm['firecracker_pid'] == 0 and not vm.get('ha') and
+                        vm['guest_network'] == network and vm['id'] != identities[name][0] and
+                        vm['guest_ip'] != identities[name][2], vm)
+                actual = read_ledgers(host, 'livecopy')
+                matches = actual == [expected, expected]
+                if backup != saved:
+                    # A valid but stale restore must not authorize purge.
+                    require(not matches and actual == [stale[1], stale[1]], (backup, actual, expected))
+                    compare_replicas(name)
+                else:
+                    require(matches, (backup, actual, expected))
+                ssh(host, 'volume detach livecopy db')
+                ssh(host, 'volume delete livecopy db --confirm')
+                ssh(host, 'delete livecopy')
+            inspect(host, name, 'stopped')
 
         def check_restore(host):
             saved = ledger_digest('alpha')
@@ -276,6 +336,7 @@ def run(base, guest, args, archive):
                 paths('-I', vm)
             check_power('off')
             before = progress(0)
+            require(nodes[source].proc.poll() == -9 and power_off == ['check-power-off rack-' + source], power_off)
             node = boot(source, 2)
             node.until('WAIT-CONTROL')
             during = progress(before)
@@ -289,6 +350,9 @@ def run(base, guest, args, archive):
             check_power('on')
             error = ssh(source, 'start alpha', fail=True)
             require('HA maintenance' in error, error)
+            require(inspect(target, 'alpha', 'ready')['firecracker_pid'] == pid, pid)
+            if live_rejoin:
+                action(target, 'ha-no-repromotion')
             # Stopped mode must still refuse a running owner before reservation.
             stopped = str(uuid4())
             error = ssh(target, f'ha rejoin alpha --generation {generation + 1} --request-id {stopped}', fail=True)
@@ -666,16 +730,7 @@ def run(base, guest, args, archive):
             placement({'alpha': source, 'beta': target})
             for vm, owner in (('alpha', source), ('beta', target)):
                 inspect(owner, vm, 'stopped')
-                digests = []
-                for host in (source, target):
-                    command = 'ha-compare ' + resources[vm]
-                    nodes[host].advance(command)
-                    for volume in range(2):
-                        digest = nodes[host].until(f'HA-COMPARE {volume} ').split()[-1]
-                        require(re.fullmatch('[0-9a-f]{64}', digest), digest)
-                        digests.append(digest)
-                    nodes[host].until('DONE ' + command)
-                require(digests[:2] == digests[2:], (vm, digests))
+                compare_replicas(vm)
             action(source, 'disk-only-store ' + store_id)
             third = backup(source)
             rows = query(source, 'backup list alpha --store shared')['backups']
@@ -766,7 +821,7 @@ def run(base, guest, args, archive):
                     _, tag, payload = client.until('RESULT ').split(' ', 2)
                     require(tag == 'admin' and json.loads(payload)[0] == 'challenge: Process exited with status 1', payload)
                     ssh(target, 'start ' + name, fail=True)
-                print('PASS ha-cluster partition', takeover, status['takeover_status'], flush=True)
+                print('PASS ha-cluster', takeover + '-partition', flush=True)
                 return
             for attempt in range(60):
                 send(target, f'ready-off {binding} {generation}')
@@ -853,7 +908,7 @@ def run(base, guest, args, archive):
                 require(status['takeover_status'] == expected, status)
                 if fault == 'stale':
                     action(target, 'ha-check-stale srv-' + resources[name])
-                print('PASS ha-cluster', fault, takeover, flush=True)
+                print('PASS ha-cluster', takeover + '-' + fault, flush=True)
                 return
             action('witness', 'ha-runner-online')
             promote = 'fence takeover ' + binding
@@ -879,6 +934,7 @@ def run(base, guest, args, archive):
                 result = json.loads(ssh(target, promote))
                 require(result == {'step': 'owned'}, result)
             completed = query(target, reconcile)
+            inspect(target, name, 'stopped')
             require(query(target, reconcile) == completed, completed)
             if cut == 'ha-cut-after':
                 action(target, 'ha-no-repromotion')
@@ -923,7 +979,8 @@ def run(base, guest, args, archive):
             boots = re.findall(r'HA-(?:ACK|TX) ([0-9a-f-]{36}) ', ssh(target, f'logs {name} serial'))
             require(boots and boots[-1] == boot_id, boots)
             rejoin(source, target, generation, second)
-            print('PASS ha-cluster', fault or 'takeover', takeover, flush=True)
+            scenario = fault or live_exit or ('live' if live_rejoin else 'stopped')
+            print('PASS ha-cluster', takeover + '-' + scenario, flush=True)
 
         scheduler_log = {}
 
@@ -1179,7 +1236,7 @@ def run(base, guest, args, archive):
         if transport:
             if transport == 'ssh' and not live_policy:
                 from ha_local import local_round
-                local_round(ssh, query, action, nodes, change, owned, proof, inspect)
+                local_round(ssh, query, action, nodes, change, owned, proof, inspect, check_return)
 
             def write(host):
                 ssh(host, 'start alpha')
@@ -1520,6 +1577,7 @@ def run(base, guest, args, archive):
         require(resources['alpha'] != resources['beta'] and macs['alpha'] != macs['beta'], resources)
         placement({'alpha': 'a', 'beta': 'b'})
         first = backup('a')
+        first_digest = ledger_digest('alpha')
         ssh('a', 'start alpha')
         proof('a', 'alpha')
         if takeover == 'a-b':
@@ -1653,12 +1711,10 @@ def run(base, guest, args, archive):
         inspect('b', 'beta', 'stopped')
         placement({'alpha': 'a', 'beta': 'b'})
 
-        def retire(host, name, generation):
+        def retire(host, name, generation, stale=None):
             change(host, name, f'disable {name} --pool local --generation {generation}', generation)
+            check_return(host, name, stale)
             change(host, name, f'purge {resources[name]} --generation {generation}', generation)
-            ssh(host, 'start ' + name)
-            proof(host, name)
-            ssh(host, 'stop ' + name)
 
         retire('b', 'beta', 3)
         ssh('a', 'start alpha')
@@ -1671,7 +1727,7 @@ def run(base, guest, args, archive):
         placement({'alpha': 'b'})
         # B's return images were empty at materialization. Only the copied
         # replicas can supply the complete ledger on the first local start.
-        retire('b', 'alpha', 6)
+        retire('b', 'alpha', 6, stale=(first, first_digest))
         placement({})
 
         # Roll back only srv's SQLite state. The old local images and the
@@ -1738,4 +1794,4 @@ def run(base, guest, args, archive):
         ssh('a', 'stop alpha')
         retire('a', 'alpha', 2)
         placement({})
-        print('PASS ha-cluster', flush=True)
+        print('PASS ha-cluster regular', flush=True)

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -63,6 +64,7 @@ type coldFixture struct {
 	c                            *Client
 	q                            ColdRequest
 	disk                         string
+	idsMu                        sync.Mutex
 	ids                          map[uint64]storage.SubvolumeIdentity
 	objects                      map[string][]byte
 	bases                        map[string]storage.ImageBase
@@ -116,7 +118,9 @@ func newColdFixture(t *testing.T) *coldFixture {
 		if err != nil {
 			return storage.SubvolumeIdentity{}, err
 		}
+		f.idsMu.Lock()
 		id, ok := f.ids[st.Sys().(*syscall.Stat_t).Ino]
+		f.idsMu.Unlock()
 		if !ok {
 			return id, errors.New("not a fake subvolume")
 		}
@@ -177,7 +181,9 @@ func (f *coldFixture) volume(path string, data []byte, parent, received string) 
 	}
 	ino := st.Sys().(*syscall.Stat_t).Ino
 	id := storage.SubvolumeIdentity{UUID: uuid.NewString(), ID: fmt.Sprint(ino), ParentUUID: parent, ReceivedUUID: received}
+	f.idsMu.Lock()
 	f.ids[ino] = id
+	f.idsMu.Unlock()
 	return id
 }
 
@@ -959,9 +965,11 @@ func TestNativeMigrationSnapshotAndIncarnation(t *testing.T) {
 		t.Fatal(err)
 	}
 	ino := st.Sys().(*syscall.Stat_t).Ino
+	f.idsMu.Lock()
 	id := f.ids[ino]
 	id.ParentUUID = base.UUID
 	f.ids[ino] = id
+	f.idsMu.Unlock()
 	q := MigrationDiskRequest{Action: "prepare", Name: f.q.Name, InstanceID: f.q.InstanceID, Token: uuid.NewString(), ExpectedDisk: id}
 	check := q
 	check.Action = "check"
@@ -1175,7 +1183,9 @@ func TestColdOffloadOriginalImageBase(t *testing.T) {
 			if scenario == "legacy" {
 				st, _ := os.Stat(f.disk)
 				id.ParentUUID = base.UUID
+				f.idsMu.Lock()
 				f.ids[st.Sys().(*syscall.Stat_t).Ino] = id
+				f.idsMu.Unlock()
 			} else if err := storage.WriteImageBase(f.disk, identity); err != nil {
 				t.Fatal(err)
 			}

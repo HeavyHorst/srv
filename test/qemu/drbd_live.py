@@ -37,13 +37,25 @@ def call(host, cmd):
         lines.append(line)
 
 
-def wait(host, predicate):
+def wait(host, predicate, *, resync_peer=None):
     deadline = time.monotonic() + 150
+    limit = deadline + 150
+    remaining = None
     while True:
         status = call(host, 'status')
         if predicate(status):
             return status
-        require(time.monotonic() < deadline, status)
+        now = time.monotonic()
+        require(now < deadline, status)
+        # A busy writer can stretch the throttled crash resync. Give only
+        # measured progress on the data link more time, never a stalled link.
+        if resync_peer is not None:
+            dirty = re.findall(fr'peer-node-id:{resync_peer} .*?volume:\d+ .*?out-of-sync:(\d+)', status)
+            if len(dirty) == 2 and 'replication:SyncSource' in status:
+                current = sum(map(int, dirty))
+                if remaining is not None and current < remaining:
+                    deadline = min(limit, now + 150)
+                remaining = current if remaining is None else min(remaining, current)
         time.sleep(.08)
 
 
@@ -245,7 +257,7 @@ def failover(base, hosts, launch, source):
         witness.advance('reboot-witness')
         require(witness.until('READY witness') != witness.boot_marker, 'witness did not reboot')
         options(witness)
-    wait(owner, synced)
+    wait(owner, synced, resync_peer=1-source)
     wait(target, synced)
     check_trace(owner, target)
     current, last, _ = ack(owner)

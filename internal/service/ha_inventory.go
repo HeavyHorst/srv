@@ -21,6 +21,7 @@ type haObservation struct {
 	Maintenance    bool                  `json:"maintenance,omitempty"`
 	ObservedAt     time.Time             `json:"observed_at"`
 	Version        string                `json:"drbd_version"`
+	WitnessFirst   bool                  `json:"witness_first,omitempty"`
 	Pool           string                `json:"pool,omitempty"`
 	FreeBytes      int64                 `json:"free_bytes"`
 	AllocationUnit int64                 `json:"allocation_unit,omitempty"`
@@ -76,6 +77,9 @@ func (a *App) handleHAInventory(s gssh.Session, args []string) {
 		if peer.Name != a.cfg.Hostname && peer.NodeID == string(who.Node.StableID) {
 			inv := a.localHAInventory(ctx, name)
 			// Older v1 peers reject unknown members. Keep local diagnostics local.
+			if name == "" {
+				inv.WitnessFirst = false // Only named plans need initialization capabilities.
+			}
 			for i := range inv.Resources {
 				inv.Resources[i].PeerRoles = nil
 			}
@@ -123,6 +127,7 @@ func (a *App) localHAInventory(ctx context.Context, name string) haObservation {
 	}
 	o.ObservedAt = time.Now().UTC()
 	o.receipts = inv.Receipts
+	o.WitnessFirst = inv.WitnessFirst
 	o.Version, o.Resources, o.FreeBytes = inv.Version, inv.Resources, inv.FreeBytes
 	o.AllocationUnit = inv.AllocationUnit
 	o.FreePorts = haFree(h.PortMin, h.PortMax, inv.UsedPorts)

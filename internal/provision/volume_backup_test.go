@@ -14,6 +14,13 @@ import (
 func volumeBackupFixture(t *testing.T) (*Provisioner, string) {
 	t.Helper()
 	p, dir := volumeFixture(t)
+	useBackupTestClone(t)
+	writeVolumeFixture(t, dir, "disk/rootfs.img", "R")
+	return p, dir
+}
+
+func useBackupTestClone(t *testing.T) {
+	t.Helper()
 	old := reflinkCloneFile
 	t.Cleanup(func() { reflinkCloneFile = old })
 	reflinkCloneFile = func(_ context.Context, src, dst string) error {
@@ -23,8 +30,6 @@ func volumeBackupFixture(t *testing.T) (*Provisioner, string) {
 		}
 		return os.WriteFile(dst, data, 0600)
 	}
-	writeVolumeFixture(t, dir, "disk/rootfs.img", "R")
-	return p, dir
 }
 
 func writeVolumeFixture(t *testing.T, dir, path, value string) {

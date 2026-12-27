@@ -52,7 +52,7 @@ JSON
 {"asset":"pilot-chassis-A","power":"off","restart_inhibited":true,"replication_paths_blocked":false,"observed_unix":1900000000.0}
 ```
 
-`observed_unix` is the actual Unix observation time in seconds. `srv-fence` rejects observations older than 30 seconds, future timestamps, wrong assets and inconsistent values. The probe must not change power or policy. Promotion remains manual. Without a real probe and independent replication history do **not** run the crash takeover. A positive power check says nothing about missing writes.
+`observed_unix` is the actual Unix observation time in seconds. Preserve fractional seconds: the observation after `power-off` must not predate the command's return, even within the same second. If the source only reports whole seconds, wait for the next second and take a fresh reading. Never round up or restamp cached data. `srv-fence` rejects observations older than 30 seconds, future timestamps, wrong assets and inconsistent values. The probe must not change power or policy. Promotion remains manual. Without a real probe and independent replication history do **not** run the crash takeover. A positive power check says nothing about missing writes.
 
 ## Run one scenario at a time
 

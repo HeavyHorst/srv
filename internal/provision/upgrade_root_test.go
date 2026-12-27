@@ -66,6 +66,28 @@ func TestManagedUpgradeRejectsOpaqueRootBeforeAllocation(t *testing.T) {
 	}
 }
 
+func prepareManagedUpgrade(t *testing.T, p *Provisioner, i model.Instance) {
+	t.Helper()
+	base := filepath.Join(p.cfg.ImagesDir(), "new", "base.img")
+	kernel := filepath.Join(filepath.Dir(base), "vmlinux")
+	templateTestImage(t, base, map[string]string{"usr/lib/modules/new/new.ko": "new"})
+	if err := os.WriteFile(kernel, []byte("new kernel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.cfg.Images = map[string]config.Image{i.ImageName(): {Kernel: kernel, RootFS: base}}
+	manifest := ""
+	for _, path := range []string{base, kernel} {
+		digest, err := diskDigest(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifest += fmt.Sprintf("%s  %s\n", digest, filepath.Base(path))
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(base), "manifest.txt"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestManagedTemplateAndKernelRollback(t *testing.T) {
 	for _, pool := range []string{"thin", "fast"} {
 		t.Run(pool, func(t *testing.T) {
@@ -122,24 +144,7 @@ func TestManagedTemplateAndKernelRollback(t *testing.T) {
 			}
 			check(source, "/etc/machine-id", "original")
 			check(clone, "/home/user/data", "guest")
-			base := filepath.Join(cfg.ImagesDir(), "new", "base.img")
-			kernel := filepath.Join(filepath.Dir(base), "vmlinux")
-			templateTestImage(t, base, map[string]string{"usr/lib/modules/new/new.ko": "new"})
-			if err := os.WriteFile(kernel, []byte("new kernel"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			p.cfg.Images = map[string]config.Image{i.ImageName(): {Kernel: kernel, RootFS: base}}
-			manifest := ""
-			for _, path := range []string{base, kernel} {
-				digest, err := diskDigest(ctx, path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				manifest += fmt.Sprintf("%s  %s\n", digest, filepath.Base(path))
-			}
-			if err := os.WriteFile(filepath.Join(filepath.Dir(base), "manifest.txt"), []byte(manifest), 0600); err != nil {
-				t.Fatal(err)
-			}
+			prepareManagedUpgrade(t, p, i)
 			p.networkHelper = cleanupNetwork{verify: func() error { return nil }}
 			p.SetCleanup("test", func(context.Context, model.Instance) error { return nil })
 			checkDeleteFenced := func(token string) {

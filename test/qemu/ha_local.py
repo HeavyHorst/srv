@@ -5,7 +5,7 @@ import re
 from cluster import require
 
 
-def local_round(ssh, query, action, nodes, change, owned, proof, inspect):
+def local_round(ssh, query, action, nodes, change, owned, proof, inspect, check_return):
     # Keep the disposable VM on A: neither the backups nor the instance
     # record can follow a switch. B never needs a materialized guest.
     name = 'localcheck'
@@ -54,6 +54,9 @@ def local_round(ssh, query, action, nodes, change, owned, proof, inspect):
     require('fenced by HA operation ' + owner['operation_id'] in error, error)
     owned('a', name, 1)
     change('a', name, f'disable {name} --pool local --generation 1', 1)
+    # Prove the returned disks and an isolated offsite copy before exercising
+    # local restore, which can only replace the original instance's images.
+    check_return('a', name)
     after, latest = save()
     require(before != after and all(a != b for a, b in zip(original, latest)), (original, latest))
 

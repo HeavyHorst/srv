@@ -165,38 +165,16 @@ func TestHARetainedStandbyDisks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	op, _, err := p.store.BeginHAEnable(ctx, store.HAEnableRequest{ID: uuid.NewString(), Actor: "admin", Name: inst.Name, InstanceID: inst.ID, Source: "a", Target: "b", Topology: cfg.HA.Digest()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	advance := func(steps ...string) {
-		t.Helper()
-		for i, step := range steps {
-			phase := "running"
-			if i == len(steps)-1 {
-				phase = "completed"
-			}
-			op, err = p.store.AdvanceHA(ctx, op, step, phase, string(payload))
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	advance("reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
-	op, _, err = p.store.BeginHATransition(ctx, op, uuid.NewString(), "admin", "switch")
-	if err != nil {
-		t.Fatal(err)
-	}
-	advance("releasing", "released", "standby")
+	op := bindPolicyHA(t, p, inst, string(payload), true)
 	for _, action := range []string{"disable", "purge"} {
 		op, _, err = p.store.BeginHAFollowup(ctx, op.ResourceID, 2, uuid.NewString(), "node:b", action)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if action == "disable" {
-			advance("down", "retired")
+			op = advancePolicyHA(t, p, op, string(payload), "down", "retired")
 		} else {
-			advance("purged")
+			op = advancePolicyHA(t, p, op, string(payload), "purged")
 		}
 	}
 	if _, err := p.Start(ctx, inst.Name); !errors.Is(err, ErrStartRejected) {

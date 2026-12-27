@@ -46,6 +46,9 @@ def prepare(args, base, root, libraries):
     subprocess.run(['mkfs.ext4', '-q', '-F', root / 'data.img', '32M'], check=True)
     for node in ('a', 'b'):
         layouts = {'image': ['/disk/root.img'], 'direct': ['/dev/drbd0', '/dev/drbd1']}
+        if args.precopy and node == 'a':
+            layouts['runner'] = ['/disk/instances/demo/disk/rootfs.img',
+                                 '/disk/instances/demo/volumes/data/data.img', '/tmp/live-thin']
         if node == 'a':
             # Mounting a replicated root can change ext4 metadata before the probe.
             layouts.update({'probe-root': ['/runner.img', '/dev/drbd0'],
@@ -57,8 +60,10 @@ def prepare(args, base, root, libraries):
                 'machine-config': {'vcpu_count': 1, 'mem_size_mib': 128},
                 'drives': [dict(drive_id=name, path_on_host=path, is_root_device=i == 0,
                                 is_read_only=False, cache_type='Writeback')
-                           for i, (name, path) in enumerate(zip(('rootfs', 'data'), paths))],
+                           for i, (name, path) in enumerate(zip(('rootfs', 'data', 'thin'), paths))],
             }
+            if layout == 'runner':
+                config['boot-source']['boot_args'] += ' drbd.precopy=1'
             if args.live_snapshot and layout == 'direct':
                 if large_load:
                     config['boot-source']['boot_args'] += ' snap.large=1'

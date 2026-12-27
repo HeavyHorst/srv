@@ -260,6 +260,8 @@ def initramfs(args, base, mode):
             from drbd_vm import prepare
             binaries['ip'] = tool('ip')
             binaries['mkfs.ext4'] = tool('mkfs.ext4')
+            if args.precopy:
+                binaries['debugfs'] = tool('debugfs')
             if args.live_rejoin is not None:
                 copy(REPO / 'test/qemu/drbd-live.sh', root / 'drbd-live.sh')
             if args.live_snapshot:
@@ -311,7 +313,7 @@ def initramfs(args, base, mode):
         drivers += ('dm_thin_pool', 'dm_snapshot')
     if ha_runner:
         drivers += ('dm_mod', 'dm_thin_pool')
-    if args.live_snapshot:
+    if args.live_snapshot or args.precopy:
         drivers += ('dm_snapshot',)
     if args.mode == 'drbd-vm':
         drivers += ('tun', 'ext4')
@@ -522,7 +524,7 @@ class Console:
                 return line
             if line.startswith('SRV-FAIL'):
                 break
-            if line.startswith(('net:', 'HA-TIME ', 'HA-OFFLINE ', 'HA-PILOT ')):
+            if line.startswith(('net:', 'HA-TIME ', 'HA-OFFLINE ', 'HA-PILOT ', 'HA-PRECOPY ', 'HA-SOURCE COPY-')):
                 print(line, flush=True)
         raise RuntimeError(f'guest did not reach {marker!r}:\n' + '\n'.join(tail))
 
@@ -826,6 +828,8 @@ def drbd_runner_case(args, archive, base, case):
             print(case, flush=True)
             data = ('a', 'b')
             scenario = case.split('-')[-1]
+            if args.precopy:
+                apply('pilot-writer', ('a',))
             allocate()
             if scenario == 'dirty':
                 apply('pilot-dirty', ('b',))
@@ -872,7 +876,24 @@ def drbd_runner_case(args, archive, base, case):
                 require(outcome == 'ok', outcome)
                 apply('pilot-peer-init', ('b',))
                 apply('pilot-sync', ('b',))
-                if scenario != 'regular' and method == 'regular':
+                if args.precopy:
+                    require(method == 'skip' and proofs == ['thin-empty', 'thin-empty'], proofs)
+                    apply('pilot-blocked', data)
+                    for phase in ('first', 'later', 'final'):
+                        abort = scenario == 'precopy' + phase
+                        result, = apply('pilot-precopy', ('a',), ' ' + ('kill' if abort else phase))
+                        apply('pilot-sync', data)
+                        if abort:
+                            require(result == 'killed', result)
+                            break
+                        if phase == 'final':
+                            apply('pilot-down', data)
+                            copies = apply('pilot-verify', data)
+                            require(re.fullmatch('[a-f0-9]{64}', result) and copies == [result, result], copies)
+                        else:
+                            require(result == 'verified', result)
+                    apply('pilot-reopen', data)
+                elif scenario != 'regular' and method == 'regular':
                     # No guest copy can mask the deliberately dirty sector.
                     apply('pilot-down', data)
                     require(apply('pilot-read-zero', data) == ['zero', 'zero'], 'initial sync failed')
@@ -1184,6 +1205,7 @@ def main():
     parser.add_argument('--init-stress', type=int, nargs='?', const=100, metavar='REPEATS',
                         help='drbd-runner: run only repeated fresh HA initializations in one guest trio (default 100)')
     parser.add_argument('--init-pilot', type=int, metavar='REPEATS', help='drbd-runner: blank replica faults and paired benchmarks (0 for faults only)')
+    parser.add_argument('--precopy', action='store_true', help='drbd-vm: local Firecracker to fenced DRBD pilot')
     parser.add_argument('--live-rejoin', type=int, metavar='REPEATS', help='drbd-vm: live fault matrix plus N benchmark rounds (0 for faults only)')
     parser.add_argument('--live-snapshot', type=int, metavar='CYCLES', help='drbd-vm: native LVM snapshot pilot per host and backend')
     parser.add_argument('--snapshot-large', action='store_true', help='use fresh sparse 100 GiB volumes for the snapshot pilot')
@@ -1222,6 +1244,8 @@ def main():
         parser.error('--init-pilot requires drbd-runner, nonnegative repeats and no --init-stress')
     if args.live_rejoin is not None and (args.mode != 'drbd-vm' or args.live_rejoin < 0):
         parser.error('--live-rejoin requires drbd-vm and nonnegative repeats')
+    if args.precopy and (args.mode != 'drbd-vm' or args.live_rejoin is not None or args.live_snapshot):
+        parser.error('--precopy requires drbd-vm without snapshot or rejoin tests')
     if args.series_root and (args.mode != 'cluster' or args.migration_bench):
         parser.error('--series-root requires cluster without --migration-bench')
     if (args.migration_large or args.block_verify) and not args.migration_bench:
@@ -1281,6 +1305,10 @@ def main():
                     if not args.upgrade_kernel:
                         parser.error('lifecycle needs --upgrade-kernel')
                 archive = initramfs(args, base, mode)
+                if args.precopy:
+                    for scenario in ('complete', 'first', 'later'):
+                        drbd_runner_case(args, archive, base, 'pilot-thin-dense-precopy' + scenario)
+                    return
                 if args.live_snapshot:
                     from drbd_snapshot import run_snapshots
                     run_snapshots(base, guest, args, archive)

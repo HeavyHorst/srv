@@ -24,6 +24,8 @@ def run(base, guest, args, archive):
     require(not live_exit or live_rejoin, 'SRV_HA_LIVE_EXIT requires SRV_HA_LIVE=1')
     fault = os.environ.get('SRV_HA_FAULT', '')
     transport = args.ha_restore
+    precopy = os.environ.get('SRV_HA_PRECOPY') == '1'
+    require(not precopy or not (takeover or transport), 'precopy has its own switch scenario')
     live_policy = os.environ.get('SRV_HA_LIVE_POLICY') == '1'
     require(not live_policy or transport, 'SRV_HA_LIVE_POLICY=1 requires SRV_HA_RESTORE')
     require(not transport or not (takeover or live_rejoin or fault), 'restore has its own takeover scenario')
@@ -214,8 +216,8 @@ def run(base, guest, args, archive):
         def backup(host):
             return backup_id(ssh(host, 'backup create alpha --store shared --wait'))
 
-        def read_ledgers(host, name, probes=None):
-            cmd = ('ha-restore-stream ' if probes else 'ha-restore ') + name
+        def read_ledgers(host, name, probes=None, *, candidate=False):
+            cmd = ('ha-read-candidate ' if candidate else 'ha-restore-stream ' if probes else 'ha-restore ') + name
             nodes[host].advance(cmd)
             actual = []
             for i in range(2):
@@ -1076,6 +1078,58 @@ def run(base, guest, args, archive):
                 require(root != previous[0] and db != previous[1], (stage, previous, root, db))
             return root, db
 
+        def reverse_pilot(host, generation, previous=None):
+            node = nodes[host]
+            vm = inspect(host, 'alpha', 'ready')
+            action(host, 'ha-live-before ' + vm['guest_ip'].split('/')[0])
+            if previous:
+                require(stream_marker(host, 'after') == previous, 'switch lost acknowledged writes')
+            probes = stream_marker(host, 'before', previous)
+            # No registration or handoff: only the external controller knows
+            # these private files. A fresh copier cannot inherit a ready set.
+            for rounds in (('kill',), ('live', 'kill'), ('live', 'live', 'final')):
+                job = str(uuid4())
+                node.advance('ha-reserve ' + job)
+                ids = node.until('HA-RESERVED ').split()[1]
+                require(re.fullmatch(r'(\d+:\d+,){3}', ids), ids)
+                node.until('DONE ha-reserve ' + job)
+                initial_bytes = None
+                for number, mode in enumerate(rounds, 1):
+                    if mode == 'final':
+                        stopping = time.monotonic()
+                        ssh(host, 'stop alpha')
+                        inspect(host, 'alpha', 'stopped')
+                    cmd = f'ha-precopy-{mode} {job} {ids} {store_id}'
+                    node.advance(cmd)
+                    result = node.until('HA-PRECOPY ')
+                    node.until('DONE ' + cmd)
+                    print(host, job, number, mode, result, flush=True)
+                    owned(host, 'alpha', generation)
+                    if mode != 'final':
+                        action(host, 'ha-stop-clean ' + resources['alpha'])
+                        require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == vm['firecracker_pid'], vm)
+                    if mode == 'kill':
+                        require(result == 'HA-PRECOPY first write', result)
+                        require(stream_marker(host, 'after') == probes, 'copier death lost acknowledged writes')
+                    else:
+                        _, written, size, _ = result.split()
+                        require(0 < int(written) <= int(size) == 96 << 20, result)
+                        if number == 1:
+                            initial_bytes = int(written)
+                        else:
+                            require(int(written) < initial_bytes, (initial_bytes, result))
+                        actual = read_ledgers(host, job, probes, candidate=True)
+                        require(actual == [ledger_digest('alpha')] * 2, actual)
+                    if mode == 'final':
+                        print(f'HA-PRECOPY {host} stop-to-verified={time.monotonic()-stopping:.3f}s', flush=True)
+                    else:
+                        probes = stream_marker(host, 'before', probes)
+                directory, root, db, _ = ids.split(',')
+                action(host, f'ha-precopy-refuse {job} {directory},{db},{root},')
+                for _ in range(2):
+                    action(host, f'ha-precopy-clean {job} {ids}')
+            return probes
+
         def monitor_fault(host, fault):
             before = manifests(host)
             probes = stream_marker(host, 'before')
@@ -1576,6 +1630,19 @@ def run(base, guest, args, archive):
             owned(host, name, 1)
         require(resources['alpha'] != resources['beta'] and macs['alpha'] != macs['beta'], resources)
         placement({'alpha': 'a', 'beta': 'b'})
+        if precopy:
+            ssh('a', 'start alpha')
+            proof('a', 'alpha')
+            probes = reverse_pilot('a', 1)
+            change('a', 'alpha', 'switch alpha --to b --generation 1', 2)
+            owned('b', 'alpha', 2)
+            fenced('a', 'alpha')
+            placement({'alpha': 'b', 'beta': 'b'})
+            ssh('b', 'start alpha')
+            proof('b', 'alpha')
+            reverse_pilot('b', 2, probes)
+            print('PASS ha-cluster reverse precopy', flush=True)
+            return
         first = backup('a')
         first_digest = ledger_digest('alpha')
         ssh('a', 'start alpha')

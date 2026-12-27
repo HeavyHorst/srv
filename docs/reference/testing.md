@@ -162,6 +162,7 @@ check runner drbd-runner "${base[@]}"
 check stress drbd-runner --init-stress 100 "${base[@]}"
 check init-pilot drbd-runner --init-pilot 0 "${base[@]}"
 check vm drbd-vm "${nested[@]}"
+check precopy drbd-vm --precopy "${nested[@]}"
 check rejoin drbd-vm --live-rejoin 0 "${nested[@]}"
 check smoke drbd-vm --snapshot-load smoke "${nested[@]}"
 check faults drbd-vm --snapshot-faults primary "${nested[@]}"
@@ -171,13 +172,22 @@ for live in 0 1; do
 done
 ```
 
-Require 17 cluster passes (regular plus eight scenarios in both directions)
+Require 18 cluster passes (regular, reverse precopy and eight scenarios in both directions)
 and three passes per restore mode. Each matrix writes `results`, a driver log
 per case and a separate directory of guest logs. Keep failed attempts. Check
 `HA-DRAIN` against the ledger, not the sum of successive `HA-TX` counters.
 For timeouts correlate `HA-TIME`, serial logs and `diagnostics.log` before
 retrying. A successful restore proves the recorded backup cut, not the last
 write before failover. QEMU cannot certify [physical fencing or authorize a pilot](../tasks/drbd-ha.md#vom-labor-zum-einzelpilot).
+
+`drbd-vm --precopy` runs three fresh clusters: a complete copy and a copier
+SIGKILL after the first changed block of live round one or two. Require all
+three runner passes per cluster. Compare the final source digest with both
+`pilot-verify` results after DRBD shutdown. `SRV_HA_PRECOPY=1` selects the
+reverse `ha-cluster` case alone. It repeats both kills and a complete copy
+on A and again after switching to B. Expect `PASS ha-cluster reverse precopy`.
+`HA-PRECOPY` reports logical bytes written, not bytes scanned or network
+traffic. Neither pilot publishes the targets or boots them.
 
 ## Process-crash matrices
 

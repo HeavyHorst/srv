@@ -96,7 +96,7 @@ func interruptInit(ctx context.Context, q vmrunner.HARequest, fault string, i in
 	}
 }
 
-func pilotStep(p *vmrunner.InitPilot, h http.Handler, q vmrunner.HARequest, action, arg string) string {
+func pilotStep(p *vmrunner.InitPilot, h http.Handler, q vmrunner.HARequest, action, arg string, writer *copyGuest) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	switch action {
@@ -148,12 +148,22 @@ func pilotStep(p *vmrunner.InitPilot, h http.Handler, q vmrunner.HARequest, acti
 		must(err)
 		return pilotGenerations(q, changed)
 	case "pilot-init":
+		var before int
+		if writer != nil {
+			before = len(writer.acks)
+		}
 		err := p.Bootstrap(ctx, func(i int) error {
+			if writer != nil {
+				writer.write()
+			}
 			interruptInit(ctx, q, arg, i)
 			return nil
 		})
 		if err != nil {
 			return err.Error()
+		}
+		if writer != nil && len(writer.acks)-before != len(q.Set.Sizes) {
+			log.Fatalf("expected one guest acknowledgement per bootstrap volume, got %d", len(writer.acks)-before)
 		}
 	case "pilot-sync":
 		must(p.Synced(ctx))

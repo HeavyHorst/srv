@@ -31,6 +31,7 @@ import (
 	"srv/internal/provision"
 	"srv/internal/store"
 	"srv/internal/vmrunner"
+	"srv/test/qemu/hacopy"
 	"tailscale.com/tsnet"
 )
 
@@ -57,11 +58,15 @@ func TestHALiveBackupReservation(t *testing.T) {
 	if err := json.Unmarshal([]byte(op.Payload), &payload); err != nil {
 		t.Fatal(err)
 	}
-	owner, err := vmrunner.ObserveHALiveOwner(vm.StartRequestID, vm.StartBootID, vm.FirecrackerPID)
-	if err != nil {
-		t.Fatal(err)
+	mode := os.Getenv("HA_BACKUP_MODE")
+	b := vmrunner.HALiveBackup{Binding: payload.Request, JobID: uuid.NewString(), StoreID: storeID, SeriesID: vm.BackupSeries()}
+	if mode != "precopy-final" {
+		b.Owner, err = vmrunner.ObserveHALiveOwner(vm.StartRequestID, vm.StartBootID, vm.FirecrackerPID)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	b := vmrunner.HALiveBackup{Binding: payload.Request, Owner: owner, JobID: uuid.NewString(), StoreID: storeID, SeriesID: vm.BackupSeries()}
+	owner := b.Owner
 	c := vmrunner.NewClient("/run/runner.sock")
 	dir := "/disk/data/jailer/.ha-v1/" + op.ResourceID
 	path := dir + "/backup-v1.json"
@@ -73,9 +78,12 @@ func TestHALiveBackupReservation(t *testing.T) {
 		}
 		return data
 	}
-	mode := os.Getenv("HA_BACKUP_MODE")
 	guest, _, _ := strings.Cut(vm.GuestAddr, "/")
 	hook := []string{"/run/ha-hook", guest, "--ha-v1"}
+	if strings.HasPrefix(mode, "precopy-") {
+		reverseRound(t, c, b, vm.GuestMAC, hook, mode)
+		return
+	}
 	if cut := os.Getenv("HA_CUT"); cut != "" {
 		captureCrash(t, c, b, vm.GuestMAC, hook, path, cut, mode)
 		return
@@ -545,6 +553,57 @@ exec /sbin/lvcreate "$@"
 	if next := writeResult(t, dial(t, "7004")); next == boot || writeResult(t, dial(t, "7007")) != next {
 		t.Fatal("guest did not restart with both writable disks", next)
 	}
+}
+
+func reverseRound(t *testing.T, c *vmrunner.Client, b vmrunner.HALiveBackup, mac string, hook []string, mode string) {
+	ctx := t.Context()
+	sizes := b.Binding.Set.Sizes
+	if len(sizes) != 2 || len(b.Binding.Disks) != 2 || b.Binding.Disks[1].ID != "db" || !b.Binding.Disks[1].Attached {
+		t.Fatal("expected root and attached db")
+	}
+	var dst []*os.File
+	for i, name := range []string{"root.raw", "db.raw"} {
+		f, err := os.OpenFile(filepath.Join(os.Getenv("HA_CANDIDATE"), name), os.O_RDWR|unix.O_NOFOLLOW, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() || st.Size() != sizes[i] {
+			t.Fatal(name, st, err)
+		}
+		dst = append(dst, f)
+	}
+	var cut func()
+	if mode == "precopy-kill" {
+		cut = func() {
+			fmt.Println("HA-PRECOPY first write")
+			_ = unix.Kill(os.Getpid(), unix.SIGKILL)
+			panic("survived SIGKILL")
+		}
+	}
+	var written int64
+	consume := func(src io.Reader) error {
+		var err error
+		written, err = hacopy.Round(src, dst, sizes, cut)
+		return err
+	}
+	start := time.Now()
+	if mode == "precopy-final" {
+		// The stopped-owner API pins and rechecks both DRBD minors.
+		if err := c.BackupHA(ctx, b.Binding, consume); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		b.ManifestID = uuid.NewString()
+		at, err := provision.CaptureHALive(ctx, c, b, mac, hook, func(_ time.Time, stream io.Reader) error {
+			// CaptureHA authorizes this callback only after the THAWED receipt.
+			return consume(stream)
+		})
+		if err != nil || at.IsZero() {
+			t.Fatal(at, err)
+		}
+	}
+	fmt.Println("HA-PRECOPY", written, sizes[0]+sizes[1], time.Since(start))
 }
 
 // Only the disposable cluster fixture may clear an orphan after accounting

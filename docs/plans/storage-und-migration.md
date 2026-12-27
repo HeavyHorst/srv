@@ -1364,9 +1364,23 @@ Variante B übertrug im Median 59,18 statt 117,74 MiB und war in 7 von 30 Paaren
 
 #### 6.3f.2: Pre-Copy in beiden Richtungen im Testcluster nachweisen
 
-1. **Hinweg:** Den bestehenden [Allokationspfad](../../internal/vmrunner/ha_replica.go) mit neuen LVs und internen Metadaten nutzen. Den Bootstrap gemäß 6.3f.1a genau einmal ausführen. Währenddessen muss die lokale VM weiter Schreibvorgänge bestätigen. Den vorbereiteten Satz weder für Gaststart noch für Übernahme freigeben.
-2. **Rückweg:** Auf dem jeweiligen Besitzer separate lokale Ziele reservieren. Den laufenden Gast über den bestehenden HA-Snapshot-Pfad sichern, nach bestätigtem Auftauen den Stand lokal kopieren. Einen zweiten Stand nach gezielten Änderungen vergleichen. Dasselbe nach einem Hostwechsel wiederholen. RAW-Inhalte bleiben blockweise erhalten, ohne zusätzliches Dateisystem.
-3. **Abbruch:** Während der ersten und einer späteren Runde den Kopierprozess beenden. Die aktive Quelle muss weiterlaufen, der unfertige Satz gesperrt bleiben. Nach Neustart dürfen nur eindeutig dem Auftrag zugeordnete Hilfsgeräte entfernt werden. Vor jeder Freigabe die letzten bestätigten Schreibvorgänge auf Root und Datenvolumes vergleichen.
+Der [QEMU-Pilot](../reference/testing.md) mit Firecracker, zwei Datenhosts und Witness kopiert in beiden Richtungen. Die Tabelle zeigt die **logisch geschriebenen MiB** eines vollständigen Durchlaufs je Richtung. Die Zeiten messen verschiedene Abschnitte und erlauben keinen Vergleich der Ausfallzeit.
+
+| Quelle → Ziel | Größe | Live 1 | Live 2 | Gestoppt | Messfenster ab Stoppanforderung |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Lokal → DRBD Thin/Thin | 56 MiB | 56 | 20 | 20 | 1,232 s bis zum Quelldigest, vor `down` und beiden Replikatprüfungen |
+| HA auf A → lokale RAW-Dateien | 96 MiB | 52 | 24 | 28 | 5,048 s bis zur Prüfung beider Gastprotokolle |
+| HA auf B nach Switch → lokale RAW-Dateien | 96 MiB | 52 | 24 | 28 | 4,964 s bis zur Prüfung beider Gastprotokolle |
+
+**Hinweg:** Der Test startet die lokale VM außerhalb des verwalteten Runners. Während des einmaligen Bootstraps aus 6.3f.1a bestätigt sie vier weitere Schreibvorgänge. Zwischen Transaktionen erzeugt der Test Reflinks der beiden Btrfs-Dateien und einen schreibgeschützten Thin-Snapshot. Das abgehängte Thick-LV bleibt unverändert. Während jeder Live-Kopie schreibt der Gast erneut. Nach dem Stopp prüft der Test alle sieben Bestätigungen auf Root und beiden angeschlossenen Datenvolumes. Nach `down` müssen beide lokalen Replikat-Digests dem Quelldigest entsprechen. Der HA-Satz bleibt für Start und Übernahme gesperrt.
+
+**Rückweg:** Der Besitzer liefert den Live-Snapshot erst nach bestätigtem Auftauen. Nach dem Stopp liest der Pilot direkt über den bestehenden HA-Backup-Pfad. Auf beiden Hosts prüft er Root und Datenvolume gegen extern gespeicherte Transaktionen und Schreibproben. Der Wechsel von A nach B erhält die bestätigten Daten. Die privaten RAW-Dateien bleiben außerhalb der VM-Registrierung.
+
+**Gegenproben:** Auf dem Hinweg liest der Test vor jedem weiteren Gastschreiben die vier Originaldisks unabhängig vom Kopierer und vergleicht deren SHA-256-Werte nach der Live-Runde mit den Zielen. Ein Testlauf mit dem aktiven Thin-LV statt des Snapshots scheiterte wie erwartet in Runde eins. Auf dem Rückweg muss jede Folgerunde bei dieser Last weniger schreiben als die Erstbefüllung desselben Auftrags. Schon diese lässt Nullblöcke aus.
+
+**Abbruch:** Je ein `SIGKILL` nach dem ersten geänderten Block der ersten und zweiten Runde, auf dem Rückweg jeweils auf A und B. Dort liest der Test die letzten bestätigten Proben vor dem nächsten Überschreiben zurück. Die Quelle bestätigt danach weitere Schreibvorgänge. Ein neuer Runner prüft die Sperren und muss den Thin-Snapshot bei falscher UUID erhalten. Erst mit passender UUID, Auftrag und Ursprung darf er ihn entfernen. Auf dem Rückweg prüft der Testcontroller nach vertauschter Zuordnung die unveränderten Geräte- und Inode-Nummern und nach beiden gültigen Aufräumversuchen die Abwesenheit der Ziele. Der Pilot simuliert weder den Verlust des Controllers noch eine produktive Übergabe.
+
+**Verbleibende Vollscans:** Der [gemeinsame Kopierer](../../test/qemu/hacopy/round.go) liest pro Runde die ganze Quelle und das ganze Ziel, schreibt nur abweichende 4-MiB-Blöcke einschließlich Nullen und liest das Ziel nach dem Flush für SHA-256 erneut. Das gilt auch nach dem Stopp für Btrfs, Thin und Thick. Auf dem Hinweg kommen der separate Quelldigest und je ein Vollscan der beiden Replikate hinzu. Die Optimierung der Lesezugriffe folgt in 6.3f.4.
 
 #### 6.3f.3: Pre-Copy als eigener Auftrag ohne zweite VM-Identität
 

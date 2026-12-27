@@ -5,7 +5,7 @@ suite=${1:?ha-cluster or ha-restore}
 logs=${2:?new log directory}
 shift 2
 mkdir "$logs"
-unset SRV_HA_TAKEOVER SRV_HA_LIVE SRV_HA_LIVE_EXIT SRV_HA_FAULT SRV_HA_RESTORE
+unset SRV_HA_TAKEOVER SRV_HA_LIVE SRV_HA_LIVE_EXIT SRV_HA_FAULT SRV_HA_RESTORE SRV_HA_PRECOPY
 failed=0
 run() {
   local name=$1
@@ -44,6 +44,7 @@ case "$suite" in
   ha-cluster)
     unset SRV_HA_LIVE_POLICY
     run regular "$@"
+    SRV_HA_PRECOPY=1 run 'reverse precopy' "$@"
     for direction in a-b b-a; do
       for scenario in stopped live isolated syncing partition device stale owner-loss; do
         live=0 fault='' exit_at=''

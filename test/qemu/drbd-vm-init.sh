@@ -27,6 +27,23 @@ case "$args" in
         printf 'data:%s' "$token" >/dev/vdb
         printf 'thin:%s' "$token" >/dev/vdc
         $bb sync
+        case "$args" in *drbd.precopy=1*)
+            echo "COPY-READY"
+            while read -r marker; do
+                if [ "$marker" = stop ]; then
+                    $bb mount -o remount,ro /dev/vda /
+                    echo COPY-STOP
+                    $bb reboot -f
+                fi
+                echo "$marker" >>/live-sequence
+                for dev in /dev/vdb /dev/vdc; do
+                    echo "$marker" | $bb dd of="$dev" bs=4096 seek="${marker%%:*}" conv=notrunc,fsync status=none
+                done
+                $bb sync
+                echo "COPY-ACK $marker"
+            done
+            exit 1;;
+        esac
         case "$args" in *drbd.live=1*)
             echo "VM-WRITE $token"
             seq=0

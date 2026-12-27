@@ -459,6 +459,48 @@ func (p *InitPilot) Copy(ctx context.Context) (string, error) {
 	return r.Digest, err
 }
 
+// PreCopy pins the whole fenced Primary. A failed round consumes the local
+// authorization permanently. The on-disk journal stays pending even on success.
+func (p *InitPilot) PreCopy(ctx context.Context, final bool, copySet func([]*os.File) error) (string, error) {
+	d := p.d
+	if !p.skip || d.node != d.set.Source || p.r.Pending != "synced" {
+		return "", errors.New("pilot not synchronized")
+	}
+	p.r.Pending = "consumed"
+	pins := make([]haCopyFile, len(d.lvs))
+	files := make([]*os.File, len(pins))
+	check := func() error {
+		for i, minor := range d.set.Nodes[d.node].Minors {
+			if err := pins[i].checkDRBD(minor, d.set.Sizes[i]); err != nil {
+				return err
+			}
+		}
+		return d.synced(ctx)
+	}
+	for i, minor := range d.set.Nodes[d.node].Minors {
+		f, err := os.OpenFile(fmt.Sprintf("/dev/drbd%d", minor), os.O_RDWR|unix.O_EXCL, 0)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		pins[i].file, files[i] = f, f
+	}
+	if err := check(); err != nil {
+		return "", err
+	}
+	if err := copySet(files); err != nil {
+		return "", err
+	}
+	if err := check(); err != nil {
+		return "", err
+	}
+	if final {
+		return p.server.haLocalDigest(ctx, p.r.Request)
+	}
+	p.r.Pending = "synced"
+	return "verified", nil
+}
+
 func (p *InitPilot) Down(ctx context.Context) error {
 	if p.watch != nil {
 		p.watch.stop()

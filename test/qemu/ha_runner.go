@@ -644,6 +644,10 @@ func main() {
 	if index < 0 || !slices.Contains(strings.Fields(string(cmdline)), "srv.mode=runner-"+node) {
 		log.Fatal("not a disposable runner guest")
 	}
+	if len(os.Args) > 2 && os.Args[2] == "precopy" && node == "a" && strings.Contains(string(cmdline), "srv.cut=pilot-thin-dense-precopy") {
+		copyWorker()
+		return
+	}
 	h := &config.HA{
 		ManagementNodeID: "id-manager",
 		Data: [2]config.HANode{
@@ -717,6 +721,12 @@ func main() {
 		if node != "witness" {
 			staleStart(handler, q)
 			rejectHAStart(handler, q)
+			if node == "a" && strings.HasPrefix(trial, "thin-dense-precopy") {
+				if trial != "thin-dense-precopycomplete" {
+					rejectWrongCut(q)
+				}
+				must(cleanCut(q))
+			}
 		}
 	} else if node != "witness" {
 		q.Name, q.InstanceID = "demo", "edb080b8-c5a0-4716-95e8-f8e9442a32c9"
@@ -735,6 +745,7 @@ func main() {
 		}
 	}
 	initial := q
+	var writer *copyGuest
 	var before, peerStart offlineSample
 	fmt.Println("SRV-LINK", node)
 	for input.Scan() {
@@ -742,6 +753,19 @@ func main() {
 		if trial != "" && strings.HasPrefix(action, "pilot-") {
 			message := "ok"
 			switch action {
+			case "pilot-writer":
+				writer = startCopyGuest(q)
+			case "pilot-precopy":
+				message = writer.round(pilot, q, payload)
+			case "pilot-reopen":
+				cmd := exec.Command("/ha-runner", node, "reopen")
+				cmd.Stdin = strings.NewReader("pilot-blocked\npilot-end\n")
+				cmd.Stderr = os.Stderr
+				must(cmd.Run())
+				if writer != nil && writer.vm.ProcessState == nil {
+					writer.write()
+					writer.stop()
+				}
 			case "pilot-begin":
 				before = sampleOffline()
 				if peerStart.at.IsZero() {
@@ -754,7 +778,7 @@ func main() {
 				before = offlineSample{}
 			default:
 				start := sampleOffline()
-				message = pilotStep(pilot, handler, q, action, payload)
+				message = pilotStep(pilot, handler, q, action, payload, writer)
 				reportPilot(action, start)
 			}
 			fmt.Println("SRV-HA", node, action, message)

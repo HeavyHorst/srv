@@ -76,6 +76,10 @@ if [ "$boot" = 1 ] && grep -qw srv.cut=switch /proc/cmdline; then
 fi
 if [ "$node" != witness ]; then
     remaining=$(lvs --noheadings -o lv_name vg | awk '$1 != "pool" {print $1}' | sort)
+    if grep -q 'srv.cut=pilot-thin-dense-precopy' /proc/cmdline; then
+        [ ! -e /disk/copy-cut.uuid ]
+        [ "$(echo "$remaining" | grep -cx copy-cut)" = 0 ]
+    fi
     if grep -Eqw 'srv.cut=(partial|live-owner|witness-loss|pilot-.*)' /proc/cmdline; then
         [ "$(echo "$remaining" | grep -c '^srv-ha-')" = 4 ]
     elif [ "$node" = a ]; then

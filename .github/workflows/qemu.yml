@@ -99,8 +99,9 @@ jobs:
               --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs/init-stress
             python3 test/qemu/run.py drbd-runner --init-pilot 0 --kernel "$kernel" \
               --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs/init-pilot
-            for check in load faults; do
+            for check in precopy load faults; do
               case "$check" in
+                precopy) extra=(--precopy) ;;
                 load) extra=(--snapshot-load smoke) ;;
                 faults) extra=(--snapshot-faults primary) ;;
               esac

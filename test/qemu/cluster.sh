@@ -311,8 +311,24 @@ EOF
 }
 live_backup_test() {
     install_ha_hook
-    HA_BACKUP_STORE="${action#* }" HA_BACKUP_MODE="$1" HA_RUNNER_PID="$runner" \
+    HA_BACKUP_STORE="${action##* }" HA_BACKUP_MODE="$1" HA_RUNNER_PID="$runner" \
         /front.test -test.v -test.run '^TestHALiveBackupReservation$' -test.timeout=120s
+}
+candidate_ids() {
+    stat -c '%d:%i' "$1" "$1/root.raw" "$1/db.raw" | tr '\n' ','
+}
+check_candidate() {
+    # The controller keeps the reservation across copier deaths. Never
+    # follow a replacement or sweep the parent directory on recovery.
+    test ! -L "$1" && test ! -L "$1/root.raw" && test ! -L "$1/db.raw" &&
+        test "$(candidate_ids "$1")" = "$2"
+}
+clean_candidate() {
+    if [ ! -e "$1" ]; then
+        test ! -L "$1"
+    else
+        check_candidate "$1" "$2" && rm "$1/root.raw" "$1/db.raw" && rmdir "$1"
+    fi
 }
 capture_inventory() {
     lvs -a --noheadings -o lv_name,lv_uuid,lv_tags vg >/run/ha-devices
@@ -610,6 +626,44 @@ EOF
                     cmp "$record" /run/incomplete-record
                 done
             fi ;;
+        ha-reserve\ *)
+            candidate=/disk/precopy-${action#* }
+            mkdir -m 700 "$candidate"
+            truncate -s $((80 << 20)) "$candidate/root.raw"
+            truncate -s $((16 << 20)) "$candidate/db.raw"
+            echo HA-RESERVED "$(candidate_ids "$candidate")" ;;
+        ha-precopy-*\ *)
+            args=${action#* }
+            candidate=/disk/precopy-${args%% *}
+            args=${args#* }
+            ids=${args%% *}
+            mode=${action%% *}
+            case "$mode" in
+                ha-precopy-clean)
+                    clean_candidate "$candidate" "$ids"
+                    test ! -e "$candidate" && test ! -L "$candidate" || exit 1 ;;
+                ha-precopy-refuse)
+                    original=$(candidate_ids "$candidate")
+                    if clean_candidate "$candidate" "$ids"; then exit 1; fi
+                    check_candidate "$candidate" "$original" ;;
+                ha-precopy-live|ha-precopy-final|ha-precopy-kill)
+                    check_candidate "$candidate" "$ids"
+                    if [ "$mode" = ha-precopy-kill ]; then
+                        before_root=$(sha256sum "$candidate/root.raw")
+                        before_db=$(sha256sum "$candidate/db.raw")
+                    fi
+                    rc=0
+                    HA_CANDIDATE="$candidate" live_backup_test "${mode#ha-}" || rc=$?
+                    if [ "$mode" = ha-precopy-kill ]; then
+                        test "$rc" = 137
+                        test "$(sha256sum "$candidate/root.raw")" != "$before_root"
+                        test "$(sha256sum "$candidate/db.raw")" = "$before_db"
+                    else
+                        test "$rc" = 0
+                    fi
+                    check_candidate "$candidate" "$ids" ;;
+                *) exit 1 ;;
+            esac ;;
         ha-live-backup\ *)
             live_backup_test crash
             rc=0
@@ -777,18 +831,24 @@ EOF
             chmod 600 /etc/srv/policies.tmp
             mv /etc/srv/policies.tmp /etc/srv/backup-policies.json ;;
         ha-policy-hooks\ *) test "$(wc -l </run/policy-hooks)" = "${action#* }" ;;
-        ha-restore\ *|ha-restore-stream\ *)
+        ha-restore\ *|ha-restore-stream\ *|ha-read-candidate\ *)
             restored=/disk/data/instances/${action#* }
-            test "$(stat -c %s "$restored/disk/rootfs.img")" = $((80 << 20))
-            test "$(stat -c %s "$restored/volumes/db/data.img")" = $((16 << 20))
-            for image in disk/rootfs.img volumes/db/data.img; do
+            root=$restored/disk/rootfs.img
+            db=$restored/volumes/db/data.img
+            if [ "${action%% *}" = ha-read-candidate ]; then
+                root=/disk/precopy-${action#* }/root.raw
+                db=/disk/precopy-${action#* }/db.raw
+            fi
+            test "$(stat -c %s "$root")" = $((80 << 20))
+            test "$(stat -c %s "$db")" = $((16 << 20))
+            for image in "$root" "$db"; do
                 # debugfs skips journal replay. A hard power cut can leave
                 # acknowledged ext4 metadata in the journal on either disk.
-                cp "$restored/$image" /disk/restore-check.img
+                cp "$image" /disk/restore-check.img
                 e2fsck -p -E journal_only /disk/restore-check.img || test "$?" = 1
                 debugfs -R 'cat /ledger' /disk/restore-check.img >/run/ledger
                 echo HA-RESTORED "$(sha256sum /run/ledger)"
-                if [ "${action%% *}" = ha-restore-stream ]; then
+                if [ "${action%% *}" != ha-restore ]; then
                     debugfs -R 'cat /stream-probe' /disk/restore-check.img >/run/stream-probe
                     test "$(stat -c %s /run/stream-probe)" = 4096
                     echo HA-STREAM-RESTORED "$(sha256sum /run/stream-probe)"

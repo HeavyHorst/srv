@@ -43,6 +43,34 @@ func beginStep(label string) func() {
 	return func() { fmt.Println("HA-TIME end", label, time.Since(started)) }
 }
 
+// The source guest has one private NIC, an LVM PV and a Btrfs disk.
+// These are guest device counters, not logical bytes scanned by srv.
+type offlineSample struct {
+	at                time.Time
+	tx, read, written uint64
+}
+
+func sampleOffline() offlineSample {
+	data, err := os.ReadFile("/sys/class/net/eth0/statistics/tx_bytes")
+	must(err)
+	tx, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	must(err)
+	s := offlineSample{tx: tx}
+	for _, dev := range []string{"vda", "vdb"} {
+		data, err := os.ReadFile("/sys/block/" + dev + "/stat")
+		must(err)
+		fields := strings.Fields(string(data))
+		read, err := strconv.ParseUint(fields[2], 10, 64)
+		must(err)
+		written, err := strconv.ParseUint(fields[6], 10, 64)
+		must(err)
+		s.read += read * 512
+		s.written += written * 512
+	}
+	s.at = time.Now()
+	return s
+}
+
 func post(handler http.Handler, path string, req any, status int, reason string) []byte {
 	body, err := json.Marshal(req)
 	must(err)
@@ -625,6 +653,19 @@ func main() {
 		Witness: config.HANode{Name: "witness", ReplicationIP: "192.0.2.3"},
 		PortMin: 7789, PortMax: 7799, MinorMin: 0, MinorMax: 15,
 	}
+	var pilot *vmrunner.InitPilot
+	var trial string
+	for _, field := range strings.Fields(string(cmdline)) {
+		if strings.HasPrefix(field, "srv.cut=pilot-") {
+			trial = strings.TrimPrefix(field, "srv.cut=pilot-")
+			if strings.HasPrefix(trial, "thin-") {
+				h.Data[0].Pool = "thin"
+			}
+			if strings.HasPrefix(trial, "thick-") {
+				h.Data[1].Pool = "fast"
+			}
+		}
+	}
 	cfg := vmrunner.ServerConfig{
 		HA: h, HAHost: node, JailerBaseDir: "/jailer", InstancesDir: instances,
 		FirecrackerBinary: "/bin/firecracker", JailerBinary: "/bin/jailer", JailerUID: 101, JailerGID: 101, KernelPath: "/vmlinux",
@@ -636,7 +677,8 @@ func main() {
 		root, err = os.ReadFile("/runner.img")
 		must(err)
 	}
-	handler := vmrunner.NewServer(nil, cfg).Handler()
+	server := vmrunner.NewServer(nil, cfg)
+	handler := server.Handler()
 	q := vmrunner.HARequest{Generation: 1, Set: vmrunner.HASet{
 		ResourceID: "e5a7082a-b73a-45e8-9e92-77052a03aa25",
 		RequestID:  "d835ae20-ed0f-43da-9cde-a9519b01c005",
@@ -654,7 +696,7 @@ func main() {
 		must(err)
 		defer unix.Close(kmsg)
 	}
-	if slices.Contains(strings.Fields(string(cmdline)), "srv.boot=2") {
+	if slices.Contains(strings.Fields(string(cmdline)), "srv.boot=2") || trial != "" && len(os.Args) == 3 && os.Args[2] == "reopen" {
 		// Reopen only this host's controller request, never edit runner journals.
 		data, err := os.ReadFile(checkpoint)
 		must(err)
@@ -686,14 +728,41 @@ func main() {
 			}
 			q.Disks = append(q.Disks, vmrunner.HADisk{ID: id, Attached: i != 3, Block: block})
 		}
-		if node == "a" && !stress {
+		if node == "a" && strings.Contains(trial, "-sparse-") {
+			createSparse(q)
+		} else if node == "a" && !stress {
 			checkImages(q, "create", root, token)
 		}
 	}
 	initial := q
+	var before, peerStart offlineSample
 	fmt.Println("SRV-LINK", node)
 	for input.Scan() {
 		action, payload, _ := strings.Cut(input.Text(), " ")
+		if trial != "" && strings.HasPrefix(action, "pilot-") {
+			message := "ok"
+			switch action {
+			case "pilot-begin":
+				before = sampleOffline()
+				if peerStart.at.IsZero() {
+					peerStart = before
+				}
+			case "pilot-peer-total":
+				reportPilot(action, peerStart)
+			case "pilot-peer-init", "pilot-peer-copy":
+				reportPilot(action, before)
+				before = offlineSample{}
+			default:
+				start := sampleOffline()
+				message = pilotStep(pilot, handler, q, action, payload)
+				reportPilot(action, start)
+			}
+			fmt.Println("SRV-HA", node, action, message)
+			if action == "pilot-end" {
+				return
+			}
+			continue
+		}
 		if stress && action == "reserve" {
 			q = initial
 			q.Set.ResourceID, q.Set.RequestID, _ = strings.Cut(payload, " ")
@@ -807,8 +876,33 @@ func main() {
 				swappedLV(handler, q)
 			}
 		}
+		measure := stress && node == "a"
+		if measure && (action == "bootstrap" || action == "copy" || action == "restore" || action == "retire") {
+			before = sampleOffline()
+		}
+		var zero func() time.Duration
+		if trial != "" && index != 2 && action == "allocate" {
+			before = sampleOffline()
+			zero = vmrunner.MeasurePilotZero()
+		}
 		var result vmrunner.HAResult
 		must(json.Unmarshal(post(handler, applyPath, q, 200, ""), &result))
+		if zero != nil {
+			fmt.Printf("HA-PILOT zero ns=%d\n", zero())
+			reportPilot(action, before)
+			pilot, err = server.NewInitPilot(context.Background(), q)
+			must(err)
+		}
+		if measure && !before.at.IsZero() && action != "bootstrap" {
+			after := sampleOffline()
+			var size int64
+			for _, n := range q.Set.Sizes {
+				size += n
+			}
+			fmt.Printf("HA-OFFLINE %s %s size=%d ns=%d tx=%d read=%d written=%d\n", q.Set.ResourceID, action, size,
+				after.at.Sub(before.at), after.tx-before.tx, after.read-before.read, after.written-before.written)
+			before = offlineSample{}
+		}
 		if action == "reserve" {
 			if index != 2 && !result.WitnessFirst {
 				log.Fatal("missing witness-first reservation receipt")

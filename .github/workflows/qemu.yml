@@ -97,6 +97,8 @@ jobs:
           if [[ '${{ matrix.suite }}' == drbd-vm ]]; then
             python3 test/qemu/run.py drbd-runner --init-stress 3 --kernel "$kernel" \
               --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs/init-stress
+            python3 test/qemu/run.py drbd-runner --init-pilot 0 --kernel "$kernel" \
+              --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs/init-pilot
             for check in load faults; do
               case "$check" in
                 load) extra=(--snapshot-load smoke) ;;

@@ -522,7 +522,7 @@ class Console:
                 return line
             if line.startswith('SRV-FAIL'):
                 break
-            if line.startswith(('net:', 'HA-TIME ')):
+            if line.startswith(('net:', 'HA-TIME ', 'HA-OFFLINE ', 'HA-PILOT ')):
                 print(line, flush=True)
         raise RuntimeError(f'guest did not reach {marker!r}:\n' + '\n'.join(tail))
 
@@ -537,8 +537,9 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
     nested = mode.startswith(('backup-', 'life-', 'cluster-')) or args.mode == 'drbd-vm'
-    accel = ['-accel', 'kvm', '-cpu', 'host'] if nested or cut == 'stress' else ['-accel', 'tcg']
-    memory = '768M' if args.mode in ('btrfs', 'all') or cut == 'stress' and mode != 'runner-witness' else '384M'
+    init_test = cut == 'stress' or str(cut).startswith('pilot-')
+    accel = ['-accel', 'kvm', '-cpu', 'host'] if nested or init_test else ['-accel', 'tcg']
+    memory = '768M' if args.mode in ('btrfs', 'all') or init_test and mode != 'runner-witness' else '384M'
     cmd = ['qemu-system-x86_64', *accel, '-m', '1536M' if mode == 'front' or nested else memory, '-smp', '2',
            '-nic', 'none', '-nodefaults', '-display', 'none', '-monitor', 'none',
            '-serial', 'stdio', '-no-reboot', '-kernel', str(args.kernel),
@@ -599,7 +600,7 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
             crash_target = 'quorum-a' if args.mode == 'drbd-vm' else 'quorum-b'
             if cut == 'live-owner' and boot == 1:
                 crash_target = 'runner-a'
-            if cut == 'live-return' or cut == 'live':
+            if cut == 'live-return' or cut == 'live' or cut == 'pilot-mixed-dense-reboot':
                 # The live matrix reaps either data host to simulate a power cut.
                 if p.wait(timeout=15) not in (0, -signal.SIGKILL):
                     raise RuntimeError(f'live host exited with {p.returncode}')
@@ -712,6 +713,17 @@ def btrfs(args, archive, base):
 
 
 def drbd_runner(args, archive, base):
+    if args.init_pilot is not None:
+        for scenario in ('buffered', 'missingA', 'missingB', 'clean'):
+            drbd_runner_case(args, archive, base, 'pilot-thin-dense-' + scenario)
+        for fault in ('dirty', 'lost', 'reboot', 'peer', 'witness', 'reconnect', 'last', 'partial', 'corrupt'):
+            drbd_runner_case(args, archive, base, 'pilot-mixed-dense-' + fault)
+        for i in range(args.init_pilot):
+            for pool in ('thin', 'thick', 'mixed'):
+                for source in ('dense', 'sparse'):
+                    for method in ('regular', 'skip')[::1 if i % 2 == 0 else -1]:
+                        drbd_runner_case(args, archive, base, f'pilot-{pool}-{source}-{i}-{method}')
+        return
     if args.init_stress:
         drbd_runner_case(args, archive, base, 'stress')
         return
@@ -784,9 +796,12 @@ def drbd_runner_case(args, archive, base, case):
             apply('switch-standby', (owner, 'witness'), op)
             apply('acquire', (target,), op)
 
-        def configure(payload=''):
+        def allocate(payload=''):
             placements = apply('reserve', payload=payload)
             apply('allocate', payload=' [' + ','.join(placements) + ']')
+
+        def configure(payload=''):
+            allocate(payload)
             apply('configure', ('witness', 'a', 'b'))
 
         def enable(payload=''):
@@ -806,6 +821,89 @@ def drbd_runner_case(args, archive, base, case):
             for action in ('retire', 'purge'):
                 apply(action, ('witness', 'b', 'a'))
 
+        if case.startswith('pilot-'):
+            from cluster import require
+            print(case, flush=True)
+            data = ('a', 'b')
+            scenario = case.split('-')[-1]
+            allocate()
+            if scenario == 'dirty':
+                apply('pilot-dirty', ('b',))
+            method = 'regular'
+            if scenario != 'regular':
+                faults = {'missingA': ('missing', ''), 'missingB': ('', 'missing'), 'buffered': ('', 'buffered')}
+                proofs = [apply('pilot-proof', (node,), ' ' + fault)[0]
+                          for node, fault in zip(data, faults.get(scenario, ('', '')))]
+                if all(result in ('zero', 'thin-empty') for result in proofs):
+                    method = 'skip'
+                expected = ['thin-empty' if case.startswith('pilot-thin-') else 'zero',
+                            'zero' if case.startswith('pilot-thick-') else 'thin-empty']
+                if scenario in faults or scenario == 'dirty':
+                    expected[0 if scenario == 'missingA' else 1] = 'unproven'
+                if method == 'skip':
+                    require(proofs == expected, proofs)
+            apply('configure', ('witness', 'a', 'b'))
+            apply('link', data)
+            apply('ready')
+            apply('save')
+            apply('pilot-arm', data, ' ' + method)
+            generations = None
+            count = ' 4' if scenario == 'last' else ' 1'
+            if scenario in ('lost', 'reboot'):
+                # The harness observes the cut, but receives no bootstrap reply.
+                hosts['a'].advance('pilot-init ' + scenario)
+                cut = hosts['a'].until('SRV-CUT ').removeprefix('SRV-CUT ')
+                if scenario == 'lost':
+                    hosts['a'].until('SRV-LINK a')
+                    generations = [cut]
+                else:
+                    for host in hosts.values():
+                        host.proc.kill()
+                        require(host.proc.wait(timeout=10) == -signal.SIGKILL, 'expected power cut')
+                    stack.close()
+                    start(2)
+            elif scenario in ('peer', 'witness', 'reconnect', 'last'):
+                outcome, = apply('pilot-init', ('a',), ' ' + scenario)
+                require(outcome == 'pilot connection lost', outcome)
+                generations = apply('pilot-gi', ('a',), count)
+            else:
+                apply('pilot-begin', ('b',))
+                outcome, = apply('pilot-init', ('a',), ' ' + method)
+                require(outcome == 'ok', outcome)
+                apply('pilot-peer-init', ('b',))
+                apply('pilot-sync', ('b',))
+                if scenario != 'regular' and method == 'regular':
+                    # No guest copy can mask the deliberately dirty sector.
+                    apply('pilot-down', data)
+                    require(apply('pilot-read-zero', data) == ['zero', 'zero'], 'initial sync failed')
+                    # Never count an unexpected fallback as a skip benchmark.
+                    require(proofs == expected, proofs)
+                elif scenario == 'partial':
+                    apply('pilot-partial', ('a',))
+                else:
+                    apply('pilot-begin', ('b',))
+                    digest, = apply('pilot-copy', ('a',))
+                    apply('pilot-peer-copy', ('b',))
+                    apply('pilot-sync', data)
+                    apply('pilot-peer-total', ('b',))
+                    apply('pilot-down', data)
+                    copies = apply('pilot-verify', data)
+                    require(re.fullmatch('[a-f0-9]{64}', digest) and copies == [digest, digest], (digest, copies))
+                    if scenario == 'corrupt':
+                        apply('pilot-dirty', ('b',))
+                        damaged, = apply('pilot-verify', ('b',))
+                        require(re.fullmatch('[a-f0-9]{64}', damaged) and damaged != digest, damaged)
+            apply('pilot-blocked', data)
+            if generations:
+                require(apply('pilot-gi', ('a',), count) == generations, 'generation changed during replay')
+            apply('pilot-end', data)
+            apply('checkpoint', ('witness',))
+            for node in nodes:
+                hosts[node].until('SRV-PASS runner ' + node)
+            # Retain serial logs, not a trio of disks per benchmark sample.
+            stack.close()
+            shutil.rmtree(work)
+            return
         if case == 'witness-loss':
             configure()
             apply('witness-loss')
@@ -1085,6 +1183,7 @@ def main():
     parser.add_argument('--logs', type=Path, help='copy serial logs, HA timings and failure diagnostics here')
     parser.add_argument('--init-stress', type=int, nargs='?', const=100, metavar='REPEATS',
                         help='drbd-runner: run only repeated fresh HA initializations in one guest trio (default 100)')
+    parser.add_argument('--init-pilot', type=int, metavar='REPEATS', help='drbd-runner: blank replica faults and paired benchmarks (0 for faults only)')
     parser.add_argument('--live-rejoin', type=int, metavar='REPEATS', help='drbd-vm: live fault matrix plus N benchmark rounds (0 for faults only)')
     parser.add_argument('--live-snapshot', type=int, metavar='CYCLES', help='drbd-vm: native LVM snapshot pilot per host and backend')
     parser.add_argument('--snapshot-large', action='store_true', help='use fresh sparse 100 GiB volumes for the snapshot pilot')
@@ -1119,6 +1218,8 @@ def main():
         parser.error('--snapshot-large requires --live-snapshot')
     if args.init_stress is not None and (args.mode != 'drbd-runner' or args.init_stress < 1):
         parser.error('--init-stress requires drbd-runner and positive repeats')
+    if args.init_pilot is not None and (args.mode != 'drbd-runner' or args.init_stress or args.init_pilot < 0):
+        parser.error('--init-pilot requires drbd-runner, nonnegative repeats and no --init-stress')
     if args.live_rejoin is not None and (args.mode != 'drbd-vm' or args.live_rejoin < 0):
         parser.error('--live-rejoin requires drbd-vm and nonnegative repeats')
     if args.series_root and (args.mode != 'cluster' or args.migration_bench):

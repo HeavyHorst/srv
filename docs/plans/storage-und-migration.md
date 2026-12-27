@@ -1298,11 +1298,73 @@ Heute verlangt [der Dienst](../../internal/service/ha_change.go) eine gestoppte 
 
 Den **initialen DRBD-Abgleich zwischen den Datenhosts** und die **Befüllung aus der lokalen VM** separat messen. Pre-Copy verschiebt beide vor den Stopp. Weniger Schreibvorgänge beim Befüllen garantieren weder einen sparsamen DRBD-Erstabgleich noch einen dünn belegten Peer. Bei 1 TiB logisch und 50 GiB belegt können daher weiterhin 1 TiB über den Datenlink gehen.
 
+**Offline-Messbasis:** Fünf Durchläufe mit `drbd-runner --init-stress 5` unter QEMU/KVM, DRBD 9.2.21, je eine neue Ressource in denselben drei Gästen. Die 56 MiB Nutzdaten verteilen sich auf zwei Btrfs-Images (16 und 20 MiB), ein Thin-LV (12 MiB) und ein abgehängtes Thick-LV (8 MiB). Alle vier Disks enthalten Daten. Quelle A repliziert von Thick nach Thin auf B. Die Tabelle zeigt Mediane auf A.
+
+| Messfenster | Dauer | Gesendet | Geräte gelesen | Geräte geschrieben |
+| --- | ---: | ---: | ---: | ---: |
+| Bootstrap bis `synced` auf A | 2,056 s | 58,58 MiB | 66,0 MiB | 1,13 MiB |
+| `copy` inklusive Rücklesen | 1,881 s | 59,17 MiB | 30,5 MiB | 56,49 MiB |
+| `restore` inklusive Rücklesen | 1,245 s | 0 MiB | 66,5 MiB | 56,93 MiB |
+| `retire` mit erneuter lokaler Prüfung | 0,810 s | 0 MiB | 24,5 MiB | 0,71 MiB |
+
+Der Erstabgleich und die Befüllung senden hier jeweils ungefähr eine Diskgröße. Die private Netzwerkkarte zählt auch Protokoll- und Witness-Verkehr. Die virtuellen Geräte zählen Metadaten mit, während Cache-Treffer keine Gerätelesezugriffe erfordern. Der logische Vollscan bleibt deshalb auch bei kleineren Gerätewerten bestehen. Die Zeiten enthalten Runner-Prüfungen, beim Bootstrap auch die abgewiesene Wiederholung. Sie messen weder die gesamte VM-Unterbrechung noch den Durchsatz auf echter Hardware.
+
 **Backup und Kopie bleiben getrennt.** Weder `enable` noch `disable` erzeugt ein lokales Backup. Vor der Übergabe bleibt die Quelle maßgeblich. Danach gilt nur der bestätigte Besitzer. Die reguläre Offsite-Policy läuft unabhängig davon. Erst `purge` erstellt ein [frisches lokales Backup](../../internal/provision/ha_backup.go) und prüft es vollständig gegen die ausgemusterten Disk-IDs und Größen. Schlägt die Prüfung fehl, bleiben die Replikate erhalten.
+
+#### 6.3f.1a: Variante B für neue Replikate prüfen
+
+**Entscheidung für `enable`:** Den Erstabgleich nur bei nachweislich identischen, genullten Nutzdatenbereichen überspringen. Dann direkt über den Primary mit Protocol C befüllen. Keine lokale Vorbefüllung vor dem Attach. Bis zur Abnahme bleibt der produktive Bootstrap unverändert.
+
+1. Beide Runner binden ausschließlich neu angelegte LVs an Auftrag, LV-UUID und Nutzgröße. Thick verlangt vollständiges Nullsetzen mit Flush, Thin ein frisches Volume ohne übernommene Mappings und eine belegte Nullgarantie. Die heutige Stichprobe am Anfang und Ende reicht dafür nicht. Fehlt ein Nachweis, vor jeder Bitmap-Änderung den regulären Erstabgleich wählen.
+2. Vor dem ersten `new-current-uuid --clear-bitmap` den gesamten Satz auf beiden Datenhosts dauerhaft als `initializing` sperren. Witness zuerst verbinden und für jedes Volume die frische DRBD-Generation und beide Verbindungen prüfen. `UpToDate` allein erlaubt weder Start noch Übernahme. Bei unklarem Ergebnis, Teilabschluss oder Verbindungsverlust gesperrt bleiben. Kein erneutes Löschen der Bitmap, kein Wechsel des Verfahrens auf demselben angefangenen Satz. Die Original-VM bleibt maßgeblich.
+3. Nach der Befüllung und dem Flush den vollständigen Stand gegen den Quellindex prüfen. Im Pilot beide Replikate unabhängig lokal zurücklesen und nur die Digests übertragen. Erst danach darf die Vorbereitung in die Folgerunden gehen. Die Startfreigabe bleibt an die endgültige Übergabe gebunden.
+
+Im Drei-Knoten-Test Thin/Thin, Thick/Thick und gemischte Pools mit dichten und dünn belegten Quellen gegen 6.3f.1 messen. Gegenproben: abweichender Block mitten im Ziel, verlorene Antwort zwischen zwei Volumes, Neustart, Peer- oder Witness-Ausfall und Abbruch beim Kopieren. Kein unvollständiger Satz darf startbar sein. Netzwerk, Geräte-I/O, Nullung und Verifikationszeit getrennt ausweisen.
+
+**Umsetzung im [QEMU-Pilot](../../internal/vmrunner/ha_init_pilot.go):** Nur der Test-Build `srv_qemu_ha_runner` kennt Variante B. Beide Runner legen je vier LVs neu an. Bei Thick liest jeder Runner vor dem Attach alle 56 MiB Nutzdaten und prüft sie auf Nullen. Bei Thin prüft er die Zuordnungen im Device Mapper. Der reguläre Erstabgleich braucht keinen Nullnachweis. Die Produktionsprüfungen binden die Allokation an Auftrag, Pool, LV-UUID und Größe.
+
+**Thin-Nachweis vor `create-md`:** Der Runner prüft Poolzustand, Zeroing und LV-Beziehungen. Er öffnet jedes Gerät exklusiv und führt `fsync` aus, weil gepufferte Änderungen bereits lesbar sein können, bevor das erste Mapping existiert. Über Major und Minor des offenen Geräts prüft er die aktive Tabelle: genau ein Thin-Target über das ganze LV, passende Pool-UUID und Thin-ID, kein externer Ursprung. Nur `0 <LV-Sektoren> thin 0 -` belegt, dass [der Kernel für jede Leseanforderung Nullen liefert](https://github.com/gregkh/linux/blob/v6.12.122/drivers/md/dm-thin.c#L1905-L1944). Die physische Belegung des Pools oder ein gerundetes `Data%` reicht dafür nicht.
+
+Bei fehlendem `dmsetup`, unbekanntem Ausgabeformat oder vorhandenen Mappings wählen beide Hosts den regulären Abgleich. Fehler bei Identität, Poolzustand, Flush oder Befehlsausführung brechen den Versuch ab. Der Pilot schließt die Geräte vor `drbdmeta`, das sie selbst exklusiv öffnen muss. Bis zum Attach verhindert allein der serielle Testablauf weitere Schreibzugriffe. Im produktiven Betrieb muss srv diese Sperre über die gesamte Übergabe gewährleisten.
+
+Nach der Witness-Verbindung und der Prüfung beider frischen Generationen schreiben beide Runner `Pending=initializing` in ihre Journale. Erst nach beiden Bestätigungen beginnt A. Vor jedem einzelnen Clear prüft A die Generation des betreffenden Volumes und die Verbindungen. Ein durchgehender `events2`-Leser auf A merkt sich beobachtete Unterbrechungen bis zur Synchronisierung. Die Beobachtung und der Kernelbefehl sind nicht atomar.
+
+Beide Varianten verwenden denselben Kopierpfad mit Quellindex, Flush und Rücklesen auf dem Primary. Für eine unabhängige Gegenprüfung baut der Test DRBD ab und berechnet auf jedem Host den Index direkt aus den lokalen Nutzdaten, ohne interne DRBD-Metadaten. Nur die Digests gehen an den Testtreiber. **Auch ein erfolgreicher Pilot gibt die VM nicht frei.** Die Testgäste samt Journal und Replikaten werden verworfen. Eine unterbrechungsfreie Prüfung bei weiter verbundenem DRBD und eine produktive Übergabe sind damit nicht nachgewiesen.
+
+**Neun Gegenproben mit DRBD 9.2.21:** Ein fremder 4-KiB-Block in der Mitte des zweiten LV erzwang den normalen Abgleich. Beide Hosts bestätigten danach den Nullstand noch vor der Gastkopie. Nach dem ersten Clear endete einmal der Runner ohne Antwort, einmal verloren alle drei Gäste den Strom. Vier weitere Fälle trennten den Datenpeer oder den Witness, darunter zwei Wiederverbindungen nach dem ersten bzw. letzten Clear. Der echte Kopierpfad brach nach 4 MiB ohne gültigen Digest ab und lehnte die Wiederholung ab. Im letzten Fall stimmten zunächst beide lokalen Indizes mit der Quelle überein. Nach gezielter Beschädigung auf B wich dessen Digest ab. Beide Hosts verweigerten in allen Fällen lokalen Start, HA-Start und Übernahmeprüfung.
+
+**Referenzmessung vor dem Thin-Fast-Path (Vollscan auf beiden Hosts):** [`drbd-runner --init-pilot 5`](../reference/testing.md) startete für jedes Verfahren fünf frische Cluster je Kombination, mit wechselnder Reihenfolge. Alle 60 Kopien ergaben je zwei mit dem Quellindex identische Digests. Dicht bedeutet 56 MiB Daten, sparse 4 MiB Daten auf 56 MiB logischer Größe. Die Tabelle zeigt Mediane. Der Bootstrap endet bei `synced` auf A. Die Nullprüfung umfasst beide Hosts nacheinander. Die damaligen Schreibwerte addieren die beiden Messfenster für Bootstrap und Kopie, ohne die anschließenden Synchronisierungsprüfungen auf B.
+
+| Quelle → Ziel | Belegung | Bootstrap regulär / Variante B | Nullprüfung Variante B | Ziel schreibt regulär / Variante B |
+| --- | --- | ---: | ---: | ---: |
+| Thin → Thin | dicht | 1,092 / 0,158 s | 1,155 s | 112,68 / 112,50 MiB |
+| Thin → Thin | sparse | 1,088 / 0,166 s | 1,257 s | 112,69 / 112,49 MiB |
+| Thick → Thick | dicht | 1,090 / 0,155 s | 1,237 s | 112,12 / 56,10 MiB |
+| Thick → Thick | sparse | 1,094 / 0,179 s | 1,306 s | 112,13 / 56,10 MiB |
+| Thick → Thin | dicht | 1,093 / 0,168 s | 1,245 s | 112,69 / 112,47 MiB |
+| Thick → Thin | sparse | 1,092 / 0,170 s | 1,282 s | 112,76 / 112,47 MiB |
+
+**Netzwerk:** Über alle 30 Paare sank der Median der auf A gesendeten Bytes für Bootstrap und Kopie von 117,74 auf 59,18 MiB. Der Bootstrap allein sank von 58,58 MiB auf 6,92 KiB. Die Kopie überträgt weiterhin auch Nullen. Auf einem Thin-Ziel verlagerte sich die Schreiblast vom Erstabgleich zur ersten Befüllung. Die virtuellen Gerätezähler belegen keine Einsparung auf dem physischen Medium.
+
+**Lokale Kosten:** Die eigentliche Nullung (`BLKZEROOUT`, ohne den in der Allokation enthaltenen Flush) brauchte auf beiden Hosts zusammen je nach Messreihe 0 ms bei Thin/Thin, 2,0–2,4 ms bei Thick/Thin und 4,2–4,6 ms bei Thick/Thick. Die anschließende Nullprüfung las einschließlich Identitätsprüfungen und Metadaten 6,0 / 68,5 / 131,0 MiB von den virtuellen Geräten in derselben Reihenfolge. Logisch prüfte sie immer 112 MiB. Die Kopie einschließlich Primary-Rücklesen dauerte regulär 1,536 s und mit Variante B 1,616 s. Die zusätzliche lokale Verifikation beider Replikate dauerte 1,153 bzw. 1,100 s.
+
+**Fazit:** Die Summe aus Nullprüfung, Sperre, Bootstrap, Kopie und zusätzlicher Verifikation stieg im paarweisen Vergleich im Median um 315 ms. Nur 5 von 30 Paaren waren schneller. Das sind ausgewählte Messfenster ohne Allokation, Attach und Abbau, keine VM-Ausfallzeit. Variante B spart zuverlässig Netzwerk im Pilot. Vor einem produktiven Standard die Prüfungen beider Hosts parallel messen und den Zielpool berücksichtigen. Die kleine QEMU-Matrix erlaubt keine Hochrechnung auf große Disks oder reale Leitungen.
+
+**Nachmessung mit Thin-Fast-Path:** Alle 73 Drei-Knoten-Fälle bestanden. Zusätzlich zu den neun Gegenproben liefen eine saubere Thin/Thin-Kopie, zwei Fälle ohne `dmsetup` (einmal A, einmal B) und ein gepufferter 4-KiB-Schreibzugriff auf B. Unmittelbar vor `fsync` meldete DM noch `thin 0 -`. Der Runner verwarf danach den Nullnachweis. In allen drei neuen Rückfallfällen bestätigten beide Hosts nach regulärem Abgleich den Nullstand durch vollständiges Lesen. Alle 60 Benchmark-Kopien bestanden beide lokalen Digest-Vergleiche.
+
+Je Zeile zehn Paare, je fünf mit dichter und dünner Belegung. Die Scanmenge zählt nur die Nutzdaten beider Nullprüfungen. Die Prüfzeiten vergleichen zwei getrennte Messreihen mit Variante B. Die letzte Spalte zeigt dagegen den Median der paarweisen Zeitdifferenzen zwischen Variante B und regulärem Erstabgleich im neuen Lauf, mit denselben Zeitfenstern wie oben.
+
+| Replikate A/B | Scan vorher → jetzt | Nullprüfung vorher → jetzt | Ziel schreibt regulär / B, durchgehend bis zum letzten Sync | Zeit B minus regulär |
+| --- | ---: | ---: | ---: | ---: |
+| Thin/Thin | 112 → 0 MiB | 1,185 → 1,157 s | 112,72 / 112,54 MiB | −542 ms |
+| Thick/Thin | 112 → 56 MiB | 1,251 → 1,201 s | 112,74 / 112,47 MiB | +393 ms |
+| Thick/Thick | 112 → 112 MiB | 1,268 → 1,325 s | 112,13 / 56,11 MiB | +437 ms |
+
+Variante B übertrug im Median 59,18 statt 117,74 MiB und war in 7 von 30 Paaren schneller, alle bei Thin/Thin. Über alle Paare betrug der Mehraufwand im Median 378 ms. Bei Thin/Thin schwankte allein der reguläre Bootstrap zwischen 1,095 und 3,118 s. Den Zeitvorteil von 542 ms kann man daher nicht dem entfallenen Scan zuschreiben. Belegt ist, dass die Thin-Nullprüfung ohne Nutzdatenlektüre auskommt. Die Identitätsprüfungen und Metadatenabfragen bleiben nötig.
 
 #### 6.3f.2: Pre-Copy in beiden Richtungen im Testcluster nachweisen
 
-1. **Hinweg:** Den bestehenden [Allokationspfad](../../internal/vmrunner/ha_replica.go) mit neuen LVs und internen Metadaten nutzen. Witness zuerst verbinden, Bootstrap nur einmal, beide Datenknoten synchronisieren. Währenddessen muss die lokale VM weiter Schreibvorgänge bestätigen. Den vorbereiteten Satz weder für Gaststart noch für Übernahme freigeben.
+1. **Hinweg:** Den bestehenden [Allokationspfad](../../internal/vmrunner/ha_replica.go) mit neuen LVs und internen Metadaten nutzen. Den Bootstrap gemäß 6.3f.1a genau einmal ausführen. Währenddessen muss die lokale VM weiter Schreibvorgänge bestätigen. Den vorbereiteten Satz weder für Gaststart noch für Übernahme freigeben.
 2. **Rückweg:** Auf dem jeweiligen Besitzer separate lokale Ziele reservieren. Den laufenden Gast über den bestehenden HA-Snapshot-Pfad sichern, nach bestätigtem Auftauen den Stand lokal kopieren. Einen zweiten Stand nach gezielten Änderungen vergleichen. Dasselbe nach einem Hostwechsel wiederholen. RAW-Inhalte bleiben blockweise erhalten, ohne zusätzliches Dateisystem.
 3. **Abbruch:** Während der ersten und einer späteren Runde den Kopierprozess beenden. Die aktive Quelle muss weiterlaufen, der unfertige Satz gesperrt bleiben. Nach Neustart dürfen nur eindeutig dem Auftrag zugeordnete Hilfsgeräte entfernt werden. Vor jeder Freigabe die letzten bestätigten Schreibvorgänge auf Root und Datenvolumes vergleichen.
 

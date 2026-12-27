@@ -59,7 +59,11 @@ if [ "$node" != witness ]; then
         ip link set tap-demo up
     fi
 fi
-if ! /ha-runner "$node"; then
+if /ha-runner "$node"; then
+    :
+elif [ "$?" = 42 ] && [ "$node" = a ] && grep -qw srv.cut=pilot-mixed-dense-lost /proc/cmdline; then
+    /ha-runner "$node" reopen
+else
     if [ -f /disk/instances/demo/serial.log ]; then tail -40 /disk/instances/demo/serial.log; fi
     drbdsetup events2 --now all
     dmesg | grep -i drbd | tail -60
@@ -72,7 +76,7 @@ if [ "$boot" = 1 ] && grep -qw srv.cut=switch /proc/cmdline; then
 fi
 if [ "$node" != witness ]; then
     remaining=$(lvs --noheadings -o lv_name vg | awk '$1 != "pool" {print $1}' | sort)
-    if grep -Eqw 'srv.cut=(partial|live-owner|witness-loss)' /proc/cmdline; then
+    if grep -Eqw 'srv.cut=(partial|live-owner|witness-loss|pilot-.*)' /proc/cmdline; then
         [ "$(echo "$remaining" | grep -c '^srv-ha-')" = 4 ]
     elif [ "$node" = a ]; then
         [ "$(echo "$remaining" | grep -c '^srv-')" = 2 ]

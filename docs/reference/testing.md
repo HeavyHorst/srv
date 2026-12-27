@@ -160,6 +160,7 @@ check() {
 check drbd drbd "${base[@]}"
 check runner drbd-runner "${base[@]}"
 check stress drbd-runner --init-stress 100 "${base[@]}"
+check init-pilot drbd-runner --init-pilot 0 "${base[@]}"
 check vm drbd-vm "${nested[@]}"
 check rejoin drbd-vm --live-rejoin 0 "${nested[@]}"
 check smoke drbd-vm --snapshot-load smoke "${nested[@]}"
@@ -329,6 +330,42 @@ needs neither root nor KVM. QEMU has no external NIC.
   capacity, a later resize, a reset of `u_size` or a log overrun fails the run.
   This detects logged transitions only. The nightly `drbd-vm` job runs three
   rounds. The `drbd-runner` job tests the log parser against kernel messages.
+
+  For the offline baseline, use `drbd-runner --init-stress 5`. Each resource
+  produces four `HA-OFFLINE` lines in `runner-a-stress.log`. `synced` spans
+  bootstrap, the rejected replay and A's wait for synchronization. `copy`,
+  `restore` and `retire` cover individual runner calls. `ns` is elapsed time
+  in nanoseconds. All other counters are bytes: logical disk size, `eth0`
+  transmit traffic and combined reads and writes on A's `vda` and `vdb`.
+  Use only complete rounds after all three guests report `SRV-PASS`.
+
+  `drbd-runner --init-pilot 0` runs the blank-replica fault cases and a clean
+  Thin/Thin copy on KVM in the nightly `drbd-vm` job. It hides `dmsetup` on
+  each data host in turn and injects a buffered write while DM still reports
+  zero mappings. Each fallback must synchronize and pass a full zero read on
+  both hosts before any guest copy. Unexpected fallbacks fail the benchmark.
+  Use `--init-pilot 5` for five paired runs
+  per combination of Thin/Thin, Thick/Thick and Thick/Thin with dense and
+  sparse sources. Each case boots three new guests. The source writes 1 MiB
+  per disk in the sparse fixture, but the runner still copies all 56 MiB.
+  Neither method grants ownership. The test shuts down DRBD before hashing
+  both backing sets independently. The witness never reads guest data.
+
+  In `runner-{a,b}-pilot-*.log`, `HA-PILOT` uses the same counter units as
+  `HA-OFFLINE`. `zero` times only BLKZEROOUT within `allocate` (which includes
+  flush). `pilot-proof` checks flushed Thin mappings or reads the entire
+  Thick payload before attach. `proof-scan` counts logical scan bytes (0 for
+  Thin, 56 MiB for Thick), separately from device reads. `pilot-arm` includes
+  the durable fence, `pilot-init` ends at synchronization on A, `pilot-copy`
+  includes the Primary readback, and `pilot-verify` includes LV identity checks
+  and a complete local index rebuild. B's `pilot-peer-init` and `pilot-peer-copy`
+  counters bracket the corresponding operation on A, including the serial
+  control round trip. Use `pilot-peer-total` for continuous target I/O from
+  before bootstrap through final sync. Do not add B's durations to A's.
+  Compare like windows within the pilot:
+  `--init-stress` also measures the runner's HTTP and replay checks. A and B
+  perform proofs and final verification sequentially. Do not count these
+  windows as VM downtime or extrapolate QEMU throughput to physical disks.
 
   Use a fresh `--logs DIR` for each run. `timings.log` records elapsed host
   time for each runner action, including the wait for its final marker. In

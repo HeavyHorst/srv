@@ -79,6 +79,23 @@ func cleanupDiskJournalTemps(dir string) error {
 	return storage.SyncPath(dir)
 }
 
+func validateDiskLayout(ctx context.Context, dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".disk-migration-") {
+			return errors.New("unresolved disk migration stage")
+		}
+	}
+	if err := absentPath(filepath.Join(dir, "rootfs.img")); err != nil {
+		return err
+	}
+	_, err = storage.ValidateDiskSubvolume(ctx, filepath.Join(dir, "disk"))
+	return err
+}
+
 // ensureDiskLayout runs before path prerequisites and before any boot side
 // effect, under admission/lifecycle locks. No legacy data is removed until the
 // staged disk is durable, published, and the database points at it.
@@ -108,20 +125,7 @@ func (p *Provisioner) ensureDiskLayout(ctx context.Context, inst *model.Instance
 		return readErr
 	}
 	if errors.Is(readErr, os.ErrNotExist) && inst.RootFSPath == canonical {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".disk-migration-") {
-				return errors.New("unresolved disk migration stage")
-			}
-		}
-		if err := absentPath(legacy); err != nil {
-			return err
-		}
-		_, err = storage.ValidateDiskSubvolume(ctx, disk)
-		if err != nil {
+		if err := validateDiskLayout(ctx, dir); err != nil {
 			return err
 		}
 		return cleanupDiskJournalTemps(dir)

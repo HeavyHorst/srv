@@ -18,6 +18,7 @@ const haSourceEndpoint = "/vm/ha-source-v1"
 type haSourceRequest struct {
 	Name   string                 `json:"name"`
 	Blocks map[string]BlockVolume `json:"blocks"`
+	Last   *StartResultRequest    `json:"last,omitempty"`
 }
 
 type haSourceResponse struct {
@@ -25,7 +26,7 @@ type haSourceResponse struct {
 }
 
 func (q haSourceRequest) valid() bool {
-	if !validName.MatchString(q.Name) || q.Blocks == nil {
+	if !validName.MatchString(q.Name) || q.Blocks == nil || q.Last != nil && (q.Last.Name != q.Name || q.Last.Validate() != nil) {
 		return false
 	}
 	root := false
@@ -43,8 +44,8 @@ func (q haSourceRequest) valid() bool {
 	return true
 }
 
-func (c *Client) VerifyHASource(ctx context.Context, name string, blocks map[string]BlockVolume) error {
-	q := haSourceRequest{Name: name, Blocks: blocks}
+func (c *Client) VerifyHASource(ctx context.Context, name string, blocks map[string]BlockVolume, last *StartResultRequest) error {
+	q := haSourceRequest{Name: name, Blocks: blocks, Last: last}
 	if !q.valid() {
 		return errors.New("invalid HA source")
 	}
@@ -92,7 +93,13 @@ func (s *Server) verifyHASource(ctx context.Context, q haSourceRequest) error {
 		if err != nil || active != nil {
 			return errors.New("active or unreadable start receipt")
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+		if q.Last != nil {
+			r, err := s.readReceipt(*q.Last)
+			if err != nil || r == nil || r.State != "closed" {
+				return errors.New("last start not proven closed")
+			}
+		}
+	} else if q.Last != nil || !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if _, err := os.Lstat(s.haFencePath(q.Name)); !errors.Is(err, os.ErrNotExist) {

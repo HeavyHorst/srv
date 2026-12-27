@@ -2,6 +2,7 @@ package provision
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -10,40 +11,37 @@ import (
 	"srv/internal/vmrunner"
 )
 
-type haBackupKey struct{}
-
-// Only the initial backup runs inside a source reservation. Offline volumes
-// re-enter requireExistingInstance, so check the same receipt there too.
-func (p *Provisioner) checkBackupAccess(ctx context.Context, name string) error {
-	op, ok := ctx.Value(haBackupKey{}).(store.HAOperation)
-	if !ok {
-		return p.store.CheckHAFence(ctx, name)
+func (p *Provisioner) requireHABackup(ctx context.Context, op store.HAOperation) error {
+	current, err := p.store.HAOperation(ctx, op.ID)
+	if err != nil || current != op || op.Phase != "pending" || op.Source != p.cfg.Hostname || op.Action != "purge" || op.Step != "retired" {
+		return errors.New("HA backup requires a pending local purge")
 	}
-	bound, err := p.store.HAForName(ctx, name)
-	if err != nil || bound != op || op.Action != "enable" || op.Phase != "pending" || op.Step != "staging" || op.Source != p.cfg.Hostname {
-		return errors.New("HA backup reservation changed")
+	inst, err := p.requireBackupVM(ctx, op.Name)
+	if err != nil || inst.ID != op.InstanceID || inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
+		return errors.New("HA backup requires the same stopped VM")
 	}
 	return nil
 }
 
 func (p *Provisioner) CreateHABackup(ctx context.Context, op store.HAOperation) (BackupInfo, error) {
-	current, err := p.store.HAOperation(ctx, op.ID)
-	if err != nil || current != op || op.Phase != "pending" || op.Source != p.cfg.Hostname || (op.Action != "enable" && op.Action != "purge") {
-		return BackupInfo{}, errors.New("HA backup requires a pending local request")
-	}
-	inst, err := p.requireBackupVM(ctx, op.Name)
-	if err != nil || inst.ID != op.InstanceID || inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
-		return BackupInfo{}, errors.New("HA backup requires the same stopped VM")
-	}
-	if op.Action == "enable" {
-		ctx = context.WithValue(ctx, haBackupKey{}, op)
+	if err := p.requireHABackup(ctx, op); err != nil {
+		return BackupInfo{}, err
 	}
 	return p.CreateBackup(ctx, op.Name)
 }
 
 func (p *Provisioner) VerifyHABackup(ctx context.Context, op store.HAOperation, id string, disks []vmrunner.HADisk) error {
-	if op.Action == "enable" {
-		ctx = context.WithValue(ctx, haBackupKey{}, op)
+	if err := p.requireHABackup(ctx, op); err != nil {
+		return err
+	}
+	var binding struct {
+		Backup string `json:"backup"`
+	}
+	if id == "" || json.Unmarshal([]byte(op.Payload), &binding) != nil || binding.Backup != id {
+		return errors.New("HA verification requires the backup recorded for this purge")
+	}
+	if len(disks) == 0 {
+		return errors.New("HA verification requires the retired disk set")
 	}
 	return p.verifyInstanceBackup(ctx, op.Name, id, disks)
 }

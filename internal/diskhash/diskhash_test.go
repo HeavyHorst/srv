@@ -58,6 +58,54 @@ func (r *recordedImage) ReadAt(p []byte, off int64) (int, error) {
 	return r.Reader.ReadAt(p, off)
 }
 
+type holeImage struct {
+	recordedImage
+	data []int64
+}
+
+func (r *holeImage) Hole(off, length int64) bool {
+	return !slices.ContainsFunc(r.data, func(pos int64) bool { return off <= pos && pos < off+length })
+}
+
+func TestBuildHoles(t *testing.T) {
+	const b = BlockSize
+	for _, tc := range []struct {
+		name      string
+		size      int64
+		data      []int64
+		reads     []Range
+		readBytes int64
+	}{
+		{"short", b - 1, nil, []Range{{0, b - 1}}, b - 1},
+		{"whole", b, nil, nil, 0},
+		{"tail", b + 1, nil, []Range{{b, 1}}, 1},
+		{"last byte", 2 * b, []int64{b - 1}, []Range{{0, b}}, b},
+		{"first byte", 2 * b, []int64{b}, []Range{{b, b}}, b},
+		{"both edges", 4*b + 512, []int64{2*b - 1, 2 * b}, []Range{{b, b}, {2 * b, b}, {4 * b, 512}}, 2*b + 512},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			image := make([]byte, tc.size)
+			for _, pos := range tc.data {
+				image[pos] = 1
+			}
+			disks := []Disk{{"root", "", tc.size, tc.size}}
+			want := check(t, image, disks, nil, nil)
+			r := &holeImage{recordedImage{Reader: bytes.NewReader(image)}, tc.data}
+			var index bytes.Buffer
+			got, n, err := Build(t.Context(), r, disks, nil, nil, &index)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if digest, err := Digest(disks, bytes.NewReader(want)); err != nil || got != digest || !bytes.Equal(index.Bytes(), want) {
+				t.Fatalf("sparse index differs from full scan: got %s want %s: %v", got, digest, err)
+			}
+			if n != tc.readBytes || !slices.Equal(r.reads, tc.reads) {
+				t.Fatalf("reads %v (%d bytes), want %v (%d bytes)", r.reads, n, tc.reads, tc.readBytes)
+			}
+		})
+	}
+}
+
 // Independently encode a full scan and check both the output and the exact
 // physical reads. The oracle checks every range against every logical block.
 func check(t *testing.T, image []byte, disks []Disk, parent []byte, changes []Range) []byte {

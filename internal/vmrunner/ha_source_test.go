@@ -52,9 +52,31 @@ func TestHASourceRuntime(t *testing.T) {
 				}
 			}
 			client := receiptHTTPClient(t, s.Handler())
-			err := client.VerifyHASource(t.Context(), q.Name, map[string]BlockVolume{})
+			var last *StartResultRequest
+			if scenario == "closed" || scenario == "active" {
+				last = &q
+			}
+			err := client.VerifyHASource(t.Context(), q.Name, map[string]BlockVolume{}, last)
 			if (err == nil) != (scenario == "never-started" || scenario == "closed") {
 				t.Fatalf("unexpected verification result: %v", err)
+			}
+			if scenario == "closed" || scenario == "never-started" {
+				for _, field := range []string{"instance", "request", "boot", "partial"} {
+					other := q
+					switch field {
+					case "instance":
+						other.InstanceID = uuid.NewString()
+					case "request":
+						other.RequestID = uuid.NewString()
+					case "boot":
+						other.HostBootID = uuid.NewString()
+					case "partial":
+						other.HostBootID = ""
+					}
+					if client.VerifyHASource(t.Context(), q.Name, map[string]BlockVolume{}, &other) == nil {
+						t.Fatal("accepted unproven start", field)
+					}
+				}
 			}
 			if scenario != "active" && scenario != "closed" && scenario != "busy" {
 				if _, err := os.Lstat(s.receiptDir(q.Name)); !errors.Is(err, os.ErrNotExist) {
@@ -70,7 +92,7 @@ func TestHASourceRequiresVerification(t *testing.T) {
 		client := receiptHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, body)
 		}))
-		if err := client.VerifyHASource(t.Context(), "demo", map[string]BlockVolume{}); err == nil {
+		if err := client.VerifyHASource(t.Context(), "demo", map[string]BlockVolume{}, nil); err == nil {
 			t.Fatalf("accepted %q", body)
 		}
 	}

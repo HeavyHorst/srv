@@ -379,7 +379,7 @@ func (s *Store) advanceHA(ctx context.Context, op HAOperation, step, phase, payl
 		if _, err := tx.ExecContext(ctx, `UPDATE instances SET restart_due=0 WHERE id=? AND name=?`, op.InstanceID, op.Name); err != nil {
 			return HAOperation{}, err
 		}
-	} else if step == "retired" && phase == "completed" || phase == "failed" && op.Action == "enable" {
+	} else if step == "retired" && phase == "completed" {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM ha_bindings WHERE operation_id=?`, op.ID); err != nil {
 			return HAOperation{}, err
 		}
@@ -404,10 +404,9 @@ func (op HAOperation) canAdvance(source bool, step, phase, payload string) bool 
 	if phase == "recovery_required" {
 		return step == op.Step
 	}
-	// Only the source can reject a local backup before the first runner action.
+	// Only purge can fail before touching the replicas, during its backup.
 	if phase == "failed" {
-		return source && op.Phase == "pending" && step == op.Step &&
-			(op.Action == "enable" && step == "staging" || op.Action == "purge" && step == "retired")
+		return source && op.Action == "purge" && op.Phase == "pending" && step == op.Step && step == "retired"
 	}
 	if step == op.Step {
 		return step != "bootstrap" && (phase == "running" || phase == op.Phase) && (phase != op.Phase || payload != op.Payload)

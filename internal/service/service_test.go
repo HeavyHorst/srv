@@ -3423,7 +3423,11 @@ var _ gossh.Channel = (*serviceTestSession)(nil)
 
 func newServiceTestStore(t *testing.T) *store.Store {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "state", "app.db")
+	return newServiceTestStoreAt(t, filepath.Join(t.TempDir(), "state", "app.db"))
+}
+
+func newServiceTestStoreAt(t *testing.T, path string) *store.Store {
+	t.Helper()
 	st, err := store.Open(path)
 	if err != nil {
 		t.Fatalf("store.Open(%q): %v", path, err)

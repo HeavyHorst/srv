@@ -14,7 +14,9 @@ import (
 
 	"github.com/google/uuid"
 	"srv/internal/config"
+	"srv/internal/host"
 	"srv/internal/model"
+	"srv/internal/storage"
 	"srv/internal/store"
 	"srv/internal/vmrunner"
 )
@@ -23,11 +25,12 @@ type haSourceRunner struct {
 	coldTestRunner
 	name   string
 	blocks map[string]vmrunner.BlockVolume
+	last   *vmrunner.StartResultRequest
 	err    error
 }
 
-func (r *haSourceRunner) VerifyHASource(_ context.Context, name string, blocks map[string]vmrunner.BlockVolume) error {
-	r.name, r.blocks = name, blocks
+func (r *haSourceRunner) VerifyHASource(_ context.Context, name string, blocks map[string]vmrunner.BlockVolume, last *vmrunner.StartResultRequest) error {
+	r.name, r.blocks, r.last = name, blocks, last
 	return r.err
 }
 
@@ -45,6 +48,53 @@ func TestHAPlanDisksVerifiesSource(t *testing.T) {
 	p.vmRunner = r
 	if _, blockers := p.HAPlanDisks(t.Context(), inst); !slices.Contains(blockers, "source_unverified") || r.name != inst.Name || r.blocks == nil || len(r.blocks) != 0 {
 		t.Fatalf("image-only proof: %v, %v", blockers, r.blocks)
+	}
+	r.err = nil
+	inst.StartRequestID, inst.StartBootID = uuid.NewString(), uuid.NewString()
+	for _, file := range []string{"other.img", "rootfs.img", ".disk-migration-stage", "disk/extra"} {
+		writeVolumeFixture(t, dir, file, "X")
+		path := filepath.Join(dir, file)
+		probe := inst
+		if file == "other.img" {
+			probe.RootFSPath = path
+		}
+		if _, blockers := p.HAPlanDisks(t.Context(), probe); !slices.Contains(blockers, "root_unavailable") {
+			t.Fatalf("accepted %s: %v", file, blockers)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, free := range []int64{-1, storage.DiskRuntimeFloorBytes - 1, storage.DiskRuntimeFloorBytes} {
+		p.readFilesystemUsage = func(string) (host.FilesystemUsage, error) {
+			if free < 0 {
+				return host.FilesystemUsage{}, errors.New("unknown space")
+			}
+			return host.FilesystemUsage{Available: free}, nil
+		}
+		_, blockers := p.HAPlanDisks(t.Context(), inst)
+		if slices.Contains(blockers, "disk_capacity_unavailable") != (free < storage.DiskRuntimeFloorBytes) {
+			t.Fatalf("%d bytes: %v", free, blockers)
+		}
+	}
+	if r.last == nil || *r.last != (vmrunner.StartResultRequest{Name: inst.Name, InstanceID: inst.ID, RequestID: inst.StartRequestID, HostBootID: inst.StartBootID}) {
+		t.Fatalf("missing last start proof: %+v", r.last)
+	}
+	for _, id := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"} {
+		writeVolumeFixture(t, dir, "volumes/"+id+"/data.img", "D")
+		if id != "i" {
+			writeVolumeFixture(t, dir, "volumes/"+id+"/attached", "")
+		}
+	}
+	if disks, blockers := p.HAPlanDisks(t.Context(), inst); len(disks) != 10 || len(blockers) != 0 {
+		t.Fatal("eight attached plus one detached", disks, blockers)
+	}
+	writeVolumeFixture(t, dir, "volumes/i/attached", "")
+	if _, blockers := p.HAPlanDisks(t.Context(), inst); !slices.Contains(blockers, "too_many_attached_volumes") {
+		t.Fatal("accepted nine attached volumes", blockers)
+	}
+	if err := os.Remove(filepath.Join(dir, "volumes/i/attached")); err != nil {
+		t.Fatal(err)
 	}
 	inst.RootFSBinding = model.RootFSBinding{Pool: "fast", Token: uuid.NewString()}
 	data := vmrunner.BlockVolume{Storage: "fast", Token: uuid.NewString(), FS: "xfs", SizeBytes: 4096}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,9 +12,68 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 	"srv/internal/diskhash"
 	"srv/internal/transfer"
 )
+
+func TestBackupIndexSparseReadback(t *testing.T) {
+	const block = diskhash.BlockSize
+	const size = 6*block + 512
+	dir := t.TempDir()
+	d := backupDisk{Disk: diskhash.Disk{Role: "root", Size: size, Span: size}, image: "root.img"}
+	f, err := os.Create(filepath.Join(dir, d.image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	// The two middle blocks have only one nonzero byte each. Neither
+	// may be mistaken for a hole. The short tail must use its own hash.
+	if _, err := f.WriteAt([]byte{7, 9}, 3*block-1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(int(f.Fd()), &fs); err != nil {
+		t.Fatal(err)
+	}
+	data, seekErr := f.Seek(0, unix.SEEK_DATA)
+	if fs.Type == unix.BTRFS_SUPER_MAGIC {
+		if seekErr != nil || data < 2*block || data >= 3*block {
+			t.Fatalf("Btrfs SEEK_DATA(0) = %d, %v; want first data in block 2", data, seekErr)
+		}
+		if next, err := f.Seek(4*block, unix.SEEK_DATA); !errors.Is(err, unix.ENXIO) {
+			t.Fatalf("Btrfs SEEK_DATA after middle blocks = %d, %v; want ENXIO", next, err)
+		}
+	}
+	read := 0
+	ctx := transfer.WithGrant(t.Context(), func(_ context.Context, r transfer.Request) error {
+		read += r.Bytes
+		return nil
+	}, "")
+	var index bytes.Buffer
+	got, err := d.hash(ctx, dir, nil, &index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fs.Type == unix.BTRFS_SUPER_MAGIC && read != 2*block+512 {
+		t.Fatalf("Btrfs index read %d bytes, want %d", read, 2*block+512)
+	}
+	if seekErr == nil && data >= 2*block && read > size-2*block {
+		t.Fatalf("read leading holes: %d bytes", read)
+	}
+	t.Logf("index read %d of %d bytes", read, size)
+	read = 0
+	want, err := d.hash(ctx, dir, nil, nil)
+	if err != nil || got != want || read != size {
+		t.Fatalf("index %s, full verification %s (%d bytes): %v", got, want, read, err)
+	}
+}
 
 func TestBackupIndexIndependentDelta(t *testing.T) {
 	p, dir := volumeBackupFixture(t)

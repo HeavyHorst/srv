@@ -26,6 +26,9 @@ func (p *Provisioner) HAPlanDisks(ctx context.Context, inst model.Instance) ([]V
 		return nil, []string{"lifecycle_fenced"}
 	}
 	var blockers []string
+	if p.checkDiskBudget(0) != nil {
+		blockers = append(blockers, "disk_capacity_unavailable")
+	}
 	if inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
 		blockers = append(blockers, "stop_required")
 	}
@@ -43,12 +46,16 @@ func (p *Provisioner) HAPlanDisks(ctx context.Context, inst model.Instance) ([]V
 		blockers = append(blockers, "cold_state_not_clear")
 	}
 	if !inst.RootFSBinding.Valid() || coldDiskRootFSPresent(inst) != nil ||
-		!inst.RootFSBinding.Managed() && checkImageSize(inst.RootFSPath, inst.RootFSSizeBytes) != nil {
+		!inst.RootFSBinding.Managed() && (err != nil || inst.RootFSPath != filepath.Join(dir, "disk", "rootfs.img") ||
+			validateDiskLayout(ctx, dir) != nil || checkImageSize(inst.RootFSPath, inst.RootFSSizeBytes) != nil) {
 		blockers = append(blockers, "root_unavailable")
 	}
 	volumes, err := p.ListVolumes(inst.Name)
 	if err != nil {
 		return nil, append(blockers, "volume_inventory_unavailable")
+	}
+	if _, err := attachedVolumeIDs(volumes); err != nil {
+		blockers = append(blockers, "too_many_attached_volumes")
 	}
 	disks := append([]VolumeInfo{rootVolume(inst, inst.RootFSBinding)}, volumes...)
 	blocks := make(map[string]vmrunner.BlockVolume)
@@ -65,9 +72,13 @@ func (p *Provisioner) HAPlanDisks(ctx context.Context, inst model.Instance) ([]V
 	// Even an image-only VM can still have a runtime or orphaned claims.
 	if len(blockers) == 0 {
 		runner, ok := p.vmRunner.(interface {
-			VerifyHASource(context.Context, string, map[string]vmrunner.BlockVolume) error
+			VerifyHASource(context.Context, string, map[string]vmrunner.BlockVolume, *vmrunner.StartResultRequest) error
 		})
-		if !ok || runner.VerifyHASource(ctx, inst.Name, blocks) != nil {
+		var last *vmrunner.StartResultRequest
+		if inst.StartRequestID != "" || inst.StartBootID != "" {
+			last = &vmrunner.StartResultRequest{Name: inst.Name, InstanceID: inst.ID, RequestID: inst.StartRequestID, HostBootID: inst.StartBootID}
+		}
+		if !ok || runner.VerifyHASource(ctx, inst.Name, blocks, last) != nil {
 			blockers = append(blockers, "source_unverified")
 		}
 	}

@@ -402,7 +402,9 @@ ssh a ha disable pg --pool local --generation 1 --request-id "$disable_id"
 ssh a ha purge "$resource_id" --generation 1 --request-id "$purge_id"
 ```
 
-`enable` records the request ID before creating and verifying a local backup.
+Neither `enable` nor `disable` creates a local backup. Keep an independent,
+tested backup. `enable` records the request ID and leaves the originals intact.
+Once HA owns the disks, never boot those originals directly.
 The peer reserves the VM name, subnet, MAC address, tailnet node ID (if any)
 and backup series until `disable` retires the replicas. Both data hosts
 allocate fresh LVs. The witness stores no guest data.
@@ -420,8 +422,9 @@ local backups, storage changes, RAM snapshots, policy and integration changes,
 and automatic restarts. Replication does not protect against accidental deletion.
 
 `disable` overwrites the local originals from the current Primary, verifies
-the result and retires the replicas. `purge` requires the same stopped VM and
-a fresh verified backup. Both the local inventory and the backup must match
+the result and retires the replicas. `purge` requires the same stopped VM. It
+creates and verifies a fresh local backup before deleting any replicas.
+Both the local inventory and the backup must match
 the retired disk IDs and sizes, including detached volumes. Local writes after
 `disable` are allowed. Run `purge` before resizing or removing any disks.
 Use the resource ID from `ha operation`, not the VM name.
@@ -433,7 +436,7 @@ and bindings before accepting the new resource. It never boots those originals.
 
 After a disconnect, query `ha operation` on the accepting host. Reusing the
 same request ID returns the receipt, without repeating the write. If the
-local backup failed before any replica operation (`failed`), correct the
+local backup failed before replica deletion in `purge` (`failed`), correct the
 backup problem and use a new request ID. If the phase is `recovery_required`,
 preserve the journals, originals and replicas.
 Compare all three nodes before manual repair. Never force another promotion

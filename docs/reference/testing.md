@@ -439,7 +439,7 @@ needs neither root nor KVM. QEMU has no external NIC.
   | Value | Root placement | Additional checks |
   | --- | --- | --- |
   | `directory` | Thin → Thick | Local directory copy, shared 9p archive, missing mount and wrong store ID |
-  | `ssh` | Btrfs → Thin | Local backups before enable, after disable and at purge, interrupted upload and import, lost manifest acknowledgement |
+  | `ssh` | Btrfs → Thin | Manual local backups survive enable and disable without extra generations. Purge adds one verified backup. Interrupted upload and import, lost manifest acknowledgement |
   | `s3` | Thick → Btrfs | VersityGW, rejected request, short read, missing index and writer crash before manifest publication |
 
   The driver records the detached volume's digest before enabling HA. For a live

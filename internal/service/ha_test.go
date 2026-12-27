@@ -25,6 +25,7 @@ import (
 	"srv/internal/config"
 	"srv/internal/model"
 	"srv/internal/provision"
+	"srv/internal/storage"
 	"srv/internal/store"
 	"srv/internal/vmrunner"
 )
@@ -214,6 +215,11 @@ func TestHAFenceRejectsOtherAdminNode(t *testing.T) {
 }
 
 func TestHAPlanOverSSH(t *testing.T) {
+	inspect := storage.InspectSubvolume
+	t.Cleanup(func() { storage.InspectSubvolume = inspect })
+	storage.InspectSubvolume = func(context.Context, string) (storage.SubvolumeIdentity, error) {
+		return storage.SubvolumeIdentity{UUID: "test-disk", ID: "257"}, nil
+	}
 	ctx := t.Context()
 	var wrongID, oldRunner, oldWitness, busy, legacyPeer atomic.Bool
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

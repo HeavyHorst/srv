@@ -69,6 +69,7 @@ func TestHACoordination(t *testing.T) {
 			var reconciles atomic.Int32
 			firstPlan, resume := make(chan struct{}), make(chan struct{})
 			var apps [3]*App
+			var ownerDB string
 			for node, n := range []*config.HANode{&h.Data[0], &h.Data[1], &h.Witness} {
 				cfg := loadServiceTestConfig(t, nil)
 				cfg.HA = h
@@ -175,7 +176,11 @@ func TestHACoordination(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: steps[q.Action], BootID: "boot", Digest: "verified", WitnessFirst: q.Action == "reserve" && !legacy})
 				})
 				cfg.NetHelperSocketPath = cfg.VMRunnerSocketPath
-				a := &App{cfg: cfg, store: newServiceTestStore(t), log: slog.Default(), migrationDial: (&net.Dialer{}).DialContext, localAPI: &local.Client{Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				path := filepath.Join(t.TempDir(), "app.db")
+				if node == 1 {
+					ownerDB = path
+				}
+				a := &App{cfg: cfg, store: newServiceTestStoreAt(t, path), log: slog.Default(), migrationDial: (&net.Dialer{}).DialContext, localAPI: &local.Client{Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					return (&net.Dialer{}).DialContext(ctx, "tcp", api.Listener.Addr().String())
 				}}}
 				apps[node] = a
@@ -228,6 +233,14 @@ func TestHACoordination(t *testing.T) {
 				}
 				return
 			}
+			var inherited string
+			if fail == "" {
+				old, err := a.provisioner.CreateBackup(ctx, inst.Name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				inherited = old.ID
+			}
 			args := strings.Fields("ha enable db --to a --request-id " + id)
 			op, err := a.changeHA(ctx, "ops", args)
 			if strings.HasPrefix(fail, "old-") {
@@ -262,6 +275,9 @@ func TestHACoordination(t *testing.T) {
 			}
 			if err != nil || boots.Load() != wantBoots {
 				t.Fatal(replay, err, boots.Load())
+			}
+			if backups, err := a.provisioner.ListBackups(ctx, inst.Name); err != nil || len(backups) != 0 && (len(backups) != 1 || backups[0].ID != inherited) {
+				t.Fatal("enable created a local backup", backups, err)
 			}
 			if fail != "" {
 				if replay.Phase != "recovery_required" || a.store.CheckHAFence(ctx, inst.Name) == nil {
@@ -408,9 +424,22 @@ func TestHACoordination(t *testing.T) {
 			if err != nil || op.Step != "owned" || reconciles.Load() != 1 {
 				t.Fatal(op, err, reconciles.Load())
 			}
+			// Simulate the owner journal left by an older release with an enable backup.
+			db, err := sql.Open("sqlite", ownerDB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.ExecContext(ctx, `UPDATE ha_operations SET payload=json_set(payload,'$.backup',?) WHERE id=?`, inherited, op.ID); err != nil {
+				t.Fatal(err)
+			}
 			op, err = a.changeHA(ctx, "ops", strings.Fields("ha disable db --pool local --generation 1 --request-id "+uuid.NewString()))
 			if err != nil || op.Step != "retired" {
 				t.Fatal(op, err)
+			}
+			var retired haBinding
+			if json.Unmarshal([]byte(op.Payload), &retired) != nil || retired.Backup != inherited {
+				t.Fatal("missing legacy backup in retired journal")
 			}
 			purge := strings.Fields("ha purge " + op.ResourceID + " --generation 1 --request-id " + uuid.NewString())
 			if err := os.Truncate(inst.RootFSPath, inst.RootFSSizeBytes*2); err != nil {
@@ -424,7 +453,7 @@ func TestHACoordination(t *testing.T) {
 			verificationErr := errors.New("backup no longer read-only")
 			checkReadonly := storage.RequireReadonly
 			storage.RequireReadonly = func(ctx context.Context, path string) error {
-				if _, err := os.Stat(filepath.Join(filepath.Dir(path), "manifest.json")); err == nil {
+				if _, err := os.Stat(filepath.Join(filepath.Dir(path), "manifest.json")); err == nil && filepath.Base(filepath.Dir(path)) != inherited {
 					return verificationErr
 				}
 				return checkReadonly(ctx, path)
@@ -436,6 +465,8 @@ func TestHACoordination(t *testing.T) {
 			}
 			if failed, err := a.store.HAOperation(ctx, purge[len(purge)-1]); err != nil || failed.Phase != "failed" || failed.Step != "retired" {
 				t.Fatal("purge did not stop at retirement", failed, err)
+			} else if json.Unmarshal([]byte(failed.Payload), &retired) != nil || retired.Backup == "" || retired.Backup == inherited {
+				t.Fatal("purge did not persist a fresh backup ID")
 			}
 			purge[len(purge)-1] = uuid.NewString()
 			op, err = a.changeHA(ctx, "ops", purge)
@@ -443,7 +474,7 @@ func TestHACoordination(t *testing.T) {
 				t.Fatal(op, err, purges.Load())
 			}
 			if backups, err := a.provisioner.ListBackups(ctx, inst.Name); err != nil || len(backups) != 3 {
-				t.Fatal("expected backups for enable and both purge attempts", backups, err)
+				t.Fatal("expected one backup per purge attempt", backups, err)
 			}
 			for _, app := range apps[:2] {
 				if err := app.store.CheckHAFence(ctx, inst.Name); err != nil {

@@ -153,6 +153,10 @@ func (p *Provisioner) AttachedVolumes(name string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return attachedVolumeIDs(volumes)
+}
+
+func attachedVolumeIDs(volumes []VolumeInfo) ([]string, error) {
 	var ids []string
 	for _, v := range volumes {
 		if v.Attached {

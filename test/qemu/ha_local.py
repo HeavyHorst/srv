@@ -54,6 +54,8 @@ def local_round(ssh, query, action, nodes, change, owned, proof, inspect, check_
     require('fenced by HA operation ' + owner['operation_id'] in error, error)
     owned('a', name, 1)
     change('a', name, f'disable {name} --pool local --generation 1', 1)
+    backups = query('a', 'backup list ' + name)['backups']
+    require([row['id'] for row in backups] == [before], backups)
     # Prove the returned disks and an isolated offsite copy before exercising
     # local restore, which can only replace the original instance's images.
     check_return('a', name)
@@ -61,22 +63,28 @@ def local_round(ssh, query, action, nodes, change, owned, proof, inspect, check_
     require(before != after and all(a != b for a, b in zip(original, latest)), (original, latest))
 
     # Compare both complete images before a boot can modify either one.
-    # Roll forward last so purge also backs up the latest acknowledged data.
     for backup_id, expected in ((before, original), (after, latest)):
         unbound()
         ssh('a', f'restore {name} {backup_id}')
         unbound()
         actual = hashes()
         require(actual == expected, (backup_id, actual, expected))
+    # Make a stale copy under a fresh backup ID distinguishable on both disks.
+    write_ledger()
+    at_purge = hashes()
+    require(all(a != b for a, b in zip(latest, at_purge)), (latest, at_purge))
     prior = {row['id'] for row in query('a', 'backup list ' + name)['backups']}
     change('a', name, f'purge {owner["resource_id"]} --generation 1', 1)
     current = {row['id'] for row in query('a', 'backup list ' + name)['backups']}
     require(prior < current and len(current) == len(prior) + 1, (prior, current))
     purge_id, = current - prior
     ssh('a', f'backup verify-local {name} {purge_id}')
+    ssh('a', f'restore {name} {purge_id}')
+    actual = hashes()
+    require(actual == at_purge, (purge_id, actual, at_purge))
     write_ledger()
 
-    # Include the automatic enable and purge backups in cleanup.
+    # Include the automatic purge backup in cleanup.
     for row in query('a', 'backup list ' + name)['backups']:
         ssh('a', f'backup delete {name} {row["id"]}')
     ssh('a', f'volume detach {name} db')

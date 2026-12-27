@@ -168,7 +168,7 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 	}
 	var fresh bool
 	if action == "enable" {
-		// Check both runners before binding the request or taking a backup.
+		// Check both runners before binding the request.
 		// Reserve checks again in case a runner changed after inventory.
 		preflight, cancel := context.WithTimeout(ctx, 20*time.Second)
 		local := a.localHAInventory(preflight, "")
@@ -198,7 +198,7 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 			}
 			return op, err
 		}
-	} else {
+	} else if action == "purge" {
 		backup, err := a.provisioner.CreateHABackup(ctx, op)
 		if err != nil {
 			return op, a.stopHA(op, "failed", err)

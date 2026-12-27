@@ -201,11 +201,39 @@ func (d *backupDelta) changed(off, n int64) {
 }
 
 type backupReader struct {
-	ctx context.Context
-	f   *os.File
+	ctx    context.Context
+	f      *os.File
+	size   int64
+	sparse bool
+	next   int64
 }
 
-func (r backupReader) ReadAt(p []byte, off int64) (int, error) {
+// diskhash visits a sealed regular file in ascending order. Only trust whole
+// holes during index construction. Verification always reads the file back.
+func (r *backupReader) Hole(off, length int64) bool {
+	if !r.sparse {
+		return false
+	}
+	if off >= r.next {
+		data, err := r.f.Seek(off, unix.SEEK_DATA)
+		switch {
+		case errors.Is(err, unix.ENXIO):
+			st, err := r.f.Stat()
+			if err != nil || st.Size() != r.size {
+				return false
+			}
+			r.next = r.size
+		case err != nil || data < off || data >= r.size:
+			r.sparse = false
+			return false
+		default:
+			r.next = data
+		}
+	}
+	return off+length <= r.next
+}
+
+func (r *backupReader) ReadAt(p []byte, off int64) (int, error) {
 	return io.ReadFull(transfer.Reader(r.ctx, io.NewSectionReader(r.f, off, int64(len(p))), transfer.Read, ""), p)
 }
 
@@ -228,7 +256,11 @@ func (d backupDisk) hash(ctx context.Context, dir string, delta *backupDelta, ou
 		defer index.Close()
 		parent, changes = index, delta.changes
 	}
-	digest, _, err := diskhash.Build(ctx, backupReader{ctx, f}, []diskhash.Disk{d.Disk}, parent, changes, out)
+	image := &backupReader{ctx: ctx, f: f, size: d.Size, sparse: out != nil}
+	if out == nil {
+		out = io.Discard
+	}
+	digest, _, err := diskhash.Build(ctx, image, []diskhash.Disk{d.Disk}, parent, changes, out)
 	return digest, err
 }
 
@@ -373,7 +405,7 @@ func (p *Provisioner) VerifyBackup(ctx context.Context, name, id string) error {
 }
 
 func (p *Provisioner) verifyInstanceBackup(ctx context.Context, name, id string, disks []vmrunner.HADisk) error {
-	if err := p.checkBackupAccess(ctx, name); err != nil {
+	if err := p.store.CheckHAFence(ctx, name); err != nil {
 		return err
 	}
 	inst, err := p.requireBackupVM(ctx, name)
@@ -410,7 +442,7 @@ func (p *Provisioner) verifyBackup(ctx context.Context, m backupManifest, dir st
 		if err := d.checkIndex(dir); err != nil {
 			return err
 		}
-		got, err := d.hash(ctx, dir, nil, io.Discard)
+		got, err := d.hash(ctx, dir, nil, nil)
 		if err != nil {
 			return err
 		}

@@ -15,9 +15,14 @@ import (
 	"io"
 	"math"
 	"slices"
+	"sync"
 )
 
 const BlockSize = 4 << 20
+
+var zeroBlockHash = sync.OnceValue(func() [sha256.Size]byte {
+	return sha256.Sum256(make([]byte, BlockSize))
+})
 
 // Disk occupies Span packed bytes, of which the first Size are logical data.
 // ID may be empty (for example, for the root disk).
@@ -70,8 +75,9 @@ func Digest(disks []Disk, index io.Reader) (string, error) {
 }
 
 // Build writes a complete index and returns its digest and image bytes read
-// (including padding). With nil parent it reads all disks. Otherwise the caller
-// must provide a verified same-layout parent and a complete list of changes.
+// (including padding). An immutable image may implement “Hole(off, length int64) bool”
+// to certify zero-filled ranges without reading them. With nil parent Build indexes
+// all disks. Otherwise supply a verified same-layout parent and all changes.
 // Discard partial output on error.
 func Build(ctx context.Context, image io.ReaderAt, disks []Disk, parent io.Reader, changes []Range, out io.Writer) (digest string, readBytes int64, err error) {
 	packed, _, err := geometry(disks)
@@ -146,6 +152,7 @@ func (s *stream) run(ctx context.Context, disks []Disk) (string, error) {
 	number(int64(len(disks)))
 	var base int64
 	var hash [sha256.Size]byte
+	sparse, _ := s.image.(interface{ Hole(off, length int64) bool })
 	for _, d := range disks {
 		number(int64(len(d.Role)))
 		h.Write([]byte(d.Role))
@@ -164,11 +171,15 @@ func (s *stream) run(ctx context.Context, disks []Disk) (string, error) {
 				}
 			}
 			if s.index == nil || s.changed(off, off+length) {
-				p, err := s.load(off, length)
-				if err != nil {
-					return "", err
+				if sparse != nil && length == BlockSize && sparse.Hole(off, length) {
+					hash = zeroBlockHash()
+				} else {
+					p, err := s.load(off, length)
+					if err != nil {
+						return "", err
+					}
+					hash = sha256.Sum256(p)
 				}
-				hash = sha256.Sum256(p)
 			}
 			if s.out != nil {
 				if _, err := s.out.Write(hash[:]); err != nil {

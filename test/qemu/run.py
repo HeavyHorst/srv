@@ -129,6 +129,7 @@ elif [ "$mode" = btrfs ]; then
     /store.test -test.v -test.run '^TestSQLiteFullBtrfs$'
     export COLDSTORE_TEST_SOURCE=/source COLDSTORE_TEST_REMOTE=/remote
     /provision.test -test.v -test.run '^TestVolumeBtrfsIntegration$'
+    TMPDIR=/source /provision.test -test.v -test.run '^TestBackupIndexSparseReadback$'
     SRV_TEST_BTRFS_DIR=/source /service.test -test.v -test.run '^TestMetricsBtrfsIntegration$'
     mkdir -m 700 /source/unprivileged
     chown 1000:1000 /source/unprivileged
@@ -690,7 +691,7 @@ def btrfs(args, archive, base):
                      'lock-directory-symlink', 'ancestor-symlink'):
             console.until(f'--- PASS: TestPayloadRejectsUnsafeNamespace/{case} (')
         for name in ('TestNativeMigrationSnapshotAndIncarnation', 'TestSQLiteFullBtrfs',
-                     'TestVolumeBtrfsIntegration', 'TestMetricsBtrfsIntegration',
+                     'TestVolumeBtrfsIntegration', 'TestBackupIndexSparseReadback', 'TestMetricsBtrfsIntegration',
                      'TestSubvolumeUnprivilegedIntegration',
                      'TestJailMountLifecycle', 'TestDrainFromSeparateMountNamespace',
                      'TestBtrfsTwoFilesystems/compression=', 'TestBtrfsTwoFilesystems/compression=zstd',

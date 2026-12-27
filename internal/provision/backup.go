@@ -652,7 +652,7 @@ func (p *Provisioner) requireStoppedInstance(ctx context.Context, name string) (
 }
 
 func (p *Provisioner) requireExistingInstance(ctx context.Context, name string) (model.Instance, error) {
-	if err := p.checkBackupAccess(ctx, name); err != nil {
+	if err := p.store.CheckHAFence(ctx, name); err != nil {
 		return model.Instance{}, err
 	}
 	if err := p.upgradeFence(name); err != nil {

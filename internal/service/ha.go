@@ -18,22 +18,28 @@ import (
 )
 
 type haDisk struct {
-	ID        string `json:"id"`
-	Storage   string `json:"storage"`
-	SizeBytes int64  `json:"size_bytes"`
+	SourceRead  int64  `json:"source_read_bytes,omitempty"`
+	TargetWrite int64  `json:"max_target_write_bytes,omitempty"`
+	TargetRead  int64  `json:"target_readback_bytes,omitempty"`
+	ID          string `json:"id"`
+	Storage     string `json:"storage"`
+	SizeBytes   int64  `json:"size_bytes"`
 }
 
 type haReport struct {
-	instanceID string
-	Name       string           `json:"name,omitempty"`
-	Source     string           `json:"source"`
-	Target     string           `json:"target,omitempty"`
-	Witness    string           `json:"witness"`
-	Volumes    []haDisk         `json:"volumes,omitempty"`
-	Downtime   string           `json:"downtime,omitempty"`
-	Nodes      [3]haObservation `json:"nodes"`
-	Blockers   []string         `json:"blockers"`
-	Warnings   []string         `json:"warnings,omitempty"`
+	PreCopy     bool   `json:"pre_copy,omitempty"`
+	LocalIO     string `json:"local_io_limit,omitempty"`
+	Replication string `json:"drbd_sync_limit,omitempty"`
+	instanceID  string
+	Name        string           `json:"name,omitempty"`
+	Source      string           `json:"source"`
+	Target      string           `json:"target,omitempty"`
+	Witness     string           `json:"witness"`
+	Volumes     []haDisk         `json:"volumes,omitempty"`
+	Downtime    string           `json:"downtime,omitempty"`
+	Nodes       [3]haObservation `json:"nodes"`
+	Blockers    []string         `json:"blockers"`
+	Warnings    []string         `json:"warnings,omitempty"`
 }
 
 func haAdminOnly(args []string) bool { return len(args) != 3 || args[1] != "status" }
@@ -49,6 +55,13 @@ func haCommandResult(result commandResult, err error) (commandResult, error) {
 
 func (a *App) cmdHA(ctx context.Context, actor model.Actor, req commandRequest) (commandResult, error) {
 	args := req.args
+	if len(args) > 1 && (args[1] == "sync" || args[1] == "commit" || args[1] == "abort" ||
+		(args[1] == "plan" || args[1] == "enable" || args[1] == "disable") && slices.Contains(args, "--pre-copy")) {
+		if !a.isAdmin(actor) || actor.UserLogin == "" || req.via != "" || a.cfg.HA == nil || a.cfg.IsWitness() || a.haMaintenance {
+			return commandFailure(1, errors.New("HA pre-copy requires direct administrator access on a data host"))
+		}
+		return haCommandResult(a.cmdHAPreCopy(ctx, actor.UserLogin, req))
+	}
 	if len(args) > 1 && args[1] == "rejoin" {
 		if !a.isAdmin(actor) || req.via != "" || a.cfg.HA == nil || a.cfg.IsWitness() || a.haMaintenance || a.cfg.HA.ManagementNodeID == "" {
 			return commandFailure(1, errors.New("HA rejoin requires direct administrator access on the surviving data host with fencing configured"))
@@ -169,6 +182,9 @@ func (r *haReport) sizeDisks(volumes []provision.VolumeInfo) error {
 			return errors.New("invalid HA disk size")
 		}
 		d := haDisk{ID: v.ID, SizeBytes: v.SizeBytes, Storage: v.Block.Storage}
+		if r.PreCopy {
+			d.SourceRead, d.TargetWrite, d.TargetRead = v.SizeBytes, v.SizeBytes, v.SizeBytes
+		}
 		if i == 0 {
 			d.ID = "@rootfs"
 		}
@@ -302,6 +318,12 @@ func (r haReport) text() string {
 		fmt.Fprintf(&b, "%s: %s -> %s (downtime %s)\n", r.Name, r.Source, r.Target, r.Downtime)
 		for _, d := range r.Volumes {
 			fmt.Fprintf(&b, "  %s: %s, %d bytes\n", d.ID, d.Storage, d.SizeBytes)
+			if r.PreCopy {
+				fmt.Fprintf(&b, "    source read %d, target write up to %d, readback %d bytes\n", d.SourceRead, d.TargetWrite, d.TargetRead)
+			}
+		}
+		if r.PreCopy {
+			fmt.Fprintf(&b, "Pre-copy reservation only. Local I/O limit: %s. DRBD sync limit: %s.\n", r.LocalIO, r.Replication)
 		}
 	}
 	fmt.Fprintf(&b, "Witness: %s\n", r.Witness)

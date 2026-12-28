@@ -24,15 +24,27 @@ type HADisk struct {
 }
 
 type HARequest struct {
-	Action       string    `json:"action"`
-	Set          HASet     `json:"set"`
-	Name         string    `json:"name,omitempty"`
-	InstanceID   string    `json:"instance_id,omitempty"`
-	Disks        []HADisk  `json:"disks,omitempty"`
-	OperationID  string    `json:"operation_id"`
-	Generation   int64     `json:"generation"`
-	TakeoverBoot string    `json:"takeover_boot,omitempty"`
-	Rejoin       *HARejoin `json:"rejoin,omitempty"`
+	Action       string     `json:"action"`
+	Set          HASet      `json:"set"`
+	Name         string     `json:"name,omitempty"`
+	InstanceID   string     `json:"instance_id,omitempty"`
+	Disks        []HADisk   `json:"disks,omitempty"`
+	OperationID  string     `json:"operation_id"`
+	Generation   int64      `json:"generation"`
+	TakeoverBoot string     `json:"takeover_boot,omitempty"`
+	Rejoin       *HARejoin  `json:"rejoin,omitempty"`
+	PreCopy      *HAPreCopy `json:"pre_copy,omitempty"`
+}
+
+type HAPreCopy struct {
+	Version   int         `json:"version"`
+	Direction string      `json:"direction"`
+	Owner     HALiveOwner `json:"owner"`
+	Series    string      `json:"series"`
+	Previous  string      `json:"previous,omitempty"`
+	Actor     string      `json:"actor"`
+	Binding   string      `json:"binding"`
+	AbortID   string      `json:"abort_id,omitempty"`
 }
 
 // The runner persists the start identity, never a sample of DRBD state.
@@ -77,6 +89,7 @@ type HAResult struct {
 	WitnessFirst  bool               `json:"witness_first,omitempty"`
 	MoreLinks     bool               `json:"more_links,omitempty"`
 	RejoinVersion int                `json:"rejoin_version,omitempty"`
+	PreCopy       *HAPreCopy         `json:"pre_copy,omitempty"`
 	Reservation   *HALiveReservation `json:"reservation,omitempty"`
 	ReservedOwner *HALiveOwner       `json:"reserved_owner,omitempty"`
 	Set           HASet              `json:"set"`

@@ -391,6 +391,9 @@ func (s *Store) advanceHA(ctx context.Context, op HAOperation, step, phase, payl
 }
 
 func (op HAOperation) canAdvance(source bool, step, phase, payload string) bool {
+	if op.isHAPreCopy() {
+		return false // Only SetHAPreCopyPhase and the bound abort may advance this job.
+	}
 	if op.Action == "rejoin" {
 		return op.Phase == "running" && step == op.Step && phase == "recovery_required" && payload == op.Payload
 	}

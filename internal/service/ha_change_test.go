@@ -16,16 +16,29 @@ import (
 	"testing"
 	"time"
 
+	gssh "github.com/gliderlabs/ssh"
 	"github.com/google/uuid"
 	"srv/internal/config"
 	"srv/internal/model"
 	"srv/internal/provision"
 	"srv/internal/storage"
+	"srv/internal/store"
 	"srv/internal/vmrunner"
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"
 )
+
+// Drop the SSH response only after the peer has applied the reservation.
+type loseHAReserveReply struct{ gssh.Session }
+
+func (s loseHAReserveReply) Write(p []byte) (int, error) {
+	var result vmrunner.HAResult
+	if json.Unmarshal(p, &result) == nil && result.Step == "reserved" && result.PreCopy != nil {
+		return 0, errors.New("lost SSH reply")
+	}
+	return s.Session.Write(p)
+}
 
 // Exercise both SQLite journals and the authenticated SSH handlers. Only the
 // privileged device actions are simulated; drbd-runner tests those in QEMU.
@@ -44,11 +57,13 @@ func TestHACoordination(t *testing.T) {
 	storage.SnapshotSubvolume = func(_ context.Context, src, dst string, _ bool) error {
 		return os.CopyFS(dst, os.DirFS(src))
 	}
-	for _, fail := range []string{"", "old-peer", "old-local", "configure", "link", "link-last", "ready", "ready-last", "bootstrap", "copy", "standby", "collision"} {
+	for _, fail := range []string{"", "old-peer", "old-local", "configure", "link", "link-last", "ready", "ready-last", "bootstrap", "copy", "standby", "collision", "precopy", "precopy-ssh", "precopy-stop"} {
 		t.Run("failure-"+fail, func(t *testing.T) {
 			ctx := t.Context()
 			h := &config.HA{Data: [2]config.HANode{{Name: "a", NodeID: "id-a"}, {Name: "b", NodeID: "id-b"}}, Witness: config.HANode{Name: "w"}}
 			h.Data[0].Pool, h.Data[1].Pool = "fast", "bulk"
+			h.Data[0].ReplicationIP, h.Data[1].ReplicationIP, h.Witness.ReplicationIP = "10.0.0.1", "10.0.0.2", "10.0.0.3"
+			h.PortMin, h.PortMax, h.MinorMax, h.Witness.NodeID = 7789, 7791, 3, "id-w"
 			h.ManagementNodeID, h.Data[0].Asset, h.Data[1].Asset = "manager", "rack-a", "rack-b"
 			var fromStandby atomic.Bool
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,12 +79,14 @@ func TestHACoordination(t *testing.T) {
 			var boots, plans, checks, purges atomic.Int32
 			var applies atomic.Int32
 			var upgraded atomic.Bool
+			var lostReserve, lostAbort atomic.Bool
+			var peerAbort atomic.Pointer[string]
 			var backupBlocked atomic.Bool
 			var effects atomic.Int32
 			var reconciles atomic.Int32
 			firstPlan, resume := make(chan struct{}), make(chan struct{})
 			var apps [3]*App
-			var ownerDB string
+			var ownerDB, peerDB string
 			for node, n := range []*config.HANode{&h.Data[0], &h.Data[1], &h.Witness} {
 				cfg := loadServiceTestConfig(t, nil)
 				cfg.HA = h
@@ -80,7 +97,7 @@ func TestHACoordination(t *testing.T) {
 				cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
 					case "/vm/ha-inventory-v1":
-						_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", WitnessFirst: !legacy || upgraded.Load(), AllocationUnit: 4096, UsedMinors: []int{}, UsedPorts: []int{}, Resources: []vmrunner.HAResource{}})
+						_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", WitnessFirst: !legacy || upgraded.Load(), FreeBytes: 1 << 30, AllocationUnit: 4096, UsedMinors: []int{}, UsedPorts: []int{}, Resources: []vmrunner.HAResource{}})
 						return
 					case "/vm/start-result":
 						// Purge's local backup also resolves the old start after retirement.
@@ -123,6 +140,31 @@ func TestHACoordination(t *testing.T) {
 						t.Error("private disk state leaked")
 					}
 					applies.Add(1)
+					if q.PreCopy != nil {
+						step := map[string]string{"precopy-check": "checked", "precopy-reserve": "reserved", "precopy-abort": "aborted"}[q.Action]
+						if node == 0 && !upgraded.Load() {
+							q.PreCopy = nil
+						} else if node == 1 && step == "reserved" && fail == "precopy-stop" {
+							close(firstPlan)
+							select {
+							case <-resume:
+							case <-r.Context().Done():
+							}
+							return
+						} else if node == 0 && step == "reserved" && fail == "precopy" && !lostReserve.Swap(true) {
+							http.Error(w, "lost reply", 500)
+							return
+						} else if node == 0 && step == "aborted" && fail == "precopy-ssh" {
+							if old := peerAbort.Swap(&q.PreCopy.AbortID); old != nil && *old != q.PreCopy.AbortID {
+								http.Error(w, "conflicting runner tombstone", 409)
+								return
+							}
+						} else if node == 1 && step == "aborted" && fail == "precopy" && !lostAbort.Swap(true) {
+							q.PreCopy.AbortID = uuid.NewString()
+						}
+						_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: step, PreCopy: q.PreCopy})
+						return
+					}
 					if q.Action == "bootstrap" {
 						boots.Add(1)
 					}
@@ -179,6 +221,8 @@ func TestHACoordination(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "app.db")
 				if node == 1 {
 					ownerDB = path
+				} else if node == 0 {
+					peerDB = path
 				}
 				a := &App{cfg: cfg, store: newServiceTestStoreAt(t, path), log: slog.Default(), migrationDial: (&net.Dialer{}).DialContext, localAPI: &local.Client{Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					return (&net.Dialer{}).DialContext(ctx, "tcp", api.Listener.Addr().String())
@@ -189,7 +233,14 @@ func TestHACoordination(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if node != 1 {
+				if node == 0 && fail == "precopy-ssh" {
+					testHAPeer(t, n, func(s gssh.Session) { a.handleSession(loseHAReserveReply{s}) })
+				} else if node == 2 && strings.HasPrefix(fail, "precopy") {
+					testHAPeer(t, n, func(s gssh.Session) {
+						_ = json.NewEncoder(s).Encode(haObservation{Host: "w", ObservedAt: time.Now(), Version: "9.2.21", FreeMinors: 2, FreePorts: 1, Resources: []vmrunner.HAResource{}})
+						_ = s.Exit(0)
+					})
+				} else if node != 1 {
 					testHAPeer(t, n, a.handleSession)
 				}
 			}
@@ -205,6 +256,152 @@ func TestHACoordination(t *testing.T) {
 				t.Fatal(err)
 			}
 			id := uuid.NewString()
+			if strings.HasPrefix(fail, "precopy") {
+				inst.State, inst.StartRequestID, inst.StartBootID, inst.FirecrackerPID = model.StateReady, uuid.NewString(), uuid.NewString(), os.Getpid()
+				if err := a.store.UpdateInstance(ctx, inst); err != nil {
+					t.Fatal(err)
+				}
+				run := func(cmd string) error {
+					_, err := a.cmdHAPreCopy(ctx, "ops", commandRequest{args: strings.Fields(cmd)})
+					return err
+				}
+				prepare := "ha enable db --to a --pre-copy --request-id " + id
+				if err := run(prepare); err == nil || applies.Load() != 2 {
+					t.Fatal("expected two checks and a legacy peer", err, applies.Load())
+				}
+				for _, app := range apps[:2] {
+					if _, err := app.store.HAOperation(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+						t.Fatal("legacy peer caused reservation", err)
+					}
+				}
+				upgraded.Store(true)
+				if fail == "precopy-stop" {
+					defer close(resume)
+					finished := make(chan error, 1)
+					go func() { finished <- run(prepare) }()
+					select {
+					case <-firstPlan:
+					case err := <-finished:
+						t.Fatal("did not reach reservation", err)
+					}
+					stopped := make(chan struct{})
+					go func() {
+						a.acquireWithStop(inst.Name, true, inst.ID)()
+						close(stopped)
+					}()
+					select {
+					case <-stopped:
+					case <-time.After(3 * time.Second):
+						t.Fatal("stop blocked behind runner")
+					}
+					if err := <-finished; !errors.Is(err, context.Canceled) {
+						t.Fatal("reservation not canceled", err)
+					}
+					if op, err := a.store.HAForName(ctx, inst.Name); err != nil || op.Phase != "recovery_required" {
+						t.Fatal("canceled reservation lost its fence", op, err)
+					}
+					return
+				}
+				if fail == "precopy-ssh" {
+					peer := apps[0]
+					if err := run(prepare); err == nil {
+						t.Fatal("missing SSH reply accepted")
+					}
+					if job, err := peer.store.HAForName(ctx, inst.Name); err != nil || job.ID != id || job.Phase != "running" {
+						t.Fatal("peer did not persist reservation", job, err)
+					}
+					rollback := filepath.Join(t.TempDir(), "before-abort.db")
+					for i, path := range []string{peerDB, ownerDB} {
+						app := apps[i]
+						if err := app.store.Close(); err != nil {
+							t.Fatal(err)
+						}
+						if app == a {
+							data, err := os.ReadFile(path)
+							if err != nil {
+								t.Fatal(err)
+							}
+							if err := os.WriteFile(rollback, data, 0600); err != nil {
+								t.Fatal(err)
+							}
+						}
+						app.store = newServiceTestStoreAt(t, path)
+						if err := app.store.InterruptHA(ctx); err != nil {
+							t.Fatal(err)
+						}
+					}
+					// This ID belongs to a different VM on the peer only.
+					foreign := store.HAOperation{HAEnableRequest: store.HAEnableRequest{ID: uuid.NewString(), Actor: "node:b", Name: "other", InstanceID: uuid.NewString(), Source: "b", Target: "a", Topology: h.Digest()}, ResourceID: uuid.NewString(), Action: "enable", Generation: 1}
+					if err := peer.store.BeginHAStandby(ctx, foreign, store.HAStandbyIdentity{CIDR: "172.28.238.0/30", MAC: "02:fc:aa:bb:cc:ef", BackupSeries: foreign.InstanceID}); err != nil {
+						t.Fatal(err)
+					}
+					abort := "ha abort " + id + " --round 0 --request-id "
+					original := a.store
+					a.store = newServiceTestStoreAt(t, filepath.Join(t.TempDir(), "missing.db"))
+					if err := a.store.CreateInstance(ctx, inst); err != nil {
+						t.Fatal(err)
+					}
+					if run(abort+foreign.ID) == nil || peerAbort.Load() != nil || peer.store.CheckHAFence(ctx, inst.Name) == nil {
+						t.Fatal("missing source job allowed abort")
+					}
+					a.store = original
+					for range 2 {
+						if err := run(abort + foreign.ID); err != nil {
+							t.Fatal(err)
+						}
+						for _, app := range apps[:2] {
+							if op, err := app.store.HAOperation(ctx, id); err != nil || op.Phase != "aborted" || app.store.CheckHAFence(ctx, inst.Name) != nil {
+								t.Fatal(op, err)
+							}
+						}
+						if got, err := peer.store.HAForName(ctx, foreign.Name); err != nil || got.ID != foreign.ID || got.Phase != "pending" {
+							t.Fatal("foreign operation changed", got, err)
+						}
+					}
+					if err := peer.store.CreateInstance(ctx, inst); err != nil {
+						t.Fatal("standby network still reserved", err)
+					}
+					// Restore the source to before the abort. The peer runner still
+					// has its tombstone, even when its SQLite job is lost too.
+					a.store = newServiceTestStoreAt(t, rollback)
+					if err := a.store.InterruptHA(ctx); err != nil {
+						t.Fatal(err)
+					}
+					peer.store = newServiceTestStoreAt(t, filepath.Join(t.TempDir(), "empty.db"))
+					if peerAbort.Load() == nil || a.store.CheckHAFence(ctx, inst.Name) == nil {
+						t.Fatal("missing rollback preconditions")
+					}
+					if err := run(abort + uuid.NewString()); err != nil || a.store.CheckHAFence(ctx, inst.Name) != nil {
+						t.Fatal("new client ID after rollback", err)
+					}
+					return
+				}
+				if err := run(prepare); err == nil || !lostReserve.Load() {
+					t.Fatal("missing peer reply", err)
+				}
+				if op, err := a.store.HAForName(ctx, "db"); err != nil || op.Phase != "recovery_required" {
+					t.Fatal(op, err)
+				}
+				abort := "ha abort " + id + " --round 0 --request-id " + uuid.NewString()
+				if err := run(abort); err == nil || !lostAbort.Load() {
+					t.Fatal("wrong abort receipt", err)
+				}
+				if op, err := a.store.HAForName(ctx, "db"); err != nil || op.Step != "aborting" {
+					t.Fatal(op, err)
+				}
+				for range 2 {
+					if err := a.store.InterruptHA(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if err := run(abort); err != nil {
+						t.Fatal(err)
+					}
+					if op, err := a.store.HAOperation(ctx, id); err != nil || op.Phase != "aborted" {
+						t.Fatal(op, err)
+					}
+				}
+				return
+			}
 			if fail == "collision" {
 				other := inst
 				other.ID, other.Name = uuid.NewString(), "other"

@@ -81,13 +81,18 @@ func TestHAStandbyIdentityConflicts(t *testing.T) {
 			if a.BeginHAStandby(ctx, op, identity) == nil {
 				t.Fatal("reserved local identity")
 			}
+			other := standbyRequest("other")
+			claims := HAStandbyIdentity{inst.NetworkCIDR, inst.GuestMAC, inst.TailnetNodeID, inst.ID}
+			if err := b.CheckHAPreCopyStandby(ctx, other, claims); err != nil {
+				t.Fatal(err)
+			}
 			if err := b.BeginHAStandby(ctx, op, identity); err != nil {
 				t.Fatal(err)
 			}
 			if err := b.InterruptHA(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if b.CreateInstance(ctx, inst) == nil || b.BeginHAStandby(ctx, standbyRequest("other"), HAStandbyIdentity{inst.NetworkCIDR, inst.GuestMAC, inst.TailnetNodeID, inst.ID}) == nil {
+			if b.CheckHAPreCopyStandby(ctx, other, claims) == nil || b.CreateInstance(ctx, inst) == nil || b.BeginHAStandby(ctx, other, claims) == nil {
 				t.Fatal("reused standby identity during recovery")
 			}
 		})

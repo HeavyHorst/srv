@@ -102,10 +102,18 @@ func (a *App) cmdHARejoin(ctx context.Context, actor string, req commandRequest)
 
 // Every resource must have a known owner before any path can be opened.
 // The returning node still has the displaced owners in its old database.
-func (a *App) rejoinResources(ctx context.Context) ([]string, error) {
+func (a *App) rejoinResources(ctx context.Context, op store.HAOperation, displaced *store.HAOperation) ([]string, error) {
 	ops, err := a.store.HABindings(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if displaced != nil {
+		// Only this peer request has established a matching displaced owner.
+		i := slices.Index(ops, *displaced)
+		if i < 0 || !a.haMaintenance {
+			return nil, errors.New("changed displaced HA binding")
+		}
+		ops[i] = op
 	}
 	return activeRejoinResources(ops, a.cfg.HA.Digest(), a.cfg.Hostname, a.haMaintenance)
 }
@@ -128,7 +136,7 @@ func activeRejoinResources(ops []store.HAOperation, topology, host string, maint
 	return ids, nil
 }
 
-func (a *App) beginRejoin(ctx context.Context, op store.HAOperation, b haBinding, id, actor string) (store.HAOperation, error) {
+func (a *App) beginRejoin(ctx context.Context, op store.HAOperation, b haBinding, id, actor string, displaced *store.HAOperation) (store.HAOperation, error) {
 	b.Request.Rejoin = nil
 	b.Previous, b.Release, b.Running = op.ID, "", false
 	b.Request.OperationID, b.Request.TakeoverBoot = id, ""
@@ -140,7 +148,11 @@ func (a *App) beginRejoin(ctx context.Context, op store.HAOperation, b haBinding
 	if err != nil {
 		return op, err
 	}
-	return a.store.BeginHARejoin(ctx, op, id, actor, a.cfg.HA.Data[b.Request.Set.Source].Name, string(payload))
+	owner := a.cfg.HA.Data[b.Request.Set.Source].Name
+	if displaced != nil {
+		return a.store.BeginDisplacedHARejoin(ctx, op, *displaced, id, actor, owner, string(payload))
+	}
+	return a.store.BeginHARejoin(ctx, op, id, actor, owner, string(payload))
 }
 
 type rejoinMode struct{ live, stopped, connect bool }
@@ -212,7 +224,7 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 	if err != nil || !bytes.Equal(config, b.Config) {
 		return op, errors.New("rejoin owner configuration changed")
 	}
-	ids, err := a.rejoinResources(ctx)
+	ids, err := a.rejoinResources(ctx, op, nil)
 	if err != nil {
 		return op, err
 	}
@@ -224,18 +236,21 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 		return op, errors.New("missing rejoin predecessor")
 	}
 	remoteID := prev.ID
+	var takeoverBoot string
 	if prev.Action == "takeover" {
 		var before haBinding
-		if json.Unmarshal([]byte(prev.Payload), &before) != nil || before.Previous == "" {
+		if json.Unmarshal([]byte(prev.Payload), &before) != nil || before.Previous == "" || before.Request.Action != "takeover" || before.Request.OperationID != prev.ID || before.Request.TakeoverBoot == "" || before.Request.Generation != gen || !reflect.DeepEqual(before.Request.Set, q.Set) {
 			return op, errors.New("missing takeover predecessor")
 		}
-		remoteID = before.Previous
+		remoteID, takeoverBoot = before.Previous, before.Request.TakeoverBoot
 	}
 	b.Request.OperationID, b.Request.TakeoverBoot = id, ""
 	// Stopped rejoin otherwise preflights only the returning node. Check
 	// the local intent before reserving or resuming either direction.
-	if _, err := a.haReceipt(ctx, owner, b, "backup-check", "backup-clear"); err != nil {
+	if boot, err := a.haReceipt(ctx, owner, b, "backup-check", "backup-clear"); err != nil {
 		return op, err
+	} else if takeoverBoot != "" && boot != takeoverBoot {
+		return op, errors.New("HA takeover boot changed")
 	}
 	markStopped := stopped && b.LiveRejoin != nil && !b.LiveRejoin.Stopped
 	if markStopped {
@@ -265,7 +280,13 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 			proof.Owner = lineage
 		}
 		b.Request.Action, b.Request.Rejoin = action, proof
-		r, err := a.callHA(ctx, node, b)
+		out := b
+		if node == peer && takeoverBoot != "" && (action == "rejoin-preflight" || action == "rejoin-probe" || action == "rejoin-isolate") {
+			// Attest the completed takeover to the authenticated returning
+			// peer, not the witness or the local owner runner.
+			out.Previous, out.Request.TakeoverBoot = prev.ID, takeoverBoot
+		}
+		r, err := a.callHA(ctx, node, out)
 		if err != nil {
 			return r, fmt.Errorf("%s on node %d: %w", action, node, err)
 		}
@@ -318,7 +339,7 @@ func (a *App) rejoin(ctx context.Context, name string, gen int64, id, actor stri
 				return op, errors.Join(err, errors.New("live direction not confirmed"))
 			}
 		}
-		op, err = a.beginRejoin(ctx, op, b, id, actor)
+		op, err = a.beginRejoin(ctx, op, b, id, actor, nil)
 		if err != nil {
 			return op, err
 		}
@@ -476,13 +497,32 @@ func (b haBinding) validPeerRejoin(witness bool) bool {
 func (a *App) peerRejoin(ctx context.Context, b haBinding, actor string) (vmrunner.HAResult, error) {
 	var zero vmrunner.HAResult
 	q := b.Request
-	ids, err := a.rejoinResources(ctx)
+	op, err := a.store.HAForName(ctx, q.Name)
+	if err != nil {
+		return zero, err
+	}
+	var displaced *store.HAOperation
+	var preparation haBinding
+	if q.TakeoverBoot != "" && (!haPreCopyID(q.TakeoverBoot) || !haPreCopyID(b.Previous) || b.Previous == q.Rejoin.Previous || b.Previous == q.OperationID ||
+		q.Rejoin.Live != nil && q.Rejoin.Live.BootID != q.TakeoverBoot || q.Action != "rejoin-preflight" && q.Action != "rejoin-probe" && q.Action != "rejoin-isolate") {
+		return zero, errors.New("invalid takeover receipt")
+	}
+	if op.Action == "precopy-disable" {
+		job := op
+		displaced = &job
+		op, err = a.store.DisplacedHAOwner(ctx, job, q.Rejoin.Previous)
+		if err != nil || !a.haMaintenance || job.Source != a.cfg.Hostname || job.Target != a.cfg.HA.Data[q.Set.Source].Name ||
+			q.TakeoverBoot == "" || b.Previous == job.ID || json.Unmarshal([]byte(job.Payload), &preparation) != nil {
+			return zero, errors.New("unconfirmed takeover of HA preparation")
+		}
+	}
+	q.TakeoverBoot = ""
+	ids, err := a.rejoinResources(ctx, op, displaced)
 	if err != nil || !slices.Equal(ids, q.Rejoin.Resources) {
 		return zero, errors.New("rejoin resource lists differ")
 	}
-	op, err := a.store.HAForName(ctx, q.Name)
 	var local haBinding
-	if err != nil || op.InstanceID != q.InstanceID || op.ResourceID != q.Set.ResourceID || json.Unmarshal([]byte(op.Payload), &local) != nil || !bytes.Equal(local.Config, b.Config) || len(local.Request.Disks) != len(q.Disks) {
+	if op.InstanceID != q.InstanceID || op.ResourceID != q.Set.ResourceID || json.Unmarshal([]byte(op.Payload), &local) != nil || !bytes.Equal(local.Config, b.Config) || len(local.Request.Disks) != len(q.Disks) {
 		return zero, errors.New("missing local rejoin binding")
 	}
 	for i, d := range local.Request.Disks {
@@ -491,6 +531,15 @@ func (a *App) peerRejoin(ctx context.Context, b haBinding, actor string) (vmrunn
 		}
 	}
 	q.Disks = local.Request.Disks
+	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
+	apply := func() (vmrunner.HAResult, error) {
+		if displaced != nil {
+			request := q
+			request.TakeoverBoot = b.Request.TakeoverBoot
+			return runner.ApplyDisplacedRejoin(ctx, request, preparation.Request)
+		}
+		return runner.ApplyHA(ctx, q)
+	}
 	owner := a.cfg.HA.Data[q.Set.Source].Name
 	// A stopped retry may tighten an existing reservation, but may never
 	// substitute a start attempt or return to the running protocol.
@@ -511,10 +560,26 @@ func (a *App) peerRejoin(ctx context.Context, b haBinding, actor string) (vmrunn
 		if (q.Action != "rejoin-isolate" && q.Action != "rejoin-preflight" && q.Action != "rejoin-probe") || op.Phase != "completed" || q.Rejoin.Previous != op.ID || generation != op.Generation || !reflect.DeepEqual(local.Request.Set, before) || (op.Source == owner) != (op.Step == "standby") {
 			return zero, errors.New("wrong peer rejoin predecessor")
 		}
+		if displaced != nil {
+			job := preparation.Request
+			if job.PreCopy == nil || job.PreCopy.Direction != "disable" || job.PreCopy.Actor != displaced.Actor || job.PreCopy.Previous != op.ID || preparation.Previous != op.ID || job.OperationID != displaced.ID || job.Name != q.Name || job.InstanceID != q.InstanceID || job.Generation != op.Generation || !reflect.DeepEqual(job.Set, before) || !reflect.DeepEqual(job.Disks, q.Disks) || !bytes.Equal(preparation.Config, b.Config) {
+				return zero, errors.New("displaced HA preparation changed")
+			}
+			if _, err := a.store.HAOperation(ctx, q.OperationID); !errors.Is(err, sql.ErrNoRows) {
+				return zero, errors.New("rejoin request ID already bound")
+			}
+			preparation.Request.Action = "precopy-reserve"
+		}
 		if q.Action == "rejoin-preflight" {
-			return vmrunner.NewClient(a.cfg.VMRunnerSocketPath).ApplyHA(ctx, q)
+			return apply()
 		}
 		if q.Action == "rejoin-isolate" {
+			if displaced != nil {
+				r, err := apply()
+				if err != nil || r.Step != "invalidated" || r.Previous != displaced.ID || r.BootID == "" || r.RejoinVersion != q.Rejoin.Version || q.Rejoin.ExpectedBoot != "" && r.BootID != q.Rejoin.ExpectedBoot || !reflect.DeepEqual(r.Set, q.Set) {
+					return zero, errors.Join(err, errors.New("unconfirmed displaced preparation"))
+				}
+			}
 			local.Request, local.LiveRejoin = q, b.LiveRejoin
 			if q.Rejoin.Stopped {
 				// A restored peer database can still describe the old boot's
@@ -523,10 +588,11 @@ func (a *App) peerRejoin(ctx context.Context, b haBinding, actor string) (vmrunn
 				original.Stopped = false
 				local.LiveRejoin, stopPeer = &original, true
 			}
-			op, err = a.beginRejoin(ctx, op, local, q.OperationID, actor)
+			op, err = a.beginRejoin(ctx, op, local, q.OperationID, actor, displaced)
 			if err != nil {
 				return zero, err
 			}
+			displaced = nil
 		}
 	} else if op.Action != "rejoin" || op.Actor != actor || op.Generation != q.Generation || op.Source != owner || op.Target != a.cfg.Hostname || local.Previous != q.Rejoin.Previous || !reflect.DeepEqual(local.Request.Set, q.Set) || !reflect.DeepEqual(local.LiveRejoin, b.LiveRejoin) {
 		return zero, errors.New("conflicting rejoin request")
@@ -556,7 +622,7 @@ func (a *App) peerRejoin(ctx context.Context, b haBinding, actor string) (vmrunn
 			}
 		}
 	}
-	r, err := vmrunner.NewClient(a.cfg.VMRunnerSocketPath).ApplyHA(ctx, q)
+	r, err := apply()
 	if err != nil || r.BootID == "" || r.RejoinVersion != q.Rejoin.Version || q.Rejoin.ExpectedBoot != "" && r.BootID != q.Rejoin.ExpectedBoot || !reflect.DeepEqual(r.Set, q.Set) {
 		return zero, errors.Join(err, errors.New("unconfirmed returning runner"))
 	}

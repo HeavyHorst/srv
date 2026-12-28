@@ -32,7 +32,7 @@ func TestHAStopInterruptsOnlyMatchingBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock := a.lockInstance(vm.Name)
-	work, done := a.interruptibleHABackup(t.Context(), vm)
+	work, done := a.interruptibleHAWork(t.Context(), vm)
 	if _, err := a.cmdStop(t.Context(), model.Actor{UserLogin: "other"}, []string{"stop", vm.Name}, outputFormatJSON); err == nil || work.Err() != nil {
 		t.Fatal("unauthorized stop affected backup", err, work.Err())
 	}
@@ -50,13 +50,13 @@ func TestHAStopInterruptsOnlyMatchingBackup(t *testing.T) {
 	done()
 	// The waiting stop must also cover registration after its signal, but
 	// never a different VM with the same name.
-	work, done = a.interruptibleHABackup(t.Context(), vm)
+	work, done = a.interruptibleHAWork(t.Context(), vm)
 	if work.Err() != context.Canceled {
 		t.Error("missed queued stop")
 	}
 	done()
 	vm.ID = uuid.NewString()
-	work, done = a.interruptibleHABackup(t.Context(), vm)
+	work, done = a.interruptibleHAWork(t.Context(), vm)
 	if work.Err() != nil {
 		t.Error("stop affected replacement")
 	}

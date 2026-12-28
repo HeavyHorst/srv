@@ -39,7 +39,7 @@ jobs:
         run: |
           models=(TestLifecycleStateMachine TestConcurrentCacheStopLifecycle TestRestoreStateMachine
                   TestVolumeStateMachine TestMigrationStateMachine TestBackupGCStateMachine TestHAStateMachine
-                  TestHABackupStateMachine TestHAPublicationStateMachine)
+                  TestHABackupStateMachine TestHAPublicationStateMachine TestHAPreCopyStateMachine)
           pattern=$(IFS='|'; echo "${models[*]}")
           go test -v -count=1 -timeout=55m ./internal/{store,service,provision,offsite,vmrunner} \
             -run "^($pattern)$" | tee lifecycle.log
@@ -54,15 +54,15 @@ jobs:
         run: |
           grep -E 'Statistics |% of test cases|SRV_LIFECYCLE_SEED=' lifecycle.log >> "$GITHUB_STEP_SUMMARY"
           status=0
-          if [[ $(grep -Fc 'Statistics (over 500 test cases):' lifecycle.log) != 9 ]]; then
-            echo '::error::Expected 500 cases for each of the nine lifecycle models'
+          if [[ $(grep -Fc 'Statistics (over 500 test cases):' lifecycle.log) != 10 ]]; then
+            echo '::error::Expected 500 cases for each of the ten lifecycle models'
             status=1
           fi
           for event in begin-request-succeeded begin-cache-stop-succeeded commit-succeeded finalize-succeeded interrupt reserve-collision contender/foreign-resume \
                        restore-cut/{intent,copy,prepared,root,exchange,commit,cleanup} restore-retry restore-interrupted-rollback \
                        volume-{retry,lost-ack,grant-revoked,precopy-fence,precopy-recovery} migration-retry migration-start-grant \
                        migration-live-{delta,lost-ack,reopen,abort-first,commit-first,budget,terminal-recovery} gc-shared-purge \
-                       ha-cut/switch/{prepared,releasing,released,materialize,acquiring,owned} ha-cut/recover/recovering \
+                       ha-cut/switch/{prepared,releasing,released,materialize,acquiring,owned} ha-cut/recover/recovering ha-precopy-rollback/{source,peer} \
                        ha-cut/live/{reserved,peer-reserved,peer-isolated,isolated,connecting,peer-standby} \
                        ha-backup-cut/{empty,reserved,fenced,capturing,partial,complete,streaming,cleanup_pending,cleared,unfenced,removed} \
                        ha-backup-lvs/{0,1,2,3}'->0' ha-backup-lvs/{'1->1','2->2','3->3'} \

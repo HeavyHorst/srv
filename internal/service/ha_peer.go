@@ -85,7 +85,8 @@ func (a *App) handleHAApply(s gssh.Session, args []string) {
 		case "rejoin-preflight", "rejoin-probe", "rejoin-isolate", "rejoin-resume", "rejoin-connect", "rejoin-link", "rejoin-finish",
 			"takeover-check", "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge",
 			"switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby", "link", "acquire",
-			"confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "recover-reserve":
+			"confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "recover-reserve",
+			"precopy-check", "precopy-reserve", "precopy-abort":
 			audit.action = q.Action
 		}
 		res, err := a.applyPeerHA(ctx, b)
@@ -116,6 +117,9 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	source := h.Data[q.Set.Source]
 	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
 	rejoin := strings.HasPrefix(q.Action, "rejoin-")
+	if strings.HasPrefix(q.Action, "precopy-") != (q.PreCopy != nil) {
+		return res, errors.New("missing or unexpected HA pre-copy binding")
+	}
 	if q.Rejoin != nil && !b.validPeerRejoin(a.cfg.IsWitness()) {
 		return res, errors.New("invalid peer rejoin proof")
 	}
@@ -133,7 +137,8 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		}
 	case "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge":
 	case "switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby":
-	case "link", "acquire", "confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "recover-reserve":
+	case "link", "acquire", "confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "recover-reserve",
+		"precopy-check", "precopy-reserve", "precopy-abort":
 		if a.cfg.IsWitness() {
 			return res, errors.New("data host required")
 		}
@@ -169,6 +174,9 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	}
 	defer unlock()
 	actor := "node:" + source.NodeID
+	if q.PreCopy != nil {
+		return a.peerPreCopy(ctx, b, actor, identity.HAStandbyIdentity)
+	}
 	if rejoin {
 		return a.peerRejoin(ctx, b, actor)
 	}

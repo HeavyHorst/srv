@@ -35,7 +35,7 @@ func (s *Server) handleHAUnbound(w http.ResponseWriter, r *http.Request) {
 		respondError(w, 400, errors.New("invalid HA unbound check"))
 		return
 	}
-	if _, err := os.Lstat(s.haFencePath(name)); !errors.Is(err, os.ErrNotExist) {
+	if err := s.checkLocalDiskLocked(name); err != nil {
 		respondError(w, 409, errors.New("HA start fence present or unreadable"))
 		return
 	}
@@ -278,6 +278,9 @@ func (s *Server) liveBackup(ctx context.Context, b HALiveBackup, use func(contex
 		return err
 	}
 	defer unlock()
+	if err := s.checkPreCopyFence(q.Name); err != nil {
+		return err
+	}
 	if _, err := os.Lstat(s.ramStateDir(q.Name)); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("HA live backup requires absent RAM state")
 	}

@@ -80,6 +80,7 @@ The storage models check generated operations against expected data or ownership
 | `TestMigrationStateMachine` | At most one host can start the guest. Live rounds preserve the confirmed parent across lost acknowledgements and database reopens. A stale commit cannot override an abort or a failed budget check. |
 | `TestBackupGCStateMachine` | Purging one VM or expiring a generation keeps every referenced object readable. A successful sweep removes unreachable objects. |
 | `TestHAStateMachine` | Interrupt switches, recoveries and live rejoins at journal boundaries on both hosts. Reopen both databases twice. At most one host owns the VM. A pending live rejoin preserves the original process but blocks a restart after guest exit. |
+| `TestHAPreCopyStateMachine` | Roll either journal back to an earlier preparation or abort step. Replay the abort twice and check both reservations. |
 | `TestHABackupStateMachine` | Interrupt capture and cleanup at eleven boundaries. Replay recovery twice. An empty snapshot inventory alone cannot prove that the guest resumed writes. |
 | `TestHAPublicationStateMachine` | Interrupt publication at five boundaries. Reconcile the journal against the actual manifest bytes and replay the same policy slot without publishing twice. |
 
@@ -129,7 +130,7 @@ check that the standby cannot claim the next backup slot.
 
 Use one unchanged checkout and record the revision, local diff, kernel, DRBD
 and Firecracker versions with the logs. Run the Go suite, vet, race detector,
-the nine nightly models with a recorded seed, `python3 test/mutation_audit.py`,
+the ten nightly models with a recorded seed, `python3 test/mutation_audit.py`,
 `go test -tags srv_qemu_ha_runner ./test/qemu` and
 `promtool test rules contrib/prometheus/ha.test.yml`. Check the event coverage
 in the nightly workflow. `TestHAStateMachine` reopens both stores twice and
@@ -188,6 +189,13 @@ reverse `ha-cluster` case alone. It repeats both kills and a complete copy
 on A and again after switching to B. Expect `PASS ha-cluster reverse precopy`.
 `HA-PRECOPY` reports logical bytes written, not bytes scanned or network
 traffic. Neither pilot publishes the targets or boots them.
+
+The reverse case also exercises the SSH reservation commands before the pilot.
+A busy detached thin LV must block both plan and enable. Stop and SIGKILL
+during disable must leave the start fence in place until an explicit abort.
+The stopped A→B takeover case interrupts a disable preparation on A. Check
+that the returning host reports `recovery_required` before rejoin and
+`aborted` afterwards.
 
 ## Process-crash matrices
 

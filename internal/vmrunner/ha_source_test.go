@@ -145,7 +145,7 @@ func TestHASourceClaims(t *testing.T) {
 				if scenario != "missing" {
 					claims[b.Token] = c
 				}
-				err := request.verifyClaims(t.Context(), p, claims)
+				err := request.verifyClaims(t.Context(), p, claims, nil, 0)
 				if err == nil || errors.Is(err, os.ErrNotExist) != (scenario == "missing-lv") {
 					t.Fatalf("unexpected proof result: %v", err)
 				}

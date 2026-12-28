@@ -417,18 +417,18 @@ func (r offsiteRequest) list(ctx context.Context, s *offsite.Store, format outpu
 
 // Caller holds the instance lock. A stop can arrive between acquiring it
 // and reading the binding, so check for an already queued stop as well.
-func (a *App) interruptibleHABackup(ctx context.Context, inst model.Instance) (context.Context, func()) {
+func (a *App) interruptibleHAWork(ctx context.Context, inst model.Instance) (context.Context, func()) {
 	work, cancel := context.WithCancel(ctx)
 	a.lockMu.Lock()
 	entry := a.locks[inst.Name]
-	entry.backupID, entry.abortBackup = inst.ID, cancel
+	entry.workInstanceID, entry.abortWork = inst.ID, cancel
 	if entry.stops[inst.ID] > 0 {
 		cancel()
 	}
 	a.lockMu.Unlock()
 	return work, func() {
 		a.lockMu.Lock()
-		entry.backupID, entry.abortBackup = "", nil
+		entry.workInstanceID, entry.abortWork = "", nil
 		a.lockMu.Unlock()
 		cancel()
 	}
@@ -465,7 +465,7 @@ func (a *App) runOffsite(ctx context.Context, actor model.Actor, s *offsite.Stor
 		if a.cfg.HA != nil {
 			if op, e := a.store.HAForName(ctx, inst.Name); e == nil && op.InstanceID == inst.ID {
 				var done func()
-				ctx, done = a.interruptibleHABackup(ctx, inst)
+				ctx, done = a.interruptibleHAWork(ctx, inst)
 				defer done()
 				started := time.Now()
 				defer func() {

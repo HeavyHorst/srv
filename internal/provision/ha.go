@@ -22,6 +22,16 @@ import (
 // HAPlanDisks reads the source under the caller's instance lock. Do not run
 // offlineStorageFence here: it revokes start grants even before a disk write.
 func (p *Provisioner) HAPlanDisks(ctx context.Context, inst model.Instance) ([]VolumeInfo, []string) {
+	return p.haPlanDisks(ctx, inst, false)
+}
+
+// HAPlanPreCopyDisks checks local inventory under the same lock. The runner
+// verifies the live owner and claims separately, not via the offline proof.
+func (p *Provisioner) HAPlanPreCopyDisks(ctx context.Context, inst model.Instance) ([]VolumeInfo, []string) {
+	return p.haPlanDisks(ctx, inst, true)
+}
+
+func (p *Provisioner) haPlanDisks(ctx context.Context, inst model.Instance, live bool) ([]VolumeInfo, []string) {
 	if err := p.store.CheckHAFence(ctx, inst.Name); err != nil {
 		return nil, []string{"lifecycle_fenced"}
 	}
@@ -29,7 +39,12 @@ func (p *Provisioner) HAPlanDisks(ctx context.Context, inst model.Instance) ([]V
 	if p.checkDiskBudget(0) != nil {
 		blockers = append(blockers, "disk_capacity_unavailable")
 	}
-	if inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
+	if live {
+		if inst.KindName() != model.KindVM || inst.State != model.StateReady || inst.FirecrackerPID <= 1 ||
+			inst.StartRequestID == "" || inst.StartBootID == "" || inst.StopSaveState {
+			blockers = append(blockers, "running_required")
+		}
+	} else if inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
 		blockers = append(blockers, "stop_required")
 	}
 	if err := p.migrationFence(ctx, inst.Name); err != nil {
@@ -70,7 +85,7 @@ func (p *Provisioner) HAPlanDisks(ctx context.Context, inst model.Instance) ([]V
 		}
 	}
 	// Even an image-only VM can still have a runtime or orphaned claims.
-	if len(blockers) == 0 {
+	if !live && len(blockers) == 0 {
 		runner, ok := p.vmRunner.(interface {
 			VerifyHASource(context.Context, string, map[string]vmrunner.BlockVolume, *vmrunner.StartResultRequest) error
 		})
@@ -348,45 +363,76 @@ func (p *Provisioner) checkHATarget(ctx context.Context, data []byte, verifyStor
 }
 
 func (p *Provisioner) localHA(ctx context.Context, inst model.Instance) (store.HAOperation, error) {
-	return p.localHABinding(ctx, inst, false)
+	op, _, err := p.localHABinding(ctx, inst, false)
+	return op, err
 }
 
-// A pending live rejoin covers only observation and plain shutdown of the
-// original attempt. Never use that exception for starts or disk access.
-func (p *Provisioner) localHABinding(ctx context.Context, inst model.Instance, existingRuntime bool) (store.HAOperation, error) {
+// A live owner permits only observation and plain shutdown of that attempt.
+// Its runtime may still be local even though an HA reservation fences disks.
+func (p *Provisioner) localHABinding(ctx context.Context, inst model.Instance, existingRuntime bool) (store.HAOperation, *vmrunner.HALiveOwner, error) {
 	op, err := p.store.HAForName(ctx, inst.Name)
 	if errors.Is(err, sql.ErrNoRows) {
-		return store.HAOperation{}, nil
+		return store.HAOperation{}, nil, nil
 	}
 	if err != nil {
-		return op, err
+		return op, nil, err
 	}
-	owned := op.Step == "owned" && op.Phase == "completed"
-	if op.InstanceID != inst.ID || op.Name != inst.Name || op.Source != p.cfg.Hostname || op.ResourceID == "" || op.Generation < 1 ||
-		!owned && !(existingRuntime && liveRejoinRuntime(op, inst)) {
-		return op, fmt.Errorf("HA operation %s does not grant local ownership", op.ID)
+	denied := fmt.Errorf("HA operation %s does not grant local ownership", op.ID)
+	if op.InstanceID != inst.ID || op.Name != inst.Name || op.Source != p.cfg.Hostname || op.ResourceID == "" || op.Generation < 1 {
+		return op, nil, denied
 	}
-	return op, nil
-}
-
-func liveRejoinRuntime(op store.HAOperation, inst model.Instance) bool {
-	if op.Action != "rejoin" || !op.LiveRejoin || (op.Phase != "running" && op.Phase != "recovery_required") ||
-		(op.Step != "reserved" && op.Step != "isolated" && op.Step != "connecting") || inst.KindName() != model.KindVM || inst.StopSaveState {
-		return false
+	preCopy := op.Action == "precopy-enable" || op.Action == "precopy-disable"
+	if !preCopy && op.Step == "owned" && op.Phase == "completed" {
+		return op, nil, nil
+	}
+	if !existingRuntime {
+		return op, nil, denied
 	}
 	var b struct {
+		haEnvelope
 		Live struct {
 			Owner vmrunner.HALiveOwner `json:"owner"`
 		} `json:"live_rejoin"`
 	}
-	if json.Unmarshal([]byte(op.Payload), &b) != nil || b.Live.Owner.RequestID != inst.StartRequestID || b.Live.Owner.BootID != inst.StartBootID {
+	if json.Unmarshal([]byte(op.Payload), &b) != nil {
+		return op, nil, denied
+	}
+	if !preCopy {
+		if op.Action == "rejoin" && op.LiveRejoin && (op.Phase == "running" || op.Phase == "recovery_required") &&
+			(op.Step == "reserved" || op.Step == "isolated" || op.Step == "connecting") && matchesHALiveOwner(b.Live.Owner, inst) {
+			return op, &b.Live.Owner, nil
+		}
+		return op, nil, denied
+	}
+	prep := b.Request.PreCopy
+	if prep == nil || (op.Phase != "pending" && op.Phase != "running" && op.Phase != "recovery_required") ||
+		(op.Step != "preparing" && op.Step != "aborting") || !matchesHALiveOwner(prep.Owner, inst) {
+		return op, nil, denied
+	}
+	if op.Action == "precopy-enable" {
+		if prep.Previous != "" {
+			return op, nil, denied
+		}
+		return store.HAOperation{}, &prep.Owner, nil
+	}
+	prev, err := p.store.HAOperation(ctx, prep.Previous)
+	if err != nil || prev.Step != "owned" || prev.Phase != "completed" || prev.InstanceID != op.InstanceID || prev.Name != op.Name ||
+		prev.Source != op.Source || prev.Target != op.Target || prev.Topology != op.Topology || prev.ResourceID != op.ResourceID || prev.Generation != op.Generation {
+		return op, nil, errors.Join(denied, err)
+	}
+	return prev, &prep.Owner, nil
+}
+
+func matchesHALiveOwner(owner vmrunner.HALiveOwner, inst model.Instance) bool {
+	if inst.KindName() != model.KindVM || inst.StopSaveState || owner.PID <= 1 || owner.Ticks == 0 || owner.RequestID == "" || owner.BootID == "" ||
+		owner.RequestID != inst.StartRequestID || owner.BootID != inst.StartBootID {
 		return false
 	}
 	switch inst.State {
 	case model.StateReady:
-		return inst.FirecrackerPID == b.Live.Owner.PID
+		return inst.FirecrackerPID == owner.PID
 	case model.StateStopping:
-		return inst.FirecrackerPID == b.Live.Owner.PID || inst.FirecrackerPID == 0
+		return inst.FirecrackerPID == owner.PID || inst.FirecrackerPID == 0
 	case model.StateStopped:
 		return inst.FirecrackerPID == 0
 	}

@@ -82,11 +82,11 @@ type App struct {
 type instanceLockEntry struct {
 	mu   sync.Mutex
 	refs int
-	// Protected by lockMu, not mu: stop must interrupt a blocked upload
+	// Protected by lockMu, not mu: stop must interrupt blocked HA work
 	// before it waits for the instance. IDs prevent reuse across replacement.
-	stops       map[string]int
-	backupID    string
-	abortBackup context.CancelFunc
+	stops          map[string]int
+	workInstanceID string
+	abortWork      context.CancelFunc
 }
 
 type commandResult struct {
@@ -568,8 +568,8 @@ func (a *App) acquireWithStop(name string, wait bool, stopID string) func() {
 				entry.stops = make(map[string]int)
 			}
 			entry.stops[stopID]++
-			if entry.backupID == stopID && entry.abortBackup != nil {
-				entry.abortBackup()
+			if entry.workInstanceID == stopID && entry.abortWork != nil {
+				entry.abortWork()
 			}
 		}
 		a.lockMu.Unlock()
@@ -3115,7 +3115,12 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"ha status", "Read DRBD inventory across both data hosts and the diskless witness."},
 				{"ha operation ID", "Read the local HA operation journal without retrying the request."},
 				{"ha plan NAME --to HOST", "Check HA storage and placement on all three nodes without reserving resources."},
-				{"ha enable NAME --to HOST --request-id ID", "Back up a stopped VM and provision synchronized DRBD replicas."},
+				{"ha enable NAME --to HOST --request-id ID", "Provision synchronized DRBD replicas for a stopped VM."},
+				{"ha plan NAME --to HOST --pre-copy", "Check a running VM and estimate disk I/O without reserving resources."},
+				{"ha enable NAME --to HOST --pre-copy --request-id ID", "Reserve a running VM for HA preparation without copying data."},
+				{"ha disable NAME --pool local --generation N --pre-copy --request-id ID", "Reserve a running HA owner for local preparation without copying data."},
+				{"ha abort JOB --round 0 --request-id ID", "Release the matching preparation on both hosts. Keep the current source."},
+				{"ha sync|commit JOB --round 0 --request-id ID", "Blocked until the HA pre-copy data path is available. Does not stop the guest."},
 				{"ha switch NAME --to HOST --generation N --request-id ID", "Release a synchronized VM to its peer, preserving its running or stopped state."},
 				{"ha recover NAME --generation N --request-id ID", "Reconcile a stopped HA owner with its standby and witness after reboot."},
 				{"ha rejoin --inventory", "List every local HA binding before powering on a fenced host."},

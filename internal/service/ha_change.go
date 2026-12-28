@@ -32,7 +32,14 @@ type haBinding struct {
 }
 
 func haOperationResult(req commandRequest, op store.HAOperation) (commandResult, error) {
+	preCopy := strings.HasPrefix(op.Action, "precopy-")
 	if req.format == outputFormatJSON {
+		if preCopy {
+			return jsonResult(struct {
+				store.HAOperation
+				Round int64 `json:"round"`
+			}{op, 0})
+		}
 		return jsonResult(op)
 	}
 	from, to := op.Source, op.Target
@@ -40,6 +47,9 @@ func haOperationResult(req commandRequest, op store.HAOperation) (commandResult,
 		from, to = to, from
 	}
 	action := op.Action
+	if preCopy {
+		action += " round 0"
+	}
 	if op.LiveRejoin {
 		action = "live rejoin"
 	}
@@ -156,12 +166,7 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 			if err != nil {
 				return op, err
 			}
-			b.Request = vmrunner.HARequest{Name: name, InstanceID: inst.ID, Generation: gen, OperationID: id, Set: vmrunner.HASet{Source: source, RequestID: id, Topology: h.Digest(), ConfigHash: fmt.Sprintf("%x", sha256.Sum256(b.Config))}}
-			for i, v := range volumes {
-				v.Block.SizeBytes = v.SizeBytes
-				b.Request.Disks = append(b.Request.Disks, vmrunner.HADisk{ID: v.ID, Attached: i == 0 || v.Attached, Block: v.Block})
-				b.Request.Set.Sizes = append(b.Request.Set.Sizes, v.SizeBytes)
-			}
+			b.bindEnable(inst, id, source, h.Digest(), volumes)
 		} else if err := checkHADisks(b.Request, volumes); err != nil {
 			return op, err
 		}
@@ -212,6 +217,15 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 		}
 	}
 	return a.coordinateHA(ctx, op, b)
+}
+
+func (b *haBinding) bindEnable(inst model.Instance, id string, source int, topology string, volumes []provision.VolumeInfo) {
+	b.Request = vmrunner.HARequest{Name: inst.Name, InstanceID: inst.ID, Generation: 1, OperationID: id, Set: vmrunner.HASet{Source: source, RequestID: id, Topology: topology, ConfigHash: fmt.Sprintf("%x", sha256.Sum256(b.Config))}}
+	for i, v := range volumes {
+		v.Block.SizeBytes = v.SizeBytes
+		b.Request.Disks = append(b.Request.Disks, vmrunner.HADisk{ID: v.ID, Attached: i == 0 || v.Attached, Block: v.Block})
+		b.Request.Set.Sizes = append(b.Request.Set.Sizes, v.SizeBytes)
+	}
 }
 
 // A reboot can leave a stale runtime in SQLite. Never reserve both peers

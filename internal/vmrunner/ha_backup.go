@@ -105,6 +105,9 @@ func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() i
 		return err
 	}
 	defer unlock()
+	if err := s.checkPreCopyFence(q.Name); err != nil {
+		return err
+	}
 	if err := s.storageIdleLocked(q.Name); err != nil {
 		return err
 	}

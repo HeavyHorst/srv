@@ -208,7 +208,7 @@ func (a *App) backupTick(ctx context.Context, path string) error {
 			// Serialize the whole drill and sweep against switch, not just
 			// the last recheck. Never hold locks for two guests together.
 			if unlock := a.acquireInstance(inst.Name, false); unlock != nil {
-				work, done := a.interruptibleHABackup(ctx, inst)
+				work, done := a.interruptibleHAWork(ctx, inst)
 				a.maintainScheduled(work, path, []scheduledVM{vm}, true)
 				done()
 				unlock()

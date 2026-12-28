@@ -50,11 +50,14 @@ func (s *Server) ServeHAWitness(ctx context.Context, path, group string) error {
 func (c *Client) ApplyHA(ctx context.Context, q HARequest) (HAResult, error) {
 	var result HAResult
 	err := c.post(ctx, haApplyEndpoint, q, &result)
+	if err == nil && q.PreCopy != nil && !q.MatchesPreCopy(result) {
+		return HAResult{}, errors.New("missing or mismatched HA pre-copy receipt")
+	}
 	return result, err
 }
 
 func (s *Server) handleHAApply(w http.ResponseWriter, r *http.Request) {
-	var q HARequest
+	var q haApplyRequest
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	d.DisallowUnknownFields()
 	if r.Method != http.MethodPost || d.Decode(&q) != nil || d.Decode(new(any)) != io.EOF {
@@ -65,7 +68,7 @@ func (s *Server) handleHAApply(w http.ResponseWriter, r *http.Request) {
 		respondError(w, 409, err)
 		return
 	}
-	result, err := s.applyHA(r.Context(), q)
+	result, err := s.applyHARequest(r.Context(), q.HARequest, q.Displaced)
 	if err != nil {
 		respondError(w, 409, err)
 		return
@@ -135,6 +138,14 @@ func (q HARequest) validate(h *config.HA, node int) error {
 		}
 		if !q.Disks[0].Attached {
 			return errors.New("detached HA root")
+		}
+	}
+	if q.PreCopy != nil || strings.HasPrefix(q.Action, "precopy-") {
+		if err := q.validatePreCopy(node); err != nil {
+			return err
+		}
+		if q.PreCopy.Direction == "enable" {
+			return nil
 		}
 	}
 	for i, p := range set.Nodes {
@@ -575,6 +586,10 @@ func (r haRecord) replayPhase(q HARequest, node int) string {
 }
 
 func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
+	return s.applyHARequest(ctx, q, nil)
+}
+
+func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HARequest) (HAResult, error) {
 	node, err := s.haNode()
 	if err != nil {
 		return HAResult{}, err
@@ -583,8 +598,19 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 	if rejoin != (q.Rejoin != nil) || s.haMaintenance && !rejoin {
 		return HAResult{}, errors.New("invalid maintenance action")
 	}
+	if displaced != nil {
+		if !rejoin || !s.haMaintenance || node != 1-q.Set.Source || !canonicalColdUUID(q.TakeoverBoot) ||
+			q.Rejoin.Live != nil && q.Rejoin.Live.BootID != q.TakeoverBoot || q.Rejoin.Owner != nil || q.Rejoin.Returning != nil || q.Rejoin.Reservation != nil || q.Rejoin.Grant != nil ||
+			q.Action != "rejoin-preflight" && q.Action != "rejoin-probe" && q.Action != "rejoin-isolate" {
+			return HAResult{}, errors.New("unexpected displaced preparation")
+		}
+		q.TakeoverBoot = ""
+	}
 	if err := q.validate(s.config.HA, node); err != nil {
 		return HAResult{}, err
+	}
+	if q.PreCopy != nil {
+		return s.applyPreCopy(ctx, node, q)
 	}
 	dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
 	if q.Action == "reserve" {
@@ -604,6 +630,13 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 	// before replay, journal writes or device commands. Fenced takeover
 	// does not depend on backup recovery.
 	if node != 2 && !strings.HasPrefix(q.Action, "takeover") {
+		if displaced != nil {
+			if err := s.checkDisplacedPreCopy(ctx, node, q, r, *displaced); err != nil {
+				return HAResult{}, err
+			}
+		} else if err := s.checkPreCopyFence(q.Name); err != nil {
+			return HAResult{}, err
+		}
 		if q.Action == "backup-check" {
 			err = s.recoverBackupIntent(dir, true)
 		} else {
@@ -623,7 +656,7 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 		return HAResult{Set: q.Set, Step: "backup-clear", BootID: r.BootID}, nil
 	}
 	if rejoin {
-		result, err := s.rejoinHA(ctx, node, q, r, dir)
+		result, err := s.rejoinHA(ctx, node, q, r, dir, displaced)
 		if err == nil {
 			result.RejoinVersion = q.Rejoin.Version
 		}
@@ -721,6 +754,9 @@ func (s *Server) applyHA(ctx context.Context, q HARequest) (HAResult, error) {
 		// Never turn a pre-existing Primary into a reconcilable promotion
 		// intent. Check again after the durable write, before drbdadm.
 		if err := d.inspect(ctx, "takeover-secondary"); err != nil {
+			return HAResult{}, err
+		}
+		if err := s.invalidatePreCopy(q); err != nil {
 			return HAResult{}, err
 		}
 		if r.Pending == "" {

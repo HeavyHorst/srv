@@ -925,6 +925,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.ensureColumn(ctx, "ha_operations", "previous_id", "TEXT REFERENCES ha_operations(id)"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn(ctx, "ha_operations", "precopy_identity", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	for _, name := range []string{"backup_series_id", "migration_peer", "offsite_binding"} {
 		if err := s.ensureColumn(ctx, "import_receipts", name, "TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err

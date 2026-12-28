@@ -37,6 +37,9 @@ func (s *Server) bindHAFence(ctx context.Context, binding haStartFence, standby 
 		return err
 	}
 	defer unlock()
+	if err := s.checkPreCopyFence(binding.Name); err != nil {
+		return err
+	}
 	if err := s.storageIdleLocked(binding.Name); err != nil {
 		return err
 	}

@@ -418,6 +418,10 @@ func (s *Server) handleMigrationDisk(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer leave()
+		if err := s.checkPreCopyFence(q.Name); err != nil {
+			respondError(w, http.StatusConflict, err)
+			return
+		}
 		// Drain interrupted writers, including inherited child descriptors.
 		// Only admission, never the payload flock, spans the next host RPC.
 		_, release, err := storage.AcquirePayload(ctx, filepath.Dir(s.config.InstancesDir))

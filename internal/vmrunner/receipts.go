@@ -525,6 +525,9 @@ func (s *Server) finishDeadReceiptLocked(r *startReceipt) (StartResponse, error)
 }
 
 func (s *Server) checkStartFencesLocked(req StartRequest) error {
+	if err := s.checkPreCopyFence(req.Name); err != nil {
+		return err
+	}
 	fence, err := os.Lstat(s.haFencePath(req.Name))
 	if req.HAResource != "" {
 		// haOwned matches the entire binding under this same name lock.
@@ -778,6 +781,11 @@ func (s *Server) receiptStop(ctx context.Context, req StopRequest) error {
 	}
 	if r == nil {
 		return errors.New("start receipt not found")
+	}
+	if req.SaveState || req.CacheState || req.CacheStopID != "" {
+		if err := s.checkPreCopyFence(req.Name); err != nil {
+			return err
+		}
 	}
 	if r.HAResource != "" && (req.SaveState || req.CacheState || req.CacheStopID != "") {
 		return errors.New("HA supports disk-only shutdown, not RAM save or cache")

@@ -34,6 +34,110 @@ func (r *haSourceRunner) VerifyHASource(_ context.Context, name string, blocks m
 	return r.err
 }
 
+func TestHAPlanPreCopyDisks(t *testing.T) {
+	p, dir := volumeBackupFixture(t)
+	inst, err := p.store.GetInstance(t.Context(), "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst.RootFSSizeBytes = 512
+	r := &haSourceRunner{err: errors.New("offline check on live source")}
+	r.call = func(vmrunner.ColdRequest) (vmrunner.ColdStatus, error) {
+		return vmrunner.ColdStatus{Phase: "hot"}, nil
+	}
+	p.vmRunner = r
+	if _, blockers := p.HAPlanPreCopyDisks(t.Context(), inst); !slices.Contains(blockers, "running_required") {
+		t.Fatal("accepted stopped guest", blockers)
+	}
+	inst.State, inst.FirecrackerPID = model.StateReady, os.Getpid()
+	inst.StartRequestID, inst.StartBootID = uuid.NewString(), uuid.NewString()
+	writeVolumeFixture(t, dir, "volumes/data/data.img", "D")
+	if disks, blockers := p.HAPlanPreCopyDisks(t.Context(), inst); len(blockers) != 0 || len(disks) != 2 || disks[1].Attached || r.name != "" {
+		t.Fatal(disks, blockers, r.name)
+	}
+	if _, blockers := p.HAPlanDisks(t.Context(), inst); !slices.Contains(blockers, "stop_required") {
+		t.Fatal("offline path accepted running source", blockers)
+	}
+	inst.RootFSPath = filepath.Join(dir, "other.img")
+	if _, blockers := p.HAPlanPreCopyDisks(t.Context(), inst); !slices.Contains(blockers, "root_unavailable") {
+		t.Fatal("accepted wrong root", blockers)
+	}
+}
+
+func TestHAPreCopyRuntime(t *testing.T) {
+	for _, action := range []string{"precopy-enable", "precopy-disable"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := t.Context()
+			cfg := loadProvisionTestConfig(t, nil)
+			cfg.Hostname, cfg.HA = "a", &config.HA{}
+			r := &orbLifecycleRunner{running: true}
+			p := &Provisioner{cfg: cfg, store: newProvisionTestStore(t, cfg), vmRunner: r}
+			inst := provisionTestInstance(cfg, "demo", model.StateStopped, time.Now())
+			inst.ID = uuid.NewString()
+			if err := p.store.CreateInstance(ctx, inst); err != nil {
+				t.Fatal(err)
+			}
+			var previous store.HAOperation
+			op := store.HAOperation{HAEnableRequest: store.HAEnableRequest{Actor: "admin", InstanceID: inst.ID, Name: inst.Name, Source: "a", Target: "b", Topology: cfg.HA.Digest()}, ResourceID: uuid.NewString(), Generation: 1}
+			if action == "precopy-disable" {
+				previous = bindPolicyHA(t, p, inst, "{}", false)
+				op = previous
+			}
+			inst.State, inst.FirecrackerPID = model.StateReady, os.Getpid()
+			inst.StartRequestID, inst.StartBootID = uuid.NewString(), uuid.NewString()
+			if err := p.store.UpdateInstance(ctx, inst); err != nil {
+				t.Fatal(err)
+			}
+			owner := vmrunner.HALiveOwner{RequestID: inst.StartRequestID, BootID: inst.StartBootID, PID: inst.FirecrackerPID, Ticks: 42}
+			payload, err := json.Marshal(haEnvelope{Request: vmrunner.HARequest{PreCopy: &vmrunner.HAPreCopy{Owner: owner, Previous: previous.ID}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			op.ID, op.Action, op.Step, op.Phase, op.Payload = uuid.NewString(), action, "preparing", "pending", string(payload)
+			if err := p.store.BeginHAPreCopy(ctx, op, previous.ID, &inst, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got, live, err := p.localHABinding(ctx, inst, true); err != nil || got != previous || live == nil || *live != owner {
+				t.Fatal(got, live, err)
+			}
+			changed := inst
+			changed.StartBootID = uuid.NewString()
+			if _, _, err := p.localHABinding(ctx, changed, true); err == nil {
+				t.Fatal("accepted a different boot")
+			}
+			if err := p.RestoreInstance(ctx, inst.Name); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.store.BeginHAPreCopyAbort(ctx, op, uuid.NewString(), op.Actor); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.store.InterruptHA(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got, offload, err := p.ReconcileInstanceForSweep(ctx, inst.Name); err != nil || offload || got.State != model.StateReady {
+				t.Fatal(got.State, offload, err)
+			}
+			for _, opts := range []StopOptions{{SaveState: true}, {CacheState: true}, {ForRestart: true}} {
+				if _, err := p.StopWithOptions(ctx, inst.Name, opts); err == nil {
+					t.Fatal("allowed special stop", opts)
+				}
+			}
+			if got, err := p.Stop(ctx, inst.Name); err != nil || got.State != model.StateStopped || len(r.stops) != 1 || r.stops[0].RequestID != owner.RequestID {
+				t.Fatal(got.State, r.stops, err)
+			}
+			if _, err := p.Start(ctx, inst.Name); !errors.Is(err, ErrStartRejected) || len(r.starts) != 0 {
+				t.Fatal("start not fenced", err)
+			}
+			if _, err := p.CreateBackup(ctx, inst.Name); err == nil || !strings.Contains(err.Error(), op.ID) {
+				t.Fatal("backup not fenced", err)
+			}
+			if err := p.volumeFence(ctx, inst.Name); err == nil || !strings.Contains(err.Error(), op.ID) {
+				t.Fatal("storage not fenced", err)
+			}
+		})
+	}
+}
+
 func TestHAPlanDisksVerifiesSource(t *testing.T) {
 	p, dir := volumeBackupFixture(t)
 	inst, err := p.store.GetInstance(t.Context(), "demo")

@@ -102,6 +102,9 @@ func (s *Server) verifyHASource(ctx context.Context, q haSourceRequest) error {
 	} else if q.Last != nil || !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if err := s.checkPreCopyFence(q.Name); err != nil {
+		return err
+	}
 	if _, err := os.Lstat(s.haFencePath(q.Name)); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("HA start fence already present or unreadable")
 	}
@@ -121,8 +124,7 @@ func (s *Server) verifyHASource(ctx context.Context, q haSourceRequest) error {
 			return errors.New("VM runtime path not proven absent")
 		}
 	}
-	err = withBlockRegistry(ctx, unix.LOCK_SH, len(q.Blocks) != 0, q.verifyClaims)
-	if err != nil && !(len(q.Blocks) == 0 && errors.Is(err, os.ErrNotExist)) {
+	if err := q.checkClaims(ctx, nil, 0); err != nil {
 		return err
 	}
 	if lock == nil {
@@ -133,7 +135,17 @@ func (s *Server) verifyHASource(ctx context.Context, q haSourceRequest) error {
 	return nil
 }
 
-func (q haSourceRequest) verifyClaims(ctx context.Context, p blockPolicy, claims blockClaims) error {
+func (q haSourceRequest) checkClaims(ctx context.Context, mounted map[string]string, pid int) error {
+	err := withBlockRegistry(ctx, unix.LOCK_SH, len(q.Blocks) != 0, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+		return q.verifyClaims(ctx, p, claims, mounted, pid)
+	})
+	if len(q.Blocks) == 0 && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func (q haSourceRequest) verifyClaims(ctx context.Context, p blockPolicy, claims blockClaims, mounted map[string]string, pid int) error {
 	for token, c := range claims {
 		if c.Name == q.Name && q.Blocks[c.ID].Token != token {
 			return errors.New("unexpected HA source claim")
@@ -148,6 +160,19 @@ func (q haSourceRequest) verifyClaims(ctx context.Context, p blockPolicy, claims
 		// checks of the kernel size, dm UUID, idle state and LVM ownership.
 		if c.SnapshotToken != "" {
 			return errors.New("pending HA source snapshot")
+		}
+		if path := mounted[id]; path != "" {
+			// The same preflight as a RAM snapshot verifies the device in
+			// Firecracker's jail and its open fd without flushing the guest.
+			drive := blockDrive{blockClaim: c}
+			_, err := drive.stampRAMLV(ctx, path, pid, true)
+			if drive.pin != nil {
+				err = errors.Join(err, drive.pin.Close())
+			}
+			if err != nil {
+				return err
+			}
+			continue
 		}
 		pin, err := c.open(ctx, false)
 		if err != nil {

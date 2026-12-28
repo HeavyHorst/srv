@@ -153,7 +153,7 @@ func TestHAPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner := model.Actor{UserLogin: inst.CreatedByUser}
-	for _, command := range []string{"ha status", "ha plan db --to b", "ha enable db --to b", "ha rejoin --inventory", "ha rejoin db --generation 1 --request-id id", "ha status db --all", "ha-inventory-v1"} {
+	for _, command := range []string{"ha status", "ha plan db --to b", "ha plan db --to b --pre-copy", "ha abort id --round 0 --request-id id", "ha enable db --to b", "ha rejoin --inventory", "ha rejoin db --generation 1 --request-id id", "ha status db --all", "ha-inventory-v1"} {
 		res, err := a.dispatch(t.Context(), owner, commandRequest{args: strings.Fields(command)})
 		if err == nil || res.exitCode == 0 || res.stdout != "" {
 			t.Fatal(command, res, err)
@@ -168,7 +168,7 @@ func TestHAPermissions(t *testing.T) {
 	}
 	res, err := a.cmdHelp(owner, []string{"ha"}, outputFormatJSON)
 	var help struct{ Commands []commandHelp }
-	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 16 {
+	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 21 {
 		t.Fatal(res, err)
 	}
 	for _, entry := range help.Commands {

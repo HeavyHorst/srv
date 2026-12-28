@@ -442,6 +442,45 @@ preserve the journals, originals and replicas.
 Compare all three nodes before manual repair. Never force another promotion
 or remove a start fence to bypass an incomplete copy.
 
+### Reserve a running VM for HA pre-copy
+
+This opt-in path **reserves only**. It does not allocate disks, copy data,
+stop the VM or change its owner. Use the stopped commands above to actually
+enable or disable HA. Connect directly to the current host as an administrator.
+
+```sh
+ssh a -- --json ha plan pg --to b --pre-copy
+ssh a ha enable pg --to b --pre-copy --request-id "$job"
+ssh a ha operation "$job"
+ssh a ha abort "$job" --round 0 --request-id "$abort_id"
+```
+
+For the reverse direction, replace the enable command with
+`ha disable pg --pool local --generation 1 --pre-copy --request-id ID`.
+Use the current HA generation. Round zero means no copy has run. The plan
+estimates one full source read, up to one full target write and one full
+readback per disk. These are logical bytes, not network traffic or measured
+downtime. A local I/O limit would not throttle DRBD replication.
+
+Save a different UUID for each action. `ha sync JOB --round 0 --request-id ID`
+and `ha commit JOB --round 0 --request-id ID` return an error and record a
+`blocked` receipt. A `running` preparation blocks backups, migration, storage
+changes and restarts. A plain `stop` still works and leaves the reservation in
+place. **Abort explicitly** to release it. There is no automatic expiry.
+
+After a disconnect, check `ha operation JOB`. For `recovery_required` or an
+interrupted abort, use the original administrator and replay the abort with
+the same abort ID if one was already issued. Both hosts must acknowledge it.
+If the source has lost the job record, preserve both runner journals and
+restore the matching database before retrying. Never downgrade either host
+with an open reservation.
+
+If the owner fails during a disable preparation, follow the normal fenced
+takeover procedure. Rejoin the old owner in maintenance mode. The preflight
+leaves the reservation intact. During isolation, srv checks the takeover and
+the original VM, disks and generation before it closes the interrupted job
+as `aborted`. Do not clear the old owner's journal or start the VM there.
+
 ### Switch owners or recover after a reboot
 
 Run `switch` on the current owner. Both data hosts and the witness must be

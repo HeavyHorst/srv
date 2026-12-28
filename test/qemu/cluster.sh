@@ -503,6 +503,9 @@ EOF
         ha-no-connect)
             test ! -e /run/early-connect
             rm /run/drbdsetup ;;
+        ha-claim-detached)
+            origin_lv $((32 * 1024 * 1024))
+            dmsetup create ha-claim --readonly --noudevsync --table "0 8 linear /dev/vg/$lv 0" ;;
         ha-claim-data\ *)
             # The cluster initramfs lacks ext4. Like a mount, a read-only
             # mapping keeps a kernel claim after the creating process exits.
@@ -737,6 +740,13 @@ EOF
             chmod 700 /run/drbdadm ;;
         ha-cut-stopped)
             timeout 40 sh -ec 'until grep -q "^State:.*T (stopped)" "/proc/$1/status"; do sleep .05; done' sh "$daemon" ;;
+        ha-kill-alpha\ *)
+            pid=${action#* }
+            dir=/disk/data/jailer/.start-receipts/$(printf %s alpha | sha256sum | cut -d' ' -f1)
+            ticks=$(awk '{print $22}' "/proc/$pid/stat")
+            grep -q "\"PID\":$pid,\"Ticks\":$ticks," "$dir"/*.json
+            kill -9 "$pid"
+            timeout 10 sh -ec 'while [ -d "/proc/$1" ]; do sleep .05; done' sh "$pid" ;;
         ha-cut-guest\ *)
             name=${action#* }
             log=/disk/data/instances/$name/serial.log
@@ -796,9 +806,9 @@ EOF
             rm /run/drbdsetup ;;
         # Atomic SQLite snapshots including the WAL, not copies of a live DB.
         ha-snapshot) btrfs subvolume snapshot -r /disk/data /disk/pre-enable ;;
-        ha-snapshot-alpha|ha-snapshot-beta|ha-snapshot-connecting)
+        ha-snapshot-alpha|ha-snapshot-beta|ha-snapshot-connecting|ha-snapshot-owner)
             btrfs subvolume snapshot -r /disk/data "/disk/${action#ha-snapshot-}" ;;
-        ha-old-db|ha-current-db|ha-rollback-alpha|ha-rollback-beta|ha-rollback-pre-live|ha-rollback-reserved|ha-rollback-connecting)
+        ha-old-db|ha-current-db|ha-rollback-alpha|ha-rollback-beta|ha-rollback-owner|ha-rollback-pre-live|ha-rollback-reserved|ha-rollback-connecting)
             if [ "${action#ha-rollback-}" != "$action" ]; then
                 snapshot=/disk/${action#ha-rollback-}
                 if [ "$action" = ha-rollback-pre-live ]; then

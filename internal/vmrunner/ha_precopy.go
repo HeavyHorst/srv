@@ -1,0 +1,339 @@
+package vmrunner
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+
+	"golang.org/x/sys/unix"
+	"srv/internal/storage"
+)
+
+func preCopyStep(action string) string {
+	switch action {
+	case "precopy-check":
+		return "checked"
+	case "precopy-reserve":
+		return "reserved"
+	case "precopy-abort":
+		return "aborted"
+	}
+	return ""
+}
+
+func (q HARequest) validatePreCopy(node int) error {
+	p := q.PreCopy
+	if node == 2 || p == nil || p.Version != 1 || preCopyStep(q.Action) == "" || q.Rejoin != nil ||
+		!canonicalColdUUID(p.Series) || strings.TrimSpace(p.Actor) == "" || p.Owner.RequestID == "" ||
+		!canonicalColdUUID(p.Owner.BootID) || p.Owner.PID <= 1 || p.Owner.Ticks == 0 {
+		return errors.New("invalid HA pre-copy identity or version")
+	}
+	if hash, err := hex.DecodeString(p.Binding); err != nil || len(hash) != 32 {
+		return errors.New("invalid HA pre-copy binding")
+	}
+	if q.Action == "precopy-abort" {
+		if !canonicalColdUUID(p.AbortID) || p.AbortID == q.OperationID {
+			return errors.New("invalid HA pre-copy abort ID")
+		}
+	} else if p.AbortID != "" {
+		return errors.New("unexpected HA pre-copy abort ID")
+	}
+	if node != q.Set.Source {
+		for _, d := range q.Disks {
+			if d.Block != (BlockVolume{SizeBytes: d.Block.SizeBytes}) {
+				return errors.New("unexpected peer HA pre-copy claim")
+			}
+		}
+	}
+	switch p.Direction {
+	case "enable":
+		if q.Generation != 1 || q.Set.RequestID != q.OperationID || p.Previous != "" || !reflect.DeepEqual(q.Set.Nodes, [3]HAPlacement{}) {
+			return errors.New("invalid HA pre-copy enable placement")
+		}
+	case "disable":
+		if !canonicalColdUUID(p.Previous) || p.Previous == q.OperationID || q.Set.RequestID == q.OperationID {
+			return errors.New("invalid HA pre-copy disable predecessor")
+		}
+	default:
+		return errors.New("invalid HA pre-copy direction")
+	}
+	return nil
+}
+
+// One atomic replacement both releases the name and permanently closes the
+// job. Even aborts received before reserve must survive later jobs and boots.
+type preCopyJournal struct {
+	Version int
+	Name    string
+	Active  *HARequest
+	Aborted map[string]preCopyAbort
+}
+
+type preCopyAbort struct {
+	Digest, AbortID string
+}
+
+func (s *Server) preCopyPath(name string) string {
+	return filepath.Join(s.receiptDir(name), "ha-precopy-v1")
+}
+
+func (s *Server) readPreCopy(name string) (preCopyJournal, error) {
+	var j preCopyJournal
+	path := s.preCopyPath(name)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return preCopyJournal{Version: 1, Name: name, Aborted: make(map[string]preCopyAbort)}, nil
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return j, errors.New("unreadable HA pre-copy journal")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return j, err
+	}
+	if json.Unmarshal(b, &j) != nil || j.Version != 1 || j.Name != name || j.Aborted == nil ||
+		j.Active != nil && (j.Active.Name != name || j.Active.PreCopy == nil || j.Active.PreCopy.Version != 1) {
+		return j, errors.New("invalid HA pre-copy journal")
+	}
+	return j, nil
+}
+
+func (s *Server) checkPreCopyFence(name string) error {
+	j, err := s.readPreCopy(name)
+	if err != nil {
+		return err
+	}
+	if j.Active != nil {
+		return errors.New("HA pre-copy reservation blocks operation")
+	}
+	return nil
+}
+
+func (s *Server) applyPreCopy(ctx context.Context, node int, q HARequest) (HAResult, error) {
+	// Same order as HA handoff and backup. Abort needs neither a surviving
+	// process nor a current resource; it cannot alter the HA ownership record.
+	if q.PreCopy.Direction == "disable" && q.Action != "precopy-abort" {
+		lock, err := lockHADir(ctx, filepath.Join(s.haRoot(), q.Set.ResourceID))
+		if err != nil {
+			return HAResult{}, err
+		}
+		defer lock.Close()
+	}
+	if q.Action == "precopy-check" {
+		lock, err := storage.OpenNoSymlinks(filepath.Join(s.receiptDir(q.Name), "lock"), unix.O_RDONLY|unix.O_NONBLOCK)
+		if err == nil {
+			defer lock.Close()
+			if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+				return HAResult{}, err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) || node == q.Set.Source || q.PreCopy.Direction != "enable" {
+			return HAResult{}, err
+		}
+	} else {
+		unlock, err := s.lockNameContext(ctx, q.Name)
+		if err != nil {
+			return HAResult{}, err
+		}
+		defer unlock()
+	}
+	if err := s.preCopyLocked(ctx, node, q); err != nil {
+		return HAResult{}, err
+	}
+	return HAResult{Set: q.Set, Step: preCopyStep(q.Action), PreCopy: q.PreCopy}, nil
+}
+
+// Disable jobs share a replica set. Its identity alone cannot distinguish
+// an earlier reservation or abort from the current one.
+func (q HARequest) MatchesPreCopy(result HAResult) bool {
+	return q.PreCopy != nil && q.PreCopy.Version == 1 && result.PreCopy != nil && *q.PreCopy == *result.PreCopy &&
+		result.Step != "" && result.Step == preCopyStep(q.Action) && reflect.DeepEqual(result.Set, q.Set)
+}
+
+func (s *Server) preCopyLocked(ctx context.Context, node int, q HARequest) error {
+	j, err := s.readPreCopy(q.Name)
+	if err != nil {
+		return err
+	}
+	action, p := q.Action, *q.PreCopy
+	abortID := p.AbortID
+	p.AbortID = ""
+	q.Action, q.PreCopy = "precopy-reserve", &p
+	if action == "precopy-abort" {
+		return s.abortPreCopy(j, q, abortID)
+	}
+	if _, ok := j.Aborted[q.OperationID]; ok {
+		return errors.New("HA pre-copy already aborted")
+	}
+	if j.Active != nil {
+		if !reflect.DeepEqual(*j.Active, q) {
+			return errors.New("conflicting HA pre-copy reservation")
+		}
+		if action == "precopy-reserve" {
+			return syncDirectory(s.receiptDir(q.Name))
+		}
+	}
+	leave, err := s.receives.Enter(nil)
+	if err != nil {
+		return err
+	}
+	defer leave()
+	if err := s.checkPreCopy(ctx, node, q); err != nil || action == "precopy-check" {
+		return err
+	}
+	j.Active = &q
+	return atomicColdJSON(s.preCopyPath(q.Name), j, 0600)
+}
+
+func (s *Server) abortPreCopy(j preCopyJournal, q HARequest, abortID string) error {
+	b, err := json.Marshal(q)
+	if err != nil {
+		return err
+	}
+	closed := preCopyAbort{Digest: receiptKey(string(b)), AbortID: abortID}
+	if old, ok := j.Aborted[q.OperationID]; ok && (old.Digest != closed.Digest || old.AbortID != "" && old.AbortID != abortID) {
+		return errors.New("conflicting HA pre-copy abort")
+	}
+	if j.Active != nil && j.Active.OperationID == q.OperationID {
+		if !reflect.DeepEqual(*j.Active, q) {
+			return errors.New("HA pre-copy abort binding mismatch")
+		}
+		j.Active = nil
+	}
+	j.Aborted[q.OperationID] = closed
+	return atomicColdJSON(s.preCopyPath(q.Name), j, 0600)
+}
+
+// Only after the ordinary fenced takeover checks, before promotion. The
+// coordinator can still attach its abort ID to this exact tombstone later.
+func (s *Server) invalidatePreCopy(q HARequest) error {
+	j, err := s.readPreCopy(q.Name)
+	if err != nil || j.Active == nil {
+		return err
+	}
+	if j.Active.PreCopy.Direction != "disable" || j.Active.fence() != q.fence() || j.Active.Generation+1 != q.Generation {
+		return errors.New("HA takeover pre-copy binding mismatch")
+	}
+	return s.abortPreCopy(j, *j.Active, "")
+}
+
+var checkPreCopyPeerClaims = haSourceRequest.checkClaims
+
+func (s *Server) checkPreCopy(ctx context.Context, node int, q HARequest) error {
+	if _, err := os.Lstat(s.ramStateDir(q.Name)); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("HA pre-copy requires absent RAM state")
+	}
+	if err := s.coldDeletionFence(ColdRequest{Name: q.Name, InstanceID: q.InstanceID}); err != nil {
+		return err
+	}
+	// Migration streams can outlive their name lock. Probe without waiting
+	// under that lock, since new streams acquire the locks in reverse order.
+	for _, file := range []string{"migration-source.lock", "migration-target.lock"} {
+		f, err := storage.OpenNoSymlinks(filepath.Join(s.receiptDir(q.Name), file), unix.O_RDONLY|unix.O_NONBLOCK)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+			return err
+		}
+	}
+	boot, err := hostBootID()
+	if err != nil {
+		return err
+	}
+	if q.PreCopy.Direction == "disable" {
+		dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
+		r, err := readHARecord(dir)
+		if err != nil {
+			return err
+		}
+		old := r.Request
+		if r.BootID != boot || r.Pending != "" || old.OperationID != q.PreCopy.Previous || old.Generation != q.Generation ||
+			old.fence() != q.fence() || matchBackupDisks(old, q) != nil {
+			return errors.New("HA pre-copy ownership or standby mismatch")
+		}
+		if node == q.Set.Source {
+			if r.Step != "owned" || !slices.Equal(old.Disks, q.Disks) || old.Action != "owned" && old.Action != "acquire" && old.Action != "recover-owner" {
+				return errors.New("HA pre-copy requires the current owner")
+			}
+		} else if r.Step != "standby" || old.Action != "standby" && old.Action != "switch-standby" && old.Action != "recover-standby" {
+			return errors.New("HA pre-copy requires the current standby")
+		}
+		if err := s.matchHAFence(q); err != nil {
+			return err
+		}
+		if err := s.recoverBackupIntent(dir, true); err != nil {
+			return err
+		}
+	} else {
+		if _, err := os.Lstat(filepath.Join(s.haRoot(), q.Set.ResourceID)); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("HA pre-copy requires a fresh resource")
+		}
+		if _, err := os.Lstat(s.haFencePath(q.Name)); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("existing HA start fence")
+		}
+	}
+	if node != q.Set.Source {
+		peer := haSourceRequest{Name: q.Name, Blocks: map[string]BlockVolume{}}
+		if _, err := os.Stat(s.receiptDir(q.Name)); errors.Is(err, os.ErrNotExist) {
+			return s.verifyHASource(ctx, peer)
+		}
+		if err := s.storageIdleLocked(q.Name); err != nil || q.PreCopy.Direction != "enable" {
+			return err
+		}
+		return checkPreCopyPeerClaims(peer, ctx, nil, 0)
+	}
+	guest, err := s.activeReceipt(q.Name)
+	if err != nil {
+		return err
+	}
+	if q.PreCopy.Direction == "enable" {
+		q.Set.ResourceID, q.Generation = "", 0
+	}
+	if !q.PreCopy.Owner.matches(guest, q, boot) || guest.SaveState || guest.RAMCache || guest.CacheStopID != "" {
+		return errors.New("HA pre-copy live start mismatch")
+	}
+	if q.PreCopy.Direction == "enable" {
+		root := q.Disks[0].Block
+		if guest.RootLV != (root.Token != "") || guest.RootLV && (guest.RootFS == nil || *guest.RootFS != root) {
+			return errors.New("HA pre-copy root mismatch")
+		}
+	}
+	var volumes []string
+	for _, d := range q.Disks[1:] {
+		if d.Attached {
+			volumes = append(volumes, d.ID)
+		}
+	}
+	if !slices.Equal(guest.Volumes, volumes) {
+		return errors.New("HA pre-copy attached disk mismatch")
+	}
+	if err := s.validateRuntime(*guest); err != nil || q.PreCopy.Direction == "disable" {
+		return err
+	}
+	jail, err := resolveJailerRuntimePaths(s.config.JailerBaseDir, s.config.FirecrackerBinary, q.Name)
+	if err != nil {
+		return err
+	}
+	source := haSourceRequest{Name: q.Name, Blocks: make(map[string]BlockVolume)}
+	mounted := make(map[string]string)
+	for _, d := range q.Disks {
+		if d.Block.Token != "" {
+			source.Blocks[d.ID] = d.Block
+		}
+		if d.Attached {
+			mounted[d.ID] = filepath.Join(jail.RootDir, fmt.Sprintf("drive-%d", len(mounted)))
+		}
+	}
+	return source.checkClaims(ctx, mounted, guest.PID)
+}

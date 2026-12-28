@@ -26,6 +26,7 @@ def run(base, guest, args, archive):
     transport = args.ha_restore
     precopy = os.environ.get('SRV_HA_PRECOPY') == '1'
     require(not precopy or not (takeover or transport), 'precopy has its own switch scenario')
+    lost_disable = takeover == 'a-b' and not live_rejoin and not fault
     live_policy = os.environ.get('SRV_HA_LIVE_POLICY') == '1'
     require(not live_policy or transport, 'SRV_HA_LIVE_POLICY=1 requires SRV_HA_RESTORE')
     require(not transport or not (takeover or live_rejoin or fault), 'restore has its own takeover scenario')
@@ -418,7 +419,14 @@ def run(base, guest, args, archive):
             owned(target, 'alpha', generation + 1)
 
             previous = query(source, 'ha status alpha')
-            require(previous['phase'] == 'owned' and previous['generation'] == generation, previous)
+            require(previous['generation'] == generation and previous['resource_id'] == resources['alpha'], previous)
+            if lost_disable:
+                job = interrupted_disable['operation_id']
+                require(previous['phase'] == 'recovery_required' and previous['operation_id'] == job, previous)
+                resumed_job = query(source, 'ha operation ' + job)
+                require(resumed_job == dict(interrupted_disable, phase='recovery_required'), resumed_job)
+            else:
+                require(previous['phase'] == 'owned', previous)
             for vm, current in generations.items():
                 action(source, 'ha-snapshot-' + vm)
                 request = str(uuid4())
@@ -696,6 +704,9 @@ def run(base, guest, args, archive):
                 standby = query(source, 'ha status ' + vm)
                 require(standby['phase'] == 'standby' and standby['generation'] == current and
                         standby['owner'] == target and standby['resource_id'] == resources[vm], standby)
+                if lost_disable and vm == 'alpha':
+                    closed = query(source, 'ha operation ' + job)
+                    require(closed == dict(interrupted_disable, phase='aborted', step='aborted'), closed)
 
                 # A fresh ID on this same maintenance boot must not reserve
                 # either journal, even if the runner would reject it later.
@@ -710,7 +721,9 @@ def run(base, guest, args, archive):
             action(source, 'ha-resume')
             after_restart(source, 'list')
             fenced(source, 'alpha')
-            action(source, 'ha-rollback-alpha')
+            # Roll back to a completed owner, not the interrupted disable
+            # already replayed above. Only the former reports role conflicts.
+            action(source, 'ha-rollback-owner' if lost_disable else 'ha-rollback-alpha')
             stale_owner = after_restart(source, 'ha status alpha')
             require(stale_owner['phase'] == 'owned' and stale_owner['generation'] == generation, stale_owner)
             require({'role_conflict', 'receipt_conflict'} <= set(stale_owner['health']['issues']), stale_owner)
@@ -776,7 +789,13 @@ def run(base, guest, args, archive):
                     prepared['step'] == 'prepared' and prepared['generation'] == generation and
                     not prepared['inventory_complete'] and name in prepared['known_guests'], prepared)
             ssh(source, f'ha switch {name} --to {target} --generation {generation} --request-id {uuid4()}', fail=True)
-            owned(source, name, generation)
+            if lost_disable:
+                status = query(source, 'ha status ' + name)
+                job = interrupted_disable['operation_id']
+                require(status['operation_id'] == job and status['phase'] == 'running' and
+                        query(source, 'ha operation ' + job) == interrupted_disable, status)
+            else:
+                owned(source, name, generation)
             if takeover:
                 inspect(source, name, 'ready')
             if fault == 'partition':
@@ -1077,6 +1096,80 @@ def run(base, guest, args, archive):
             if previous is not None:
                 require(root != previous[0] and db != previous[1], (stage, previous, root, db))
             return root, db
+
+        disable = 'ha disable alpha --pool local --generation 1'
+
+        def reserve_precopy(cmd):
+            job = str(uuid4())
+            prepare = f'{cmd} --pre-copy --request-id {job}'
+            receipt = query('a', prepare)
+            require(receipt['operation_id'] == job and receipt['phase'] == 'running' and
+                    receipt['action'] == 'precopy-' + cmd.split()[1] and receipt['generation'] == 1 and
+                    receipt['instance_id'] == identities['alpha'][0] and
+                    receipt['step'] == 'preparing' and receipt['round'] == 0, receipt)
+            if cmd == disable:
+                require(receipt['resource_id'] == resources['alpha'], receipt)
+            require(query('a', prepare) == receipt, receipt)
+            return receipt
+
+        def precopy_control(*, enable, end=None):
+            pid = inspect('a', 'alpha', 'ready')['firecracker_pid']
+            if enable:
+                cmd = 'ha enable alpha --to b'
+                plan_cmd = 'ha plan alpha --to b --pre-copy'
+                action('a', 'ha-claim-detached')
+                blocked = query('a', plan_cmd)
+                require(blocked['blockers'] == ['precopy_preflight_failed'], blocked)
+                refused = str(uuid4())
+                ssh('a', f'{cmd} --pre-copy --request-id {refused}', fail=True)
+                require('no rows' in ssh('a', 'ha operation ' + refused, fail=True), refused)
+                action('a', 'ha-release-data')
+                plan = query('a', plan_cmd)
+                require(plan['pre_copy'] is True and not plan['blockers'] and
+                        sorted(v['size_bytes'] for v in plan['volumes']) == [16 << 20, 32 << 20, 80 << 20], plan)
+            else:
+                cmd = disable
+            receipt = reserve_precopy(cmd)
+            job = receipt['operation_id']
+            ssh('a', f'{cmd} --pre-copy --request-id {uuid4()}', fail=True)
+            require(query('a', 'ha operation ' + job) == receipt, receipt)
+            for verb in ('sync', 'commit'):
+                attempt = str(uuid4())
+                blocked = f'ha {verb} {job} --round 0 --request-id {attempt}'
+                for _ in range(2):
+                    require('data path unavailable' in ssh('a', blocked, fail=True), blocked)
+                require(query('a', 'ha operation ' + attempt)['phase'] == 'blocked', blocked)
+                ssh('a', f'ha abort {job} --round 0 --request-id {attempt}', fail=True)
+            ssh('a', f'ha abort {job} --round 1 --request-id {uuid4()}', fail=True)
+            require(query('a', 'ha operation ' + job) == receipt, receipt)
+            if not enable:
+                ssh('a', f'ha switch alpha --to b --generation 1 --request-id {uuid4()}', fail=True)
+            require(inspect('a', 'alpha', 'ready')['firecracker_pid'] == pid, job)
+            if end:
+                # Stop takes priority, but must not release the preparation.
+                if end == 'kill':
+                    action('a', f'ha-kill-alpha {pid}')
+                else:
+                    ssh('a', 'stop alpha')
+                inspect('a', 'alpha', 'stopped')
+                fenced('a', 'alpha')
+                ssh('a', 'volume create alpha extra --size 16M', fail=True)
+                ssh('a', f'{cmd} --request-id {uuid4()}', fail=True)
+                require(query('a', 'ha operation ' + job) == receipt, receipt)
+
+            abort = f'ha abort {job} --round 0 --request-id {uuid4()}'
+            aborted = query('a', abort)
+            require(aborted['operation_id'] == job and aborted['phase'] == 'aborted', aborted)
+            require(query('a', abort) == aborted, aborted)
+            if not enable:
+                owned('a', 'alpha', 1)
+            if end:
+                inspect('a', 'alpha', 'stopped')
+                if not enable:
+                    ssh('a', 'start alpha')
+                    proof('a', 'alpha')
+            else:
+                require(inspect('a', 'alpha', 'ready')['firecracker_pid'] == pid, job)
 
         def reverse_pilot(host, generation, previous=None):
             node = nodes[host]
@@ -1613,10 +1706,18 @@ def run(base, guest, args, archive):
         for name, host, peer in pairs:
             ssh(host, f'new {name} --guest-network host --ram 128M --cpus 1 --rootfs-size 80M')
             ssh(host, 'stop ' + name)
-            ssh(host, f'volume create {name} db --size 16M')
+            storage = ' --storage thin --backup offline' if precopy and name == 'alpha' else ''
+            ssh(host, f'volume create {name} db --size 16M{storage}')
+            if precopy and name == 'alpha':
+                ssh(host, f'volume create alpha archive --size 32M{storage}')
+                ssh(host, 'volume detach alpha archive')
             ssh(host, 'start ' + name)
             proof(host, name)
-            ssh(host, 'stop ' + name)
+            if precopy and name == 'alpha':
+                precopy_control(enable=True, end='stop')
+                ssh(host, 'volume delete alpha archive --confirm')
+            else:
+                ssh(host, 'stop ' + name)
             if fault == 'device' and name == 'alpha':
                 action(peer, 'ha-fill-pool')
                 blocked = query(host, f'ha plan {name} --to {peer}')
@@ -1633,6 +1734,9 @@ def run(base, guest, args, archive):
         if precopy:
             ssh('a', 'start alpha')
             proof('a', 'alpha')
+            precopy_control(enable=False, end='kill')
+            precopy_control(enable=False, end='stop')
+            precopy_control(enable=False)
             probes = reverse_pilot('a', 1)
             change('a', 'alpha', 'switch alpha --to b --generation 1', 2)
             owned('b', 'alpha', 2)
@@ -1645,8 +1749,12 @@ def run(base, guest, args, archive):
             return
         first = backup('a')
         first_digest = ledger_digest('alpha')
+        if lost_disable:
+            action('a', 'ha-snapshot-owner')
         ssh('a', 'start alpha')
         proof('a', 'alpha')
+        if lost_disable:
+            interrupted_disable = reserve_precopy(disable)
         if takeover == 'a-b':
             return lose_owner('a', 'b', 'alpha', 1)
         if not takeover:

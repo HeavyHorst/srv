@@ -84,7 +84,7 @@ func (s *Server) checkLocalDiskLocked(name string) error {
 	if _, err := os.Lstat(s.haFencePath(name)); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("HA binding blocks local disk operations")
 	}
-	return nil
+	return s.checkPreCopyFence(name)
 }
 
 func (s *Server) storageIdleLocked(name string) error {

@@ -653,9 +653,9 @@ func (p *Provisioner) RestoreInstance(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if op, err := p.localHABinding(ctx, inst, true); err != nil {
+	if op, live, err := p.localHABinding(ctx, inst, true); err != nil {
 		return err
-	} else if op.ResourceID != "" {
+	} else if op.ResourceID != "" || live != nil {
 		// Runtime observation only: never recover original disks or autostart.
 		return p.resolveRuntime(ctx, &inst)
 	}
@@ -781,9 +781,9 @@ func (p *Provisioner) ReconcileInstanceForSweep(ctx context.Context, name string
 	if err != nil {
 		return inst, false, err
 	}
-	if op, err := p.localHABinding(ctx, inst, true); err != nil {
+	if op, live, err := p.localHABinding(ctx, inst, true); err != nil {
 		return inst, false, err
-	} else if op.ResourceID != "" {
+	} else if op.ResourceID != "" || live != nil {
 		inst, err = p.ReconcileInstanceRuntime(ctx, name)
 		return inst, false, err
 	}
@@ -949,7 +949,7 @@ type StopOptions struct {
 	ForRestart     bool
 	reconciling    bool
 	migrationToken string
-	liveRejoin     *store.HAOperation
+	liveOwner      *vmrunner.HALiveOwner
 	// CacheStopID binds the stop to this exact managed start attempt.
 	CacheStopID string
 }
@@ -959,12 +959,12 @@ func (p *Provisioner) StopWithOptions(ctx context.Context, name string, opts Sto
 	if err != nil {
 		return model.Instance{}, err
 	}
-	if op, err := p.localHABinding(ctx, inst, opts == (StopOptions{})); err != nil {
+	if op, live, err := p.localHABinding(ctx, inst, opts == (StopOptions{})); err != nil {
 		return inst, err
 	} else if op.ResourceID != "" && (opts.SaveState || opts.CacheState || opts.CacheStopID != "") {
 		return inst, errors.New("HA forbids RAM snapshots and cache stops")
-	} else if op.LiveRejoin && op.Step != "owned" {
-		opts.liveRejoin = &op
+	} else {
+		opts.liveOwner = live
 	}
 	return p.stopInstance(ctx, inst, opts)
 }
@@ -1057,11 +1057,11 @@ func (p *Provisioner) stopInstance(ctx context.Context, inst model.Instance, opt
 	if err := p.resolveRuntime(ctx, &inst); err != nil {
 		return inst, err
 	}
-	if opts.liveRejoin != nil {
+	if opts.liveOwner != nil {
 		// Only the original owner may be stopped. A lost stop reply can
 		// leave stopping persisted even after the runner confirms absence.
-		if !liveRejoinRuntime(*opts.liveRejoin, inst) {
-			return inst, errors.New("HA live rejoin owner changed")
+		if !matchesHALiveOwner(*opts.liveOwner, inst) {
+			return inst, errors.New("HA live owner changed")
 		}
 		if inst.FirecrackerPID == 0 {
 			return p.finishStoppedInstance(context.WithoutCancel(ctx), inst)

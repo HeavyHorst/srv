@@ -230,7 +230,52 @@ func (p HARejoin) validProtocol(action, boot string) bool {
 	return p.Version == 1 && boot != "" && (p.ExpectedBoot == boot || discovery && p.ExpectedBoot == "")
 }
 
-func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord, dir string) (HAResult, error) {
+// Only the local service supplies the original reservation, never the peer.
+type haApplyRequest struct {
+	HARequest
+	Displaced *HARequest `json:"displaced_disable,omitempty"`
+}
+
+func (c *Client) ApplyDisplacedRejoin(ctx context.Context, q, job HARequest) (HAResult, error) {
+	var result HAResult
+	err := c.post(ctx, haApplyEndpoint, haApplyRequest{q, &job}, &result)
+	return result, err
+}
+
+func (s *Server) checkDisplacedPreCopy(ctx context.Context, node int, q HARequest, r haRecord, job HARequest) error {
+	old := r.Request
+	// SQLite can lose its reservation after the runner has already advanced.
+	// Reconstruct only the predecessor of that exact isolation request.
+	replay := q.Action == "rejoin-isolate" && old.OperationID == q.OperationID
+	if replay {
+		old.Set.Source = node
+		old.Generation--
+	}
+	old.Action, old.OperationID, old.PreCopy = "precopy-reserve", job.OperationID, job.PreCopy
+	if job.PreCopy == nil || job.PreCopy.Direction != "disable" || job.PreCopy.Previous != q.Rejoin.Previous ||
+		(job.PreCopy.Owner.BootID == r.BootID) == replay || job.OperationID == q.OperationID || job.Set.Source != node ||
+		job.validate(s.config.HA, node) != nil || !reflect.DeepEqual(old, job) {
+		return errors.New("wrong displaced HA pre-copy binding")
+	}
+	unlock, err := s.lockNameContext(ctx, q.Name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.matchHAFence(q); err != nil {
+		return err
+	}
+	j, err := s.readPreCopy(q.Name)
+	if err != nil || j.Active != nil && !reflect.DeepEqual(*j.Active, job) {
+		return errors.Join(err, errors.New("conflicting HA pre-copy reservation"))
+	}
+	if replay && (j.Active != nil || j.Aborted[job.OperationID].Digest == "") {
+		return errors.New("missing displaced preparation receipt")
+	}
+	return nil
+}
+
+func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord, dir string, displaced *HARequest) (HAResult, error) {
 	var zero HAResult
 	proof, action := q.Rejoin, q.Action
 	returning := node == 1-q.Set.Source
@@ -261,9 +306,27 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 	} else if proof.Stopped && action == "rejoin-preflight" {
 		return zero, errors.New("only owner may recover live reservation")
 	}
-	if action == "rejoin-preflight" && returning {
-		if !r.acceptsRejoin(q, node, boot, proof.Previous) {
+	if action == "rejoin-preflight" && returning || displaced != nil && action == "rejoin-isolate" {
+		replay := displaced != nil && action == "rejoin-isolate" && r.matchesRejoin(q, proof, boot)
+		if !replay && !r.acceptsRejoin(q, node, boot, proof.Previous) {
 			return zero, errors.New("wrong rejoin predecessor or boot")
+		}
+		if displaced != nil && action == "rejoin-isolate" {
+			// Tombstone before the SQLite handoff, even for a lost reserve.
+			// The ordinary isolate follows only after the durable reservation.
+			unlock, err := s.lockNameContext(ctx, q.Name)
+			if err != nil {
+				return zero, err
+			}
+			defer unlock()
+			j, err := s.readPreCopy(q.Name)
+			if err != nil || j.Active != nil && !reflect.DeepEqual(*j.Active, *displaced) {
+				return zero, errors.Join(err, errors.New("changed displaced preparation"))
+			}
+			if err := s.abortPreCopy(j, *displaced, j.Aborted[displaced.OperationID].AbortID); err != nil {
+				return zero, err
+			}
+			return HAResult{Set: q.Set, Step: "invalidated", BootID: boot, Previous: displaced.OperationID}, nil
 		}
 		return HAResult{Set: q.Set, Step: "eligible", BootID: boot}, nil
 	}

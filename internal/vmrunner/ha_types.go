@@ -23,17 +23,23 @@ type HADisk struct {
 	Block    BlockVolume `json:"block"`
 }
 
+type HAReturnProof struct {
+	Commit string `json:"commit"`
+	Digest string `json:"digest"`
+}
+
 type HARequest struct {
-	Action       string     `json:"action"`
-	Set          HASet      `json:"set"`
-	Name         string     `json:"name,omitempty"`
-	InstanceID   string     `json:"instance_id,omitempty"`
-	Disks        []HADisk   `json:"disks,omitempty"`
-	OperationID  string     `json:"operation_id"`
-	Generation   int64      `json:"generation"`
-	TakeoverBoot string     `json:"takeover_boot,omitempty"`
-	Rejoin       *HARejoin  `json:"rejoin,omitempty"`
-	PreCopy      *HAPreCopy `json:"pre_copy,omitempty"`
+	ReturnProof  *HAReturnProof `json:"return_proof,omitempty"`
+	Action       string         `json:"action"`
+	Set          HASet          `json:"set"`
+	Name         string         `json:"name,omitempty"`
+	InstanceID   string         `json:"instance_id,omitempty"`
+	Disks        []HADisk       `json:"disks,omitempty"`
+	OperationID  string         `json:"operation_id"`
+	Generation   int64          `json:"generation"`
+	TakeoverBoot string         `json:"takeover_boot,omitempty"`
+	Rejoin       *HARejoin      `json:"rejoin,omitempty"`
+	PreCopy      *HAPreCopy     `json:"pre_copy,omitempty"`
 }
 
 type HAPreCopy struct {

@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 import time
-from uuid import uuid4
+from uuid import NAMESPACE_OID, uuid4, uuid5
 
 from cluster import require
 
@@ -248,11 +248,13 @@ def run(base, guest, args, archive):
                 nodes[host].until('DONE ' + command)
             require(digests[:2] == digests[2:], (name, digests))
 
-        def check_return(host, name, stale=None):
+        def check_return(host, name, stale=None, *, probes=None):
             status = query(host, 'ha status ' + name)
             require(status['phase'] == 'unbound', status)
             ssh(host, 'start ' + name)
             proof(host, name)
+            if probes:
+                require(stream_marker(host, 'after') == probes, 'local restart lost acknowledged writes')
             ssh(host, 'stop ' + name)
             inspect(host, name, 'stopped')
             expected = ledger_digest(name)
@@ -270,7 +272,7 @@ def run(base, guest, args, archive):
                 require(vm['state'] == 'stopped' and vm['firecracker_pid'] == 0 and not vm.get('ha') and
                         vm['guest_network'] == network and vm['id'] != identities[name][0] and
                         vm['guest_ip'] != identities[name][2], vm)
-                actual = read_ledgers(host, 'livecopy')
+                actual = read_ledgers(host, 'livecopy', probes)
                 matches = actual == [expected, expected]
                 if backup != saved:
                     # A valid but stale restore must not authorize purge.
@@ -1102,17 +1104,17 @@ def run(base, guest, args, archive):
 
         disable = 'ha disable alpha --pool local --generation 1'
 
-        def reserve_precopy(cmd):
+        def reserve_precopy(cmd, *, options='', host='a', generation=1):
             job = str(uuid4())
-            prepare = f'{cmd} --pre-copy --request-id {job}'
-            receipt = query('a', prepare)
+            prepare = f'{cmd} --pre-copy{options} --request-id {job}'
+            receipt = query(host, prepare)
             require(receipt['operation_id'] == job and receipt['phase'] == 'running' and
-                    receipt['action'] == 'precopy-' + cmd.split()[1] and receipt['generation'] == 1 and
+                    receipt['action'] == 'precopy-' + cmd.split()[1] and receipt['generation'] == generation and
                     receipt['instance_id'] == identities['alpha'][0] and
                     receipt['step'] == 'preparing' and receipt['round'] == 0, receipt)
-            if cmd == disable:
+            if receipt['action'] == 'precopy-disable':
                 require(receipt['resource_id'] == resources['alpha'], receipt)
-            require(query('a', prepare) == receipt, receipt)
+            require(query(host, prepare) == receipt, receipt)
             return receipt
 
         def check_prepared(receipt, pid):
@@ -1272,25 +1274,36 @@ def run(base, guest, args, archive):
                         sorted(v['size_bytes'] for v in plan['volumes']) == [16 << 20, 24 << 20, 32 << 20, 80 << 20], plan)
             else:
                 cmd = disable
-            receipt = reserve_precopy(cmd)
+            receipt = reserve_precopy(cmd, options=' --max-downtime 1ms' if enable else '')
             job = receipt['operation_id']
             ssh('a', f'{cmd} --pre-copy --request-id {uuid4()}', fail=True)
+            require(query('a', 'ha operation ' + job) == receipt, receipt)
+            # Neither direction may commit before the first confirmed sync.
+            attempt = str(uuid4())
+            blocked = f'ha commit {job} --round 0 --request-id {attempt}'
+            error = ssh('a', blocked, fail=True)
+            refusal = query('a', 'ha operation ' + attempt)
+            require(refusal['phase'] == 'blocked' and refusal['action'] == 'precopy-commit' and
+                    refusal['round'] == 0, refusal)
+            require(ssh('a', blocked, fail=True) == error and
+                    query('a', 'ha operation ' + attempt) == refusal, blocked)
+            ssh('a', f'ha abort {job} --round 0 --request-id {attempt}', fail=True)
+            ssh('a', f'ha sync {job} --round 1 --request-id {uuid4()}', fail=True)
             require(query('a', 'ha operation ' + job) == receipt, receipt)
             if enable:
                 reserved = receipt
                 action('a', 'ha-snapshot-pre-sync')
                 receipt = sync_enable(receipt, pid)
-            current = receipt['round']
-            for verb in (('commit',) if enable else ('sync', 'commit')):
-                attempt = str(uuid4())
-                blocked = f'ha {verb} {job} --round {current} --request-id {attempt}'
+                # Even an already over-budget job must measure a fresh round.
+                # Replaying the refusal must not run yet another one.
+                current = receipt['round']
+                blocked = f'ha commit {job} --round {current} --request-id {uuid4()}'
                 error = ssh('a', blocked, fail=True)
-                refusal = query('a', 'ha operation ' + attempt)
-                require(refusal['phase'] == 'blocked' and refusal['action'] == 'precopy-' + verb and
-                        refusal['round'] == current and (enable or 'data path unavailable' in error), refusal)
-                require(ssh('a', blocked, fail=True) == error and
-                        query('a', 'ha operation ' + attempt) == refusal, blocked)
-                ssh('a', f'ha abort {job} --round {current} --request-id {attempt}', fail=True)
+                receipt = query('a', 'ha operation ' + job)
+                require(receipt['step'] == 'prepared' and receipt['round'] == current + 1 and
+                        receipt['downtime'].startswith('over budget:'), (error, receipt))
+                require(ssh('a', blocked, fail=True) == error, blocked)
+            current = receipt['round']
             ssh('a', f'ha abort {job} --round {current + 1} --request-id {uuid4()}', fail=True)
             require(query('a', 'ha operation ' + job) == receipt, receipt)
             if enable:
@@ -1322,7 +1335,15 @@ def run(base, guest, args, archive):
             abort = f'ha abort {job} --round {current} --request-id {uuid4()}'
             aborted = query('a', abort)
             require(aborted['operation_id'] == job and aborted['phase'] == 'aborted', aborted)
-            require(query('a', abort) == aborted, aborted)
+            # A busy VM rejects the replay before consulting the receipt.
+            try:
+                replay = query('a', abort)
+            except RuntimeError as exc:
+                if exc.args != (('Process exited with status 1', 'instance_busy\n'),):
+                    raise
+                time.sleep(1)
+                replay = query('a', abort)
+            require(replay == aborted, aborted)
             if enable:
                 require(query('a', 'ha status alpha')['phase'] == 'unbound', aborted)
                 report = query('a', 'ha status')
@@ -1339,6 +1360,111 @@ def run(base, guest, args, archive):
                     proof('a', 'alpha')
             else:
                 require(inspect('a', 'alpha', 'ready')['firecracker_pid'] == pid, job)
+            return refusal
+
+        def handover(host, generation, *, enable):
+            ssh(host, 'start alpha')
+            proof(host, 'alpha')
+            vm = inspect(host, 'alpha', 'ready')
+            action(host, 'ha-live-before ' + vm['guest_ip'].split('/')[0])
+            cmd = 'ha enable alpha --to b' if enable else f'ha disable alpha --pool local --generation {generation}'
+            if not enable:
+                # A blocked commit on a is a real, source-only receipt. After
+                # switching to b its UUID is free locally but not on the peer.
+                collision = peer_refusal['operation_id']
+                lookup = 'ha operation ' + collision
+                require('no rows' in ssh(host, lookup, fail=True), collision)
+                ssh(host, f'{cmd} --pre-copy --request-id {collision}', fail=True)
+                require('no rows' in ssh(host, lookup, fail=True) and query('a', lookup) == peer_refusal, collision)
+                require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == vm['firecracker_pid'], collision)
+            receipt = reserve_precopy(cmd, host=host, generation=generation)
+            job = receipt['operation_id']
+            probes = stream_marker(host, 'before')
+            sync = f'ha sync {job} --round 0 --request-id {uuid4()}'
+            started = time.monotonic()
+            send(host, '--json ' + sync)
+            prepared = json.loads(admin_result(False, timeout=620))
+            elapsed = time.monotonic() - started
+            require(prepared['operation_id'] == job and prepared['step'] == 'prepared' and
+                    prepared['round'] == 1 and query(host, sync) == prepared, prepared)
+            ssh(host, f'ha commit {job} --round 0 --request-id {uuid4()}', fail=True)
+            require(query(host, 'ha operation ' + job) == prepared, prepared)
+            # Make the first cut stale on both disks. Leave a full copy interval
+            # for convergence even when the reverse path scans every block.
+            probes = stream_marker(host, 'before', probes)
+            time.sleep(elapsed)
+            require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == vm['firecracker_pid'], vm)
+            # Deliberately collide with the runner's abort ID. Only the action
+            # distinguishes the peer's durable disable decision from an abort.
+            commit_id = uuid4() if enable else uuid5(NAMESPACE_OID, 'ha-abort:' + job)
+            commit = f'ha commit {job} --round 1 --request-id {commit_id}'
+            action(host, f"ha-commit-{cmd.split()[1]} {receipt['resource_id']}")
+            if not enable:
+                # Reuse one stopped handover. Each retry must replay the last
+                # durable success, then reach the next source checkpoint.
+                steps = ('decision', 'reserve', 'restore', 'demote', 'down-a', 'down-b', 'down-witness',
+                         'retire-witness', 'retire-a', 'retire-b', 'finish')
+                for n, step in enumerate(steps):
+                    action(host, f'ha-lose-progress {n}')
+                    send(host, '--json ' + commit)
+                    error = admin_result(True, timeout=620)
+                    require(f'lost HA progress {n}' in error, (step, error))
+                    pending = query(host, 'ha operation ' + job)
+                    require(pending['phase'] == 'recovery_required' and
+                            pending['step'] == ('verified' if n == 0 else 'committing') and
+                            pending['round'] == 2, pending)
+                    inspect(host, 'alpha', 'stopped')
+                    if n == 0:
+                        # The peer is bound, but source SQLite still says verified.
+                        # Refuse abort before recording even its request ID.
+                        abort_id = str(uuid4())
+                        abort = f'ha abort {job} --round 2 --request-id {abort_id}'
+                        for _ in range(2):
+                            error = ssh(host, abort, fail=True)
+                            require('HA' in error, error)
+                            require(query(host, 'ha operation ' + job) == pending, pending)
+                            require('no rows' in ssh(host, 'ha operation ' + abort_id, fail=True), abort_id)
+                            for node in ('a', 'b'):
+                                fenced(node, 'alpha')
+                    print('HA-PRECOPY lost progress', step, flush=True)
+                action(host, 'ha-keep-progress')
+                action(host, 'ha-change-retired')
+                error = ssh(host, commit, fail=True)
+                require('retire' in error, error)
+                inspect(host, 'alpha', 'stopped')
+                action(host, 'ha-repair-retired')
+            send(host, '--json ' + commit)
+            result = json.loads(admin_result(False, timeout=620))
+            probes = stream_marker(host, 'commit', probes)
+            op = query(host, 'ha operation ' + job)
+            require(result == op and all(op[k] == receipt[k] for k in
+                    ('operation_id', 'instance_id', 'resource_id', 'generation')) and
+                    op['action'] == ('enable' if enable else 'disable') and op['phase'] == 'completed' and
+                    op['step'] == ('owned' if enable else 'retired'), op)
+            proof(host, 'alpha')
+            pid = inspect(host, 'alpha', 'ready')['firecracker_pid']
+            require(pid != vm['firecracker_pid'] and stream_marker(host, 'after') == probes, op)
+            probes = stream_marker(host, 'before', probes)
+            require(query(host, commit) == result and query(host, 'ha operation ' + job) == op, op)
+            require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == pid and
+                    stream_marker(host, 'after') == probes, op)
+            if enable:
+                resources['alpha'] = op['resource_id']
+                owned(host, 'alpha', generation)
+                placement({'alpha': host})
+            else:
+                require(query(host, 'ha status alpha')['phase'] == 'unbound', op)
+                action(host, 'disable-policy')
+                action(host, 'disk-only-store ' + store_id)
+            ssh(host, 'stop alpha')
+            if enable:
+                # The ordinary stopped return must recover post-commit writes.
+                change(host, 'alpha', disable.removeprefix('ha '), generation)
+            check_return(host, 'alpha', probes=probes)
+            change(host, 'alpha', f'purge {resources["alpha"]} --generation {generation}', generation)
+            resources.pop('alpha')
+            placement({} if enable else {'beta': 'b'})
+            print('PASS ha handover', host, op['action'], job, flush=True)
 
         def reverse_pilot(host, generation, previous=None):
             node = nodes[host]
@@ -1890,6 +2016,11 @@ def run(base, guest, args, archive):
                 precopy_control(enable=True, end='stop')
                 ssh(host, 'volume delete alpha scratch --confirm')
                 ssh(host, 'volume delete alpha archive --confirm')
+                handover('a', 1, enable=True)
+                # Bind the same trusted hook on both hosts before the next
+                # enable. Changing the policy after the switch is forbidden.
+                for data_host in ('a', 'b'):
+                    bind_live_policy(data_host)
             else:
                 ssh(host, 'stop ' + name)
             if fault == 'device' and name == 'alpha':
@@ -1910,7 +2041,7 @@ def run(base, guest, args, archive):
             proof('a', 'alpha')
             precopy_control(enable=False, end='kill')
             precopy_control(enable=False, end='stop')
-            precopy_control(enable=False)
+            peer_refusal = precopy_control(enable=False)
             probes = reverse_pilot('a', 1)
             change('a', 'alpha', 'switch alpha --to b --generation 1', 2)
             owned('b', 'alpha', 2)
@@ -1919,6 +2050,7 @@ def run(base, guest, args, archive):
             ssh('b', 'start alpha')
             proof('b', 'alpha')
             reverse_pilot('b', 2, probes)
+            handover('b', 2, enable=False)
             print('PASS ha-cluster reverse precopy', flush=True)
             return
         first = backup('a')

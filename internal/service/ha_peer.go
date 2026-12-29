@@ -89,7 +89,7 @@ func (a *App) handleHAApply(s gssh.Session, args []string) {
 			"takeover-check", "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge",
 			"switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby", "link", "acquire",
 			"confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "disable-cancel", "recover-reserve",
-			"precopy-check", "precopy-reserve", "precopy-abort":
+			"precopy-check", "precopy-reserve", "precopy-abort", "precopy-release":
 			audit.action = q.Action
 		}
 		res, err := a.applyPeerHA(ctx, b)
@@ -124,7 +124,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 			return res, errors.New("invalid remote HA round")
 		}
 		switch b.Round.Action {
-		case "probe", "reserve", "allocate", "configure", "link", "ready", "synced", "check", "down", "purge":
+		case "probe", "commit-probe", "adopt", "activate", "reserve", "allocate", "configure", "link", "ready", "synced", "check", "down", "purge":
 		default:
 			return res, errors.New("source-only HA round action")
 		}
@@ -157,7 +157,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	case "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge":
 	case "switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby":
 	case "link", "acquire", "confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "disable-cancel", "recover-reserve",
-		"precopy-check", "precopy-reserve", "precopy-abort":
+		"precopy-check", "precopy-reserve", "precopy-abort", "precopy-release":
 		if a.cfg.IsWitness() {
 			return res, errors.New("data host required")
 		}
@@ -195,6 +195,9 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	actor := "node:" + source.NodeID
 	if q.PreCopy != nil {
 		return a.peerPreCopy(ctx, b, actor, identity.HAStandbyIdentity)
+	}
+	if b.ReturnBinding != "" {
+		return a.peerHAReturn(ctx, b, actor, runner)
 	}
 	if rejoin {
 		return a.peerRejoin(ctx, b, actor)
@@ -264,7 +267,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	}
 	if q.Action == "down" || q.Action == "retire" || q.Action == "purge" {
 		var local haBinding
-		if json.Unmarshal([]byte(op.Payload), &local) != nil {
+		if json.Unmarshal([]byte(op.Payload), &local) != nil || q.Action != "purge" && local.ReturnBinding != "" {
 			return res, errors.New("missing local HA disks")
 		}
 		q.Disks = local.Request.Disks

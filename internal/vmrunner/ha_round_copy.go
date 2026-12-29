@@ -93,8 +93,8 @@ func loadHARound(path, binding string, layout []diskhash.Disk, sequences []uint6
 	return p, index, nil
 }
 
-// The caller owns all target pins, the name/resource locks and the durable
-// dirty marker. A failure leaves the candidate for releaseHARound, never for
+// The caller owns all target pins and the name/resource locks. After dirty
+// publication a failure leaves the candidate for releaseHARound, never for
 // resumption. The check callback covers both the VM and the whole DRBD set.
 func (s *Server) copyHARound(ctx context.Context, q HARequest, dir string, state haRoundJournal, targets []haCopyFile, check func(context.Context) error) (HADataResult, error) {
 	parent, generation := state.Parent, state.Candidate
@@ -141,13 +141,24 @@ func (s *Server) copyHARound(ctx context.Context, q HARequest, dir string, state
 		return empty, err
 	}
 	defer leave()
-	ctx, unlock, err := storage.AcquirePayload(ctx, filepath.Dir(s.config.InstancesDir))
+	stopped := state.Final != nil
+	acquire := storage.AcquirePayload
+	if stopped {
+		acquire = storage.TryPayload
+	}
+	ctx, unlock, err := acquire(ctx, filepath.Dir(s.config.InstancesDir))
 	if err != nil {
 		return empty, err
 	}
 	defer unlock()
 	n, _ := diskhash.Size(layout)
 	if err := storage.CheckDiskSpace(dir, 2*n+storage.PackMetadataBytes); err != nil {
+		return empty, err
+	}
+	// Admission refusal must leave the confirmed parent retryable. Persist
+	// the candidate before any mutation, but never an unverified receipt.
+	state.Final = nil
+	if err := atomicColdJSON(filepath.Join(dir, "copy-v1.json"), state, 0600); err != nil {
 		return empty, err
 	}
 	// Keep independent evidence of the last attempted generation even
@@ -162,7 +173,7 @@ func (s *Server) copyHARound(ctx context.Context, q HARequest, dir string, state
 	if err != nil {
 		return empty, err
 	}
-	var sources haRoundSources
+	sources := haRoundSources{origins: state.Origins, stopped: stopped}
 	defer sources.close()
 	result, err := func() (HADataResult, error) {
 		if err := unix.Fallocate(int(f.Fd()), 0, 0, n); err != nil {

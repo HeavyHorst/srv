@@ -617,6 +617,57 @@ EOF
             esac ;;
         ha-round-interval\ *)
             HA_INTERVAL_JOB="${action#* }" /front.test -test.v -test.run '^TestHARoundInterval$' ;;
+        ha-commit-enable\ *|ha-commit-disable\ *)
+            # Block the runner on a guest acknowledgement after both fresh
+            # snapshots, before srv can stop alpha.
+            # Enable inspects DRBD again after publishing round 2. Disable
+            # removes its pinned LVs only after thaw and the private copy.
+            echo "/disk/data/jailer/.ha-v1/${action#* }" >/run/commit-dir
+            tool=drbdsetup
+            if [ "${action%% *}" = ha-commit-disable ]; then tool=lvremove; fi
+            test ! -e "/run/$tool"
+            cat >"/run/$tool" <<'EOF'
+#!/bin/sh
+set -eu
+if [ -d /run/commit-once ]; then exec "/sbin/${0##*/}" "$@"; fi
+read -r dir </run/commit-dir
+case "${0##*/} $*" in
+    drbdsetup\ *) grep -q '"Round":2,' "$dir/copy-v1.json" || exec /sbin/drbdsetup "$@" ;;
+    lvremove\ *lv_name=srv-backup-*) grep -q '"Phase":"cleanup_pending"' "$dir/backup-v1.json" ;;
+    *) exec /sbin/lvremove "$@" ;;
+esac
+if mkdir /run/commit-once 2>/dev/null; then
+    timeout 10 nc "$(cat /run/ha-guest)" 7008 </dev/null >/run/commit-once/ack
+    read -r marker boot rest </run/commit-once/ack
+    test "$marker" = HA-STREAM
+    if grep -q "^HA-STOP $boot" /disk/data/instances/alpha/serial.log; then exit 1; fi
+fi
+exec "/sbin/${0##*/}" "$@"
+EOF
+            chmod 700 "/run/$tool" ;;
+        ha-stream-commit)
+            cat /run/commit-once/ack
+            rm "/run/$tool" /run/commit-dir /run/commit-once/ack
+            rmdir /run/commit-once ;;
+        ha-lose-progress\ *)
+            # The remote or local receipt already succeeded. Roll back just
+            # the source's progress transaction, not the recovery marker.
+            n=${action#* }
+            sqlite3 -bail -cmd '.timeout 5000' /disk/data/state/app.db "
+                DROP TRIGGER IF EXISTS lose_progress;
+                CREATE TRIGGER lose_progress BEFORE UPDATE OF round_data ON ha_operations
+                WHEN ($n=10 AND NEW.action='disable' AND NEW.step='retired' AND OLD.step='committing'
+                    AND json_extract(OLD.round_data,'$.Released')=9)
+                    OR (NEW.action='precopy-disable' AND NEW.step='committing'
+                    AND OLD.step=CASE WHEN $n=0 THEN 'verified' ELSE 'committing' END
+                    AND coalesce(json_extract(NEW.round_data,'$.Released'),0)=$n)
+                BEGIN SELECT RAISE(ABORT, 'lost HA progress $n'); END;" ;;
+        ha-change-retired)
+            root=/disk/data/instances/alpha/disk/rootfs.img
+            dd if="$root" of=/run/retired-prefix bs=4096 count=1
+            printf 'changed after retire' | dd of="$root" conv=notrunc ;;
+        ha-repair-retired) dd if=/run/retired-prefix of=/disk/data/instances/alpha/disk/rootfs.img conv=notrunc ;;
+        ha-keep-progress) sqlite3 -bail -cmd '.timeout 5000' /disk/data/state/app.db 'DROP TRIGGER lose_progress' ;;
         ha-round-held\ *)
             # Four verified thin replicas retain 20 MiB each for DRBD
             # metadata and extent alignment, not the 152 MiB payload.

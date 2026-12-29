@@ -21,6 +21,8 @@ type haRoundSources struct {
 	files   []haCopyFile
 	lvs     []*backupDisk
 	changes []diskhash.Range
+	origins []haImageIdentity
+	stopped bool
 }
 
 func (r *haRoundSources) close() error {
@@ -106,13 +108,22 @@ var haDriveStat = os.Lstat
 
 // Detached volumes have no jail slot. Count attached block devices too: the
 // numbering is Firecracker's drive order, not the HA disk manifest index.
-func (s *Server) openHARoundImage(q HARequest, i int) (*os.File, error) {
+func (s *Server) openHARoundImage(q HARequest, i int, stopped bool) (*os.File, error) {
 	d := q.Disks[i]
 	src := OffsiteImageRequest{Name: q.Name, Size: d.Block.SizeBytes, Stage: "disk", ID: "rootfs.img"}
 	if i != 0 {
 		src.Stage, src.ID = filepath.Join("volumes", d.ID), "data.img"
 	}
 	f, err := src.openPinned(s.config.InstancesDir)
+	if err == nil && stopped {
+		// A read lease cannot be granted while any process has the file
+		// open for writing. The name fence excludes new managed writers.
+		if _, err := unix.FcntlInt(f.Fd(), unix.F_SETLEASE, unix.F_RDLCK); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("HA image not idle: %w", err)
+		}
+		return f, nil
+	}
 	if err != nil || i != 0 && !d.Attached {
 		return f, err
 	}
@@ -136,28 +147,18 @@ func (s *Server) openHARoundImage(q HARequest, i int) (*os.File, error) {
 	return f, nil
 }
 
-func (s *Server) checkHARoundImages(q HARequest) error {
-	for i, d := range q.Disks {
-		if d.Block.Token != "" || i != 0 && !d.Attached {
-			continue
-		}
-		f, err := s.openHARoundImage(q, i)
-		if err != nil {
-			return err
-		}
-		if err := f.Close(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (r *haRoundSources) pinImage(ctx context.Context, s *Server, q HARequest, i int, base int64, proof *haRoundProof, old haRoundProof) error {
-	f, err := s.openHARoundImage(q, i)
+	f, err := s.openHARoundImage(q, i, r.stopped)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	if r.origins != nil {
+		id, err := haImageID(f)
+		if err != nil || id != r.origins[i] {
+			return errors.Join(err, errors.New("HA image replaced before snapshot"))
+		}
+	}
 	var parent string
 	if old.Binding != "" {
 		parent = s.haRoundImage(old.Binding, i)

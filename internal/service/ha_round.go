@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"reflect"
 	"strconv"
@@ -25,8 +26,12 @@ type haRoundState struct {
 	Boots              [3]string
 	Parent             string
 	Started, Confirmed time.Time
+	FullPass           time.Duration `json:",omitempty"`
 	Result             *vmrunner.HADataResult
 	Estimate           string
+	Commit             string              `json:",omitempty"`
+	Released           int                 `json:",omitempty"`
+	Activation         *vmrunner.HAPreCopy `json:",omitempty"`
 }
 
 // Construct the runner request only after removing private disk information
@@ -60,7 +65,7 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 	op = job
 	receipt, e := a.store.HAOperation(ctx, id)
 	if e == nil {
-		if receipt.Action != "precopy-sync" || receipt.Actor != job.Actor || receipt.ResourceID != job.ResourceID || receipt.Phase != "completed" || receipt.Step != "prepared" || receipt.Round != round+1 || receipt.Payload != fmt.Sprintf(`{"version":1,"operation_id":%q,"round":%d}`, job.ID, round) {
+		if !receipt.MatchesPreCopyRequest(job, "sync", round) || receipt.Phase != "completed" || receipt.Step != "prepared" || receipt.Round != round+1 {
 			return op, errors.New("HA sync ID already bound")
 		}
 		op.Phase, op.Step, op.Round, op.RoundData = "running", "prepared", receipt.Round, receipt.RoundData
@@ -69,7 +74,7 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 	if !errors.Is(e, sql.ErrNoRows) {
 		return op, e
 	}
-	if round != op.Round || op.Phase != "running" || op.Action != "precopy-enable" {
+	if round != op.Round || op.Phase != "running" || (op.Action != "precopy-enable" && op.Action != "precopy-disable") {
 		return op, errors.New("stale HA pre-copy round or invalid job")
 	}
 	b.Request.Action = "precopy-reserve"
@@ -84,6 +89,10 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 	}
 	q.Set = state.Set
 	all := []int{0, 1, 2}
+	reverse := op.Action == "precopy-disable"
+	if reverse {
+		all = nil // The live capture validates the existing Primary, not a round target.
+	}
 	probe, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var rejected error
@@ -135,9 +144,11 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 		if err = save("copying"); err != nil {
 			return op, err
 		}
-		// Reserve locally first so the runner can find remote placements
-		// even after a SQLite rollback.
-		stages = haPrepareStages(source, []int{source, 1 - source, 2})
+		if !reverse {
+			// Reserve locally first so the runner can find remote placements
+			// even after a SQLite rollback.
+			stages = haPrepareStages(source, []int{source, 1 - source, 2})
+		}
 	}
 	check := haStage{"check", "checked", all}
 	stages = append(stages, check, haStage{"copy", "prepared", []int{source}}, check)
@@ -150,7 +161,18 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 			state.Started = time.Now()
 		}
 		for _, node := range stage.nodes {
-			r, e := a.roundStep(ctx, b, node, stage.action, stage.step)
+			var r vmrunner.HAResult
+			var e error
+			if reverse {
+				inst, lookup := a.store.GetInstance(ctx, job.Name)
+				if lookup != nil {
+					return op, lookup
+				}
+				data, copyErr := a.provisioner.SyncHAReturn(ctx, inst, b.Request, id, round)
+				r.Data, e = &data, copyErr
+			} else {
+				r, e = a.roundStep(ctx, b, node, stage.action, stage.step)
+			}
 			if e != nil {
 				return op, e
 			}
@@ -172,7 +194,11 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 				}
 				for i, d := range r.Data.Disks {
 					size := q.Set.Sizes[i]
-					if d.ID != b.Request.Disks[i].ID || d.WrittenBytes < 0 || d.WrittenBytes > d.ReadBytes || d.ReadBytes > size || d.VerifiedBytes != d.WrittenBytes || round == 0 && d.VerifiedBytes != size {
+					verified := d.WrittenBytes
+					if reverse {
+						verified = size
+					}
+					if d.ID != b.Request.Disks[i].ID || d.WrittenBytes < 0 || d.WrittenBytes > d.ReadBytes || d.ReadBytes > size || d.VerifiedBytes != verified || round == 0 && d.WrittenBytes != size {
 						return op, errors.New("invalid HA disk accounting")
 					}
 				}
@@ -184,33 +210,80 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 		}
 	}
 	state.Confirmed = time.Now()
-	state.Estimate = state.estimate(previous, b.Budget)
+	if round == 0 {
+		// Only this round is guaranteed to read, write and verify every byte.
+		state.FullPass = state.Confirmed.Sub(state.Started)
+	}
+	state.Estimate = state.estimate(previous, b, a.cfg.HA.Data[source].Pool, a.transfers)
 	err = save("prepared")
 	return op, err
 }
 
-func (s haRoundState) estimate(previous time.Time, budget time.Duration) string {
+func (s haRoundState) estimate(previous time.Time, b haBinding, pool string, limits transfer.Budget) string {
 	gap, elapsed := s.Started.Sub(previous), s.Confirmed.Sub(s.Started)
 	if previous.IsZero() || gap <= 0 || elapsed <= 0 {
 		return "unknown: sync again"
 	}
-	var changed, total float64
+	// Rates already combine host and pool caps. Unlimited and concurrency-only
+	// limits add no floor to the measured duration.
+	rates := func(pool string) [4]int64 {
+		r, ok := limits.Rates[pool]
+		if !ok {
+			r = limits.Rates[""]
+		}
+		return r
+	}
+	ioTime := func(bytes, rate int64) float64 {
+		if rate <= 0 {
+			return 0
+		}
+		return float64(bytes) * float64(time.Second) / float64(rate)
+	}
+	drbd, candidate := rates(pool), rates("")
+	reverse := b.Request.PreCopy.Direction == "disable"
+	var changed, total, copyIO, scanIO, restoreIO float64
 	for i, d := range s.Result.Disks {
+		size := s.Set.Sizes[i]
+		local := rates(b.Request.Disks[i].Block.Storage)
 		changed += float64(d.WrittenBytes)
-		total += float64(s.Set.Sizes[i])
+		total += float64(size)
+		read := ioTime(size, drbd[transfer.Read])
+		if reverse {
+			// Live rounds exercise the private candidate, not the fenced LVs.
+			if b.Budget > 0 && b.Request.Disks[i].Block.Token != "" && (local[transfer.Read] <= 0 || local[transfer.Write] <= 0) {
+				return "unknown: missing original disk I/O limits"
+			}
+			copyIO += read + 2*ioTime(size, candidate[transfer.Read]) + ioTime(d.WrittenBytes, candidate[transfer.Write])
+			scanIO += 2*read + 3*ioTime(size, local[transfer.Read])
+			restoreIO += ioTime(size, local[transfer.Write])
+		} else {
+			copyIO += ioTime(d.ReadBytes, local[transfer.Read]) + ioTime(d.WrittenBytes, drbd[transfer.Write]) + ioTime(d.VerifiedBytes, drbd[transfer.Read])
+			scanIO += read
+		}
 	}
 	if changed >= total || changed > 0 && elapsed >= gap {
 		return "not converging"
 	}
-	// One complete verified pass plus another for handoff. Include growth
-	// during shutdown and the same fixed reserve as migration.
+	if b.Budget > 0 && s.FullPass <= 0 {
+		return "unknown: missing full copy measurement"
+	}
+	// Enable must reopen and scan every target even after an empty delta.
+	// Use the first round's end-to-end throughput, not the delta's duration.
+	full, fresh := float64(s.FullPass), max(float64(elapsed), copyIO)
+	handoff := max(full, fresh, scanIO)
+	if reverse {
+		// Beyond the three reads in the final candidate round, restore reads
+		// the Primary twice and originals twice; retire reads originals again.
+		// All originals may need rewriting, independent of candidate churn.
+		handoff = max(5*fresh/3, scanIO) + max(full, restoreIO)
+	}
 	const reserve = 15 * time.Second
-	cost := float64(reserve) + float64(elapsed)*(1+1.5*max(1, float64(elapsed+reserve)/float64(gap)))
+	cost := float64(reserve) + handoff + 1.5*fresh*max(1, (fresh+float64(reserve))/float64(gap))
 	if cost >= 1<<63 {
 		return "unknown: estimate overflow"
 	}
-	d := time.Duration(cost)
-	if budget > 0 && d > budget {
+	d := time.Duration(math.Ceil(cost))
+	if b.Budget > 0 && d > b.Budget {
 		return "over budget: " + d.String()
 	}
 	return d.String()

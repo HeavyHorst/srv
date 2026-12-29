@@ -102,19 +102,26 @@ func (s *Store) BeginHARejoin(ctx context.Context, previous HAOperation, id, act
 // DisplacedHAOwner resolves only the local disable preparation linked to the
 // exact pre-takeover owner. Never publish that owner as current again.
 func (s *Store) DisplacedHAOwner(ctx context.Context, job HAOperation, previous string) (HAOperation, error) {
-	return displacedHAOwner(ctx, s.db, job, previous)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return HAOperation{}, err
+	}
+	defer tx.Rollback()
+	if err := currentHAPreCopy(ctx, tx, job); err != nil {
+		return HAOperation{}, err
+	}
+	return displacedHAOwner(ctx, tx, job, previous)
 }
 
-func displacedHAOwner(ctx context.Context, db interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, job HAOperation, previous string) (HAOperation, error) {
-	if job.Action != "precopy-disable" || job.Phase != "recovery_required" || (job.Step != "preparing" && job.Step != "aborting") || !validHAID(previous) {
+func displacedHAOwner(ctx context.Context, tx *sql.Tx, job HAOperation, previous string) (HAOperation, error) {
+	if job.Action != "precopy-disable" || job.Phase != "recovery_required" || !validHAID(previous) ||
+		!slices.Contains([]string{"preparing", "copying", "dirty", "prepared", "stopping", "stopped", "finalizing", "verified", "aborting"}, job.Step) {
 		return HAOperation{}, errors.New("expected interrupted HA disable preparation")
 	}
-	return readHA(db.QueryRowContext(ctx, selectHA+`WHERE id=? AND phase='completed' AND step='owned' AND action<>'takeover'
+	return readHA(tx.QueryRowContext(ctx, selectHA+`WHERE id=? AND phase='completed' AND step='owned' AND action<>'takeover'
 		AND source=? AND target=? AND name=? AND instance_id=? AND resource_id=? AND generation=? AND topology=?
-		AND id=(SELECT previous_id FROM ha_operations WHERE id=? AND id=(SELECT operation_id FROM ha_bindings WHERE name=?))`,
-		previous, job.Source, job.Target, job.Name, job.InstanceID, job.ResourceID, job.Generation, job.Topology, job.ID, job.Name))
+		AND id=(SELECT previous_id FROM ha_operations WHERE id=?)`,
+		previous, job.Source, job.Target, job.Name, job.InstanceID, job.ResourceID, job.Generation, job.Topology, job.ID))
 }
 
 func (s *Store) BeginDisplacedHARejoin(ctx context.Context, previous, job HAOperation, id, actor, owner, payload string) (HAOperation, error) {
@@ -137,6 +144,7 @@ func (s *Store) beginHARejoin(ctx context.Context, previous HAOperation, job *HA
 	op.LiveRejoin = live != nil
 	op.ID, op.Actor, op.Payload = id, actor, payload
 	op.Action, op.Phase, op.Step = "rejoin", "running", "reserved"
+	op.Round, op.RoundData = 0, ""
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return HAOperation{}, err
@@ -157,10 +165,11 @@ func (s *Store) beginHARejoin(ctx context.Context, previous HAOperation, job *HA
 		if err != nil || prior != previous || owner != previous.Target {
 			return HAOperation{}, errors.Join(err, errors.New("wrong displaced HA owner"))
 		}
-		// Close an interrupted abort receipt too. A rejected reservation
-		// rolls back both updates along with the binding change.
+		if err := abortHAPreCopyReceipts(ctx, tx, *job); err != nil {
+			return HAOperation{}, err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE ha_operations SET phase='aborted',step='aborted'
-			WHERE (id=? AND previous_id=?) OR (previous_id=? AND action='precopy-abort' AND step='aborting')`, job.ID, previous.ID, job.ID); err != nil {
+			WHERE id=? AND previous_id=?`, job.ID, previous.ID); err != nil {
 			return HAOperation{}, err
 		}
 	}

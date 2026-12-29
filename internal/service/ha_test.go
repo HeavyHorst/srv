@@ -168,7 +168,7 @@ func TestHAPermissions(t *testing.T) {
 	}
 	res, err := a.cmdHelp(owner, []string{"ha"}, outputFormatJSON)
 	var help struct{ Commands []commandHelp }
-	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 21 {
+	if err != nil || json.Unmarshal([]byte(res.stdout), &help) != nil || len(help.Commands) != 22 {
 		t.Fatal(res, err)
 	}
 	for _, entry := range help.Commands {

@@ -16,7 +16,7 @@ import (
 	"srv/internal/transfer"
 )
 
-func (s *Server) streamHACapture(ctx context.Context, w http.ResponseWriter, b *haBackupIntent, pins []pinnedSnapshot, cut haCut) error {
+func (s *Server) streamHACapture(ctx context.Context, w http.ResponseWriter, b *haBackupIntent, pins []pinnedSnapshot, cut haCut, local func(context.Context, []pinnedSnapshot) error) error {
 	d := b.guard
 	if len(pins) == 0 || len(pins) != len(b.disks) || len(pins) != len(d.set.Sizes) {
 		return errors.New("incomplete HA stream set")
@@ -82,13 +82,19 @@ func (s *Server) streamHACapture(ctx context.Context, w http.ResponseWriter, b *
 		// minor, even volumes not attached to the current guest.
 		return guard.inspect(ctx, "backup-live")
 	}
+	if local != nil {
+		if err := http.NewResponseController(w).SetWriteDeadline(b.Expires.Add(time.Minute)); err != nil {
+			return err
+		}
+		return monitorHACapture(ctx, w, check, func(ctx context.Context) error { return local(ctx, pins) })
+	}
 	return writeHAStream(ctx, w, cut, pins, d.set.Sizes, d.h.Data[d.node].Pool, check)
 }
 
 // A canceled context alone cannot wake a blocked net/http Write. Expire
 // the socket too, and join both the monitor and the interrupt before the
 // handler closes descriptors, drops inherited locks or writes a receipt.
-func writeHAStream(ctx context.Context, w http.ResponseWriter, cut haCut, pins []pinnedSnapshot, sizes []int64, pool string, check func(context.Context) error) error {
+func monitorHACapture(ctx context.Context, w http.ResponseWriter, check func(context.Context) error, consume func(context.Context) error) error {
 	rc := http.NewResponseController(w)
 	ctx, abort := context.WithCancelCause(ctx)
 	defer abort(nil)
@@ -134,6 +140,20 @@ func writeHAStream(ctx context.Context, w http.ResponseWriter, cut haCut, pins [
 	}()
 	err := func() error {
 		defer func() { close(finished); <-joined }()
+		return consume(ctx)
+	}()
+	if err != nil || ctx.Err() != nil {
+		return errors.Join(err, context.Cause(ctx))
+	}
+	if err := probe(); err != nil {
+		return err
+	}
+	return rc.SetWriteDeadline(time.Now().Add(time.Minute))
+}
+
+func writeHAStream(ctx context.Context, w http.ResponseWriter, cut haCut, pins []pinnedSnapshot, sizes []int64, pool string, check func(context.Context) error) error {
+	rc := http.NewResponseController(w)
+	return monitorHACapture(ctx, w, check, func(ctx context.Context) error {
 		if err := json.NewEncoder(w).Encode(cut); err != nil {
 			return err
 		}
@@ -170,12 +190,5 @@ func writeHAStream(ctx context.Context, w http.ResponseWriter, cut haCut, pins [
 			}
 		}
 		return rc.Flush()
-	}()
-	if err != nil || ctx.Err() != nil {
-		return errors.Join(err, context.Cause(ctx))
-	}
-	if err := probe(); err != nil {
-		return err
-	}
-	return rc.SetWriteDeadline(time.Now().Add(time.Minute))
+	})
 }

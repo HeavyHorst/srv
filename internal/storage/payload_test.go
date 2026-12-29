@@ -214,6 +214,30 @@ func payloadRootFixture(t *testing.T) (string, string) {
 	return dir, path
 }
 
+func TestProbePayloadCompetingJobs(t *testing.T) {
+	dir, path := payloadRootFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, finishTransfer, err := AcquirePayload(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another job won the flock after the live round. The disable must
+	// give up before its caller's deadline without disturbing that job.
+	err = ProbePayload(ctx, dir)
+	held := tryPayloadTestLock(path)
+	finishTransfer()
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || !errors.Is(held, unix.EWOULDBLOCK) {
+		t.Fatalf("probe = %v, caller = %v, competing lock = %v", err, ctx.Err(), held)
+	}
+	if err := ProbePayload(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := tryPayloadTestLock(path); err != nil {
+		t.Fatalf("probe left the runner blocked: %v", err)
+	}
+}
+
 func TestPayloadSerializationAndCancellation(t *testing.T) {
 	dir, path := payloadRootFixture(t)
 	ctx, release, err := acquirePayload(context.Background(), dir, os.Getegid())

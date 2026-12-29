@@ -26,6 +26,8 @@ func preCopyStep(action string) string {
 		return "abort-checked"
 	case "precopy-abort":
 		return "aborted"
+	case "precopy-release":
+		return "released"
 	}
 	return ""
 }
@@ -43,7 +45,10 @@ func (q HARequest) validatePreCopy(node int) error {
 	if q.Action == "precopy-abort-check" && (node != q.Set.Source || p.Direction != "enable") {
 		return errors.New("only the enable source may recover HA placement")
 	}
-	if q.Action == "precopy-abort" || q.Action == "precopy-abort-check" {
+	if q.Action == "precopy-release" && p.Direction != "disable" {
+		return errors.New("invalid HA release action")
+	}
+	if q.Action == "precopy-abort" || q.Action == "precopy-abort-check" || q.Action == "precopy-release" {
 		if !canonicalColdUUID(p.AbortID) || p.AbortID == q.OperationID {
 			return errors.New("invalid HA pre-copy abort ID")
 		}
@@ -79,10 +84,13 @@ type preCopyJournal struct {
 	Name    string
 	Active  *HARequest
 	Aborted map[string]preCopyAbort
+	Return  *haReturnState `json:",omitempty"`
+	Disable *HARequest     `json:",omitempty"`
 }
 
 type preCopyAbort struct {
 	Digest, AbortID string
+	Verified        string `json:",omitempty"`
 }
 
 func (s *Server) preCopyPath(name string) string {
@@ -103,9 +111,19 @@ func (s *Server) readPreCopy(name string) (preCopyJournal, error) {
 	if err != nil {
 		return j, err
 	}
-	if json.Unmarshal(b, &j) != nil || j.Version != 1 || j.Name != name || j.Aborted == nil ||
+	if json.Unmarshal(b, &j) != nil || j.Name != name || j.Aborted == nil ||
+		j.Disable == nil && j.Return == nil && j.Version != 1 || j.Return != nil && (j.Version != 2 || !j.Return.valid(j.Active)) ||
 		j.Active != nil && (j.Active.Name != name || j.Active.PreCopy == nil || j.Active.PreCopy.Version != 1) {
 		return j, errors.New("invalid HA pre-copy journal")
+	}
+	if job := j.Disable; job != nil {
+		closed := j.Aborted[job.OperationID]
+		_, bindingErr := j.checkAbort(*job, closed.AbortID)
+		digest, err := hex.DecodeString(closed.Verified)
+		if j.Version != 3 || j.Active != nil || j.Return != nil || job.Name != name || job.Action != "precopy-reserve" ||
+			job.PreCopy == nil || job.PreCopy.Direction != "disable" || !canonicalColdUUID(closed.AbortID) || bindingErr != nil || err != nil || len(digest) != 32 {
+			return j, errors.New("invalid HA disable fence")
+		}
 	}
 	return j, nil
 }
@@ -115,10 +133,39 @@ func (s *Server) checkPreCopyFence(name string) error {
 	if err != nil {
 		return err
 	}
-	if j.Active != nil {
+	if j.Active != nil || j.Disable != nil {
 		return errors.New("HA pre-copy reservation blocks operation")
 	}
 	return nil
+}
+
+// A sealed return is no longer a live reservation, but the old owner must
+// never be admitted again, even if SQLite still reports it as current.
+func (j preCopyJournal) admitDisable(q HARequest, r haRecord, node int) error {
+	if j.Disable == nil {
+		return nil
+	}
+	job := *j.Disable
+	if node != job.Set.Source {
+		if q.Action != "down" && q.Action != "retire" || r.Step == "standby" && r.Request.OperationID != job.PreCopy.Previous {
+			return errors.New("committed HA disable blocks standby operation")
+		}
+		// Peer reservations contain sizes only. The ordinary HA transition
+		// checks the full local block identities against its standby record.
+		q.Disks = slices.Clone(q.Disks)
+		for i := range q.Disks {
+			q.Disks[i].Block = BlockVolume{SizeBytes: q.Disks[i].Block.SizeBytes}
+		}
+	} else if r.BootID != job.PreCopy.Owner.BootID ||
+		r.Step == "owned" && r.Request.OperationID != job.PreCopy.Previous ||
+		r.Step != "owned" && r.Digest != j.Aborted[job.OperationID].Verified {
+		return errors.New("HA disable owner or digest changed")
+	}
+	job.Action, job.PreCopy = q.Action, nil
+	if q.disableStep() && reflect.DeepEqual(job, q) {
+		return nil
+	}
+	return errors.New("committed HA disable blocks operation")
 }
 
 func (s *Server) applyPreCopy(ctx context.Context, node int, q HARequest) (HAResult, error) {
@@ -189,6 +236,12 @@ func (s *Server) preCopyAbortCheck(q HARequest) (HAResult, error) {
 	if err != nil || !r.matchesPreCopyTarget(q, result.PreCopy.AbortID) {
 		return HAResult{}, errors.New("HA pre-copy target binding mismatch")
 	}
+	if r.Step == "synced" {
+		state, err := readHARoundJournal(dir, HARoundRequest{Job: q, Action: "cleanup"})
+		if err != nil || state.Final != nil {
+			return HAResult{}, errors.Join(err, errors.New("cannot abort HA handoff; check the original commit receipt"))
+		}
+	}
 	purged := r.Step == "purged" && r.Pending == "" && r.RoundTarget.AbortID == result.PreCopy.AbortID
 	if !reflect.DeepEqual(j.Active, &q) && !(purged && j.Aborted[q.OperationID].AbortID == result.PreCopy.AbortID) {
 		return HAResult{}, errors.New("missing HA pre-copy target reservation")
@@ -218,10 +271,31 @@ func (s *Server) preCopyLocked(ctx context.Context, node int, q HARequest) error
 		return err
 	}
 	action, p := q.Action, *q.PreCopy
+	proof := q.ReturnProof
+	q.ReturnProof = nil
 	abortID := p.AbortID
 	p.AbortID = ""
 	q.Action, q.PreCopy = "precopy-reserve", &p
-	if action == "precopy-abort" {
+	release := action == "precopy-release"
+	if j.Disable != nil && (!release || !reflect.DeepEqual(j.Disable, &q)) {
+		return errors.New("committed HA disable blocks pre-copy")
+	}
+	if release && node != q.Set.Source {
+		closed, err := j.checkAbort(q, abortID)
+		if err != nil || proof == nil || proof.Commit != abortID || j.Disable == nil && !reflect.DeepEqual(j.Active, &q) || j.Disable != nil && closed.Verified != proof.Digest {
+			return errors.New("missing or conflicting peer HA release")
+		}
+		if digest, err := hex.DecodeString(proof.Digest); err != nil || len(digest) != 32 {
+			return errors.New("invalid HA release digest")
+		}
+		closed.Verified = proof.Digest
+		j.Active, j.Disable, j.Version, j.Aborted[q.OperationID] = nil, &q, 3, closed
+		return atomicColdJSON(s.preCopyPath(q.Name), j, 0600)
+	}
+	if release && node == q.Set.Source && j.Disable == nil && (j.Active == nil || j.Active.OperationID != q.OperationID || j.Return == nil || j.Return.Parent == "" || j.Return.Dirty || j.Return.ID != abortID) {
+		return errors.New("missing sealed HA return")
+	}
+	if action == "precopy-abort" || release {
 		if p.Direction == "enable" {
 			dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
 			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
@@ -231,7 +305,7 @@ func (s *Server) preCopyLocked(ctx context.Context, node int, q HARequest) error
 				}
 			}
 		}
-		return s.abortPreCopy(j, q, abortID)
+		return s.closePreCopy(j, q, abortID, release)
 	}
 	if _, ok := j.Aborted[q.OperationID]; ok {
 		return errors.New("HA pre-copy already aborted")
@@ -270,18 +344,45 @@ func (j preCopyJournal) checkAbort(q HARequest, abortID string) (preCopyAbort, e
 	if old, ok := j.Aborted[q.OperationID]; ok && (old.Digest != closed.Digest || old.AbortID != "" && old.AbortID != abortID) {
 		return preCopyAbort{}, errors.New("conflicting HA pre-copy abort")
 	}
+	closed.Verified = j.Aborted[q.OperationID].Verified
 	if j.Active != nil && j.Active.OperationID == q.OperationID && !reflect.DeepEqual(*j.Active, q) {
 		return preCopyAbort{}, errors.New("HA pre-copy abort binding mismatch")
 	}
 	return closed, nil
 }
 
-func (s *Server) abortPreCopy(j preCopyJournal, q HARequest, abortID string) error {
+func (s *Server) closePreCopy(j preCopyJournal, q HARequest, abortID string, release bool) error {
 	closed, err := j.checkAbort(q, abortID)
 	if err != nil {
 		return err
 	}
 	if j.Active != nil && j.Active.OperationID == q.OperationID {
+		if j.Return != nil {
+			// Even a crash after the first unlink must exclude a receipt
+			// replay. A displaced owner may be closed without a client ID.
+			closing := receiptKey(abortID)
+			if release {
+				closing = receiptKey("release:" + abortID)
+			}
+			if j.Return.Closing != "" && j.Return.Closing != closing && abortID != "" {
+				return errors.New("conflicting HA return cleanup")
+			}
+			j.Return.Closing = closing
+			if err := s.saveHAReturn(j); err != nil {
+				return err
+			}
+			if err := s.removeHAReturn(q); err != nil {
+				return err
+			}
+			j.Version = 1
+			if release {
+				// Publish the successor fence in the same atomic replacement
+				// as clearing Active. Older runners reject this version.
+				closed.Verified = j.Return.Data.Digest
+				j.Disable, j.Version = &q, 3
+			}
+			j.Return = nil
+		}
 		j.Active = nil
 	}
 	j.Aborted[q.OperationID] = closed
@@ -298,7 +399,7 @@ func (s *Server) invalidatePreCopy(q HARequest) error {
 	if j.Active.PreCopy.Direction != "disable" || j.Active.fence() != q.fence() || j.Active.Generation+1 != q.Generation {
 		return errors.New("HA takeover pre-copy binding mismatch")
 	}
-	return s.abortPreCopy(j, *j.Active, "")
+	return s.closePreCopy(j, *j.Active, "", false)
 }
 
 var checkPreCopyPeerClaims = haSourceRequest.checkClaims

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
@@ -41,6 +42,21 @@ func checkHARoundAdmission(t *testing.T, s *Server, run func() error) {
 	defer leave()
 	if err := run(); err == nil || !strings.Contains(err.Error(), "cutover in progress") {
 		t.Fatal("HA did not yield before payload lock", err)
+	}
+}
+
+func checkHARoundBusyPayload(t *testing.T, run func(context.Context) error) {
+	t.Helper()
+	acquire := storage.AcquirePayload
+	defer func() { storage.AcquirePayload = acquire }()
+	storage.AcquirePayload = func(ctx context.Context, _ string) (context.Context, func(), error) {
+		<-ctx.Done()
+		return ctx, nil, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := run(ctx); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("expected bounded admission refusal, got %v (caller: %v)", err, ctx.Err())
 	}
 }
 
@@ -157,6 +173,19 @@ func TestHARoundCopyImages(t *testing.T) {
 		t.Fatal("accepted changed target")
 	}
 	primary[1].seq--
+	req := HARoundRequest{Action: "final", Job: q, Round: 2, Parent: second, Digest: next.Digest, ID: third}
+	state.Job, state.Round, state.Sequences, state.Candidate = q.OperationID, req.Round, []uint64{1, 2}, ""
+	if err := atomicColdJSON(filepath.Join(dir, "copy-v1.json"), state, 0600); err != nil {
+		t.Fatal(err)
+	}
+	state.Candidate, state.Final = req.ID, &haFinalReceipt{Binding: req.handoffBinding()}
+	checkHARoundBusyPayload(t, func(ctx context.Context) error {
+		_, err := f.s.copyHARound(ctx, q, dir, state, primary, check)
+		return err
+	})
+	if got, err := readHARoundJournal(dir, req); err != nil || got.Candidate != "" || got.Parent != second || got.Digest != next.Digest {
+		t.Fatal("busy final dirtied confirmed parent", got, err)
+	}
 	// Interrupt after a real incremental write, not an unchanged round.
 	if err := os.WriteFile(volume, bytes.Repeat([]byte{7}, 1024), 0600); err != nil {
 		t.Fatal(err)
@@ -172,6 +201,9 @@ func TestHARoundCopyImages(t *testing.T) {
 	})
 	if !errors.Is(err, stop) {
 		t.Fatal(err)
+	}
+	if got, err := readHARoundJournal(dir, req); err != nil || got.Candidate != third || got.Final != nil {
+		t.Fatal("interrupted final missing dirty marker", got, err)
 	}
 	var tail [1]byte
 	if _, err := primary[1].file.ReadAt(tail[:], 1023); err != nil || tail[0] != 7 {

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -96,7 +95,9 @@ func (s *Server) applyHARound(ctx context.Context, req HARoundRequest) (HAResult
 		}
 		boot, err := hostBootID()
 		return HAResult{Set: req.Set, BootID: boot, Step: "supported"}, err
-	case "copy", "cleanup":
+	case "commit-probe", "adopt", "activate":
+		return s.haHandoff(ctx, node, req)
+	case "copy", "cleanup", "final":
 		if node != base.Source {
 			return zero, errors.New("only the source may copy")
 		}
@@ -116,10 +117,15 @@ type haRoundJournal struct {
 	Round                     int64
 	Parent, Candidate, Digest string
 	Sequences                 []uint64
+	Origins                   []haImageIdentity `json:",omitempty"`
+	Final                     *haFinalReceipt   `json:",omitempty"`
 }
 
 func (state haRoundJournal) valid(job HARequest) bool {
 	if state.Job != job.OperationID || state.Round < 0 {
+		return false
+	}
+	if state.Final != nil && (state.Round == 0 || state.Candidate != "" || state.Final.Data.Digest != state.Digest || len(state.Final.Data.Disks) != len(job.Disks) || len(state.Origins) != len(job.Disks)) {
 		return false
 	}
 	if state.Candidate != "" && (!canonicalColdUUID(state.Candidate) || state.Candidate == state.Parent || state.Candidate == state.Job || state.Closed) {
@@ -182,7 +188,7 @@ func readHARoundJournal(dir string, req HARoundRequest) (haRoundJournal, error) 
 	// journal and intent writes can leave the previous parent's intent.
 	intent, err := readBackupFile(filepath.Join(dir, "copy-intent.json"))
 	if errors.Is(err, os.ErrNotExist) {
-		if req.Action == "copy" && state.Round > 0 {
+		if req.Action != "cleanup" && state.Round > 0 {
 			return state, errors.New("missing HA round intent")
 		}
 	} else if err != nil {
@@ -230,6 +236,15 @@ func (s *Server) localHARound(ctx context.Context, req HARoundRequest) (out HARe
 	if err != nil || !reflect.DeepEqual(p.Active, &j) {
 		return out, errors.New("HA round reservation changed")
 	}
+	if _, err := os.Lstat(filepath.Join(dir, "handoff-v1.json")); !errors.Is(err, os.ErrNotExist) {
+		return out, errors.New("HA handoff already decided")
+	}
+	if state.Final != nil {
+		if req.Action == "final" && state.Final.Binding == req.handoffBinding() && r.Pending == "" {
+			return s.replayHAFinal(ctx, req, r, state, dir)
+		}
+		return out, errors.New("HA final round sealed for handoff")
+	}
 	if req.Action == "cleanup" {
 		for _, id := range []string{state.Candidate, state.Parent} {
 			if id != "" {
@@ -250,12 +265,27 @@ func (s *Server) localHARound(ctx context.Context, req HARoundRequest) (out HARe
 	if err := placed.validate(s.config.HA, j.Set.Source); err != nil {
 		return out, err
 	}
-	if err := s.checkPreCopyGuest(ctx, j, boot); err != nil {
+	if !reflect.DeepEqual(placed, r.Request) || r.RetainedLocal || r.Digest != "" {
+		return out, errors.New("HA round target binding mismatch")
+	}
+	final := req.Action == "final"
+	if final && (state.Round == 0 || len(state.Origins) != len(j.Disks)) {
+		return out, errors.New("missing live HA source identities")
+	}
+	if err := s.checkHARoundGuest(ctx, j, boot, final); err != nil {
+		return out, err
+	}
+	if state.Origins, err = s.haRoundOrigins(j, state.Origins, final); err != nil {
 		return out, err
 	}
 	d := haDRBD{h: s.config.HA, node: j.Set.Source, set: req.Set, lvs: r.LVs, dir: dir}
 	if err := r.verifyLVs(ctx, d); err != nil {
 		return out, err
+	}
+	if final {
+		if err := d.inspect(ctx, "backup-live"); err != nil {
+			return out, err
+		}
 	}
 	if s.transfers != nil {
 		ctx = s.transfers.Budget.Context(ctx, "")
@@ -263,42 +293,43 @@ func (s *Server) localHARound(ctx context.Context, req HARoundRequest) (out HARe
 	minors := req.Set.Nodes[d.node].Minors
 	targets := make([]haCopyFile, len(minors))
 	seq := make([]uint64, len(minors))
-	for i, minor := range minors {
-		f, e := storage.OpenNoSymlinks(fmt.Sprintf("/dev/drbd%d", minor), unix.O_RDWR|unix.O_EXCL|unix.O_NONBLOCK)
-		if e != nil {
-			return out, e
-		}
-		defer func() { err = errors.Join(err, f.Close()) }()
-		targets[i] = haCopyFile{file: f, pool: d.h.Data[d.node].Pool}
-		if state.Round > 0 {
+	defer func() { err = errors.Join(err, closeHACopyFiles(targets)) }()
+	if state.Round > 0 {
+		for i := range targets {
 			targets[i].seq = state.Sequences[i]
 			if targets[i].seq == 0 {
 				return out, errors.New("missing target sequence")
 			}
 		}
 	}
+	if err := d.pinCopyFiles(targets, unix.O_RDWR); err != nil {
+		return out, err
+	}
+	for i := range targets {
+		seq[i] = targets[i].seq
+	}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
 	check := func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for i, minor := range minors {
-			if err := targets[i].checkDRBD(minor, j.Set.Sizes[i]); err != nil {
-				return err
-			}
-			seq[i] = targets[i].seq
+		if err := d.checkCopyFiles(targets); err != nil {
+			return err
 		}
 		return d.synced(ctx)
 	}
-	if err := check(ctx); err != nil {
+	if err := d.synced(ctx); err != nil {
 		return out, err
 	}
 	state.Candidate = req.ID
-	if err := atomicColdJSON(path, state, 0600); err != nil {
-		return out, err
-	}
 	key := haSpaceKey(j.Set)
 	ctx = storage.WithDiskReservation(ctx, key)
 	ctx = context.WithValue(ctx, haSnapshotOwner{}, key)
+	if final {
+		state.Final = &haFinalReceipt{Binding: req.handoffBinding()}
+	}
 	result, err := s.copyHARound(ctx, j, dir, state, targets, check)
 	if err != nil {
 		return out, err
@@ -306,10 +337,21 @@ func (s *Server) localHARound(ctx context.Context, req HARoundRequest) (out HARe
 	if err := check(ctx); err != nil {
 		return out, err
 	}
-	if err := s.checkPreCopyGuest(ctx, j, boot); err != nil {
+	if final {
+		for i := range targets {
+			if err := targets[i].file.Close(); err != nil {
+				return out, err
+			}
+			targets[i].file = nil
+		}
+		if err := inspectHandoff(d, ctx, r, seq, &result); err != nil {
+			return out, err
+		}
+	}
+	if err := s.checkHARoundGuest(ctx, j, boot, final); err != nil {
 		return out, err
 	}
-	if err := s.checkHARoundImages(j); err != nil {
+	if _, err := s.haRoundOrigins(j, state.Origins, final); err != nil {
 		return out, err
 	}
 	if state.Parent != "" {
@@ -317,10 +359,15 @@ func (s *Server) localHARound(ctx context.Context, req HARoundRequest) (out HARe
 			return out, err
 		}
 	}
-	state.Round++
+	step := "prepared"
+	if final {
+		state.Final.Data, step = result, "verified"
+	} else {
+		state.Round++
+	}
 	state.Parent, state.Candidate, state.Digest, state.Sequences = req.ID, "", result.Digest, seq
 	if err := atomicColdJSON(path, state, 0600); err != nil {
 		return out, err
 	}
-	return HAResult{Step: "prepared", BootID: boot, Set: req.Set, Data: &result}, nil
+	return HAResult{Step: step, BootID: boot, Set: req.Set, Data: &result}, nil
 }

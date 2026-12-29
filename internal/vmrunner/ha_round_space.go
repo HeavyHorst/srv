@@ -155,7 +155,11 @@ func (s *Server) updateRoundSpace(ctx context.Context, registry blockRegistry, n
 	var jobs storage.DiskReservations
 	source := node == q.Set.Source && q.PreCopy != nil
 	if source {
-		if !release {
+		acquire := storage.AcquirePayload
+		if release {
+			// Handoff releases the source reservation while the VM is stopped.
+			acquire = storage.TryPayload
+		} else {
 			leave, err := s.receives.Enter(nil)
 			if err != nil {
 				return err
@@ -164,7 +168,7 @@ func (s *Server) updateRoundSpace(ctx context.Context, registry blockRegistry, n
 		}
 		var unlock func()
 		var err error
-		ctx, unlock, err = storage.AcquirePayload(storage.WithDiskReservation(ctx, key), data)
+		ctx, unlock, err = acquire(storage.WithDiskReservation(ctx, key), data)
 		if err != nil {
 			return err
 		}

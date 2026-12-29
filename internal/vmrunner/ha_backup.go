@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -13,8 +12,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"golang.org/x/sys/unix"
-	"srv/internal/storage"
 	"srv/internal/transfer"
 )
 
@@ -87,7 +84,7 @@ func matchBackupDisks(current, q HARequest) error {
 	return nil
 }
 
-func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() io.Writer) (err error) {
+func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() io.Writer) error {
 	q := b.Binding
 	if _, err := haCopyLayout(q); err != nil {
 		return err
@@ -127,39 +124,14 @@ func (s *Server) backupHA(ctx context.Context, b haBackupRequest, begin func() i
 	if err := s.recoverBackupIntent(filepath.Join(s.haRoot(), q.Set.ResourceID), true); err != nil || b.Probe {
 		return err
 	}
-	minors := q.Set.Nodes[q.Set.Source].Minors
-	files := make([]haCopyFile, len(minors))
-	defer func() {
-		for _, d := range files {
-			if d.file != nil {
-				err = errors.Join(err, d.file.Close())
+	return s.withHAPrimary(ctx, q, func(context.Context) error { return verify(true) }, func(ctx context.Context, files []haCopyFile) error {
+		w := begin()
+		for i, d := range files {
+			src := transfer.Reader(ctx, d.file, transfer.Read, d.pool)
+			if _, err := io.CopyN(w, src, q.Set.Sizes[i]); err != nil {
+				return err
 			}
 		}
-	}()
-	for i, minor := range minors {
-		files[i].file, err = storage.OpenNoSymlinks(fmt.Sprintf("/dev/drbd%d", minor), unix.O_RDONLY|unix.O_EXCL|unix.O_NONBLOCK)
-		if err != nil {
-			return err
-		}
-		if err := files[i].checkDRBD(minor, q.Set.Sizes[i]); err != nil {
-			return err
-		}
-	}
-	// Re-observe the effective placement with every minor pinned together.
-	if err := verify(true); err != nil {
-		return err
-	}
-	w := begin()
-	for i, d := range files {
-		src := transfer.Reader(ctx, d.file, transfer.Read, s.config.HA.Data[q.Set.Source].Pool)
-		if _, err := io.CopyN(w, src, q.Set.Sizes[i]); err != nil {
-			return err
-		}
-	}
-	for i, minor := range minors {
-		if err := files[i].checkDRBD(minor, q.Set.Sizes[i]); err != nil {
-			return err
-		}
-	}
-	return verify(true)
+		return nil
+	})
 }

@@ -1,6 +1,7 @@
 package vmrunner
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -57,7 +58,7 @@ func TestHARoundImageJailIdentity(t *testing.T) {
 	}
 	mockHARoundDrives(t, s, q.Name, paths[0], "", paths[3])
 	for i, p := range paths {
-		if err := s.checkHARoundImages(q); err != nil {
+		if _, err := s.haRoundOrigins(q, nil, false); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Rename(p, p+".old"); err != nil {
@@ -66,11 +67,11 @@ func TestHARoundImageJailIdentity(t *testing.T) {
 		if err := os.WriteFile(p, make([]byte, 512), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if f, err := s.openHARoundImage(q, i); err == nil {
+		if f, err := s.openHARoundImage(q, i, false); err == nil {
 			f.Close()
 			t.Fatal("snapshotted replacement", i)
 		}
-		if err := s.checkHARoundImages(q); err == nil || !strings.Contains(err.Error(), "jailed drive") {
+		if _, err := s.haRoundOrigins(q, nil, false); err == nil || !strings.Contains(err.Error(), "jailed drive") {
 			t.Fatal("confirmed replacement", i, err)
 		}
 		if err := os.Rename(p+".old", p); err != nil {
@@ -135,6 +136,9 @@ func TestHARoundSpace(t *testing.T) {
 			if err := s.updateRoundSpace(ctx, registry, 1, b, false); err == nil || !strings.Contains(err.Error(), "combined") {
 				t.Fatal("overbooked peer", err)
 			}
+			checkHARoundBusyPayload(t, func(ctx context.Context) error {
+				return s.updateRoundSpace(ctx, registry, 0, a, true)
+			})
 			holds, err := readPoolHolds(dir)
 			h := holds[haSpaceKey(a.Set)]
 			if err != nil || len(holds) != 1 || h.Sources[tc.target] != tc.source<<20 || h.Replica != 38<<20 {

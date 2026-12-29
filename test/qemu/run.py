@@ -232,6 +232,7 @@ def initramfs(args, base, mode):
                 if os.environ.get('SRV_HA_PRECOPY') == '1':
                     (root / 'ha-precopy').touch()
                     binaries['blkdiscard'] = tool('blkdiscard')
+                    binaries['sqlite3'] = tool('sqlite3')
                 if args.ha_restore:
                     (root / 'restore-mode').write_text(args.ha_restore + '\n')
                     command('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root / 'restore')

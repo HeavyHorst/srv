@@ -403,6 +403,15 @@ func (op HAOperation) canAdvance(source bool, step, phase, payload string) bool 
 		return !source && op.Phase == "running" && op.Step == "promoting" && payload == op.Payload &&
 			(step == op.Step && phase == "recovery_required" || step == "owned" && phase == "completed")
 	}
+	// The return peer keeps the same immutable reservation payload. Recovery
+	// may advance it only with the next confirmed runner receipt.
+	if !source && op.Action == "disable" && op.Phase == "recovery_required" && payload == op.Payload {
+		var receipt struct {
+			ReturnBinding string `json:"return_binding"`
+		}
+		return json.Unmarshal([]byte(payload), &receipt) == nil && len(receipt.ReturnBinding) == 64 &&
+			(op.Step == "standby" && step == "down" && phase == "running" || op.Step == "down" && step == "retired" && phase == "completed")
+	}
 	if op.Phase != "pending" && op.Phase != "running" {
 		return false
 	}

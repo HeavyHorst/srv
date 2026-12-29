@@ -57,6 +57,69 @@ type haCopyFile struct {
 	write thinWrite
 }
 
+func closeHACopyFiles(files []haCopyFile) (err error) {
+	for _, d := range files {
+		if d.file != nil {
+			err = errors.Join(err, d.file.Close())
+		}
+		d.write.close()
+	}
+	return err
+}
+
+// The caller owns even a partially opened set. A supplied sequence pins the
+// device to an earlier round; otherwise checkDRBD records it on first open.
+func (d haDRBD) pinCopyFiles(files []haCopyFile, flags int) error {
+	if d.h == nil || d.node < 0 || d.node >= len(d.h.Data) {
+		return errors.New("invalid HA source placement")
+	}
+	minors := d.set.Nodes[d.node].Minors
+	if len(minors) != len(files) || len(files) != len(d.set.Sizes) {
+		return errors.New("invalid HA source placement")
+	}
+	seen := make(map[int]bool)
+	for i, minor := range minors {
+		if minor < 0 || minor >= 1<<20 || seen[minor] {
+			return errors.New("invalid or duplicate DRBD minor")
+		}
+		seen[minor] = true
+		f, err := storage.OpenNoSymlinks(fmt.Sprintf("/dev/drbd%d", minor), flags|unix.O_EXCL|unix.O_NONBLOCK)
+		if err != nil {
+			return err
+		}
+		files[i].file, files[i].pool = f, d.h.Data[d.node].Pool
+	}
+	return d.checkCopyFiles(files)
+}
+
+func (d haDRBD) checkCopyFiles(files []haCopyFile) error {
+	for i, minor := range d.set.Nodes[d.node].Minors {
+		if err := files[i].checkDRBD(minor, d.set.Sizes[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) withHAPrimary(ctx context.Context, q HARequest, synced func(context.Context) error, use func(context.Context, []haCopyFile) error) (err error) {
+	d := haDRBD{h: s.config.HA, node: q.Set.Source, set: q.Set}
+	files := make([]haCopyFile, len(q.Disks))
+	defer func() { err = errors.Join(err, closeHACopyFiles(files)) }()
+	if err := d.pinCopyFiles(files, unix.O_RDONLY); err != nil {
+		return err
+	}
+	if err := synced(ctx); err != nil {
+		return err
+	}
+	if err := use(ctx, files); err != nil {
+		return err
+	}
+	if err := d.checkCopyFiles(files); err != nil {
+		return err
+	}
+	return synced(ctx)
+}
+
 // The caller holds the name lock, fences starts and verifies the stopped VM
 // and DRBD Primary. Only a local digest omits the DRBD check.
 func (s *Server) haTransfer(ctx context.Context, q HARequest, synced func(context.Context) error, beginRestore func() error) (digest string, err error) {
@@ -86,14 +149,7 @@ func (s *Server) haTransfer(ctx context.Context, q HARequest, synced func(contex
 	local := make([]haCopyFile, len(layout))
 	var drbd []haCopyFile
 	defer func() {
-		for _, set := range [][]haCopyFile{local, drbd} {
-			for _, d := range set {
-				if d.file != nil {
-					err = errors.Join(err, d.file.Close())
-				}
-				d.write.close()
-			}
-		}
+		err = errors.Join(err, closeHACopyFiles(local), closeHACopyFiles(drbd))
 		if err != nil {
 			digest = ""
 		}
@@ -101,37 +157,23 @@ func (s *Server) haTransfer(ctx context.Context, q HARequest, synced func(contex
 	if err := s.haPinLocal(ctx, q, local, reverse); err != nil {
 		return "", err
 	}
+	d := haDRBD{h: s.config.HA, node: q.Set.Source, set: q.Set}
 	if synced != nil {
-		if s.config.HA == nil || q.Set.Source < 0 || q.Set.Source >= len(s.config.HA.Data) || len(q.Set.Nodes[q.Set.Source].Minors) != len(layout) {
-			return "", errors.New("invalid HA source placement")
-		}
 		drbd = make([]haCopyFile, len(layout))
-		seen := make(map[int]bool)
-		for i, minor := range q.Set.Nodes[q.Set.Source].Minors {
-			if minor < 0 || minor >= 1<<20 || seen[minor] {
-				return "", errors.New("invalid or duplicate DRBD minor")
-			}
-			seen[minor] = true
-			flags := unix.O_RDWR
-			if reverse {
-				flags = unix.O_RDONLY
-			}
-			drbd[i].pool = s.config.HA.Data[q.Set.Source].Pool
-			drbd[i].file, err = storage.OpenNoSymlinks(fmt.Sprintf("/dev/drbd%d", minor), flags|unix.O_EXCL|unix.O_NONBLOCK)
-			if err != nil {
-				return "", err
-			}
-			if err := drbd[i].checkDRBD(minor, layout[i].Size); err != nil {
-				return "", err
-			}
+		flags := unix.O_RDWR
+		if reverse {
+			flags = unix.O_RDONLY
+		}
+		if err := d.pinCopyFiles(drbd, flags); err != nil {
+			return "", err
 		}
 	}
 	digest, err = haCopyPinned(ctx, layout, local, drbd, synced, beginRestore)
 	if err != nil {
 		return "", err
 	}
-	for i, d := range drbd {
-		if err := d.checkDRBD(q.Set.Nodes[q.Set.Source].Minors[i], layout[i].Size); err != nil {
+	if drbd != nil {
+		if err := d.checkCopyFiles(drbd); err != nil {
 			return "", err
 		}
 	}

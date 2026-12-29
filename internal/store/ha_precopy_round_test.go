@@ -113,9 +113,11 @@ func TestHARoundReceipts(t *testing.T) {
 	}
 	commit, abort := uuid.NewString(), uuid.NewString()
 	for range 2 {
-		if err := s.RecordHAPreCopyRejection(ctx, op, commit, "ops", "commit", 2); err != nil {
+		if err := s.RejectHACommit(ctx, op, commit, 1); err != nil {
 			t.Fatal(err)
 		}
+	}
+	for range 2 {
 		if err := s.BeginHAPreCopyAbort(ctx, op, abort, "ops"); err != nil {
 			t.Fatal(err)
 		}

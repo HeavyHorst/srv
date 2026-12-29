@@ -405,7 +405,7 @@ func (p *Provisioner) localHABinding(ctx context.Context, inst model.Instance, e
 		return op, nil, denied
 	}
 	prep := b.Request.PreCopy
-	copying := op.Action == "precopy-enable" && (op.Step == "copying" || op.Step == "dirty" || op.Step == "prepared")
+	copying := op.Step == "copying" || op.Step == "dirty" || op.Step == "prepared" || op.Step == "stopping"
 	if prep == nil || (op.Phase != "pending" && op.Phase != "running" && op.Phase != "recovery_required") ||
 		(!copying && op.Step != "preparing" && op.Step != "aborting") || !matchesHALiveOwner(prep.Owner, inst) {
 		return op, nil, denied
@@ -446,6 +446,12 @@ type haEnvelope struct {
 }
 
 func (p *Provisioner) checkHAStart(ctx context.Context, inst model.Instance, op store.HAOperation) ([]string, error) {
+	if op.Action == "enable" && op.RoundData != "" {
+		var pending struct{ Activation json.RawMessage }
+		if json.Unmarshal([]byte(op.RoundData), &pending) != nil || pending.Activation != nil {
+			return nil, errors.New("HA standby activation incomplete; replay commit before starting")
+		}
+	}
 	if p.cfg.HA == nil || op.Topology != p.cfg.HA.Digest() || inst.RootFSMove != "" || inst.StopSaveState {
 		return nil, errors.New("HA configuration changed or pending storage change")
 	}

@@ -212,16 +212,16 @@ func TestHAPreCopyRestartAndReceipts(t *testing.T) {
 	}
 	op.Phase = "running"
 	blocked, abort := uuid.NewString(), uuid.NewString()
-	if err := s.RecordHAPreCopyRejection(ctx, op, blocked, "ops", "sync", 0); err != nil {
+	if err := s.RejectHACommit(ctx, op, blocked, 0); err != nil {
 		t.Fatal(err)
 	}
 	receipt, err := s.HAOperation(ctx, blocked)
-	if err != nil || receipt.Phase != "blocked" || receipt.Action != "precopy-sync" {
+	if err != nil || receipt.Phase != "blocked" || receipt.Action != "precopy-commit" {
 		t.Fatal(receipt, err)
 	}
-	if s.RecordHAPreCopyRejection(ctx, op, blocked, "ops", "commit", 0) == nil ||
-		s.RecordHAPreCopyRejection(ctx, op, blocked, "ops", "sync", 1) == nil ||
-		s.RecordHAPreCopyRejection(ctx, op, op.ID, "ops", "sync", 0) == nil ||
+	if _, err := s.BeginHARound(ctx, op, blocked, "ops", 0); err == nil ||
+		s.RejectHACommit(ctx, op, blocked, 1) == nil ||
+		s.RejectHACommit(ctx, op, op.ID, 0) == nil ||
 		s.BeginHAPreCopyAbort(ctx, op, blocked, "ops") == nil || s.FinishHAPreCopyAbort(ctx, op, abort, "ops") == nil {
 		t.Fatal("accepted changed action or missing intent")
 	}
@@ -262,8 +262,8 @@ func TestHAPreCopyRestartAndReceipts(t *testing.T) {
 			t.Fatal(got, err)
 		}
 	}
-	if err := s.RecordHAPreCopyRejection(ctx, op, blocked, "ops", "sync", 0); err != nil {
-		t.Fatal(err)
+	if err := s.RejectHACommit(ctx, op, blocked, 0); err == nil {
+		t.Fatal("accepted a write to an aborted job")
 	}
 	if got, err := s.HAOperation(ctx, blocked); err != nil || got != receipt {
 		t.Fatal(got, err)
@@ -273,7 +273,11 @@ func TestHAPreCopyRestartAndReceipts(t *testing.T) {
 	if err := s.BeginHAPreCopy(ctx, next, "", &inst, nil); err != nil {
 		t.Fatal(err)
 	}
-	if s.RecordHAPreCopyRejection(ctx, next, blocked, "ops", "sync", 0) == nil {
+	if err := s.SetHAPreCopyPhase(ctx, next, "running"); err != nil {
+		t.Fatal(err)
+	}
+	next.Phase = "running"
+	if s.RejectHACommit(ctx, next, blocked, 0) == nil {
 		t.Fatal("moved receipt to another preparation")
 	}
 	if err := s.FinishHAPreCopyAbort(ctx, op, abort, "ops"); err != nil {
@@ -315,10 +319,10 @@ func TestHAPreCopyDisable(t *testing.T) {
 	if err := s.SetHAPreCopyPhase(ctx, op, "running"); err != nil {
 		t.Fatal(err)
 	}
-	running := op
-	running.Phase = "running"
-	if got, err := s.BeginHARound(ctx, running, uuid.NewString(), op.Actor, 0); err == nil || got != running {
-		t.Fatal("disable admitted a round", got, err)
+	op.Phase = "running"
+	op, err = s.BeginHARound(ctx, op, uuid.NewString(), op.Actor, 0)
+	if err != nil || op.Step != "copying" {
+		t.Fatal(op, err)
 	}
 	if err := s.InterruptHA(ctx); err != nil {
 		t.Fatal(err)

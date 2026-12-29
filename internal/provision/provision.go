@@ -1269,6 +1269,12 @@ func (p *Provisioner) Start(ctx context.Context, name string) (inst model.Instan
 type StartOptions struct {
 	DiscardState  bool
 	switchReceipt *store.HAOperation
+	haCommitID    string
+}
+
+// StartHACommit is called only by the winner of the final journal transition.
+func (p *Provisioner) StartHACommit(ctx context.Context, name, id string) (model.Instance, error) {
+	return p.StartWithOptions(ctx, name, StartOptions{haCommitID: id})
 }
 
 func (p *Provisioner) StartWithOptions(ctx context.Context, name string, opts StartOptions) (inst model.Instance, err error) {
@@ -1502,6 +1508,8 @@ func (p *Provisioner) startWithOptions(ctx context.Context, name string, opts St
 	requestID := uuid.NewString()
 	if returning != nil {
 		requestID = migrationReturnID(*returning)
+	} else if opts.haCommitID != "" {
+		requestID = uuid.NewSHA1(uuid.NameSpaceOID, []byte("ha-start:"+opts.haCommitID)).String()
 	}
 	pid, err := p.startFirecrackerWithID(ctx, &inst, pool, bootstrap, opts.DiscardState, requestID, ha, haVolumes)
 	if err != nil {

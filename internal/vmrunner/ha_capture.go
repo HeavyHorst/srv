@@ -156,6 +156,10 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 	timeout := time.Minute
 	if consume != nil {
 		timeout = time.Until(result.Captured.Add(HAStreamTimeout))
+	} else if b.Binding.PreCopy != nil {
+		// Private copies have no payload boundary here. The runner enforces
+		// the copy deadline; allow teardown before it sends the release.
+		timeout = time.Until(result.Captured.Add(HAStreamTimeout + time.Minute))
 	}
 	timer := time.AfterFunc(timeout, cancel)
 	defer timer.Stop()
@@ -228,7 +232,8 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}
-	err := s.liveBackup(ctx, b.HALiveBackup, func(ctx context.Context, intent *haBackupIntent) error {
+	var local func(context.Context, []pinnedSnapshot) error
+	capture := func(ctx context.Context, intent *haBackupIntent) error {
 		registry := blockRegistry{blockDir, loadBlockState}
 		return registry.runHACapture(ctx, s.haRoot(), intent, func(ctx context.Context, pin func(context.Context) ([]pinnedSnapshot, error)) error {
 			// The guest watchdog has its own independent 15 second limit.
@@ -247,7 +252,7 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 				if err := errors.Join(rc.SetReadDeadline(time.Time{}), rc.SetWriteDeadline(time.Now().Add(time.Minute))); err != nil {
 					return err
 				}
-				if !b.Stream {
+				if !b.Stream && local == nil {
 					return nil
 				}
 				// The cut's cleanup callbacks capture the old registry and its
@@ -260,9 +265,18 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 			})
 		}, func() error {
 			cut.Step = "streaming"
-			return s.streamHACapture(ctx, w, intent, intent.pins, cut)
+			return s.streamHACapture(ctx, w, intent, intent.pins, cut, local)
 		})
-	})
+	}
+	var err error
+	if b.Binding.PreCopy != nil {
+		err = s.captureHAReturn(ctx, b, func(ctx context.Context, intent *haBackupIntent, copySet func(context.Context, []pinnedSnapshot) error) error {
+			local = copySet
+			return capture(ctx, intent)
+		})
+	} else {
+		err = s.liveBackup(ctx, b.HALiveBackup, capture)
+	}
 	if err != nil {
 		if cut.Step == "" {
 			respondError(w, 409, err)

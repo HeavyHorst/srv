@@ -134,6 +134,36 @@ var AcquirePayload = func(ctx context.Context, dataDir string) (context.Context,
 	return acquirePayload(ctx, dataDir, -1)
 }
 
+// TryPayload bounds only admission, not the transfer under the inherited lock.
+func TryPayload(ctx context.Context, dataDir string) (context.Context, func(), error) {
+	wait, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(100*time.Millisecond, cancel)
+	locked, release, err := AcquirePayload(wait, dataDir)
+	stopped := timer.Stop()
+	if err != nil {
+		cancel()
+		if !stopped && ctx.Err() == nil {
+			err = context.DeadlineExceeded
+		}
+		return ctx, nil, err
+	}
+	if !stopped {
+		cancel()
+		release()
+		return ctx, nil, context.DeadlineExceeded
+	}
+	return locked, func() { release(); cancel() }, nil
+}
+
+func ProbePayload(ctx context.Context, dataDir string) error {
+	_, release, err := TryPayload(ctx, dataDir)
+	if err != nil {
+		return err
+	}
+	release()
+	return ctx.Err()
+}
+
 // Tests may additionally require a specific group without host account changes.
 // Ownership remains strictly root-only in this helper and the public entry point.
 func acquirePayload(ctx context.Context, dataDir string, gid int) (context.Context, func(), error) {

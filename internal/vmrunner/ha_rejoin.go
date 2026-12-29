@@ -323,7 +323,7 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 			if err != nil || j.Active != nil && !reflect.DeepEqual(*j.Active, *displaced) {
 				return zero, errors.Join(err, errors.New("changed displaced preparation"))
 			}
-			if err := s.abortPreCopy(j, *displaced, j.Aborted[displaced.OperationID].AbortID); err != nil {
+			if err := s.closePreCopy(j, *displaced, j.Aborted[displaced.OperationID].AbortID, false); err != nil {
 				return zero, err
 			}
 			return HAResult{Set: q.Set, Step: "invalidated", BootID: boot, Previous: displaced.OperationID}, nil

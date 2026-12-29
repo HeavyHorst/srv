@@ -202,7 +202,21 @@ Manual rounds compare the
 Primary with the retained root and database cuts and two detached volumes,
 including a Thin discard. DRBD sector counters must cover the verified bytes.
 Stop and SIGKILL during disable must leave the start fence in place until an
-explicit abort.
+explicit abort. Require `PASS ha handover a enable` and `PASS ha handover b
+disable`. The former exercises the stopped return after a live preparation,
+the latter uses the new owner after a switch. Check the guest PID on budget
+refusal and on commit replay, then verify both journals and the acknowledged
+payload in a fresh isolated restore before purging the retired set.
+For both directions, verify the root and database writes acknowledged after
+the last live capture. Disable must reject an ID already used on the peer.
+Expect eleven `HA-PRECOPY lost progress` lines. First roll back the source's
+transition to `committing` after the peer has bound the decision. Two aborts
+must leave the job at `verified` without creating an abort receipt. Both
+hosts must refuse starts. Then interrupt release, restore, demotion and each
+node's `down` and `retire`. Retry the same commit after each interruption,
+using a commit ID equal to the runner's normal abort ID. Finally, interrupt
+publication after the last retirement checkpoint. Change the local root disk,
+verify that replay refuses to boot, then restore the original bytes and retry.
 The stopped A→B takeover case interrupts a disable preparation on A. Check
 that the returning host reports `recovery_required` before rejoin and
 `aborted` afterwards.

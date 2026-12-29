@@ -17,6 +17,61 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestHACapturePrivateCleanup(t *testing.T) {
+	for _, cleanup := range []time.Duration{time.Minute, time.Minute + 2*time.Second} {
+		t.Run(cleanup.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q := haCopyFixture()
+				q.Set.ResourceID, q.Generation, q.PreCopy = uuid.NewString(), 1, &HAPreCopy{Direction: "disable"}
+				b := HALiveBackup{Binding: q, Owner: HALiveOwner{RequestID: uuid.NewString(), BootID: uuid.NewString(), PID: 77, Ticks: 91},
+					JobID: uuid.NewString(), SeriesID: uuid.NewString(), StoreID: uuid.NewString(), ManifestID: uuid.NewString()}
+				captured := time.Now().UTC()
+				transport := offsiteTransport(func(r *http.Request) (*http.Response, error) {
+					reader, writer := io.Pipe()
+					go func() {
+						defer writer.Close()
+						defer r.Body.Close()
+						d, e := json.NewDecoder(r.Body), json.NewEncoder(writer)
+						var req haCaptureRequest
+						if d.Decode(&req) != nil || req.Stream || req.Binding.PreCopy == nil {
+							t.Error("missing private capture request")
+							return
+						}
+						cut := haCut{Step: "freeze", Manifest: b.ManifestID, JobID: b.JobID, Nonce: req.Nonce, Expires: captured.Add(haCutWindow)}
+						for range 2 {
+							if e.Encode(cut) != nil || d.Decode(new(haCut)) != nil {
+								t.Error("capture exchange failed")
+								return
+							}
+							cut.Step, cut.Captured = "thaw", captured
+						}
+						// The private copy finishes one second before its cut-based limit.
+						time.Sleep(HAStreamTimeout - time.Second)
+						select {
+						case <-time.After(cleanup):
+							cut.Step = "released"
+							e.Encode(cut)
+						case <-r.Context().Done():
+						}
+					}()
+					return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+				})
+				c := Client{httpClient: &http.Client{Transport: transport}, baseURL: "http://runner"}
+				at, err := c.CaptureHA(t.Context(), b, func(context.Context) (func() error, error) {
+					return func() error { return nil }, nil
+				}, nil)
+				if cleanup == time.Minute {
+					if err != nil || at != captured {
+						t.Fatal(at, err)
+					}
+				} else if err == nil || time.Since(captured) != HAStreamTimeout+time.Minute {
+					t.Fatal("wrong cleanup limit", time.Since(captured), err)
+				}
+			})
+		})
+	}
+}
+
 func TestHACaptureStream(t *testing.T) {
 	q := haCopyFixture()
 	q.Set.ResourceID, q.Generation = uuid.NewString(), 1

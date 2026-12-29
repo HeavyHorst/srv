@@ -19,6 +19,7 @@ import (
 	"srv/internal/model"
 	"srv/internal/provision"
 	"srv/internal/store"
+	"srv/internal/transfer"
 	"srv/internal/vmrunner"
 )
 
@@ -74,6 +75,107 @@ func TestHARoundPeerTeardownReusedID(t *testing.T) {
 		if got, err := a.store.HAForName(ctx, other.Name); err != nil || got != other {
 			t.Fatal(action, "changed unrelated standby", got, err)
 		}
+	}
+}
+
+func TestHAReturnPeerReplay(t *testing.T) {
+	ctx := t.Context()
+	a := App{cfg: loadServiceTestConfig(t, nil), store: newServiceTestStore(t)}
+	a.cfg.Hostname = "b"
+	a.cfg.HA = &config.HA{Data: [2]config.HANode{{Name: "a", NodeID: "id-a"}, {Name: "b"}}}
+	vm := serviceTestInstance("db", model.StateReady, time.Now())
+	b := haBinding{Config: []byte(fmt.Sprintf(`{"name":"db","instance_id":%q,"root_bytes":4096,"backup_series":"db"}`, vm.ID))}
+	b.bindEnable(vm, uuid.NewString(), 0, a.cfg.HA.Digest(), []provision.VolumeInfo{{ID: "root", SizeBytes: 4096}})
+	b.Request.Set.ResourceID = uuid.NewString()
+	b.Request.Action = "standby"
+	op := store.HAOperation{HAEnableRequest: store.HAEnableRequest{ID: b.Request.OperationID, Actor: "node:id-a", InstanceID: vm.ID, Name: vm.Name, Source: "a", Target: "b", Topology: b.Request.Set.Topology}, ResourceID: b.Request.Set.ResourceID, Generation: 1, Action: "enable"}
+	identity := store.HAStandbyIdentity{CIDR: "172.28.0.0/30", MAC: "02:fc:aa:bb:cc:01", BackupSeries: "db"}
+	if err := a.store.BeginHAStandby(ctx, op, identity); err != nil {
+		t.Fatal(err)
+	}
+	op, err := a.store.HAForName(ctx, vm.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []string{"staging", "reserved", "allocated", "configured", "ready", "standby"} {
+		phase := "running"
+		if step == "standby" {
+			phase = "completed"
+		}
+		if err := a.advanceHA(ctx, &op, b, step, phase); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls atomic.Int32
+	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var q vmrunner.HARequest
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			t.Error(err)
+			return
+		}
+		step := map[string]string{"precopy-check": "checked", "precopy-reserve": "reserved", "precopy-abort": "aborted", "down": "down", "retire": "retired"}[q.Action]
+		_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, BootID: "boot", Step: step, PreCopy: q.PreCopy})
+	})
+	b.Previous, b.Request.OperationID = op.ID, uuid.NewString()
+	b.Request.PreCopy = &vmrunner.HAPreCopy{Version: 1, Direction: "disable", Series: "db", Previous: op.ID, Binding: strings.Repeat("a", 64)}
+	b.Request.Action = "precopy-check"
+	b.ReturnBinding = b.Request.PreCopy.Binding
+	if _, err := a.applyPeerHA(ctx, b); err == nil || calls.Load() != 0 {
+		t.Fatal("missing claim accepted")
+	}
+	b.ReturnBinding = ""
+	cancel := b
+	cancel.Request.OperationID, cancel.Request.Action = uuid.NewString(), "precopy-reserve"
+	if _, err := a.applyPeerHA(ctx, cancel); err != nil {
+		t.Fatal(err)
+	}
+	p := *cancel.Request.PreCopy
+	p.AbortID = uuid.NewString()
+	cancel.Request.PreCopy, cancel.Request.Action = &p, "precopy-abort"
+	for range 2 {
+		if _, err := a.applyPeerHA(ctx, cancel); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cancel.Request.PreCopy, cancel.Request.Action = nil, "disable-reserve"
+	cancel.ReturnBinding, cancel.ReturnCommit, cancel.Digest = p.Binding, uuid.NewString(), strings.Repeat("c", 64)
+	if _, err := a.applyPeerHA(ctx, cancel); err == nil {
+		t.Fatal("delayed decision revived cancelled claim")
+	}
+	for _, action := range []string{"precopy-check", "precopy-reserve", "precopy-reserve", "precopy-check"} {
+		b.Request.Action = action
+		if _, err := a.applyPeerHA(ctx, b); err != nil {
+			t.Fatal(action, err)
+		}
+		if got, err := a.store.HAForName(ctx, vm.Name); err != nil || got != op {
+			t.Fatal("lost standby", got, err)
+		}
+		if action == "precopy-reserve" {
+			b.ReturnBinding = b.Request.PreCopy.Binding
+		}
+	}
+	b.Request.PreCopy, b.Digest, b.ReturnCommit = nil, strings.Repeat("b", 64), uuid.NewString()
+	for _, action := range []string{"disable-reserve", "down", "retire"} {
+		b.Request.Action = action
+		if _, err := a.applyPeerHA(ctx, b); err != nil {
+			t.Fatal(action, err)
+		}
+		before := calls.Load()
+		bad := b
+		bad.Digest = strings.Repeat("c", 64)
+		if _, err := a.applyPeerHA(ctx, bad); err == nil || before != calls.Load() {
+			t.Fatal(action, "changed digest accepted")
+		}
+		if err := a.store.InterruptHA(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.applyPeerHA(ctx, b); err != nil {
+			t.Fatal(action, "lost reply", err)
+		}
+	}
+	if got, err := a.store.HARetired(ctx, op.ResourceID); err != nil || got.ID != b.Request.OperationID {
+		t.Fatal(got, err)
 	}
 }
 
@@ -172,21 +274,80 @@ func TestHARoundSchedulerProbeFailures(t *testing.T) {
 func TestHARoundBudget(t *testing.T) {
 	start := time.Unix(100, 0)
 	s := haRoundState{Started: start, Confirmed: start.Add(2 * time.Second), Set: vmrunner.HASet{Sizes: []int64{16 << 20}}, Result: &vmrunner.HADataResult{Disks: []vmrunner.HADataDisk{{WrittenBytes: 4 << 20}}}}
-	if got := s.estimate(time.Time{}, time.Hour); !strings.HasPrefix(got, "unknown") {
+	b := haBinding{Request: vmrunner.HARequest{PreCopy: &vmrunner.HAPreCopy{Direction: "enable"}, Disks: []vmrunner.HADisk{{}}}}
+	estimate := func(previous time.Time, budget time.Duration) string {
+		b.Budget = budget
+		return s.estimate(previous, b, "ha", transfer.Budget{})
+	}
+	if got := estimate(time.Time{}, time.Hour); !strings.HasPrefix(got, "unknown") {
 		t.Fatal("priced first round", got)
 	}
 	previous := start.Add(-time.Minute)
-	if got := s.estimate(previous, 20*time.Second); got != "20s" {
+	if got := estimate(previous, time.Hour); !strings.HasPrefix(got, "unknown") {
+		t.Fatal("accepted legacy round without full pass", got)
+	}
+	if got := estimate(previous, 0); got != "20s" {
+		t.Fatal("blocked unbudgeted legacy round", got)
+	}
+	s.FullPass = 2 * time.Second
+	if got := estimate(previous, 20*time.Second); got != "20s" {
 		t.Fatal("rejected exact budget", got)
 	}
-	if got := s.estimate(previous, 20*time.Second-time.Nanosecond); !strings.HasPrefix(got, "over budget:") {
+	if got := estimate(previous, 20*time.Second-time.Nanosecond); !strings.HasPrefix(got, "over budget:") {
 		t.Fatal("accepted insufficient budget", got)
 	}
-	if got := s.estimate(start.Add(-time.Second), 0); got != "not converging" {
+	if got := estimate(start.Add(-time.Second), 0); got != "not converging" {
 		t.Fatal("ignored dirty growth", got)
 	}
 	s.Result.Disks[0].WrittenBytes = 16 << 20
-	if got := s.estimate(previous, time.Hour); got != "not converging" {
+	if got := estimate(previous, time.Hour); got != "not converging" {
 		t.Fatal("accepted full rewrite", got)
+	}
+}
+
+func TestHARoundIdleEnable(t *testing.T) {
+	// A Btrfs image and thin LV have no changed ranges, but the stopped
+	// handoff still scans both targets (128 GiB at 64 MiB/s takes 2048s).
+	start := time.Unix(10000, 0)
+	s := haRoundState{Started: start, Confirmed: start.Add(time.Second), FullPass: 25 * time.Minute,
+		Set: vmrunner.HASet{Sizes: []int64{32 << 30, 96 << 30}}, Result: &vmrunner.HADataResult{Disks: []vmrunner.HADataDisk{{}, {}}}}
+	b := haBinding{Budget: time.Minute, Request: vmrunner.HARequest{PreCopy: &vmrunner.HAPreCopy{Direction: "enable"},
+		Disks: []vmrunner.HADisk{{}, {Block: vmrunner.BlockVolume{Token: "lv", Storage: "thin"}}}}}
+	previous := start.Add(-time.Hour)
+	if got := s.estimate(previous, b, "ha", transfer.Budget{}); !strings.HasPrefix(got, "over budget:") {
+		t.Fatal("ignored measured full pass", got)
+	}
+	b.Budget = 30 * time.Minute
+	limits := transfer.Budget{Rates: map[string][4]int64{"ha": {64 << 20}}}
+	if got := s.estimate(previous, b, "ha", limits); !strings.HasPrefix(got, "over budget:") {
+		t.Fatal("ignored target scan limit", got)
+	}
+}
+
+func TestHARoundDisableStaleOriginal(t *testing.T) {
+	const size = 32 << 30
+	start := time.Unix(10000, 0)
+	s := haRoundState{Started: start, Confirmed: start.Add(3 * time.Minute), FullPass: 4 * time.Minute,
+		Set: vmrunner.HASet{Sizes: []int64{size}}, Result: &vmrunner.HADataResult{Disks: []vmrunner.HADataDisk{{ReadBytes: size, VerifiedBytes: size}}}}
+	b := haBinding{Budget: 8 * time.Minute, Request: vmrunner.HARequest{PreCopy: &vmrunner.HAPreCopy{Direction: "disable"}, Disks: []vmrunner.HADisk{{}}}}
+	previous := start.Add(-time.Hour)
+	if got := s.estimate(previous, b, "ha", transfer.Budget{}); !strings.HasPrefix(got, "over budget:") {
+		t.Fatal("ignored additional stopped reads and restore", got)
+	}
+	// An unchanged private candidate says nothing about the original LV.
+	b.Request.Disks[0].Block = vmrunner.BlockVolume{Token: "lv", Storage: "slow"}
+	b.Budget = 30 * time.Minute
+	limits := transfer.Budget{Rates: map[string][4]int64{"": {512 << 20, 512 << 20}, "slow": {128 << 20, -1}}}
+	if got := s.estimate(previous, b, "ha", limits); !strings.HasPrefix(got, "unknown") {
+		t.Fatal("priced unmeasured original writes", got)
+	}
+	limits.Rates["slow"] = [4]int64{128 << 20, 16 << 20}
+	if got := s.estimate(previous, b, "ha", limits); !strings.HasPrefix(got, "over budget:") {
+		t.Fatal("ignored full original rewrite", got)
+	}
+	b.Budget = time.Hour
+	// Candidate: 3*64s. Restore and retire: 2*64s + 3*256s + 2048s.
+	if got := s.estimate(previous, b, "ha", limits); got != (15*time.Second + 288*time.Second + 2944*time.Second).String() {
+		t.Fatal("incorrect stopped I/O accounting", got)
 	}
 }

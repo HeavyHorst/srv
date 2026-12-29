@@ -482,6 +482,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(haBackupEndpoint, s.handleHABackup)
 	mux.HandleFunc(haLiveBackupEndpoint, s.handleLiveBackup)
 	mux.HandleFunc(haCaptureEndpoint, s.handleHACapture)
+	mux.HandleFunc(haReturnEndpoint, s.handleHAReturn)
 	mux.HandleFunc("POST "+haUnboundEndpoint+"{name}", s.handleHAUnbound)
 	mux.HandleFunc(blockEndpoint, s.handleBlockVolume)
 	mux.HandleFunc(snapshotBlocksEndpoint, s.handleSnapshotBlocks)

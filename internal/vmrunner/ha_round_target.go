@@ -86,6 +86,17 @@ func (s *Server) haRoundTarget(ctx context.Context, node int, req HARoundRequest
 	if err != nil {
 		return HAResult{}, err
 	}
+	if _, err := os.Lstat(filepath.Join(dir, "handoff-v1.json")); !errors.Is(err, os.ErrNotExist) {
+		return HAResult{}, errors.New("HA handoff already decided")
+	}
+	if cleanup && node == base.Source && r.Step == "synced" {
+		// Require the source's closed receipt even for demotion. A restored
+		// coordinator must not tear down a verified or partly adopted set.
+		state, err := readHARoundJournal(dir, req)
+		if err != nil || !state.Closed {
+			return HAResult{}, errors.New("HA source round not closed")
+		}
+	}
 	var closedID string
 	if cleanup && r.Step == "purged" && r.Pending == "" {
 		closedID = req.ID

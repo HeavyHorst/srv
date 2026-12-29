@@ -340,6 +340,11 @@ func (s *Server) inspectHAOwner(ctx context.Context, req StartRequest, pinned bo
 	if !canonicalColdUUID(req.HAResource) || node == 2 {
 		return HARequest{}, errors.New("invalid HA start")
 	}
+	// Live and final return reads use the active reservation themselves.
+	// Neither can treat the superseded owner as current after commit.
+	if j, err := s.readPreCopy(req.Name); err != nil || j.Disable != nil {
+		return HARequest{}, errors.Join(err, errors.New("cannot confirm HA owner during disable"))
+	}
 	if _, err := loadedHAVersion(); err != nil {
 		return HARequest{}, err
 	}
@@ -595,6 +600,10 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 	return "", fmt.Errorf("invalid HA transition %s/%s", r.Step, q.Action)
 }
 
+func (q HARequest) disableStep() bool {
+	return q.Action == "restore" || q.Action == "demote" || q.Action == "down" || q.Action == "retire"
+}
+
 // Only the last confirmed operation is replayable. Never dispatch a command
 // on replay, even if the observed role no longer matches the receipt.
 func (r haRecord) replayPhase(q HARequest, node int) string {
@@ -603,6 +612,16 @@ func (r haRecord) replayPhase(q HARequest, node int) string {
 	}
 	source := node == q.Set.Source
 	switch r.Step + "/" + q.Action {
+	case "restored/restore":
+		if source {
+			return "primary-idle"
+		}
+	case "demoted/demote":
+		if source {
+			return "secondary"
+		}
+	case "down/down", "retired/retire":
+		return "absent"
 	case "released/release":
 		if source {
 			return "secondary"
@@ -634,6 +653,14 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 	node, err := s.haNode()
 	if err != nil {
 		return HAResult{}, err
+	}
+	proof := q.ReturnProof
+	peerRelease := q.Action == "precopy-release" && node != q.Set.Source
+	if proof != nil && (!peerRelease && (q.Action != "restore" || node != q.Set.Source) || !canonicalColdUUID(proof.Commit) || len(proof.Digest) != 64) {
+		return HAResult{}, errors.New("invalid HA return proof")
+	}
+	if !peerRelease {
+		q.ReturnProof = nil
 	}
 	rejoin := strings.HasPrefix(q.Action, "rejoin-")
 	if rejoin != (q.Rejoin != nil) || s.haMaintenance && !rejoin {
@@ -670,6 +697,23 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 	if r.RoundTarget != nil {
 		return HAResult{}, errors.New("HA pre-copy target is not a committed replica")
 	}
+	replay := r.replayPhase(q, node)
+	var journal preCopyJournal
+	if node != 2 {
+		journal, err = s.readPreCopy(q.Name)
+		if err != nil {
+			return HAResult{}, err
+		}
+		if err := journal.admitDisable(q, r, node); err != nil {
+			return HAResult{}, err
+		}
+		if q.Action == "restore" {
+			closed := journal.Aborted[q.OperationID]
+			if proof != nil && (journal.Disable == nil || closed.AbortID != proof.Commit || closed.Verified != proof.Digest) || proof == nil && journal.Disable != nil {
+				return HAResult{}, errors.New("missing or mismatched HA return proof")
+			}
+		}
+	}
 	// Inspect the durable intent under the same resource lock as capture,
 	// before replay, journal writes or device commands. Fenced takeover
 	// does not depend on backup recovery.
@@ -678,10 +722,10 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 			if err := s.checkDisplacedPreCopy(ctx, node, q, r, *displaced); err != nil {
 				return HAResult{}, err
 			}
-		} else if err := s.checkPreCopyFence(q.Name); err != nil {
-			return HAResult{}, err
+		} else if journal.Active != nil {
+			return HAResult{}, errors.New("HA pre-copy reservation blocks operation")
 		}
-		if q.Action == "backup-check" {
+		if q.Action == "backup-check" || replay != "" && q.disableStep() {
 			err = s.recoverBackupIntent(dir, true)
 		} else {
 			err = s.reconcileBackup(ctx, dir, nil)
@@ -710,7 +754,6 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 		return HAResult{}, errors.New("live rejoin in progress")
 	}
 	r.LiveOwner, r.LivePrevious, r.LiveReservation, r.LiveStopped = nil, "", nil, false
-	replay := r.replayPhase(q, node)
 	var next string
 	if replay == "" {
 		next, err = r.next(q, node)
@@ -729,7 +772,14 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 			return HAResult{}, err
 		}
 		defer unlock()
-		if q.Action != "purge" || r.RetainedLocal {
+		if replay != "" && q.Action == "retire" && !r.RetainedLocal {
+			if node != q.Set.Source && q.Generation > 1 {
+				return HAResult{}, errors.New("missing retained HA standby disks")
+			}
+			if _, err := os.Lstat(s.haFencePath(q.Name)); !errors.Is(err, os.ErrNotExist) {
+				return HAResult{}, errors.New("unexpected HA start fence after retirement")
+			}
+		} else if q.Action != "purge" || r.RetainedLocal {
 			if err := s.matchHAFence(q); err != nil {
 				return HAResult{}, err
 			}
@@ -739,16 +789,19 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 		}
 	}
 	d := haDRBD{h: s.config.HA, node: node, set: q.Set, lvs: r.LVs, dir: dir}
+	if replay != "" {
+		if err := s.verifyHAReplay(ctx, r, d, replay, journal); err != nil {
+			return HAResult{}, err
+		}
+		if err := syncDirectory(dir); err != nil {
+			return HAResult{}, err
+		}
+		return r.result(), s.finishDisable(r, journal)
+	}
 	if q.Action != "allocate" {
 		if err := r.verifyLVs(ctx, d); err != nil {
 			return HAResult{}, err
 		}
-	}
-	if replay != "" {
-		if err := d.inspect(ctx, replay); err != nil {
-			return HAResult{}, err
-		}
-		return r.result(), syncDirectory(dir)
 	}
 	if q.Action == "takeover-check" {
 		result := r.result()
@@ -816,7 +869,7 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 		if err := d.synced(ctx); err != nil {
 			return HAResult{}, err
 		}
-		digest, e := s.haTransfer(ctx, q, d.synced, begin)
+		digest, e := s.restoreHAReturn(ctx, q, journal, d.synced, begin)
 		// Even a failed journal write is ambiguous. Only attest rejection
 		// while the original owner receipt is still untouched.
 		if e != nil && r.Pending == "" {
@@ -840,7 +893,61 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 	if err := r.write(dir); err != nil {
 		return HAResult{}, err
 	}
-	return r.result(), nil
+	return r.result(), s.finishDisable(r, journal)
+}
+
+// Keep the name fenced through the durable retirement receipt. A crash
+// between the two writes can only be completed by exact retirement replay.
+func (s *Server) finishDisable(r haRecord, j preCopyJournal) error {
+	if r.Step != "retired" || j.Disable == nil {
+		return nil
+	}
+	j.Disable, j.Version = nil, 1
+	return atomicColdJSON(s.preCopyPath(j.Name), j, 0600)
+}
+
+var inspectHAReplay = func(ctx context.Context, r haRecord, d haDRBD, phase string) error {
+	if err := r.verifyLVs(ctx, d); err != nil {
+		return err
+	}
+	if phase == "absent" {
+		if _, err := os.Lstat(d.path()); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("unexpected DRBD configuration after teardown")
+		}
+		role, err := d.targetRole(ctx)
+		if err != nil || role != "" {
+			return errors.Join(err, errors.New("cannot confirm DRBD teardown"))
+		}
+		return nil
+	}
+	return d.inspect(ctx, phase)
+}
+
+var replayLocalDigest = (*Server).haLocalDigest
+
+func (s *Server) verifyHAReplay(ctx context.Context, r haRecord, d haDRBD, phase string, j preCopyJournal) error {
+	if err := inspectHAReplay(ctx, r, d, phase); err != nil {
+		return err
+	}
+	q := r.Request
+	if q.disableStep() {
+		if q.OperationID == q.Set.RequestID {
+			return errors.New("reused HA disable operation ID")
+		}
+		if d.node == 2 && (r.RetainedLocal || r.Digest != "") || d.node == q.Set.Source && r.Step == "retired" && r.RetainedLocal {
+			return errors.New("invalid HA retirement receipt")
+		}
+		if d.node == q.Set.Source {
+			if closed, ok := j.Aborted[q.OperationID]; ok && (closed.Verified == "" || closed.Verified != r.Digest) {
+				return errors.New("HA return receipt mismatch")
+			}
+			digest, err := replayLocalDigest(s, ctx, q)
+			if err != nil || digest == "" || digest != r.Digest {
+				return errors.Join(err, errors.New("local disks changed after HA restore"))
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Server) executeHA(ctx context.Context, r *haRecord, d haDRBD) error {

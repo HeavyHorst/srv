@@ -442,13 +442,12 @@ preserve the journals, originals and replicas.
 Compare all three nodes before manual repair. Never force another promotion
 or remove a start fence to bypass an incomplete copy.
 
-### Reserve a running VM for HA pre-copy
+### Move a running VM to or from HA with pre-copy
 
 Connect directly to the current host as an administrator. Enable pre-copy
 copies a running VM to new DRBD replicas. The original VM keeps writing
-to its local disks. **There is no live cutover yet.** To change ownership,
-abort the preparation and use the stopped commands above. Aborting removes
-the prepared replicas, so the stopped path must copy the data again.
+to its local disks until an administrator issues `ha commit`. This is a
+disk-only handoff: the guest shuts down and boots again on the same host.
 
 ```sh
 ssh a -- --json ha plan pg --to b --pre-copy
@@ -456,32 +455,48 @@ ssh a ha enable pg --to b --pre-copy --request-id "$job"
 ssh a -- --json ha sync "$job" --round 0 --request-id "$first"
 ssh a -- --json ha sync "$job" --round 1 --request-id "$second"
 ssh a ha operation "$job"
-ssh a ha abort "$job" --round 2 --request-id "$abort_id"
+ssh a ha commit "$job" --round 2 --request-id "$commit_id"
 ```
 
 For the reverse direction, replace the enable command with
 `ha disable pg --pool local --generation 1 --pre-copy --request-id ID`.
-Use the current HA generation. Round zero means no copy has run. The plan
+Use the current HA generation. Reverse sync requires a freeze-enabled backup
+policy with a trusted `--ha-v1` hook. It copies private Primary snapshots
+after thaw, without publishing a backup. Each round reads all source blocks
+and verifies the whole candidate. Only changed blocks need rewriting.
+Round zero means no copy has run. The plan
 estimates one full source read, up to one full target write and one full
 readback per disk. These are logical bytes, not network traffic or measured
 downtime. A local I/O limit would not throttle DRBD replication.
 
 Save a different UUID for each action. Pass the last confirmed round to
-`sync` and `abort`. Repeating a successful sync with the same ID and round
+`sync`, `commit` and `abort`. Repeating a successful sync with the same ID and round
 returns its original receipt. `disks` reports source reads, target writes and
-verified readback bytes. The first sync includes DRBD initialization and
+verified readback bytes. The first enable sync includes DRBD initialization and
 checks the entire disk set. Later rounds can skip unchanged Btrfs and thin
 blocks. Thick snapshots still require a full source read.
 
-On enable, add `--sync-interval 5m` before `--request-id` to start the first
+In either direction, add `--sync-interval 5m` before `--request-id` to start the first
 copy automatically and wait at least five minutes after each confirmation.
 Omit it for manual sync only. `--max-downtime 1m` compares the estimate at
 `round_confirmed_at` with a one-minute budget. The estimate needs two rounds
 and includes a 15-second allowance for shutdown, handoff and startup. It is
-not a measured readiness time. Neither option stops the VM. `ha commit`
-and reverse `ha sync` return an error and record a `blocked` receipt.
+not a measured readiness time. Neither option stops the VM. After at least
+one sync, `ha commit` measures a fresh round. If the estimate is missing,
+not converging or over budget, the guest stays up. Read the updated round
+before retrying with a new ID. After shutdown, verification takes priority
+over the budget. Enable confirms both standbys before granting ownership.
+Disable checks the stopped Primary, restores the fenced local disks and
+retires all replicas before local startup. Purge remains a separate command.
 
-Each job probes the three hosts before starting a round. The probes share a
+With an explicit budget, srv requires the first full round's timing even
+when later rounds copy nothing. Enable still reads the entire target.
+Disable budgets for eight full reads and a possible full rewrite of the
+original disks. For managed LVs, configure both read and write limits for
+the original storage pool or host. Without them, srv cannot estimate the
+restore from the temporary files' throughput and refuses a budgeted stop.
+
+Enable probes the three hosts before starting a round. The probes share a
 20-second timeout. After a connection failure the scheduler waits at least
 30 seconds or the configured interval, whichever is longer. A rejected probe
 or changed boot ID puts the job in `recovery_required`. Other VMs can still
@@ -494,8 +509,24 @@ place. **Abort explicitly** to release it. There is no automatic expiry.
 outstanding storage operations before teardown. If the round completed in
 the meantime, read `ha operation JOB` and use the newly confirmed round.
 
-After a disconnect, check `ha operation JOB`. For `recovery_required` or an
-interrupted abort, use the original administrator and replay the abort with
+After a disconnect, check `ha operation JOB` and the request ID. At
+`finalizing`, `verified` or `committing`, repeat the exact commit request
+with the original round, even if the fresh sync advanced the job. Once
+the enable runner seals its final copy, it refuses teardown. For disable,
+the peer can already have accepted the decision while the source still
+shows `verified`. In that case `ha abort` refuses to cancel. Retry the same
+commit. Never start the old source manually.
+If the receipts disagree, keep both sides fenced. A completed
+commit records the disk handoff. Replaying it never boots a second guest.
+If enable reports incomplete activation, replay the same commit even if
+the source already shows `completed`. This lets the witness and peer accept
+takeover only after the source has recorded ownership. Check the guest state
+before issuing a separate start.
+Check `inspect NAME` separately if the original start response was lost.
+
+To abandon a preparation before the decision, run
+`ha abort JOB --round N --request-id ID`. For an interrupted abort,
+use the original administrator and replay the abort with
 the same abort ID if one was already issued. Both hosts must acknowledge it.
 Once replica setup starts, the witness must also confirm teardown. A dirty
 round cannot resume. Keep the original disks and abort the job explicitly.

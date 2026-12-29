@@ -281,12 +281,17 @@ func (d coldRootRegistry) restore(ctx context.Context, q ColdRequest, r *coldDis
 		OperationID: r.Object.ID, State: "creating", Image: true, RequestedBytes: r.Object.Size}
 	registry := filepath.Join(d.dir, "claims.json")
 	var dst *os.File
+	var write thinWrite
+	defer write.close()
 	err := d.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		target, err := p.target(c.Block)
 		if err != nil || target != c.Target {
 			return errors.New("cold root destination mapping changed")
 		}
 		if err := checkHAPoolFence(d.dir, target); err != nil {
+			return err
+		}
+		if err := admitPoolSpace(ctx, d.dir, target, c.RequestedBytes); err != nil {
 			return err
 		}
 		for token, other := range claims {
@@ -308,6 +313,9 @@ func (d coldRootRegistry) restore(ctx context.Context, q ColdRequest, r *coldDis
 		}
 		delete(claims, c.Block.Token)
 		if err := c.createLV(ctx, c.RequestedBytes, claims); err != nil {
+			return err
+		}
+		if err := write.begin(ctx, d.dir, c); err != nil {
 			return err
 		}
 		dst, err = c.open(ctx, true)

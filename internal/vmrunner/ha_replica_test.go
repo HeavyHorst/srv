@@ -100,6 +100,11 @@ func TestHAReplicaCreateFailureNeverAdoptsOrRemoves(t *testing.T) {
 		return blockPolicy{Pools: map[string]string{"fast": "vg/thin", "bulk": "vg"}}, nil, nil
 	}}
 	for _, pool := range []string{"fast", "bulk"} {
+		p, _, _ := r.load(true)
+		holds := haPoolHolds{haSpaceKey(set): {Pool: p.Pools[pool], Replica: 1044 << 20, Sources: map[string]int64{}}}
+		if err := atomicColdJSON(poolHoldsPath(dir), holds, 0600); err != nil {
+			t.Fatal(err)
+		}
 		lv, err := r.allocateReplica(t.Context(), pool, set, 0)
 		if err == nil || !strings.Contains(err.Error(), "already exists") || lv != (haLV{}) {
 			t.Fatal(lv, err)

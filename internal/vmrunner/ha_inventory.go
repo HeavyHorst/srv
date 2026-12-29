@@ -125,6 +125,12 @@ func (c *Client) HAInventory(ctx context.Context, pool string) (HAInventory, err
 	return inv, nil
 }
 
+func (inv *HAInventory) subtractHolds(holds haPoolHolds, target string, includeReplicas bool) {
+	inv.FreeBytes = holds.available(inv.FreeBytes, target, "", includeReplicas)
+	// A settled thin replica can retain a fraction of an extent.
+	inv.FreeBytes -= inv.FreeBytes % inv.AllocationUnit
+}
+
 func (s *Server) handleHAInventory(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		respondError(w, http.StatusMethodNotAllowed, errors.New("HA inventory requires POST"))
@@ -149,7 +155,12 @@ func (s *Server) handleHAInventory(w http.ResponseWriter, r *http.Request) {
 	}
 	inv, err := ReadHAInventory(r.Context())
 	if err == nil {
-		inv.FreeBytes, inv.AllocationUnit, err = haCapacity(r.Context(), target)
+		inv.FreeBytes, inv.AllocationUnit, err = poolCapacity(r.Context(), blockDir, target)
+	}
+	if err == nil {
+		var holds haPoolHolds
+		holds, err = readPoolHolds(blockDir)
+		inv.subtractHolds(holds, target, true)
 	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err)

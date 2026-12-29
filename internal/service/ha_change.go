@@ -21,24 +21,34 @@ import (
 )
 
 type haBinding struct {
-	LiveRejoin *liveRejoin        `json:"live_rejoin,omitempty"`
-	Request    vmrunner.HARequest `json:"request"`
-	Config     json.RawMessage    `json:"config,omitempty"`
-	Backup     string             `json:"backup,omitempty"`
-	Digest     string             `json:"digest,omitempty"`
-	Running    bool               `json:"running,omitempty"`
-	Release    string             `json:"release_boot,omitempty"`
-	Previous   string             `json:"previous_operation,omitempty"`
+	Round      *vmrunner.HARoundRequest `json:"round_request,omitempty"`
+	Interval   time.Duration            `json:"sync_interval,omitempty"`
+	Budget     time.Duration            `json:"max_downtime,omitempty"`
+	LiveRejoin *liveRejoin              `json:"live_rejoin,omitempty"`
+	Request    vmrunner.HARequest       `json:"request"`
+	Config     json.RawMessage          `json:"config,omitempty"`
+	Backup     string                   `json:"backup,omitempty"`
+	Digest     string                   `json:"digest,omitempty"`
+	Running    bool                     `json:"running,omitempty"`
+	Release    string                   `json:"release_boot,omitempty"`
+	Previous   string                   `json:"previous_operation,omitempty"`
 }
 
 func haOperationResult(req commandRequest, op store.HAOperation) (commandResult, error) {
 	preCopy := strings.HasPrefix(op.Action, "precopy-")
+	var state haRoundState
+	if preCopy && op.RoundData != "" && json.Unmarshal([]byte(op.RoundData), &state) != nil {
+		return commandFailure(1, errors.New("invalid HA round receipt"))
+	}
 	if req.format == outputFormatJSON {
 		if preCopy {
 			return jsonResult(struct {
 				store.HAOperation
 				Round int64 `json:"round"`
-			}{op, 0})
+				*vmrunner.HADataResult
+				Estimate  string    `json:"downtime,omitempty"`
+				Confirmed time.Time `json:"round_confirmed_at,omitzero"`
+			}{op, op.Round, state.Result, state.Estimate, state.Confirmed})
 		}
 		return jsonResult(op)
 	}
@@ -48,12 +58,20 @@ func haOperationResult(req commandRequest, op store.HAOperation) (commandResult,
 	}
 	action := op.Action
 	if preCopy {
-		action += " round 0"
+		action += fmt.Sprintf(" round %d", op.Round)
 	}
 	if op.LiveRejoin {
 		action = "live rejoin"
 	}
-	return commandResult{stdout: fmt.Sprintf("%s: %s %s %s -> %s, resource %s generation %d: %s (%s)\n", op.ID, action, op.Name, from, to, op.ResourceID, op.Generation, op.Phase, op.Step)}, nil
+	var out strings.Builder
+	fmt.Fprintf(&out, "%s: %s %s %s -> %s, resource %s generation %d: %s (%s)\n", op.ID, action, op.Name, from, to, op.ResourceID, op.Generation, op.Phase, op.Step)
+	if state.Result != nil {
+		fmt.Fprintf(&out, "Last confirmed round at %s: %s, estimated downtime %s\n", state.Confirmed.Format(time.RFC3339), state.Result.Digest, state.Estimate)
+		for _, d := range state.Result.Disks {
+			fmt.Fprintf(&out, "  %s: read %d, written %d, verified %d bytes\n", d.ID, d.ReadBytes, d.WrittenBytes, d.VerifiedBytes)
+		}
+	}
+	return commandResult{stdout: out.String()}, nil
 }
 
 func (a *App) changeHA(ctx context.Context, actor string, args []string) (op store.HAOperation, err error) {
@@ -115,6 +133,9 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 		}
 		if action == "switch" && old.Phase == "recovery_required" && old.Step == "released" {
 			return a.confirmSwitch(ctx, old)
+		}
+		if action == "disable" && (old.Phase != "completed" || old.Step != "retired") {
+			return old, fmt.Errorf("HA disable %s not completed (%s); inspect ha operation %s", old.ID, old.Phase, old.ID)
 		}
 		return old, nil
 	}
@@ -281,18 +302,24 @@ type haStage struct {
 	nodes        []int
 }
 
+// Both enable paths stop provisioning at the same synchronized target.
+func haPrepareStages(source int, reserveOrder []int) []haStage {
+	all := []int{0, 1, 2}
+	return []haStage{
+		{"reserve", "reserved", reserveOrder}, {"allocate", "allocated", all},
+		{"configure", "configured", []int{2, 0, 1}},
+		{"link", "linked", []int{0, 1}}, {"ready", "ready", all},
+		{"bootstrap", "initialized", []int{source}}, {"synced", "synced", all},
+	}
+}
+
 func haStages(action string, source int) []haStage {
 	all, local, peers := []int{0, 1, 2}, []int{source}, []int{1 - source, 2}
 	release := []int{2, 1 - source, source}
 	switch action {
 	case "enable":
-		return []haStage{
-			{"reserve", "reserved", all}, {"allocate", "allocated", all},
-			{"configure", "configured", []int{2, 0, 1}},
-			{"link", "linked", []int{0, 1}}, {"ready", "ready", all},
-			{"bootstrap", "initialized", local}, {"synced", "synced", all},
-			{"copy", "copied", local}, {"standby", "standby", peers}, {"owned", "owned", local},
-		}
+		return append(haPrepareStages(source, all),
+			haStage{"copy", "copied", local}, haStage{"standby", "standby", peers}, haStage{"owned", "owned", local})
 	case "disable":
 		return []haStage{{"restore", "restored", local}, {"demote", "demoted", local}, {"down", "down", all}, {"retire", "retired", release}}
 	case "purge":
@@ -303,7 +330,7 @@ func haStages(action string, source int) []haStage {
 
 func (a *App) coordinateHA(ctx context.Context, op store.HAOperation, b haBinding) (result store.HAOperation, err error) {
 	defer func() {
-		if err != nil {
+		if err != nil && op.Phase != "failed" {
 			err = a.recoveryHA(op, err)
 		}
 	}()
@@ -333,7 +360,24 @@ func (a *App) coordinateHA(ctx context.Context, op store.HAOperation, b haBindin
 				}
 				b.Request.Set.Nodes[node] = res.Set.Nodes[node]
 			}
-			if res.Step != stage.step || res.BootID == "" || !reflect.DeepEqual(res.Set, b.Request.Set) {
+			if res.BootID == "" || !reflect.DeepEqual(res.Set, b.Request.Set) {
+				return op, errors.New("inconsistent HA receipt")
+			}
+			if stage.action == "restore" && res.Step == "restore-rejected" && res.RestoreID == op.ID && res.Previous == b.Previous && res.Rejection != "" && res.Digest == "" {
+				// Never release the owner on a lost reply, including a lost
+				// acknowledgement of the peer's reservation cancellation.
+				b.Request.Action = "disable-cancel"
+				cancelled, e := a.callHA(ctx, 1-node, b)
+				if e != nil || cancelled.Step != "disable-cancelled" || cancelled.RestoreID != op.ID || cancelled.Previous != b.Previous || !reflect.DeepEqual(cancelled.Set, b.Request.Set) {
+					return op, errors.Join(e, errors.New("unconfirmed HA disable cancellation"))
+				}
+				if err := a.store.RejectHARestore(ctx, op, b.Previous); err != nil {
+					return op, err
+				}
+				op.Phase = "failed"
+				return op, fmt.Errorf("HA restore rejected; retry with a new request ID: %s", res.Rejection)
+			}
+			if res.Step != stage.step || res.Rejection != "" {
 				return op, errors.New("inconsistent HA receipt")
 			}
 			if stage.action == "copy" || stage.action == "restore" {

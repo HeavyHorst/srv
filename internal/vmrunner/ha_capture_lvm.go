@@ -232,10 +232,15 @@ func (d haCaptureDisk) inventory(ctx context.Context) (map[string]haCaptureLV, e
 
 func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCaptureDisk) error {
 	c := disks[0].origin
-	free, unit, err := haCapacity(ctx, c.Target)
+	free, unit, err := poolCapacity(ctx, blockDir, c.Target)
 	if err != nil {
 		return err
 	}
+	holds, err := readPoolHolds(blockDir)
+	if err != nil {
+		return err
+	}
+	free = holds.available(free, c.Target, "", false) // Replica journals are charged below.
 	// Leave at least 10% of current headroom and 16 MiB for operation
 	// and teardown. Subtract one allocation at a time to avoid overflow.
 	streaming := disks[0].receipt.SnapshotUUID != ""

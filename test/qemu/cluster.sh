@@ -211,9 +211,18 @@ EOF
     if [ ! -d /disk/srv-block ]; then
         vgcreate vg /dev/vdb
         pool_size=384M
+        # Four replicas and two Thin origins, then two HA VMs plus the
+        # reverse pilot's live capture and its full rewrite reserve.
+        if [ -f /ha-precopy ]; then pool_size=896M; fi
         if [ -f /restore-mode ] && [ "$1" = b ]; then pool_size=768M; fi
         if [ -f /benchmark-large ]; then pool_size=10G; fi
         lvcreate --type thin-pool -L "$pool_size" -n pool vg
+        # First use splits vg-pool into the pool alias and -tpool mapper.
+        # Establish that topology before comparing abort inventories.
+        if [ -f /ha-precopy ] && [ "$1" = b ]; then
+            lvcreate -y -V 4M -T vg/pool -n warmup
+            lvremove -fy vg/warmup
+        fi
         mkdir -m 700 /disk/srv-block
     else
         # Activate origins, respecting the skip flag on inactive thin parents.
@@ -504,8 +513,128 @@ EOF
             test ! -e /run/early-connect
             rm /run/drbdsetup ;;
         ha-claim-detached)
+            origin_lv $((16 << 20))
+            echo "/dev/vg/$lv" >/run/ha-db-source
+            origin_lv $((24 << 20))
+            echo "/dev/vg/$lv" >/run/ha-scratch-source
             origin_lv $((32 * 1024 * 1024))
+            # Select the source before the runner creates any replica LVs.
+            echo "/dev/vg/$lv" >/run/ha-archive-source
             dmsetup create ha-claim --readonly --noudevsync --table "0 8 linear /dev/vg/$lv 0" ;;
+        ha-disks-random|ha-disks-zero)
+            # Only detached disposable volumes receive raw writes. Unlike a
+            # zero write, discarding a Thin range removes its mappings.
+            read -r archive </run/ha-archive-source
+            read -r scratch </run/ha-scratch-source
+            test -b "$archive" && test -b "$scratch" || exit 1
+            input=/dev/urandom
+            if [ "$action" = ha-disks-zero ]; then
+                input=/dev/zero
+                device=$(readlink -f "$scratch")
+                mapping=${device#/dev/mapper/}
+                before=$(dmsetup status "$mapping" | awk '$3 == "thin" {print $4}')
+                # The detached test LV still carries its initial ext4 signature.
+                test -n "$before" && test "$(blockdev --getsize64 "$scratch")" = 25165824 || exit 1
+                /sbin/blkdiscard -f -o $((8 << 20)) -l $((4 << 20)) "$scratch"
+                after=$(dmsetup status "$mapping" | awk '$3 == "thin" {print $4}')
+                test -n "$before" && test -n "$after" || exit 1
+                test "$((before - after))" = 8192
+            else
+                dd if="$input" of="$scratch" bs=1M seek=8 count=4 conv=notrunc,fsync
+            fi
+            dd if="$input" of="$archive" bs=1M seek=12 count=4 conv=notrunc,fsync ;;
+        ha-break-index\ *)
+            index=$(echo /disk/data/jailer/.ha-v1/"${action#* }"/round-*.index)
+            test -s "$index"
+            : >"$index" ;;
+        ha-disks-verify\ *)
+            read -r archive </run/ha-archive-source
+            read -r db </run/ha-db-source
+            read -r scratch </run/ha-scratch-source
+            # Root first, then lexical volume order. Read through the Primary,
+            # never the backing LV or the runner's hash index.
+            (
+            set -- $action
+            resource=$2
+            shift 2
+            # The mounted filesystems can checkpoint metadata even after
+            # guest sync. Compare the retained cuts, not a later live view.
+            dbcut=$(lvs --noheadings -o lv_name,origin vg | awk -v origin="${db##*/}" '$2 == origin {print $1}')
+            test -n "$dbcut"
+            lvchange -K -ay "vg/$dbcut"
+            drbdsetup events2 --now "srv-$resource" >/run/ha-primary
+            volume=0
+            for src in /disk/data/.ha-round-*/0/disk/rootfs.img "$archive" "/dev/vg/$dbcut" "$scratch"; do
+                minor=$(awk -v v="$volume" '/^exists device / && index($0," volume:" v " ") {
+                    for (i=1;i<=NF;i++) if ($i ~ /^minor:/) print substr($i,7)}' /run/ha-primary)
+                test -b "/dev/drbd$minor"
+                # Readback must reach DRBD, not just the writer's page cache.
+                # Take the next baseline after cmp's own independent reads.
+                baseline=/run/ha-reads-$resource-$volume
+                previous=0
+                if [ -f "$baseline" ]; then read -r previous <"$baseline"; fi
+                read -r _ _ sectors _ <"/sys/block/drbd$minor/stat"
+                test "$((sectors - previous))" -ge "$1"
+                shift
+                cmp "$src" "/dev/drbd$minor"
+                awk '{print $3}' "/sys/block/drbd$minor/stat" >"$baseline"
+                volume=$((volume+1))
+            done
+            test "$volume" = 4
+            lvchange -K -an "vg/$dbcut"
+            cmp /disk/data/.ha-round-*/0/disk/rootfs.img /disk/data/instances/alpha/disk/rootfs.img || echo 'HA root changed after cut'
+            ) ;;
+        ha-round-allocate\ *|ha-round-resync\ *|ha-round-copy\ *|ha-round-lost\ *)
+            resource=${action#* }
+            dir=/disk/data/jailer/.ha-v1/$resource
+            case "${action%% *}" in
+                ha-round-allocate)
+                    timeout 60 sh -ec 'until grep -q "\"Pending\":\"allocate\"" "$1" 2>/dev/null; do sleep .02; done' sh "$dir/record.json" ;;
+                ha-round-resync)
+                    timeout 90 sh -ec 'until drbdsetup events2 --now "$1" 2>/dev/null | grep -q " volume:0 .*replication:SyncSource "; do sleep .03; done' sh "srv-$resource"
+                    drbdsetup peer-device-options "srv-$resource" 1 0 --c-plan-ahead=0 --resync-rate=128K ;;
+                ha-round-copy|ha-round-lost)
+                    timeout 150 sh -ec 'until [ -s "$1"/round-*.index ]; do sleep .03; done' sh "$dir"
+                    if [ "${action%% *}" = ha-round-lost ]; then
+                        # Stop only srv while its request is in flight. Let the
+                        # runner publish prepared before dropping the socket.
+                        kill -STOP "$daemon"
+                        grep -q '"Round":0' "$dir/copy-v1.json"
+                        timeout 90 sh -ec 'until grep -q "\"Round\":1," "$1"; do sleep .1; done' sh "$dir/copy-v1.json"
+                        test -s "$dir"/round-*.verified
+                        kill -9 "$daemon"
+                    else
+                        # The index is preallocated before snapshots. Wait for
+                        # real application writes, not just snapshot setup.
+                        minor=$(drbdsetup events2 --now "srv-$resource" | awk '
+                            /^exists device .* volume:0 / {for (i=1;i<=NF;i++) if ($i ~ /^minor:/) print substr($i,7)}')
+                        timeout 30 sh -ec 'while read -r _ _ _ _ _ _ sectors _ <"$1"; do
+                            [ "$sectors" -gt 0 ] && exit 0
+                            sleep .02
+                        done; exit 1' sh "/sys/block/drbd$minor/stat"
+                        test ! -e "$dir"/round-*.verified
+                    fi ;;
+            esac ;;
+        ha-round-interval\ *)
+            HA_INTERVAL_JOB="${action#* }" /front.test -test.v -test.run '^TestHARoundInterval$' ;;
+        ha-round-held\ *)
+            # Four verified thin replicas retain 20 MiB each for DRBD
+            # metadata and extent alignment, not the 152 MiB payload.
+            grep -Eq '"Replica":[[:space:]]*83886080[,}]' /disk/srv-block/ha-space-v1.json
+            grep -Fq "\"${action#* }\"" /disk/srv-block/ha-space-v1.json
+            if [ "$1" = a ]; then
+                grep -Fq "\"${action#* }\"" /disk/data/.host-locks/ha-space-v1.json
+            fi ;;
+        ha-round-clean)
+            capture_inventory >/run/ha-after
+            cmp /run/ha-before /run/ha-after || { cat /run/ha-before /run/ha-after; exit 1; }
+            # This isolated cluster runs a single job. Neither registry may
+            # retain any capacity after abort, even following SQLite rollback.
+            test "$(cat /disk/srv-block/ha-space-v1.json)" = '{}'
+            if [ "$1" = a ]; then
+                test "$(cat /disk/data/.host-locks/ha-space-v1.json)" = '{}'
+            fi
+            test -z "$(find /disk/data -maxdepth 1 -name '.ha-round-*')" ;;
         ha-claim-data\ *)
             # The cluster initramfs lacks ext4. Like a mount, a read-only
             # mapping keeps a kernel claim after the creating process exits.
@@ -806,9 +935,9 @@ EOF
             rm /run/drbdsetup ;;
         # Atomic SQLite snapshots including the WAL, not copies of a live DB.
         ha-snapshot) btrfs subvolume snapshot -r /disk/data /disk/pre-enable ;;
-        ha-snapshot-alpha|ha-snapshot-beta|ha-snapshot-connecting|ha-snapshot-owner)
+        ha-snapshot-alpha|ha-snapshot-beta|ha-snapshot-connecting|ha-snapshot-owner|ha-snapshot-pre-live|ha-snapshot-prepared|ha-snapshot-pre-sync)
             btrfs subvolume snapshot -r /disk/data "/disk/${action#ha-snapshot-}" ;;
-        ha-old-db|ha-current-db|ha-rollback-alpha|ha-rollback-beta|ha-rollback-owner|ha-rollback-pre-live|ha-rollback-reserved|ha-rollback-connecting)
+        ha-old-db|ha-current-db|ha-rollback-alpha|ha-rollback-beta|ha-rollback-owner|ha-rollback-pre-live|ha-rollback-reserved|ha-rollback-connecting|ha-rollback-prepared|ha-rollback-pre-sync)
             if [ "${action#ha-rollback-}" != "$action" ]; then
                 snapshot=/disk/${action#ha-rollback-}
                 if [ "$action" = ha-rollback-pre-live ]; then

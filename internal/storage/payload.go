@@ -197,7 +197,15 @@ func acquirePayload(ctx context.Context, dataDir string, gid int) (context.Conte
 		}
 		err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
-			return WithInheritedLock(ctx, f), func() { _ = f.Close() }, nil
+			release, err := loadPayloadHolds(ctx, dataDir)
+			if err != nil {
+				_ = f.Close()
+				return ctx, nil, err
+			}
+			return WithInheritedLock(ctx, f), func() {
+				release()
+				_ = f.Close()
+			}, nil
 		}
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
 			_ = f.Close()

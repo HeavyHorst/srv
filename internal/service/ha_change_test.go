@@ -34,7 +34,7 @@ type loseHAReserveReply struct{ gssh.Session }
 
 func (s loseHAReserveReply) Write(p []byte) (int, error) {
 	var result vmrunner.HAResult
-	if json.Unmarshal(p, &result) == nil && result.Step == "reserved" && result.PreCopy != nil {
+	if json.Unmarshal(p, &result) == nil && (result.Step == "reserved" && result.PreCopy != nil || result.Step == "disable-cancelled") {
 		return 0, errors.New("lost SSH reply")
 	}
 	return s.Session.Write(p)
@@ -57,7 +57,7 @@ func TestHACoordination(t *testing.T) {
 	storage.SnapshotSubvolume = func(_ context.Context, src, dst string, _ bool) error {
 		return os.CopyFS(dst, os.DirFS(src))
 	}
-	for _, fail := range []string{"", "old-peer", "old-local", "configure", "link", "link-last", "ready", "ready-last", "bootstrap", "copy", "standby", "collision", "precopy", "precopy-ssh", "precopy-stop"} {
+	for _, fail := range []string{"", "old-peer", "old-local", "configure", "link", "link-last", "ready", "ready-last", "bootstrap", "copy", "standby", "collision", "precopy", "precopy-ssh", "precopy-stop", "precopy-rollback", "precopy-legacy", "restore", "disable-cancel"} {
 		t.Run("failure-"+fail, func(t *testing.T) {
 			ctx := t.Context()
 			h := &config.HA{Data: [2]config.HANode{{Name: "a", NodeID: "id-a"}, {Name: "b", NodeID: "id-b"}}, Witness: config.HANode{Name: "w"}}
@@ -82,6 +82,7 @@ func TestHACoordination(t *testing.T) {
 			var lostReserve, lostAbort atomic.Bool
 			var peerAbort atomic.Pointer[string]
 			var backupBlocked atomic.Bool
+			var rejectRestore atomic.Pointer[string]
 			var effects atomic.Int32
 			var reconciles atomic.Int32
 			firstPlan, resume := make(chan struct{}), make(chan struct{})
@@ -96,6 +97,20 @@ func TestHACoordination(t *testing.T) {
 				legacy := fail == "old-peer" && node == 0 || fail == "old-local" && node == 1
 				cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
+					case "/vm/ha-round-v1":
+						var req vmrunner.HARoundRequest
+						if fail != "precopy-rollback" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Set.Nodes[node].Port != 7789+node || req.Job.PreCopy != nil && req.Job.PreCopy.AbortID != "" {
+							t.Error("unexpected recovered round", req)
+						}
+						step := map[string]string{"cleanup": "clean", "demote": "demoted", "down": "down", "purge": "purged"}[req.Action]
+						if step == "" || node != 1 && req.Action != "down" && req.Action != "purge" {
+							t.Error("non-teardown request after rollback", req.Action)
+						}
+						if step == "purged" {
+							purges.Add(1)
+						}
+						_ = json.NewEncoder(w).Encode(vmrunner.HAResult{RoundID: req.ID, RoundAction: req.Action, Set: req.Set, Step: step})
+						return
 					case "/vm/ha-inventory-v1":
 						_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", WitnessFirst: !legacy || upgraded.Load(), FreeBytes: 1 << 30, AllocationUnit: 4096, UsedMinors: []int{}, UsedPorts: []int{}, Resources: []vmrunner.HAResource{}})
 						return
@@ -141,9 +156,13 @@ func TestHACoordination(t *testing.T) {
 					}
 					applies.Add(1)
 					if q.PreCopy != nil {
-						step := map[string]string{"precopy-check": "checked", "precopy-reserve": "reserved", "precopy-abort": "aborted"}[q.Action]
+						step := map[string]string{"precopy-check": "checked", "precopy-reserve": "reserved", "precopy-abort": "aborted", "precopy-abort-check": "abort-checked"}[q.Action]
 						if node == 0 && !upgraded.Load() {
 							q.PreCopy = nil
+						} else if step == "abort-checked" && fail == "precopy-rollback" {
+							for i := range q.Set.Nodes {
+								q.Set.Nodes[i] = vmrunner.HAPlacement{Port: 7789 + i, Minors: []int{i}}
+							}
 						} else if node == 1 && step == "reserved" && fail == "precopy-stop" {
 							close(firstPlan)
 							select {
@@ -159,7 +178,7 @@ func TestHACoordination(t *testing.T) {
 								http.Error(w, "conflicting runner tombstone", 409)
 								return
 							}
-						} else if node == 1 && step == "aborted" && fail == "precopy" && !lostAbort.Swap(true) {
+						} else if node == 1 && step == "aborted" && (fail == "precopy" || fail == "precopy-rollback") && !lostAbort.Swap(true) {
 							q.PreCopy.AbortID = uuid.NewString()
 						}
 						_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: step, PreCopy: q.PreCopy})
@@ -190,6 +209,10 @@ func TestHACoordination(t *testing.T) {
 						}
 						if _, err := apps[0].cmdHATakeover(r.Context(), "ops", commandRequest{args: strings.Fields("ha takeover db --prepare --generation 1 --request-id " + uuid.NewString())}); err == nil || !strings.Contains(err.Error(), "conflicting HA operation") {
 							t.Error("reservation did not exclude takeover", err)
+						}
+						if prior := rejectRestore.Load(); q.Action == "restore" && prior != nil {
+							_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: "restore-rejected", BootID: "boot", RestoreID: q.OperationID, Previous: *prior, Rejection: "insufficient space"})
+							return
 						}
 					}
 					if q.Action == "switch-check" || q.Action == "takeover-check" {
@@ -233,10 +256,31 @@ func TestHACoordination(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if node == 0 && fail == "precopy-ssh" {
+				if node == 0 && fail == "precopy-legacy" {
+					testHAPeer(t, n, func(s gssh.Session) {
+						if s.RawCommand() != "ha-apply-v1" {
+							a.handleSession(s)
+							return
+						}
+						var legacy struct {
+							Request vmrunner.HARequest
+							Config  json.RawMessage
+						}
+						dec := json.NewDecoder(s)
+						dec.DisallowUnknownFields()
+						if err := dec.Decode(&legacy); err == nil || !strings.Contains(err.Error(), "unknown field") || legacy.Request.Action != "precopy-check" {
+							t.Errorf("expected unsupported preflight options: %v", err)
+						}
+						_ = s.Exit(1)
+					})
+				} else if node == 0 && (fail == "precopy-ssh" || fail == "disable-cancel") {
 					testHAPeer(t, n, func(s gssh.Session) { a.handleSession(loseHAReserveReply{s}) })
 				} else if node == 2 && strings.HasPrefix(fail, "precopy") {
 					testHAPeer(t, n, func(s gssh.Session) {
+						if s.RawCommand() == "ha-apply-v1" {
+							a.handleSession(s)
+							return
+						}
 						_ = json.NewEncoder(s).Encode(haObservation{Host: "w", ObservedAt: time.Now(), Version: "9.2.21", FreeMinors: 2, FreePorts: 1, Resources: []vmrunner.HAResource{}})
 						_ = s.Exit(0)
 					})
@@ -266,6 +310,20 @@ func TestHACoordination(t *testing.T) {
 					return err
 				}
 				prepare := "ha enable db --to a --pre-copy --request-id " + id
+				if fail == "precopy-legacy" {
+					for _, option := range []string{"--sync-interval 5s", "--max-downtime 2s"} {
+						if err := run(strings.Replace(prepare, "--request-id", option+" --request-id", 1)); err == nil {
+							t.Fatal("legacy peer accepted", option)
+						}
+						if _, err := a.store.HAOperation(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+							t.Fatal("reserved before checking options", err)
+						}
+					}
+					if applies.Load() != 2 {
+						t.Fatal("expected only local checks", applies.Load())
+					}
+					return
+				}
 				if err := run(prepare); err == nil || applies.Load() != 2 {
 					t.Fatal("expected two checks and a legacy peer", err, applies.Load())
 				}
@@ -275,6 +333,43 @@ func TestHACoordination(t *testing.T) {
 					}
 				}
 				upgraded.Store(true)
+				if fail == "precopy-rollback" {
+					if err := run(prepare); err != nil {
+						t.Fatal(err)
+					}
+					// Only the runners remember the targets. Restore the source to
+					// before sync and the peer to before the reservation itself.
+					peer := apps[0]
+					job, err := peer.store.HAForName(ctx, inst.Name)
+					var binding haBinding
+					if err != nil || json.Unmarshal([]byte(job.Payload), &binding) != nil {
+						t.Fatal(job, err)
+					}
+					peer.store = newServiceTestStoreAt(t, filepath.Join(t.TempDir(), "empty.db"))
+					binding.Request.Action = "precopy-reserve"
+					for _, action := range []string{"probe", "reserve", "allocate", "configure", "link", "ready", "synced", "check"} {
+						binding.Round = &vmrunner.HARoundRequest{Action: action, ID: uuid.NewString(), Set: binding.Request.Set}
+						if _, err := peer.applyPeerHA(ctx, binding); err == nil || !strings.Contains(err.Error(), "missing HA peer reservation") {
+							t.Fatal(action, err)
+						}
+					}
+					abort := "ha abort " + id + " --round 0 --request-id " + uuid.NewString()
+					for i, wantPurges := range []int32{3, 6, 6} {
+						if err := a.store.InterruptHA(ctx); err != nil {
+							t.Fatal(err)
+						}
+						if err := run(abort); (err != nil) != (i == 0) || !lostAbort.Load() || purges.Load() != wantPurges {
+							t.Fatal(i, err, purges.Load())
+						}
+						if op, err := a.store.HAOperation(ctx, id); err != nil || op.RoundData != "" || (op.Step == "aborted") != (i > 0) {
+							t.Fatal(op, err)
+						}
+						if _, err := peer.store.HAOperation(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+							t.Fatal("recreated peer reservation", err)
+						}
+					}
+					return
+				}
 				if fail == "precopy-stop" {
 					defer close(resume)
 					finished := make(chan error, 1)
@@ -440,6 +535,27 @@ func TestHACoordination(t *testing.T) {
 			}
 			args := strings.Fields("ha enable db --to a --request-id " + id)
 			op, err := a.changeHA(ctx, "ops", args)
+			if fail == "restore" || fail == "disable-cancel" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fail == "disable-cancel" {
+					rejectRestore.Store(&id)
+				}
+				disable := strings.Fields("ha disable db --pool local --generation 1 --request-id " + uuid.NewString())
+				for range 2 {
+					if _, err := a.changeHA(ctx, "ops", disable); err == nil {
+						t.Fatal("uncertain disable reported success")
+					}
+				}
+				if current, err := a.store.HAForName(ctx, inst.Name); err != nil || current.Step != "returning" || current.Phase != "recovery_required" || effects.Load() != 1 {
+					t.Fatal(current, err, effects.Load())
+				}
+				if peer, err := apps[0].store.HAForName(ctx, inst.Name); err != nil || (peer.ID == id) != (fail == "disable-cancel") {
+					t.Fatal(peer, err)
+				}
+				return
+			}
 			if strings.HasPrefix(fail, "old-") {
 				if err == nil || !strings.Contains(err.Error(), "lacks witness-first initialization") || applies.Load() != 0 {
 					t.Fatal("legacy runner not rejected before apply", err, applies.Load())
@@ -630,6 +746,20 @@ func TestHACoordination(t *testing.T) {
 			if _, err := db.ExecContext(ctx, `UPDATE ha_operations SET payload=json_set(payload,'$.backup',?) WHERE id=?`, inherited, op.ID); err != nil {
 				t.Fatal(err)
 			}
+			prior := op.ID
+			rejectRestore.Store(&prior)
+			disable := strings.Fields("ha disable db --pool local --generation 1 --request-id " + uuid.NewString())
+			for range 2 {
+				if failed, err := a.changeHA(ctx, "ops", disable); err == nil || failed.Phase != "failed" {
+					t.Fatal("expected rejected restore", failed, err)
+				}
+			}
+			for _, app := range apps[:2] {
+				if current, err := app.store.HAForName(ctx, inst.Name); err != nil || current.ID != prior || current.Phase != "completed" {
+					t.Fatal("reservation not released", current, err)
+				}
+			}
+			rejectRestore.Store(nil)
 			op, err = a.changeHA(ctx, "ops", strings.Fields("ha disable db --pool local --generation 1 --request-id "+uuid.NewString()))
 			if err != nil || op.Step != "retired" {
 				t.Fatal(op, err)

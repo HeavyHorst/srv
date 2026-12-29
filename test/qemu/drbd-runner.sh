@@ -46,6 +46,10 @@ mount -t btrfs /dev/$state /disk
 mkdir -p /disk/instances /disk/jailer
 mount --bind /disk/jailer /jailer
 if [ "$node" != witness ]; then
+    chmod 755 / /disk
+    mkdir -p /disk/.host-locks
+    touch /disk/.host-locks/payload.lock
+    chmod 660 /disk/.host-locks/payload.lock
     # The original Thin and Thick disks still need their local claims when
     # disable restores them after a cold boot. Never synthesize new claims.
     mkdir -p /disk/instances/demo /disk/srv-block /var/lib/srv-block

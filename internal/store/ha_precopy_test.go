@@ -22,7 +22,7 @@ func testHAPreCopy() (HAOperation, model.Instance) {
 }
 
 // Each host can lose its last SQLite updates independently. The only safe
-// convergence before a data path exists is an explicit abort, peer first.
+// convergence after an interruption is an explicit abort, peer first.
 func TestHAPreCopyStateMachine(t *testing.T) {
 	limit, opts := lifecycle.Profile(t, 30, 2, 6)
 	hegel.Test(t, func(t *hegel.T) {
@@ -174,6 +174,9 @@ func TestHAPreCopyAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	op.Phase = "running"
+	if got, err := peer.BeginHARound(ctx, op, uuid.NewString(), op.Actor, 0); err == nil || got != op {
+		t.Fatal("standby admitted a round", got, err)
+	}
 	if err := peer.ReleaseHAPreCopyStandby(ctx, op); err != nil {
 		t.Fatal(err)
 	}
@@ -308,6 +311,14 @@ func TestHAPreCopyDisable(t *testing.T) {
 	}
 	if _, _, err := s.BeginHATransition(ctx, prev, uuid.NewString(), "ops", "switch"); err == nil {
 		t.Fatal("switched while preparing")
+	}
+	if err := s.SetHAPreCopyPhase(ctx, op, "running"); err != nil {
+		t.Fatal(err)
+	}
+	running := op
+	running.Phase = "running"
+	if got, err := s.BeginHARound(ctx, running, uuid.NewString(), op.Actor, 0); err == nil || got != running {
+		t.Fatal("disable admitted a round", got, err)
 	}
 	if err := s.InterruptHA(ctx); err != nil {
 		t.Fatal(err)

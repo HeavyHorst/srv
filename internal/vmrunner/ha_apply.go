@@ -38,6 +38,7 @@ func (s *Server) ServeHAWitness(ctx context.Context, path, group string) error {
 	defer os.Remove(path)
 	mux := http.NewServeMux()
 	mux.HandleFunc(haApplyEndpoint, s.handleHAApply)
+	mux.HandleFunc(haRoundEndpoint, s.handleHARound)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
 	defer stop()
@@ -88,6 +89,7 @@ type haRecord struct {
 	LivePrevious                  string             `json:",omitempty"`
 	LiveReservation               *HALiveReservation `json:",omitempty"`
 	LiveStopped                   bool               `json:",omitempty"`
+	RoundTarget                   *haTargetState     `json:",omitempty"`
 }
 
 func (r haRecord) result() HAResult {
@@ -187,6 +189,27 @@ func (r haRecord) write(dir string) error {
 	return atomicColdJSON(filepath.Join(dir, "record.json"), r, 0600)
 }
 
+// publishLocked installs the first record under the HA root lock. Every entry
+// in the root must be readable, so even abandoned staging dirs belong outside it.
+func (r haRecord) publishLocked(dir string) error {
+	root := filepath.Dir(dir)
+	parent := filepath.Dir(root)
+	stage, err := os.MkdirTemp(parent, ".ha-stage-*")
+	if err != nil {
+		return err
+	}
+	// write syncs both record.json and its containing directory.
+	if err := r.write(stage); err != nil {
+		os.RemoveAll(stage)
+		return err
+	}
+	if err := unix.Renameat2(unix.AT_FDCWD, stage, unix.AT_FDCWD, dir, unix.RENAME_NOREPLACE); err != nil {
+		os.RemoveAll(stage)
+		return err
+	}
+	return errors.Join(syncDirectory(root), syncDirectory(parent))
+}
+
 func lockHADir(ctx context.Context, dir string) (*os.File, error) {
 	f, err := storage.OpenNoSymlinks(dir, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
@@ -201,22 +224,37 @@ func lockHADir(ctx context.Context, dir string) (*os.File, error) {
 
 // Only assignment of shared numbers is serialized across VMs. The resource
 // lock stays with commands so a helper restart cannot overtake an old child.
-func (s *Server) reserveHA(ctx context.Context, node int, q HARequest, dir string) (HAResult, error) {
+func (s *Server) lockHARoot(ctx context.Context) (*os.File, error) {
 	root := s.haRoot()
 	if err := os.MkdirAll(root, 0700); err != nil {
-		return HAResult{}, err
+		return nil, err
 	}
 	if err := checkBlockOwner(root, unix.S_IFDIR); err != nil {
-		return HAResult{}, err
+		return nil, err
 	}
 	if err := syncDirectory(filepath.Dir(root)); err != nil {
-		return HAResult{}, err
+		return nil, err
 	}
-	lock, err := lockHADir(ctx, root)
+	return lockHADir(ctx, root)
+}
+
+func (s *Server) reserveHA(ctx context.Context, node int, q HARequest, dir string) (HAResult, error) {
+	lock, err := s.lockHARoot(ctx)
 	if err != nil {
 		return HAResult{}, err
 	}
 	defer lock.Close()
+	result, err := s.reserveHALocked(ctx, node, q, dir, nil)
+	if err == nil && node != 2 {
+		err = s.changeRoundSpace(ctx, node, q, false)
+	}
+	return result, err
+}
+
+var reserveHAPlacement = haReserve
+
+func (s *Server) reserveHALocked(ctx context.Context, node int, q HARequest, dir string, target *haTargetState) (HAResult, error) {
+	root := s.haRoot()
 	if q.OperationID != q.Set.RequestID {
 		return HAResult{}, errors.New("wrong reservation request")
 	}
@@ -231,8 +269,11 @@ func (s *Server) reserveHA(ctx context.Context, node int, q HARequest, dir strin
 			return HAResult{}, err
 		}
 		if e.Name() == q.Set.ResourceID {
+			if target != nil && q.Set.Nodes[node].Port != 0 && !reflect.DeepEqual(q.Set.Nodes[node], r.Request.Set.Nodes[node]) {
+				return HAResult{}, errors.New("conflicting HA target placement")
+			}
 			q.Set.Nodes[node] = r.Request.Set.Nodes[node]
-			if r.Step != "reserved" || r.Pending != "" || !reflect.DeepEqual(q, r.Request) {
+			if r.Step != "reserved" || r.Pending != "" || !reflect.DeepEqual(target, r.RoundTarget) || !reflect.DeepEqual(q, r.Request) {
 				return HAResult{}, errors.New("HA reservation conflict")
 			}
 			if err := syncDirectory(dir); err != nil {
@@ -247,7 +288,10 @@ func (s *Server) reserveHA(ctx context.Context, node int, q HARequest, dir strin
 			others = append(others, r.Request.Set)
 		}
 	}
-	p, err := haReserve(ctx, s.config.HA, node, q.Set, others)
+	if target != nil && q.Set.Nodes[node].Port != 0 {
+		return HAResult{}, errors.New("missing HA target placement journal")
+	}
+	p, err := reserveHAPlacement(ctx, s.config.HA, node, q.Set, others)
 	if err != nil {
 		return HAResult{}, err
 	}
@@ -256,19 +300,16 @@ func (s *Server) reserveHA(ctx context.Context, node int, q HARequest, dir strin
 	if err != nil {
 		return HAResult{}, err
 	}
-	r := haRecord{Request: q, Step: "reserved", BootID: boot}
-	if node != 2 {
+	r := haRecord{Request: q, Step: "reserved", BootID: boot, RoundTarget: target}
+	if node != 2 && target == nil {
 		if err := s.bindHAFence(ctx, q.fence(), &r); err != nil {
 			return HAResult{}, err
 		}
 	}
-	if err := os.Mkdir(dir, 0700); err != nil {
+	if err := r.publishLocked(dir); err != nil {
 		return HAResult{}, err
 	}
-	if err := r.write(dir); err != nil {
-		return HAResult{}, err
-	}
-	return r.result(), syncDirectory(root)
+	return r.result(), nil
 }
 
 func (q HARequest) fence() haStartFence {
@@ -626,6 +667,9 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 	if err != nil {
 		return HAResult{}, err
 	}
+	if r.RoundTarget != nil {
+		return HAResult{}, errors.New("HA pre-copy target is not a committed replica")
+	}
 	// Inspect the durable intent under the same resource lock as capture,
 	// before replay, journal writes or device commands. Fenced takeover
 	// does not depend on backup recovery.
@@ -764,11 +808,32 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 		}
 		r.TakeoverRechecked = false
 	}
-	r.Request, r.Pending, r.BootID = q, q.Action, boot
-	if err := r.write(dir); err != nil {
-		return HAResult{}, err
+	begin := func() error {
+		r.Request, r.Pending, r.BootID = q, q.Action, boot
+		return r.write(dir)
 	}
-	if err := s.executeHA(ctx, &r, d); err != nil {
+	if q.Action == "restore" {
+		if err := d.synced(ctx); err != nil {
+			return HAResult{}, err
+		}
+		digest, e := s.haTransfer(ctx, q, d.synced, begin)
+		// Even a failed journal write is ambiguous. Only attest rejection
+		// while the original owner receipt is still untouched.
+		if e != nil && r.Pending == "" {
+			return HAResult{Set: q.Set, Step: "restore-rejected", BootID: boot, Previous: r.Request.OperationID, RestoreID: q.OperationID, Rejection: e.Error()}, nil
+		}
+		if e != nil {
+			return HAResult{}, fmt.Errorf("HA restore: %w", e)
+		}
+		r.Digest = digest
+		err = d.synced(ctx)
+	} else {
+		if err := begin(); err != nil {
+			return HAResult{}, err
+		}
+		err = s.executeHA(ctx, &r, d)
+	}
+	if err != nil {
 		return HAResult{}, fmt.Errorf("HA %s: %w", q.Action, err)
 	}
 	r.Pending, r.Step = "", next
@@ -783,8 +848,19 @@ func (s *Server) executeHA(ctx context.Context, r *haRecord, d haDRBD) error {
 	switch q.Action {
 	case "allocate":
 		if d.node != 2 {
+			registry := blockRegistry{blockDir, loadBlockState}
 			for i := range q.Set.Sizes {
-				lv, err := haAllocateLV(ctx, d.h.Data[d.node].Pool, q.Set, i)
+				var beforeCreate func(string) error
+				if t := r.RoundTarget; t != nil {
+					beforeCreate = func(target string) error {
+						if t.Pool != "" && t.Pool != target {
+							return errors.New("HA target pool changed")
+						}
+						t.Pool, t.Attempted = target, i+1
+						return r.write(d.dir)
+					}
+				}
+				lv, err := registry.allocateReplicaWithIntent(ctx, d.h.Data[d.node].Pool, q.Set, i, beforeCreate)
 				if err != nil {
 					return err
 				}
@@ -804,17 +880,23 @@ func (s *Server) executeHA(ctx context.Context, r *haRecord, d haDRBD) error {
 		return d.bootstrap(ctx)
 	case "synced":
 		return haWait(ctx, 24*time.Hour, d.synced)
-	case "copy", "restore":
+	case "copy":
 		if err := d.synced(ctx); err != nil {
 			return err
 		}
-		digest, err := s.haTransfer(ctx, q, d.synced, q.Action == "restore")
+		digest, err := s.haTransfer(ctx, q, d.synced, nil)
 		if err != nil {
 			return err
 		}
 		r.Digest = digest
 		return d.synced(ctx)
-	case "standby", "owned", "recover-standby":
+	case "standby", "owned":
+		if err := d.synced(ctx); err != nil || d.node == 2 {
+			return err
+		}
+		// The verified full write has reached both replicas.
+		return s.changeRoundSpace(ctx, d.node, q, true)
+	case "recover-standby":
 		return d.synced(ctx)
 	case "release":
 		if err := d.demote(ctx); err != nil {

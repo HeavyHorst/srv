@@ -87,6 +87,9 @@ type instanceLockEntry struct {
 	stops          map[string]int
 	workInstanceID string
 	abortWork      context.CancelFunc
+	syncJob        string
+	syncID         string
+	syncRound      int64
 }
 
 type commandResult struct {
@@ -740,6 +743,7 @@ func (a *App) Run(ctx context.Context) error {
 		g.Go(func() error { return a.runMetrics(groupCtx) })
 	}
 	if a.cfg.HA != nil {
+		g.Go(func() error { return a.watchHARounds(groupCtx) })
 		g.Go(func() error {
 			a.watchHABackups(groupCtx, offsite.StoresPath)
 			return nil
@@ -1175,7 +1179,7 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 	switch args[0] {
 	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "migrate", "project-template":
 	case "ha":
-		if len(args) < 2 || (args[1] != "enable" && args[1] != "disable" && args[1] != "purge" && args[1] != "switch" && args[1] != "recover" && args[1] != "takeover" && args[1] != "rejoin") {
+		if len(args) < 2 || (args[1] != "sync" && args[1] != "abort" && args[1] != "enable" && args[1] != "disable" && args[1] != "purge" && args[1] != "switch" && args[1] != "recover" && args[1] != "takeover" && args[1] != "rejoin") {
 			return func() {}
 		}
 	case "orb":
@@ -3117,10 +3121,10 @@ func (a *App) cmdHelp(actor model.Actor, topic []string, format outputFormat) (c
 				{"ha plan NAME --to HOST", "Check HA storage and placement on all three nodes without reserving resources."},
 				{"ha enable NAME --to HOST --request-id ID", "Provision synchronized DRBD replicas for a stopped VM."},
 				{"ha plan NAME --to HOST --pre-copy", "Check a running VM and estimate disk I/O without reserving resources."},
-				{"ha enable NAME --to HOST --pre-copy --request-id ID", "Reserve a running VM for HA preparation without copying data."},
+				{"ha enable NAME --to HOST --pre-copy [--sync-interval DURATION] [--max-downtime DURATION] --request-id ID", "Reserve a running VM. Sync manually or schedule live copies without switching owners."},
 				{"ha disable NAME --pool local --generation N --pre-copy --request-id ID", "Reserve a running HA owner for local preparation without copying data."},
-				{"ha abort JOB --round 0 --request-id ID", "Release the matching preparation on both hosts. Keep the current source."},
-				{"ha sync|commit JOB --round 0 --request-id ID", "Blocked until the HA pre-copy data path is available. Does not stop the guest."},
+				{"ha abort JOB --round N --request-id ID", "Remove prepared replicas and release reservations. Keep the current source."},
+				{"ha sync JOB --round N --request-id ID", "Verify the next enable round. N is the last confirmed round, initially zero. Commit and disable sync remain blocked."},
 				{"ha switch NAME --to HOST --generation N --request-id ID", "Release a synchronized VM to its peer, preserving its running or stopped state."},
 				{"ha recover NAME --generation N --request-id ID", "Reconcile a stopped HA owner with its standby and witness after reboot."},
 				{"ha rejoin --inventory", "List every local HA binding before powering on a fenced host."},

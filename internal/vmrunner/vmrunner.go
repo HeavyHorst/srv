@@ -464,6 +464,7 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("POST /vm/drain", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 		return mux
 	}
+	mux.HandleFunc(haRoundEndpoint, s.handleHARound)
 	mux.HandleFunc("/vm/start", s.handleStart)
 	mux.HandleFunc("/vm/start-v2", s.handleStart)
 	mux.HandleFunc("/vm/start-state-v1", s.handleStart)

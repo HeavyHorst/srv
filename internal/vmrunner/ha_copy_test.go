@@ -6,11 +6,13 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"srv/internal/diskhash"
+	"srv/internal/storage"
 	"srv/internal/transfer"
 )
 
@@ -60,6 +62,104 @@ func haCopyFiles(t *testing.T, layout []diskhash.Disk, pool string) []haCopyFile
 		disks[i] = haCopyFile{file: f, pool: pool}
 	}
 	return disks
+}
+
+func TestHACopyRestorePayload(t *testing.T) {
+	data := t.TempDir()
+	s := &Server{config: ServerConfig{InstancesDir: filepath.Join(data, "instances")}}
+	old := storage.AcquirePayload
+	t.Cleanup(func() { storage.AcquirePayload = old })
+	var acquired, released int
+	storage.AcquirePayload = func(ctx context.Context, dir string) (context.Context, func(), error) {
+		if dir != data {
+			t.Fatal("wrong payload directory", dir)
+		}
+		if leave, err := s.receives.Reserve(storage.Cutover{}); err == nil {
+			leave()
+			t.Fatal("restore queued without admission")
+		}
+		acquired++
+		return ctx, func() { released++ }, nil
+	}
+	for _, begin := range []func() error{nil, func() error { t.Fatal("intent before pin"); return nil }} {
+		// The missing image fails the first pin, before opening any devices.
+		if _, err := s.haTransfer(t.Context(), haCopyFixture(), nil, begin); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if begin == nil && acquired != 0 {
+			t.Fatal("read-only pin took payload lock")
+		}
+	}
+	if acquired != 1 || released != 1 {
+		t.Fatalf("acquired=%d released=%d", acquired, released)
+	}
+	leave, err := s.receives.Reserve(storage.Cutover{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leave()
+}
+
+func TestHACopyRestoreReservation(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("real payload lock requires trusted root-owned ancestors")
+	}
+	data, err := os.MkdirTemp("/root", "srv-ha-restore-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(data) })
+	path := storage.DiskReservationPath(data)
+	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(filepath.Dir(path), "payload.lock")
+	if err := os.WriteFile(lock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lock, 0660); err != nil {
+		t.Fatal(err)
+	}
+	const size = 128 << 20
+	layout := []diskhash.Disk{{Role: "root", Size: size, Span: size}, {Role: "data", Size: size, Span: size}}
+	local, primary := haCopyFiles(t, layout, ""), haCopyFiles(t, layout, "primary")
+	id, err := storage.DiskSpaceID(local[0].file.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	free, err := storage.AvailableDiskSpace(local[0].file.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if free < storage.DiskRuntimeFloorBytes+3*size {
+		t.Skip("insufficient temporary space")
+	}
+	// Each image fits by itself, but the reservation leaves less than two.
+	jobs := storage.DiskReservations{"other": {id: free - storage.DiskRuntimeFloorBytes - 3*size/2}}
+	if err := atomicColdJSON(path, jobs, 0644); err != nil {
+		t.Fatal(err)
+	}
+	firstIO := errors.New("first transfer grant")
+	intents := 0
+	restore := func() error {
+		ctx, unlock, err := storage.AcquirePayload(t.Context(), data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		ctx = transfer.WithGrant(ctx, func(context.Context, transfer.Request) error { return firstIO }, "ha")
+		_, err = haCopyPinned(ctx, layout, local, primary, func(context.Context) error { return nil }, func() error { intents++; return nil })
+		return err
+	}
+	if err := restore(); err == nil || !strings.Contains(err.Error(), "insufficient available disk space") || intents != 0 {
+		t.Fatal("restore ignored competing HA reservation", err)
+	}
+	if err := atomicColdJSON(path, storage.DiskReservations{}, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := restore(); !errors.Is(err, firstIO) || intents != 1 {
+		t.Fatal("restore blocked after reservation release", err)
+	}
 }
 
 func TestHACopyRoundTrip(t *testing.T) {
@@ -137,9 +237,35 @@ func TestHACopyRechecksBackingBeforeIO(t *testing.T) {
 			t.Fatal("transfer started before checking the entire pinned set")
 			return nil
 		}, "ha")
-		digest, err := haCopyPinned(ctx, layout, local, primary, synced, reverse)
+		var begin func() error
+		if reverse {
+			begin = func() error { t.Fatal("intent before backing check"); return nil }
+		}
+		digest, err := haCopyPinned(ctx, layout, local, primary, synced, begin)
 		if digest != "" || err == nil || !strings.Contains(err.Error(), "UUID changed") {
 			t.Fatalf("reverse=%v digest=%q err=%v", reverse, digest, err)
+		}
+	}
+}
+
+func TestHACopyRestoreIntent(t *testing.T) {
+	layout := []diskhash.Disk{{Role: "root", Size: 512, Span: 512}}
+	primary, local := haCopyFiles(t, layout, "primary"), haCopyFiles(t, layout, "local")
+	journalErr := errors.New("journal sync failed")
+	for _, failure := range []error{journalErr, nil} {
+		started := false
+		ctx := transfer.WithGrant(t.Context(), func(context.Context, transfer.Request) error {
+			if !started || failure != nil {
+				t.Fatal("I/O without durable restore intent")
+			}
+			return nil
+		}, "ha")
+		_, err := haCopyPinned(ctx, layout, local, primary, func(context.Context) error { return nil }, func() error {
+			started = true
+			return failure
+		})
+		if !started || !errors.Is(err, failure) {
+			t.Fatal(started, err)
 		}
 	}
 }

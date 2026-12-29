@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,37 @@ import (
 	"srv/test/qemu/hacopy"
 	"tailscale.com/tsnet"
 )
+
+func TestHARoundInterval(t *testing.T) {
+	job := os.Getenv("HA_INTERVAL_JOB")
+	if job == "" {
+		t.Skip("HA host only")
+	}
+	db, err := sql.Open("sqlite", "file:/disk/data/state/app.db?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Use both durable receipts on the source clock. Two slow copies can
+	// finish eight seconds apart even when the scheduler never waited.
+	var confirmed, started time.Time
+	for i, dst := range []*time.Time{&confirmed, &started} {
+		var raw string
+		err := db.QueryRow(`SELECT json_extract(round_data, ?) FROM ha_operations
+			WHERE previous_id=? AND action='precopy-sync' AND phase='completed' AND round=?`,
+			[]string{"$.Confirmed", "$.Started"}[i], job, i+1).Scan(&raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		*dst, err = time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gap := started.Sub(confirmed); gap < 8*time.Second {
+		t.Fatalf("second copy started %s after confirmation, want at least 8s", gap)
+	}
+}
 
 func TestHALiveBackupReservation(t *testing.T) {
 	storeID := os.Getenv("HA_BACKUP_STORE")
@@ -844,7 +876,11 @@ func TestHAClient(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		limit := 3 * time.Minute
+		if strings.HasPrefix(strings.TrimPrefix(command, "--json "), "ha sync ") {
+			limit = 10 * time.Minute
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
 		defer cancel()
 		addr := host + ".srv.test:22"
 		node, user := client, "admin"

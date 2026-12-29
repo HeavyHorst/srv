@@ -20,16 +20,17 @@ import (
 // The journal caller holds the resource lock and supplies a validated set
 // and local allocation receipts. No path comes from the remote request.
 type haDRBD struct {
-	h       *config.HA
-	node    int
-	set     HASet
-	lvs     []haLV
-	dir     string
-	live    bool
-	stopped bool
-	guest   *startReceipt
-	drives  ramDrives
-	backup  *haBackupIntent
+	h              *config.HA
+	node           int
+	set            HASet
+	lvs            []haLV
+	dir            string
+	live           bool
+	stopped        bool
+	guest          *startReceipt
+	drives         ramDrives
+	backup         *haBackupIntent
+	beforeActivate func() error
 }
 
 func (d haDRBD) name() string { return "srv-" + d.set.ResourceID }
@@ -255,6 +256,11 @@ func (d haDRBD) attach(ctx context.Context, initialize bool, activate func(conte
 		var st, current unix.Stat_t
 		if unix.Fstat(int(pin.Fd()), &st) != nil || unix.Stat(d.lvs[i].Path, &current) != nil || current.Mode&unix.S_IFMT != unix.S_IFBLK || current.Rdev != st.Rdev {
 			return errors.New("DRBD backing changed before attach")
+		}
+	}
+	if d.beforeActivate != nil {
+		if err := d.beforeActivate(); err != nil {
+			return err
 		}
 	}
 	return activate(ctx)

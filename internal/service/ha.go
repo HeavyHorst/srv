@@ -323,7 +323,7 @@ func (r haReport) text() string {
 			}
 		}
 		if r.PreCopy {
-			fmt.Fprintf(&b, "Pre-copy reservation only. Local I/O limit: %s. DRBD sync limit: %s.\n", r.LocalIO, r.Replication)
+			fmt.Fprintf(&b, "Pre-copy plan. Local I/O limit: %s. DRBD sync limit: %s.\n", r.LocalIO, r.Replication)
 		}
 	}
 	fmt.Fprintf(&b, "Witness: %s\n", r.Witness)

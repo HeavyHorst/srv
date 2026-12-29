@@ -413,6 +413,9 @@ func blockLocked(ctx context.Context, q BlockRequest) (BlockVolume, io.ReadClose
 		if err != nil {
 			return b, nil, err
 		}
+		if err := admitPoolSpace(ctx, blockDir, target, q.SizeBytes); err != nil {
+			return b, nil, err
+		}
 		c := blockClaim{Target: target}
 		return b, nil, c.rootCapacity(ctx, q.SizeBytes)
 	}
@@ -430,10 +433,17 @@ type blockRegistry struct {
 func (r blockRegistry) apply(ctx context.Context, q BlockRequest) (BlockVolume, io.ReadCloser, error) {
 	var b BlockVolume
 	var pin *os.File
+	var write thinWrite
+	defer write.close()
 	policy := q.Action != "cancel" && !(q.Action == "release" && q.Block.Device != "" && q.OperationID == "")
 	err := r.withLock(ctx, unix.LOCK_EX, policy, func(locked context.Context, p blockPolicy, claims blockClaims) error {
 		var err error
 		b, pin, err = claims.apply(locked, p, q, filepath.Join(r.dir, "claims.json"))
+		if err == nil && pin != nil && (q.Action == "check" || q.Action == "grow") {
+			// e2fsck and resize2fs can rewrite existing mappings, even on
+			// a retry where lvextend is already committed.
+			err = write.begin(locked, r.dir, claims[b.Token])
+		}
 		return err
 	})
 	if err != nil {
@@ -446,9 +456,9 @@ func (r blockRegistry) apply(ctx context.Context, q BlockRequest) (BlockVolume, 
 		return b, nil, nil
 	}
 	if q.Action == "check" || q.Action == "grow" {
-		// Only the VM lock and verified device may outlive the runner here.
+		// Keep the write lease, not the global registry, in child tools.
 		defer pin.Close()
-		return b, nil, rootFilesystem(ctx, pin, q.Action == "grow")
+		return b, nil, rootFilesystem(storage.WithInheritedLock(ctx, write.lock), pin, q.Action == "grow")
 	}
 	// Both offline copies and pinned snapshots read the claimed pool.
 	return b, struct {
@@ -557,6 +567,17 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 		if q.Action == "grow" {
 			if err := checkHAPoolFence(filepath.Dir(registry), c.Target); err != nil {
 				return empty, nil, err
+			}
+			// Match the later filesystem write lease before dropping refs or
+			// extending the LV. Thin roots can be rewritten in full on retry.
+			allocated := c.Block.SizeBytes
+			if rootID(q.ID) && strings.Contains(c.Target, "/") {
+				allocated = 0
+			}
+			if q.SizeBytes > allocated {
+				if err := admitPoolSpace(ctx, filepath.Dir(registry), c.Target, q.SizeBytes-allocated); err != nil {
+					return empty, nil, err
+				}
 			}
 		}
 		if c.SnapshotToken != "" {
@@ -691,6 +712,9 @@ func (claims blockClaims) provision(ctx context.Context, p blockPolicy, q BlockR
 	}
 	if lv {
 		if err := checkHAPoolFence(filepath.Dir(registry), target); err != nil {
+			return empty, err
+		}
+		if err := admitPoolSpace(ctx, filepath.Dir(registry), target, q.SizeBytes); err != nil {
 			return empty, err
 		}
 		// A missing pool must not create an intent that needs that same

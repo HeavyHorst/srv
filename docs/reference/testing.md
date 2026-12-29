@@ -190,9 +190,19 @@ on A and again after switching to B. Expect `PASS ha-cluster reverse precopy`.
 `HA-PRECOPY` reports logical bytes written, not bytes scanned or network
 traffic. Neither pilot publishes the targets or boots them.
 
-The reverse case also exercises the SSH reservation commands before the pilot.
-A busy detached thin LV must block both plan and enable. Stop and SIGKILL
-during disable must leave the start fence in place until an explicit abort.
+Before the reverse pilot, the same case exercises live enable over SSH.
+A busy detached thick LV must block both plan and enable. The test interrupts
+allocation on each data host, initial resync and copy, drops a prepared reply,
+and restores older SQLite state on either host. Each abort must preserve the
+guest start receipt, restore the original LV inventory and release both pool
+reservations and the source filesystem reservation. The scheduled case checks
+the job key in each registry and measures the eight-second minimum pause from
+the first confirmation to the second copy start on the source clock.
+Manual rounds compare the
+Primary with the retained root and database cuts and two detached volumes,
+including a Thin discard. DRBD sector counters must cover the verified bytes.
+Stop and SIGKILL during disable must leave the start fence in place until an
+explicit abort.
 The stopped A→B takeover case interrupts a disable preparation on A. Check
 that the returning host reports `recovery_required` before rejoin and
 `aborted` afterwards.

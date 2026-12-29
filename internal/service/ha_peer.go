@@ -20,12 +20,15 @@ import (
 func (a *App) callHA(ctx context.Context, node int, b haBinding) (vmrunner.HAResult, error) {
 	h := a.cfg.HA
 	if node != 2 && h.Data[node].Name == a.cfg.Hostname {
+		if b.Round != nil {
+			return b.applyRound(ctx, vmrunner.NewClient(a.cfg.VMRunnerSocketPath))
+		}
 		return vmrunner.NewClient(a.cfg.VMRunnerSocketPath).ApplyHA(ctx, b.Request)
 	}
 	peer := h.Witness
 	b.Backup = ""
 	if node == 2 {
-		b = haBinding{LiveRejoin: b.LiveRejoin, Request: vmrunner.HARequest{Action: b.Request.Action, Set: b.Request.Set, OperationID: b.Request.OperationID, Generation: b.Request.Generation, Rejoin: b.Request.Rejoin}}
+		b = haBinding{Round: b.Round, LiveRejoin: b.LiveRejoin, Request: vmrunner.HARequest{Action: b.Request.Action, Set: b.Request.Set, OperationID: b.Request.OperationID, Generation: b.Request.Generation, Rejoin: b.Request.Rejoin}}
 	} else {
 		peer = h.Data[node]
 		if len(b.Request.Disks) != len(b.Request.Set.Sizes) {
@@ -85,7 +88,7 @@ func (a *App) handleHAApply(s gssh.Session, args []string) {
 		case "rejoin-preflight", "rejoin-probe", "rejoin-isolate", "rejoin-resume", "rejoin-connect", "rejoin-link", "rejoin-finish",
 			"takeover-check", "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge",
 			"switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby", "link", "acquire",
-			"confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "recover-reserve",
+			"confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "disable-cancel", "recover-reserve",
 			"precopy-check", "precopy-reserve", "precopy-abort":
 			audit.action = q.Action
 		}
@@ -116,6 +119,22 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	h := a.cfg.HA
 	source := h.Data[q.Set.Source]
 	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
+	if b.Round != nil {
+		if q.Action != "precopy-reserve" || a.haMaintenance || q.Rejoin != nil {
+			return res, errors.New("invalid remote HA round")
+		}
+		switch b.Round.Action {
+		case "probe", "reserve", "allocate", "configure", "link", "ready", "synced", "check", "down", "purge":
+		default:
+			return res, errors.New("source-only HA round action")
+		}
+		if a.cfg.IsWitness() {
+			return b.applyRound(ctx, runner)
+		}
+		if q.PreCopy == nil || q.PreCopy.AbortID != "" {
+			return res, errors.New("missing HA round reservation")
+		}
+	}
 	rejoin := strings.HasPrefix(q.Action, "rejoin-")
 	if strings.HasPrefix(q.Action, "precopy-") != (q.PreCopy != nil) {
 		return res, errors.New("missing or unexpected HA pre-copy binding")
@@ -137,7 +156,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		}
 	case "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge":
 	case "switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby":
-	case "link", "acquire", "confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "recover-reserve",
+	case "link", "acquire", "confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "disable-cancel", "recover-reserve",
 		"precopy-check", "precopy-reserve", "precopy-abort":
 		if a.cfg.IsWitness() {
 			return res, errors.New("data host required")
@@ -166,7 +185,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	// A concurrent takeover may hold the VM lock while checking the witness.
 	// Serialize reservations and their continuations instead of treating that
 	// brief contention as an ambiguous remote write. Preflights never wait.
-	wait := isHAReservation(q.Action) || q.Action == "acquire" || q.Action == "down" || q.Action == "retire" ||
+	wait := b.teardownRound() || isHAReservation(q.Action) || q.Action == "disable-cancel" || q.Action == "acquire" || q.Action == "down" || q.Action == "retire" ||
 		q.Action == "recover-up" || q.Action == "recover-check" || q.Action == "recover-standby"
 	unlock := a.acquireInstance(q.Name, wait)
 	if unlock == nil {
@@ -213,11 +232,17 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 			q.Disks = local.Request.Disks
 		}
 		b.Request = q
-	case "down":
+	case "down", "disable-cancel":
 		op, err = a.store.HAForName(ctx, q.Name)
 		var local haBinding
-		if err != nil || op.Source != source.Name || op.Target != a.cfg.Hostname || json.Unmarshal([]byte(op.Payload), &local) != nil || !matchesHAReservation(op, b, local, actor, "disable") {
+		if err != nil || op.Source != source.Name || op.Target != a.cfg.Hostname || op.InstanceID != q.InstanceID || op.ResourceID != q.Set.ResourceID || op.Topology != q.Set.Topology || json.Unmarshal([]byte(op.Payload), &local) != nil || !matchesHAReservation(op, b, local, actor, "disable") {
 			return res, errors.New("missing HA disable reservation")
+		}
+		if q.Action == "disable-cancel" {
+			if err := a.store.RejectHARestore(ctx, op, b.Previous); err != nil {
+				return res, err
+			}
+			return vmrunner.HAResult{Set: q.Set, Step: "disable-cancelled", Previous: b.Previous, RestoreID: op.ID}, nil
 		}
 	case "purge":
 		previous, err := a.store.HARetired(ctx, q.Set.ResourceID)

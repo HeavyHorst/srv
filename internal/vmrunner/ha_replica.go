@@ -67,7 +67,12 @@ func (r blockRegistry) reserveCapacity(ctx context.Context, pool string, inv *HA
 		if err := checkHAPoolFence(r.dir, target); err != nil {
 			return err
 		}
-		inv.FreeBytes, inv.AllocationUnit, err = haCapacity(ctx, target)
+		inv.FreeBytes, inv.AllocationUnit, err = poolCapacity(ctx, r.dir, target)
+		if err != nil {
+			return err
+		}
+		holds, err := readPoolHolds(r.dir)
+		inv.subtractHolds(holds, target, false)
 		return err
 	})
 }
@@ -184,11 +189,11 @@ func haReplicaClaim(p blockPolicy, pool string, set HASet, index int) (blockClai
 
 // lvcreate is create-only. A failure (including lost output or a failed
 // postcondition) must leave any LV for recovery, never adopt or remove it.
-func haAllocateLV(ctx context.Context, pool string, set HASet, index int) (haLV, error) {
-	return (blockRegistry{blockDir, loadBlockState}).allocateReplica(ctx, pool, set, index)
+func (r blockRegistry) allocateReplica(ctx context.Context, pool string, set HASet, index int) (haLV, error) {
+	return r.allocateReplicaWithIntent(ctx, pool, set, index, nil)
 }
 
-func (r blockRegistry) allocateReplica(ctx context.Context, pool string, set HASet, index int) (haLV, error) {
+func (r blockRegistry) allocateReplicaWithIntent(ctx context.Context, pool string, set HASet, index int, beforeCreate func(string) error) (haLV, error) {
 	var lv haLV
 	err := r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		c, err := haReplicaClaim(p, pool, set, index)
@@ -198,10 +203,20 @@ func (r blockRegistry) allocateReplica(ctx context.Context, pool string, set HAS
 		if err := checkHAPoolFence(r.dir, c.Target); err != nil {
 			return err
 		}
-		free, unit, err := haCapacity(ctx, c.Target)
+		free, unit, err := poolCapacity(ctx, r.dir, c.Target)
 		if err != nil {
 			return err
 		}
+		holds, err := readPoolHolds(r.dir)
+		if err != nil {
+			return err
+		}
+		owner := haSpaceKey(set)
+		if holds[owner].Pool != c.Target {
+			return errors.New("missing or changed HA pool reservation")
+		}
+		free = max(0, free-holds[owner].Sources[c.Target])
+		free = holds.available(free, c.Target, owner, true)
 		c.Block.SizeBytes, err = haReplicaSize(set.Sizes[index], unit)
 		if err != nil {
 			return err
@@ -215,6 +230,18 @@ func (r blockRegistry) allocateReplica(ctx context.Context, pool string, set HAS
 			args = append(args, "-V", amount, "-T", c.Target)
 		} else {
 			args = append(args, "-L", amount, c.Target)
+		}
+		if beforeCreate != nil {
+			if err := beforeCreate(c.Target); err != nil {
+				return err
+			}
+			// An abort may arrive while lvcreate is running. Finish the UUID
+			// proof for this one LV so teardown can identify it safely. The
+			// next allocation still observes the original cancellation.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			ctx = context.WithoutCancel(ctx)
 		}
 		if _, err := blockCommand(ctx, "lvcreate", args...); err != nil {
 			return err
@@ -270,18 +297,32 @@ func haMatchReplica(c blockClaim, request, report string) (string, error) {
 }
 
 func haVerifyLV(ctx context.Context, pool string, set HASet, index int, lv haLV) error {
-	return haCheckReplica(ctx, pool, set, index, lv, false)
+	return (blockRegistry{blockDir, loadBlockState}).checkReplica(ctx, pool, set, index, lv, false, nil)
 }
 
 func haPurgeLV(ctx context.Context, pool string, set HASet, index int, lv haLV) error {
-	return haCheckReplica(ctx, pool, set, index, lv, true)
+	return (blockRegistry{blockDir, loadBlockState}).checkReplica(ctx, pool, set, index, lv, true, nil)
 }
 
-func haCheckReplica(ctx context.Context, pool string, set HASet, index int, lv haLV, purge bool) error {
-	return withBlockRegistry(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+var openHAPurgeLV = (*blockClaim).open
+
+func (r blockRegistry) checkReplica(ctx context.Context, pool string, set HASet, index int, lv haLV, purge bool, target *haTargetState) error {
+	return r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		c, err := haReplicaClaim(p, pool, set, index)
 		if err != nil {
 			return err
+		}
+		if target != nil {
+			if !purge || c.Target != target.Pool {
+				return errors.New("HA target pool changed before purge")
+			}
+			present, err := c.lvPresent(ctx, claims)
+			if err != nil || !present {
+				return err // includes lost lvremove acknowledgements
+			}
+			if lv.UUID == "" {
+				return errors.New("unconfirmed HA target allocation; manual recovery required")
+			}
 		}
 		minimum, err := haReplicaSize(set.Sizes[index], 1)
 		if err != nil || lv.Size < minimum || lv.Path != "/dev/"+c.lv() || !haLVMID.MatchString(lv.UUID) {
@@ -290,7 +331,7 @@ func haCheckReplica(ctx context.Context, pool string, set HASet, index int, lv h
 		c.Block.SizeBytes = lv.Size
 		var f *os.File
 		if purge {
-			f, err = c.open(ctx, false)
+			f, err = openHAPurgeLV(&c, ctx, false)
 		} else {
 			// DRBD holds the lower device exclusively while attached.
 			f, err = os.Open(lv.Path)

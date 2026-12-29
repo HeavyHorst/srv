@@ -60,6 +60,13 @@ func (claims blockClaims) createSnapshot(ctx context.Context, c blockClaim, regi
 	if err := checkHAPoolFence(filepath.Dir(registry), c.Target); err != nil {
 		return nil, err
 	}
+	need := c.snapshotSectors() * 512
+	if strings.Contains(c.Target, "/") {
+		need = c.Block.SizeBytes
+	}
+	if err := admitPoolSpace(ctx, filepath.Dir(registry), c.Target, need); err != nil {
+		return nil, err
+	}
 	origin, err := os.Open("/dev/" + c.lv())
 	if err != nil {
 		return nil, err

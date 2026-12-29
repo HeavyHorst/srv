@@ -229,6 +229,9 @@ def initramfs(args, base, mode):
             binaries.update({name: tool(name) for name in ('setpriv', 'fallocate')})
             if args.ha_cluster:
                 binaries.update({name: tool(name) for name in ('drbdadm', 'drbdmeta', 'drbdsetup')})
+                if os.environ.get('SRV_HA_PRECOPY') == '1':
+                    (root / 'ha-precopy').touch()
+                    binaries['blkdiscard'] = tool('blkdiscard')
                 if args.ha_restore:
                     (root / 'restore-mode').write_text(args.ha_restore + '\n')
                     command('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root / 'restore')
@@ -770,7 +773,8 @@ def drbd_runner_case(args, archive, base, case):
                 path = work / f'{node}-{kind}'
                 if boot == 1:
                     with path.open('xb') as f:
-                        f.truncate(512 << 20)
+                        # Restore admission keeps 1 GiB free on the image filesystem.
+                        f.truncate((2048 if kind == 'images' else 512) << 20)
                 disks.append(path)
             mode = 'runner-' + node
             suffix = '' if case == 'roundtrip' else '-' + case

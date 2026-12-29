@@ -38,6 +38,9 @@ thaw /dev/vdb"
         fi
         root=$($bb sha256sum /stream-probe)
         db=$($bb sha256sum /db/stream-probe)
+        # Include directory and atime updates in the acknowledged cut. The
+        # pre-copy fixture also compares the idle disks byte for byte.
+        if [ "$1" = stream-write ]; then $bb sync; fi
         echo "HA-STREAM $($bb cat /proc/sys/kernel/random/boot_id) ${root%% *} ${db%% *}"
         exit 0 ;;
 esac

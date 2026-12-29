@@ -43,7 +43,15 @@ func AvailableDiskSpace(path string) (int64, error) {
 	if fs.Bsize <= 0 || fs.Bavail > uint64(math.MaxInt64)/uint64(fs.Bsize) {
 		return 0, fmt.Errorf("invalid available disk measurement at %s", path)
 	}
-	return int64(fs.Bavail) * fs.Bsize, nil
+	free := int64(fs.Bavail) * fs.Bsize
+	if holds := payloadHolds.Load(); holds != nil {
+		id, err := diskSpaceID(path, fs)
+		if err != nil {
+			return 0, err
+		}
+		free = max(0, free-(*holds)[id])
+	}
+	return free, nil
 }
 
 // WriteWindow is held across ranges under the payload lock. Statfs may not

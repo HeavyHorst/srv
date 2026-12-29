@@ -444,15 +444,19 @@ or remove a start fence to bypass an incomplete copy.
 
 ### Reserve a running VM for HA pre-copy
 
-This opt-in path **reserves only**. It does not allocate disks, copy data,
-stop the VM or change its owner. Use the stopped commands above to actually
-enable or disable HA. Connect directly to the current host as an administrator.
+Connect directly to the current host as an administrator. Enable pre-copy
+copies a running VM to new DRBD replicas. The original VM keeps writing
+to its local disks. **There is no live cutover yet.** To change ownership,
+abort the preparation and use the stopped commands above. Aborting removes
+the prepared replicas, so the stopped path must copy the data again.
 
 ```sh
 ssh a -- --json ha plan pg --to b --pre-copy
 ssh a ha enable pg --to b --pre-copy --request-id "$job"
+ssh a -- --json ha sync "$job" --round 0 --request-id "$first"
+ssh a -- --json ha sync "$job" --round 1 --request-id "$second"
 ssh a ha operation "$job"
-ssh a ha abort "$job" --round 0 --request-id "$abort_id"
+ssh a ha abort "$job" --round 2 --request-id "$abort_id"
 ```
 
 For the reverse direction, replace the enable command with
@@ -462,15 +466,39 @@ estimates one full source read, up to one full target write and one full
 readback per disk. These are logical bytes, not network traffic or measured
 downtime. A local I/O limit would not throttle DRBD replication.
 
-Save a different UUID for each action. `ha sync JOB --round 0 --request-id ID`
-and `ha commit JOB --round 0 --request-id ID` return an error and record a
-`blocked` receipt. A `running` preparation blocks backups, migration, storage
+Save a different UUID for each action. Pass the last confirmed round to
+`sync` and `abort`. Repeating a successful sync with the same ID and round
+returns its original receipt. `disks` reports source reads, target writes and
+verified readback bytes. The first sync includes DRBD initialization and
+checks the entire disk set. Later rounds can skip unchanged Btrfs and thin
+blocks. Thick snapshots still require a full source read.
+
+On enable, add `--sync-interval 5m` before `--request-id` to start the first
+copy automatically and wait at least five minutes after each confirmation.
+Omit it for manual sync only. `--max-downtime 1m` compares the estimate at
+`round_confirmed_at` with a one-minute budget. The estimate needs two rounds
+and includes a 15-second allowance for shutdown, handoff and startup. It is
+not a measured readiness time. Neither option stops the VM. `ha commit`
+and reverse `ha sync` return an error and record a `blocked` receipt.
+
+Each job probes the three hosts before starting a round. The probes share a
+20-second timeout. After a connection failure the scheduler waits at least
+30 seconds or the configured interval, whichever is longer. A rejected probe
+or changed boot ID puts the job in `recovery_required`. Other VMs can still
+start their rounds.
+
+A `running` preparation blocks backups, migration, storage
 changes and restarts. A plain `stop` still works and leaves the reservation in
 place. **Abort explicitly** to release it. There is no automatic expiry.
+`ha abort` can interrupt a sync for the same job and round. It waits for
+outstanding storage operations before teardown. If the round completed in
+the meantime, read `ha operation JOB` and use the newly confirmed round.
 
 After a disconnect, check `ha operation JOB`. For `recovery_required` or an
 interrupted abort, use the original administrator and replay the abort with
 the same abort ID if one was already issued. Both hosts must acknowledge it.
+Once replica setup starts, the witness must also confirm teardown. A dirty
+round cannot resume. Keep the original disks and abort the job explicitly.
 If the source has lost the job record, preserve both runner journals and
 restore the matching database before retrying. Never downgrade either host
 with an open reservation.

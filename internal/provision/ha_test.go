@@ -108,6 +108,29 @@ func TestHAPreCopyRuntime(t *testing.T) {
 			if err := p.RestoreInstance(ctx, inst.Name); err != nil {
 				t.Fatal(err)
 			}
+			if action == "precopy-enable" {
+				if err := p.store.SetHAPreCopyPhase(ctx, op, "running"); err != nil {
+					t.Fatal(err)
+				}
+				op.Phase = "running"
+				id := uuid.NewString()
+				op, err = p.store.BeginHARound(ctx, op, id, op.Actor, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, step := range []string{"copying", "dirty", "prepared"} {
+					op, err = p.store.SaveHARound(ctx, op, id, step, "{}")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got, live, err := p.localHABinding(ctx, inst, true); err != nil || got != previous || live == nil || *live != owner {
+						t.Fatal(step, got, live, err)
+					}
+					if _, _, err := p.localHABinding(ctx, inst, false); err == nil {
+						t.Fatal("allowed new writer", step)
+					}
+				}
+			}
 			if err := p.store.BeginHAPreCopyAbort(ctx, op, uuid.NewString(), op.Actor); err != nil {
 				t.Fatal(err)
 			}

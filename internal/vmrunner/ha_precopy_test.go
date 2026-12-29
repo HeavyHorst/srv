@@ -142,6 +142,87 @@ func TestHAPreCopyRecoveryAndRollback(t *testing.T) {
 	}
 }
 
+func TestHAPreCopyAbortAfterRoundRollback(t *testing.T) {
+	for _, phase := range []string{"prepared", "dirty"} {
+		t.Run(phase, func(t *testing.T) {
+			s, job := preCopyFixture(t, 0, "enable")
+			job.Action = "precopy-reserve"
+			job.Disks[1].Block = BlockVolume{SizeBytes: job.Set.Sizes[1]}
+			requirePreCopy(t, s, job, "reserved")
+			ctx := t.Context()
+			check := job
+			p := *job.PreCopy
+			p.AbortID = uuid.NewString()
+			check.PreCopy, check.Action = &p, "precopy-abort-check"
+			requirePreCopy(t, s, check, "abort-checked")
+			if check.validate(s.config.HA, 1) == nil {
+				t.Fatal("peer accepted source-only placement lookup")
+			}
+			dir := filepath.Join(s.haRoot(), job.Set.ResourceID)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			placed := job
+			placed.Set.Nodes = testDRBD(t, 0).set.Nodes
+			placed.PreCopy, placed.Action = nil, "synced"
+			r := haRecord{Request: placed, Step: "synced", BootID: p.Owner.BootID, RoundTarget: &haTargetState{Activating: true, Configuring: true}}
+			if err := r.write(dir); err != nil {
+				t.Fatal(err)
+			}
+			state := haRoundJournal{Job: job.OperationID, Parent: uuid.NewString(), Round: 1, Digest: receiptKey("parent"), Sequences: []uint64{1, 2}}
+			intent := state.Parent
+			if phase == "dirty" {
+				state.Candidate = uuid.NewString()
+				intent = state.Candidate
+			}
+			if err := atomicColdJSON(filepath.Join(dir, "copy-intent.json"), intent, 0600); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "copy-v1.json")
+			if err := atomicColdJSON(path, state, 0600); err != nil {
+				t.Fatal(err)
+			}
+			s = NewServer(s.log, s.config)
+			if _, err := s.applyHA(ctx, job); err == nil {
+				t.Fatal("reopened reservation with existing target")
+			}
+			p.Owner.Ticks++
+			if _, err := s.applyHA(ctx, check); err == nil {
+				t.Fatal("accepted wrong owner")
+			}
+			p.Owner.Ticks--
+			abort := check
+			abort.Action = "precopy-abort"
+			for range 2 {
+				got, err := s.applyHA(ctx, check)
+				if err != nil || !check.MatchesPreCopy(got) || !reflect.DeepEqual(got.Set, placed.Set) {
+					t.Fatal(got, err)
+				}
+				q := HARoundRequest{Job: job, Set: got.Set, ID: p.AbortID, Action: "cleanup"}
+				if _, err := s.applyHARound(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(path)
+				var closed haRoundJournal
+				if err != nil || json.Unmarshal(data, &closed) != nil || !closed.Closed || closed.Parent != "" || closed.Candidate != "" {
+					t.Fatal(closed, err)
+				}
+				// Stand in for privileged DRBD teardown, then lose the abort reply.
+				r.Step, r.Request.Action, r.RoundTarget.AbortID = "purged", "purge", p.AbortID
+				if err := r.write(dir); err != nil {
+					t.Fatal(err)
+				}
+				requirePreCopy(t, s, abort, "aborted")
+				s = NewServer(s.log, s.config)
+			}
+			p.AbortID = uuid.NewString()
+			if _, err := s.applyHA(ctx, check); err == nil {
+				t.Fatal("accepted different abort after replay")
+			}
+		})
+	}
+}
+
 func TestHAPreCopyPeerExistingLock(t *testing.T) {
 	s, q := preCopyFixture(t, 1, "enable")
 	unlock, err := s.lockName(q.Name)

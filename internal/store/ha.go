@@ -30,14 +30,16 @@ type HAOperation struct {
 	Step       string `json:"step"`
 	Action     string `json:"action"`
 	Payload    string `json:"-"`
+	Round      int64  `json:"round,omitempty"`
+	RoundData  string `json:"-"`
 	LiveRejoin bool   `json:"live_rejoin,omitempty"`
 }
 
-const selectHA = `SELECT id,actor,instance_id,name,source,target,topology,resource_id,generation,phase,step,action,payload FROM ha_operations `
+const selectHA = `SELECT id,actor,instance_id,name,source,target,topology,resource_id,generation,phase,step,action,payload,round,round_data FROM ha_operations `
 
 func readHA(row interface{ Scan(...any) error }) (HAOperation, error) {
 	var op HAOperation
-	err := row.Scan(&op.ID, &op.Actor, &op.InstanceID, &op.Name, &op.Source, &op.Target, &op.Topology, &op.ResourceID, &op.Generation, &op.Phase, &op.Step, &op.Action, &op.Payload)
+	err := row.Scan(&op.ID, &op.Actor, &op.InstanceID, &op.Name, &op.Source, &op.Target, &op.Topology, &op.ResourceID, &op.Generation, &op.Phase, &op.Step, &op.Action, &op.Payload, &op.Round, &op.RoundData)
 	if err == nil && op.Action == "rejoin" {
 		live, parseErr := parseLiveRejoin(op.Payload)
 		op.LiveRejoin, err = live != nil, parseErr
@@ -392,7 +394,7 @@ func (s *Store) advanceHA(ctx context.Context, op HAOperation, step, phase, payl
 
 func (op HAOperation) canAdvance(source bool, step, phase, payload string) bool {
 	if op.isHAPreCopy() {
-		return false // Only SetHAPreCopyPhase and the bound abort may advance this job.
+		return false // Pre-copy uses its own journal transitions.
 	}
 	if op.Action == "rejoin" {
 		return op.Phase == "running" && step == op.Step && phase == "recovery_required" && payload == op.Payload

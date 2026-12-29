@@ -55,7 +55,9 @@ func (s *Server) handleVolumeTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unlock()
-	f, err := openVolumeTarget(ctx, q)
+	var write thinWrite
+	defer write.close()
+	f, err := (blockRegistry{blockDir, loadBlockState}).openVolumeTarget(ctx, q, &write)
 	if err != nil {
 		respondError(w, http.StatusConflict, err)
 		return
@@ -67,13 +69,16 @@ func (s *Server) handleVolumeTarget(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// The VM lock pins the claim through verification. Hold the registry lock
-// only until the verified exclusive device FD is open.
-func openVolumeTarget(ctx context.Context, q BlockRequest) (*os.File, error) {
+// The VM lock pins the claim through verification. Release the registry
+// after publishing the write and opening the verified exclusive device FD.
+func (r blockRegistry) openVolumeTarget(ctx context.Context, q BlockRequest, write *thinWrite) (*os.File, error) {
 	var f *os.File
-	err := withBlockRegistry(ctx, unix.LOCK_SH, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+	err := r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		c, err := claims.volumeTarget(p, q)
 		if err != nil {
+			return err
+		}
+		if err := write.begin(ctx, r.dir, c); err != nil {
 			return err
 		}
 		f, err = c.open(ctx, true)
@@ -102,9 +107,14 @@ func (claims blockClaims) volumeTarget(p blockPolicy, q BlockRequest) (blockClai
 // hold the global claims lock while waiting for transfer grants.
 func copyRoot(ctx context.Context, q BlockRequest) error {
 	var src, dst *os.File
-	err := withBlockRegistry(ctx, unix.LOCK_SH, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+	var write thinWrite
+	defer write.close()
+	err := withBlockRegistry(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		from, to, err := claims.rootMove(p, q)
 		if err != nil {
+			return err
+		}
+		if err := write.begin(ctx, blockDir, to); err != nil {
 			return err
 		}
 		src, err = from.open(ctx, false)

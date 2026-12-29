@@ -22,6 +22,8 @@ func preCopyStep(action string) string {
 		return "checked"
 	case "precopy-reserve":
 		return "reserved"
+	case "precopy-abort-check":
+		return "abort-checked"
 	case "precopy-abort":
 		return "aborted"
 	}
@@ -38,7 +40,10 @@ func (q HARequest) validatePreCopy(node int) error {
 	if hash, err := hex.DecodeString(p.Binding); err != nil || len(hash) != 32 {
 		return errors.New("invalid HA pre-copy binding")
 	}
-	if q.Action == "precopy-abort" {
+	if q.Action == "precopy-abort-check" && (node != q.Set.Source || p.Direction != "enable") {
+		return errors.New("only the enable source may recover HA placement")
+	}
+	if q.Action == "precopy-abort" || q.Action == "precopy-abort-check" {
 		if !canonicalColdUUID(p.AbortID) || p.AbortID == q.OperationID {
 			return errors.New("invalid HA pre-copy abort ID")
 		}
@@ -143,6 +148,9 @@ func (s *Server) applyPreCopy(ctx context.Context, node int, q HARequest) (HARes
 		}
 		defer unlock()
 	}
+	if q.Action == "precopy-abort-check" {
+		return s.preCopyAbortCheck(q)
+	}
 	if err := s.preCopyLocked(ctx, node, q); err != nil {
 		return HAResult{}, err
 	}
@@ -152,8 +160,56 @@ func (s *Server) applyPreCopy(ctx context.Context, node int, q HARequest) (HARes
 // Disable jobs share a replica set. Its identity alone cannot distinguish
 // an earlier reservation or abort from the current one.
 func (q HARequest) MatchesPreCopy(result HAResult) bool {
+	if q.Action == "precopy-abort-check" {
+		result.Set.Nodes = [3]HAPlacement{}
+	}
 	return q.PreCopy != nil && q.PreCopy.Version == 1 && result.PreCopy != nil && *q.PreCopy == *result.PreCopy &&
 		result.Step != "" && result.Step == preCopyStep(q.Action) && reflect.DeepEqual(result.Set, q.Set)
+}
+
+// The source database can predate the first sync. Recover only placement,
+// never a copy base. A purged target can outlive the active name receipt.
+func (s *Server) preCopyAbortCheck(q HARequest) (HAResult, error) {
+	result := HAResult{Step: preCopyStep(q.Action), Set: q.Set, PreCopy: q.PreCopy}
+	p := *q.PreCopy
+	p.AbortID = ""
+	q.Action, q.PreCopy = "precopy-reserve", &p
+	j, err := s.readPreCopy(q.Name)
+	if err != nil {
+		return HAResult{}, err
+	}
+	if _, err := j.checkAbort(q, result.PreCopy.AbortID); err != nil {
+		return HAResult{}, err
+	}
+	dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return result, nil // abort before reserve is also valid
+	}
+	r, err := readHARecord(dir)
+	if err != nil || !r.matchesPreCopyTarget(q, result.PreCopy.AbortID) {
+		return HAResult{}, errors.New("HA pre-copy target binding mismatch")
+	}
+	purged := r.Step == "purged" && r.Pending == "" && r.RoundTarget.AbortID == result.PreCopy.AbortID
+	if !reflect.DeepEqual(j.Active, &q) && !(purged && j.Aborted[q.OperationID].AbortID == result.PreCopy.AbortID) {
+		return HAResult{}, errors.New("missing HA pre-copy target reservation")
+	}
+	// Allow partial placement during reserve. Only an abort-before-reserve
+	// tombstone can lack a source placement altogether.
+	r.Request.Action = "reserve"
+	if r.Request.validate(s.config.HA, q.Set.Source) != nil || !purged && r.Request.Set.Nodes[q.Set.Source].Port == 0 {
+		return HAResult{}, errors.New("invalid HA pre-copy target placement")
+	}
+	result.Set = r.Request.Set
+	return result, nil
+}
+
+func (r haRecord) matchesPreCopyTarget(q HARequest, abortID string) bool {
+	if r.RoundTarget == nil || r.RetainedLocal || r.Digest != "" || r.RoundTarget.AbortID != "" && r.RoundTarget.AbortID != abortID {
+		return false
+	}
+	r.Request.Action, r.Request.Set.Nodes = q.Action, [3]HAPlacement{}
+	q.PreCopy = nil
+	return reflect.DeepEqual(r.Request, q)
 }
 
 func (s *Server) preCopyLocked(ctx context.Context, node int, q HARequest) error {
@@ -166,6 +222,15 @@ func (s *Server) preCopyLocked(ctx context.Context, node int, q HARequest) error
 	p.AbortID = ""
 	q.Action, q.PreCopy = "precopy-reserve", &p
 	if action == "precopy-abort" {
+		if p.Direction == "enable" {
+			dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
+			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+				r, err := readHARecord(dir)
+				if err != nil || r.Step != "purged" || r.Pending != "" || !r.matchesPreCopyTarget(q, abortID) || r.RoundTarget.AbortID != abortID {
+					return errors.New("HA pre-copy target still reserved")
+				}
+			}
+		}
 		return s.abortPreCopy(j, q, abortID)
 	}
 	if _, ok := j.Aborted[q.OperationID]; ok {
@@ -176,6 +241,11 @@ func (s *Server) preCopyLocked(ctx context.Context, node int, q HARequest) error
 			return errors.New("conflicting HA pre-copy reservation")
 		}
 		if action == "precopy-reserve" {
+			if p.Direction == "enable" {
+				if _, err := os.Lstat(filepath.Join(s.haRoot(), q.Set.ResourceID)); !errors.Is(err, os.ErrNotExist) {
+					return errors.New("HA pre-copy target already exists")
+				}
+			}
 			return syncDirectory(s.receiptDir(q.Name))
 		}
 	}
@@ -191,19 +261,27 @@ func (s *Server) preCopyLocked(ctx context.Context, node int, q HARequest) error
 	return atomicColdJSON(s.preCopyPath(q.Name), j, 0600)
 }
 
-func (s *Server) abortPreCopy(j preCopyJournal, q HARequest, abortID string) error {
+func (j preCopyJournal) checkAbort(q HARequest, abortID string) (preCopyAbort, error) {
 	b, err := json.Marshal(q)
 	if err != nil {
-		return err
+		return preCopyAbort{}, err
 	}
 	closed := preCopyAbort{Digest: receiptKey(string(b)), AbortID: abortID}
 	if old, ok := j.Aborted[q.OperationID]; ok && (old.Digest != closed.Digest || old.AbortID != "" && old.AbortID != abortID) {
-		return errors.New("conflicting HA pre-copy abort")
+		return preCopyAbort{}, errors.New("conflicting HA pre-copy abort")
+	}
+	if j.Active != nil && j.Active.OperationID == q.OperationID && !reflect.DeepEqual(*j.Active, q) {
+		return preCopyAbort{}, errors.New("HA pre-copy abort binding mismatch")
+	}
+	return closed, nil
+}
+
+func (s *Server) abortPreCopy(j preCopyJournal, q HARequest, abortID string) error {
+	closed, err := j.checkAbort(q, abortID)
+	if err != nil {
+		return err
 	}
 	if j.Active != nil && j.Active.OperationID == q.OperationID {
-		if !reflect.DeepEqual(*j.Active, q) {
-			return errors.New("HA pre-copy abort binding mismatch")
-		}
 		j.Active = nil
 	}
 	j.Aborted[q.OperationID] = closed
@@ -293,6 +371,10 @@ func (s *Server) checkPreCopy(ctx context.Context, node int, q HARequest) error 
 		}
 		return checkPreCopyPeerClaims(peer, ctx, nil, 0)
 	}
+	return s.checkPreCopyGuest(ctx, q, boot)
+}
+
+func (s *Server) checkPreCopyGuest(ctx context.Context, q HARequest, boot string) error {
 	guest, err := s.activeReceipt(q.Name)
 	if err != nil {
 		return err

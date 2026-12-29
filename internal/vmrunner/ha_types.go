@@ -86,6 +86,9 @@ type HARejoin struct {
 }
 
 type HAResult struct {
+	Data          *HADataResult      `json:"data,omitempty"`
+	RoundID       string             `json:"round_id,omitempty"`
+	RoundAction   string             `json:"round_action,omitempty"`
 	WitnessFirst  bool               `json:"witness_first,omitempty"`
 	MoreLinks     bool               `json:"more_links,omitempty"`
 	RejoinVersion int                `json:"rejoin_version,omitempty"`
@@ -95,6 +98,8 @@ type HAResult struct {
 	Set           HASet              `json:"set"`
 	Step          string             `json:"step"`
 	Previous      string             `json:"previous_operation,omitempty"`
+	RestoreID     string             `json:"restore_id,omitempty"`
+	Rejection     string             `json:"rejection,omitempty"`
 	Digest        string             `json:"digest,omitempty"`
 	BootID        string             `json:"boot_id,omitempty"`
 	OwnerAbsent   bool               `json:"owner_absent,omitempty"`

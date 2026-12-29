@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"golang.org/x/sys/unix"
 	"srv/internal/diskhash"
@@ -15,7 +16,7 @@ import (
 )
 
 func (s *Server) haLocalDigest(ctx context.Context, q HARequest) (string, error) {
-	return s.haTransfer(ctx, q, nil, false)
+	return s.haTransfer(ctx, q, nil, nil)
 }
 
 func haCopyLayout(q HARequest) ([]diskhash.Disk, error) {
@@ -50,20 +51,37 @@ func haCopyLayout(q HARequest) ([]diskhash.Disk, error) {
 }
 
 type haCopyFile struct {
-	file *os.File
-	pool string
-	seq  uint64
+	file  *os.File
+	pool  string
+	seq   uint64
+	write thinWrite
 }
 
 // The caller holds the name lock, fences starts and verifies the stopped VM
 // and DRBD Primary. Only a local digest omits the DRBD check.
-func (s *Server) haTransfer(ctx context.Context, q HARequest, synced func(context.Context) error, reverse bool) (digest string, err error) {
+func (s *Server) haTransfer(ctx context.Context, q HARequest, synced func(context.Context) error, beginRestore func() error) (digest string, err error) {
+	reverse := beginRestore != nil
 	layout, err := haCopyLayout(q)
 	if err != nil {
 		return "", err
 	}
 	if s.transfers != nil {
 		ctx = s.transfers.Budget.Context(ctx, "")
+	}
+	// Match HA round lock order: payload before the block registry. Keep
+	// one lock across both pin checks, the write and its flush.
+	if reverse && slices.ContainsFunc(q.Disks, func(d HADisk) bool { return d.Block.Token == "" }) {
+		leave, err := s.receives.Enter(nil)
+		if err != nil {
+			return "", err
+		}
+		defer leave()
+		var unlock func()
+		ctx, unlock, err = storage.AcquirePayload(ctx, filepath.Dir(s.config.InstancesDir))
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
 	}
 	local := make([]haCopyFile, len(layout))
 	var drbd []haCopyFile
@@ -73,6 +91,7 @@ func (s *Server) haTransfer(ctx context.Context, q HARequest, synced func(contex
 				if d.file != nil {
 					err = errors.Join(err, d.file.Close())
 				}
+				d.write.close()
 			}
 		}
 		if err != nil {
@@ -107,7 +126,7 @@ func (s *Server) haTransfer(ctx context.Context, q HARequest, synced func(contex
 			}
 		}
 	}
-	digest, err = haCopyPinned(ctx, layout, local, drbd, synced, reverse)
+	digest, err = haCopyPinned(ctx, layout, local, drbd, synced, beginRestore)
 	if err != nil {
 		return "", err
 	}
@@ -122,7 +141,7 @@ func (s *Server) haTransfer(ctx context.Context, q HARequest, synced func(contex
 	return digest, ctx.Err()
 }
 
-func haCopyPinned(ctx context.Context, layout []diskhash.Disk, local, drbd []haCopyFile, synced func(context.Context) error, reverse bool) (string, error) {
+func haCopyPinned(ctx context.Context, layout []diskhash.Disk, local, drbd []haCopyFile, synced func(context.Context) error, beginRestore func() error) (string, error) {
 	// A minor can be reused between the initial observation and open. Check
 	// the effective kernel slaves again with the entire set pinned, before I/O.
 	if drbd != nil {
@@ -130,7 +149,21 @@ func haCopyPinned(ctx context.Context, layout []diskhash.Disk, local, drbd []haC
 			return "", err
 		}
 	}
-	if reverse {
+	if beginRestore != nil {
+		// Every byte is rewritten, including holes.
+		demand := make(haDiskDemand)
+		for i, d := range local {
+			if d.pool != "" { // Managed LV, admitted separately.
+				continue
+			}
+			if err := demand.charge(d.file.Name(), layout[i].Size, 1); err != nil {
+				return "", err
+			}
+		}
+		// Keep the pins and admission locks across the durable write intent.
+		if err := beginRestore(); err != nil {
+			return "", err
+		}
 		return haCopyVerified(ctx, layout, drbd, local)
 	}
 	return haCopyVerified(ctx, layout, local, drbd)
@@ -209,7 +242,11 @@ func (s *Server) haPinLocal(ctx context.Context, q HARequest, local []haCopyFile
 	if !hasLV {
 		return nil
 	}
-	return withBlockRegistry(ctx, unix.LOCK_SH, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+	lock := unix.LOCK_SH
+	if writable {
+		lock = unix.LOCK_EX
+	}
+	return withBlockRegistry(ctx, lock, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		for i, d := range q.Disks {
 			if d.Block.Token == "" {
 				continue
@@ -222,6 +259,13 @@ func (s *Server) haPinLocal(ctx context.Context, q HARequest, local []haCopyFile
 				return errors.New("HA requires a managed LV without a pending snapshot")
 			}
 			if f := local[i].file; f == nil {
+				// Reverse copies hydrate the original local claims, not the
+				// replica LVs covered by HA placement.
+				if writable {
+					if err := local[i].write.begin(ctx, blockDir, c); err != nil {
+						return err
+					}
+				}
 				local[i].pool = d.Block.Storage
 				local[i].file, err = c.open(ctx, writable)
 			} else {
@@ -271,13 +315,15 @@ func (r haCopyReader) ReadAt(p []byte, off int64) (int, error) {
 
 func haCopyVerified(ctx context.Context, layout []diskhash.Disk, src, dst []haCopyFile) (string, error) {
 	digest, _, err := diskhash.Build(ctx, haCopyReader{ctx, layout, src, dst}, layout, nil, nil, io.Discard)
-	if err != nil || dst == nil {
+	if dst == nil {
 		return digest, err
 	}
+	// Even a failed copy can leave delayed allocations on multiple images.
 	for _, d := range dst {
-		if err := d.file.Sync(); err != nil {
-			return "", err
-		}
+		err = errors.Join(err, d.file.Sync())
+	}
+	if err != nil {
+		return "", err
 	}
 	actual, _, err := diskhash.Build(ctx, haCopyReader{ctx, layout, dst, nil}, layout, nil, nil, io.Discard)
 	if err != nil {

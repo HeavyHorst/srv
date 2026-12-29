@@ -27,10 +27,10 @@ type haPreCopyIdentity struct {
 }
 
 // insertHAPreCopy takes the SQLite writer lock before inspecting the binding.
-// Phase and step are progress, not request parameters.
+// Preparation progress is not part of the original request.
 func insertHAPreCopy(ctx context.Context, tx *sql.Tx, op HAOperation, previous, identity string) (bool, error) {
-	result, err := tx.ExecContext(ctx, `INSERT INTO ha_operations(id,actor,instance_id,name,source,target,topology,resource_id,generation,phase,step,action,payload,previous_id,precopy_identity)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),?) ON CONFLICT(id) DO NOTHING`, op.ID, op.Actor, op.InstanceID, op.Name, op.Source, op.Target, op.Topology, op.ResourceID, op.Generation, op.Phase, op.Step, op.Action, op.Payload, previous, identity)
+	result, err := tx.ExecContext(ctx, `INSERT INTO ha_operations(id,actor,instance_id,name,source,target,topology,resource_id,generation,phase,step,action,payload,previous_id,precopy_identity,round,round_data)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),?,?,?) ON CONFLICT(id) DO NOTHING`, op.ID, op.Actor, op.InstanceID, op.Name, op.Source, op.Target, op.Topology, op.ResourceID, op.Generation, op.Phase, op.Step, op.Action, op.Payload, previous, identity, op.Round, op.RoundData)
 	if err != nil {
 		return false, err
 	}
@@ -39,7 +39,12 @@ func insertHAPreCopy(ctx context.Context, tx *sql.Tx, op HAOperation, previous, 
 		return n == 1, err
 	}
 	got, err := readHA(tx.QueryRowContext(ctx, selectHA+`WHERE id=? AND previous_id IS NULLIF(?,'') AND precopy_identity=?`, op.ID, previous, identity))
-	op.Step, op.Phase = got.Step, got.Phase
+	if op.isHAPreCopy() {
+		op.Round, op.RoundData = got.Round, got.RoundData
+	}
+	if op.isHAPreCopy() || op.Action == "precopy-abort" {
+		op.Step, op.Phase = got.Step, got.Phase
+	}
 	if err != nil || got != op {
 		return false, errors.Join(errors.New("HA request ID already bound"), err)
 	}
@@ -67,7 +72,7 @@ func (s *Store) CheckHAPreCopyStandby(ctx context.Context, op HAOperation, i HAS
 func (s *Store) BeginHAPreCopy(ctx context.Context, op HAOperation, previous string, owner *model.Instance, standby *HAStandbyIdentity) error {
 	if !op.isHAPreCopy() || op.LiveRejoin || !validHAID(op.ID) || !validHAID(op.ResourceID) || op.Actor == "" || op.InstanceID == "" || op.Name == "" ||
 		op.Source == "" || op.Target == "" || op.Source == op.Target || op.Topology == "" || op.Generation < 1 ||
-		op.Phase != "pending" || op.Step != "preparing" || !json.Valid([]byte(op.Payload)) || (owner == nil) == (standby == nil) ||
+		op.Phase != "pending" || op.Step != "preparing" || op.Round != 0 || op.RoundData != "" || !json.Valid([]byte(op.Payload)) || (owner == nil) == (standby == nil) ||
 		op.Action == "precopy-enable" && (op.Generation != 1 || previous != "") ||
 		op.Action == "precopy-disable" && (owner == nil || !validHAID(previous)) {
 		return errors.New("invalid HA pre-copy request")
@@ -96,7 +101,7 @@ func (s *Store) BeginHAPreCopy(ctx context.Context, op HAOperation, previous str
 		return err
 	}
 	if owner != nil {
-		if err := checkHAPreCopyStart(ctx, tx, op); err != nil {
+		if err := checkHAPreCopyStart(ctx, tx, op, false); err != nil {
 			return err
 		}
 	}
@@ -122,10 +127,10 @@ func (s *Store) BeginHAPreCopy(ctx context.Context, op HAOperation, previous str
 	return tx.Commit()
 }
 
-func checkHAPreCopyStart(ctx context.Context, tx *sql.Tx, op HAOperation) error {
+func checkHAPreCopyStart(ctx context.Context, tx *sql.Tx, op HAOperation, allowStandby bool) error {
 	var ok int
 	err := tx.QueryRowContext(ctx, `SELECT 1 FROM ha_operations o WHERE o.id=? AND (
-		json_extract(o.precopy_identity,'$.standby') IS NOT NULL OR EXISTS (
+		(? AND json_extract(o.precopy_identity,'$.standby') IS NOT NULL) OR EXISTS (
 		SELECT 1 FROM instances i WHERE i.id=o.instance_id AND i.name=o.name AND i.kind='vm' AND i.state='ready' AND i.deleted_at IS NULL
 		AND i.start_request_id=json_extract(o.precopy_identity,'$.request') AND i.start_boot_id=json_extract(o.precopy_identity,'$.boot')
 		AND i.firecracker_pid=json_extract(o.precopy_identity,'$.pid')
@@ -133,7 +138,7 @@ func checkHAPreCopyStart(ctx context.Context, tx *sql.Tx, op HAOperation) error 
 		AND NOT EXISTS (SELECT 1 FROM cleanup_fences WHERE instance_id=i.id)
 		AND NOT EXISTS (SELECT 1 FROM migrations WHERE instance_id=i.id AND phase <> 'aborted')
 		AND NOT EXISTS (SELECT 1 FROM pre_copies WHERE instance_id=i.id)
-		AND NOT EXISTS (SELECT 1 FROM import_receipts WHERE instance_id=i.id AND phase <> 'imported')))`, op.ID).Scan(&ok)
+		AND NOT EXISTS (SELECT 1 FROM import_receipts WHERE instance_id=i.id AND phase <> 'imported')))`, op.ID, allowStandby).Scan(&ok)
 	if err != nil {
 		return fmt.Errorf("HA pre-copy requires the original running VM: %w", err)
 	}
@@ -161,7 +166,7 @@ func (s *Store) SetHAPreCopyPhase(ctx context.Context, op HAOperation, phase str
 		return err
 	}
 	if phase == "running" {
-		if err := checkHAPreCopyStart(ctx, tx, op); err != nil {
+		if err := checkHAPreCopyStart(ctx, tx, op, true); err != nil {
 			return err
 		}
 	}
@@ -196,10 +201,16 @@ func (s *Store) ReleaseHAPreCopyStandby(ctx context.Context, op HAOperation) err
 	return tx.Commit()
 }
 
-// Action receipts share the global request namespace. previous_id binds the
-// preparation; round zero is the only possible round before data transfer.
+// The payload binds the requested round even when a sync receipt later
+// records the next confirmed round.
+func (op HAOperation) preCopyReceipt(id, actor, action string) HAOperation {
+	op.Payload = fmt.Sprintf(`{"version":1,"operation_id":%q,"round":%d}`, op.ID, op.Round)
+	op.ID, op.Actor, op.Action = id, actor, "precopy-"+action
+	return op
+}
+
 func (s *Store) RecordHAPreCopyRejection(ctx context.Context, op HAOperation, id, actor, action string, round int64) error {
-	if (action != "sync" && action != "commit") || round != 0 {
+	if (action != "sync" && action != "commit") || round != op.Round {
 		return errors.New("invalid HA pre-copy action or round")
 	}
 	return s.haPreCopyAction(ctx, op, id, actor, action, false)
@@ -231,9 +242,7 @@ func (s *Store) haPreCopyAction(ctx context.Context, op HAOperation, id, actor, 
 	if requested != job {
 		return errors.New("HA pre-copy request changed")
 	}
-	receipt := job
-	receipt.ID, receipt.Actor, receipt.Action = id, actor, "precopy-"+action
-	receipt.Payload = fmt.Sprintf(`{"version":1,"operation_id":%q,"round":0}`, job.ID)
+	receipt := job.preCopyReceipt(id, actor, action)
 	receipt.Phase, receipt.Step = "blocked", "blocked"
 	if action == "abort" {
 		receipt.Phase, receipt.Step = "running", "aborting"
@@ -243,7 +252,8 @@ func (s *Store) haPreCopyAction(ctx context.Context, op HAOperation, id, actor, 
 		return err
 	}
 	if fresh {
-		if finish || job != op || job.Step != "preparing" {
+		if finish || job != op || !(job.Step == "preparing" || job.Step == "prepared" ||
+			action == "abort" && (job.Step == "copying" || job.Step == "dirty")) {
 			return errors.New("stale HA pre-copy action")
 		}
 	} else if action != "abort" || job.Step == "aborted" {
@@ -259,6 +269,11 @@ func (s *Store) haPreCopyAction(ctx context.Context, op HAOperation, id, actor, 
 	}
 	if finish {
 		receipt.Phase, receipt.Step = "aborted", "aborted"
+		if _, err := tx.ExecContext(ctx, `UPDATE ha_operations SET phase='aborted',step='aborted'
+			WHERE previous_id=? AND action='precopy-sync' AND round=? AND phase IN ('running','recovery_required')
+			AND step IN ('copying','dirty')`, job.ID, job.Round); err != nil {
+			return err
+		}
 		if job.Action == "precopy-disable" {
 			_, err = tx.ExecContext(ctx, `UPDATE ha_bindings SET operation_id=(SELECT previous_id FROM ha_operations WHERE id=?) WHERE operation_id=?`, job.ID, job.ID)
 		} else {

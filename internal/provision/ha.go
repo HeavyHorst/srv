@@ -405,8 +405,9 @@ func (p *Provisioner) localHABinding(ctx context.Context, inst model.Instance, e
 		return op, nil, denied
 	}
 	prep := b.Request.PreCopy
+	copying := op.Action == "precopy-enable" && (op.Step == "copying" || op.Step == "dirty" || op.Step == "prepared")
 	if prep == nil || (op.Phase != "pending" && op.Phase != "running" && op.Phase != "recovery_required") ||
-		(op.Step != "preparing" && op.Step != "aborting") || !matchesHALiveOwner(prep.Owner, inst) {
+		(!copying && op.Step != "preparing" && op.Step != "aborting") || !matchesHALiveOwner(prep.Owner, inst) {
 		return op, nil, denied
 	}
 	if op.Action == "precopy-enable" {

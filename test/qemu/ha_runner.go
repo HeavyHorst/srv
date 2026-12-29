@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"srv/internal/config"
+	"srv/internal/storage"
 	"srv/internal/vmrunner"
 
 	"golang.org/x/sys/unix"
@@ -509,6 +510,31 @@ func partialRestore(cfg vmrunner.ServerConfig, q vmrunner.HARequest) {
 	path := filepath.Join(instances, q.Name, "disk/rootfs.img")
 	want := bytes.Repeat([]byte{0xa5}, int(q.Set.Sizes[0]))
 	must(os.WriteFile(path, want, 0600))
+	q.Action, q.OperationID = "restore", disableID
+	record := filepath.Join(cfg.JailerBaseDir, ".ha-v1", q.Set.ResourceID, "record.json")
+	owner, err := os.ReadFile(record)
+	must(err)
+	id, err := storage.DiskSpaceID(path)
+	must(err)
+	free, err := storage.AvailableDiskSpace(path)
+	must(err)
+	holds := storage.DiskReservationPath(filepath.Dir(instances))
+	data, err := json.Marshal(storage.DiskReservations{"other": {id: free}})
+	must(err)
+	f, err := os.OpenFile(holds, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	must(err)
+	_, err = f.Write(data)
+	must(err)
+	must(f.Close())
+	var rejected vmrunner.HAResult
+	must(json.Unmarshal(post(vmrunner.NewServer(nil, cfg).Handler(), applyPath, q, 200, ""), &rejected))
+	after, err := os.ReadFile(record)
+	must(err)
+	if rejected.Step != "restore-rejected" || rejected.Previous != q.Set.RequestID || rejected.RestoreID != disableID ||
+		!reflect.DeepEqual(rejected.Set, q.Set) || !strings.Contains(rejected.Rejection, "insufficient available disk space") || !bytes.Equal(owner, after) {
+		log.Fatalf("unsafe restore rejection: %+v", rejected)
+	}
+	must(os.Remove(holds))
 	const cut = 4 << 20
 	primary, err := os.ReadFile(fmt.Sprintf("/dev/drbd%d", q.Set.Nodes[q.Set.Source].Minors[0]))
 	must(err)
@@ -517,7 +543,6 @@ func partialRestore(cfg vmrunner.ServerConfig, q vmrunner.HARequest) {
 	must(unix.Getrlimit(unix.RLIMIT_FSIZE, &limit))
 	signal.Ignore(unix.SIGXFSZ)
 	must(unix.Setrlimit(unix.RLIMIT_FSIZE, &unix.Rlimit{Cur: cut, Max: limit.Max}))
-	q.Action, q.OperationID = "restore", disableID
 	post(vmrunner.NewServer(nil, cfg).Handler(), applyPath, q, 409, "file too large")
 	must(unix.Setrlimit(unix.RLIMIT_FSIZE, &limit))
 	signal.Reset(unix.SIGXFSZ)

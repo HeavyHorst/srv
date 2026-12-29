@@ -26,7 +26,7 @@ def prepare_cluster(base, root, bench, large, *, ha=False):
         def node(name, ip, **options):
             return dict(name=name, node_id=f'ID_{name}', address=f'{name}.srv.test:22',
                         replication_ip=f'192.0.2.{ip}', host_key=(root / f'{name}.pub').read_text().strip(), **options)
-        pool = 'thin' if os.environ.get('SRV_HA_FAULT') == 'device' else 'thick'
+        pool = 'thin' if os.environ.get('SRV_HA_FAULT') == 'device' or os.environ.get('SRV_HA_PRECOPY') == '1' else 'thick'
         pool_b = 'thin' if os.environ.get('SRV_HA_RESTORE') else pool
         topology = dict(data=[node('a', 4, pool=pool, asset='rack-a'), node('b', 5, pool=pool_b, asset='rack-b')],
                         management_node_id='ID_manager',

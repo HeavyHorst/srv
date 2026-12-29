@@ -429,6 +429,7 @@ func (a *App) interruptibleHAWork(ctx context.Context, inst model.Instance) (con
 	return work, func() {
 		a.lockMu.Lock()
 		entry.workInstanceID, entry.abortWork = "", nil
+		entry.syncJob, entry.syncID, entry.syncRound = "", "", 0
 		a.lockMu.Unlock()
 		cancel()
 	}

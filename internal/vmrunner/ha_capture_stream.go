@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -167,6 +168,7 @@ func writeHAStream(ctx context.Context, w http.ResponseWriter, cut haCut, pins [
 				return errors.New("HA snapshot cannot be read at offset zero")
 			}
 			src := transfer.Reader(ctx, io.NewSectionReader(file, 0, sizes[i]), transfer.Read, pool)
+			var read, sent int64
 			for left := sizes[i]; left > 0; {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -183,10 +185,18 @@ func writeHAStream(ctx context.Context, w http.ResponseWriter, cut haCut, pins [
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if written, err := w.Write(buf[:n]); err != nil || written != n {
+				written, err := w.Write(buf[:n])
+				if err != nil || written != n {
 					return errors.Join(err, io.ErrShortWrite)
 				}
+				if transfer.QEMUHAProbe {
+					read += int64(n)
+					sent += int64(written)
+				}
 				left -= int64(n)
+			}
+			if transfer.QEMUHAProbe {
+				fmt.Printf("HA-READ %s %d logical=%d read=%d sent=%d since_cut_us=%d\n", cut.Manifest, i, sizes[i], read, sent, time.Since(cut.Captured).Microseconds())
 			}
 		}
 		return rc.Flush()

@@ -166,6 +166,7 @@ check vm drbd-vm "${nested[@]}"
 check precopy drbd-vm --precopy "${nested[@]}"
 check rejoin drbd-vm --live-rejoin 0 "${nested[@]}"
 check smoke drbd-vm --snapshot-load smoke "${nested[@]}"
+check delta drbd-vm --snapshot-load delta "${nested[@]}"
 check faults drbd-vm --snapshot-faults primary "${nested[@]}"
 bash test/qemu/ha-matrix.sh ha-cluster "$out/cluster" "${nested[@]}"
 for live in 0 1; do
@@ -518,8 +519,35 @@ needs neither root nor KVM. QEMU has no external NIC.
   Both tests switch to B, reboot all three kernels, recover B and switch
   back to A. Neither test uses a tailnet.
 
-  Run `drbd-vm --snapshot-load smoke` and `drbd-vm --snapshot-faults primary`
-  separately with the same kernel and Firecracker arguments. CI runs both.
+  Run `drbd-vm --snapshot-load smoke`, `drbd-vm --snapshot-load delta` and
+  `drbd-vm --snapshot-faults primary` separately with the same kernel and
+  Firecracker arguments. CI runs all three. `delta` compares two local stores
+  at each of five Thin cuts on the Primary. The full scan runs first. The
+  second store uses `thin_delta` after thaw, except for the initial copy.
+  `PILOT` lists bytes in root, database and detached archive order. Reads
+  count snapshot bytes requested by the writer, excluding restore checks
+  and kernel readahead. Uploads count new compressed chunks, excluding indexes
+  and manifests. `read_us` spans the first through last snapshot read.
+  `after_data_us` ends when the store returns. The driver estimates `last_ms`
+  from the serial markers and these durations. `commit_ms` measures time
+  since the cut. Both include the preceding full scan for delta, so use this
+  pair to compare bytes, not cold-cache throughput. Per-mode `ack_ms` covers
+  external transaction gaps overlapping the read window. The overall series
+  also includes verification, test writes and restore boots.
+  Each delta restore must match the three guest-visible ranges byte for byte
+  and boot with the external sequence and token. This does not enable
+  incremental HA backups in srv.
+
+  The directory live-policy case builds srv and its runner with
+  `srv_qemu_ha_capture`. Match `HA-THAW`, `HA-READ`, `HA-CHUNKS`, `HA-CLEANUP`,
+  `HA-RELEASED` and `HA-PUBLISHED` by manifest in each data host's serial log.
+  The runner times the confirmed freeze and cleanup separately. Read, release
+  and publication times share the recorded cut as their origin. `HA-RESERVE`
+  reports the minimum observed free metadata and data blocks, with 100 ms
+  between polls. Shorter dips can escape sampling. Both the directory case
+  and reverse pre-copy must report `PASS ha-thin-reference` after checking
+  the snapshot pair across a runner restart and rejecting a foreign snapshot.
+
   For the lab runs replace `smoke` with `5` or `80` (GiB of seeded data).
   Allow 448 GiB free in `/var/tmp` and enough physical space on the host.
   Each run uses three disks totaling 100 GiB before DRBD metadata. For each

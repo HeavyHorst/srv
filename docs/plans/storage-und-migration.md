@@ -1573,7 +1573,7 @@ Die Phasennummern in der Tabelle bezeichnen Arbeitspakete, die gleich nummeriert
 
 | Priorität | Phase | Was vor dem nächsten Schritt nachzuweisen ist |
 | --- | --- | --- |
-| P0 | 6.4: HA-Backups | Sicherung und unabhängiger Restore passen auf beiden möglichen Besitzern ins Betriebsfenster. |
+| P0 | [6.4: HA-Backups](#613-phase-64-ha-backups-mit-begrenztem-lesefenster) | Sicherung und unabhängiger Restore passen auf beiden möglichen Besitzern ins Betriebsfenster. |
 | P0 | 6.6: Kapazität und Alarme | Beide Hosts haben nachweislich Reserve. Der Betrieb erkennt Platzmangel und blockierte Gast-I/O rechtzeitig. Parallel zu 6.4 beginnen. |
 | P0 | 6.8: Hardware und Einzelpilot | Physische Abschaltung, Neustartsperre, Rejoin und Wiederherstellung auf der Zielhardware belegen. Erst danach über eine einzelne Pilot-VM entscheiden. |
 | P1 | 6.5: Volumes ändern | Zuerst vergrößern, dann hinzufügen, abgleichen, abtrennen und entfernen. Poolwechsel zuletzt. Kapazitätsprüfung aus 6.6 verwenden. |
@@ -1610,6 +1610,107 @@ Protocol C mit lokalen LVs unter identischer Datenbanklast vergleichen. Auf beid
 #### P2: Automatisierung erst nach dem Einzelpilot entscheiden
 
 **Phase 7:** Zuerst Entscheidungen parallel zum manuellen Betrieb protokollieren, ohne Hosts abzuschalten oder Gäste zu starten. Eine Übernahme braucht weiterhin unabhängiges Fencing mit bestätigter Neustartsperre, eindeutigen Besitz, Quorum und aktuelle Daten. Bei fehlender Historie, unerreichbarem Management, verlorener Abschaltantwort oder Ausfall während des Resyncs muss die Automatik anhalten. Keine automatische Rückschaltung. Ein aktiver Betrieb braucht eine eigene Freigabe.
+
+### 6.13. Phase 6.4: HA-Backups mit begrenztem Lesefenster
+
+**6.4.1 im Labor bestanden, 6.4.2 bis 6.4.6 geplant.** Eine große VM muss sich auch nach einem Besitzerwechsel ohne lokale Referenz sichern lassen. Deshalb kommt zuerst ein planbarer Vollscan für Thin und Thick. Danach sollen Folgesicherungen auf Thin nur geänderte Prüfblöcke lesen. Jede veröffentlichte Generation bleibt ohne Quellhost, lokale Snapshots oder ältere Manifeste wiederherstellbar.
+
+Die Änderung betrifft manuelle und geplante Live-Offsite-Backups auf dem gesunden Primary. Der bestehende `--ha-v1`-Hook, die SSH-Befehle, Verzeichnis, SSH und S3 bleiben erhalten. Gestoppte HA-VMs verwenden weiterhin den vollständigen DRBD-Lesepfad. Die private Rückkopie von `ha disable`, normale VM-Backups und die DRBD-Topologie ändern sich nicht. Weder ein Backup noch eine Referenz erteilt ein Startrecht.
+
+#### 6.4.1: Ausgangswerte und Machbarkeit vor dem Umbau
+
+Heute erzwingt [CreateFullSeries](../../internal/offsite/store.go) auch für Live-Aufnahmen `Incremental=false`. [CaptureHA](../../internal/vmrunner/ha_capture.go) erwartet exakt die Summe aller Gastdiskgrößen. [finishHAStream](../../internal/vmrunner/ha_capture_lvm.go) entfernt sämtliche Snapshots. Die [Replikaprüfung](../../internal/vmrunner/ha_replica.go) lehnt zusätzliche LV-Nachkommen ab. Ein anderer Writer allein spart daher keine Quellzugriffe.
+
+1. In der bestehenden [QEMU-Abnahme](../reference/testing.md#ha-acceptance) pro Disk logische Bytes, tatsächlich gelesene Snapshot-Bytes, Stream-Bytes und neu hochgeladene Nutzdaten getrennt erfassen. Dazu Gastpause, Zeit vom Schnitt bis zum letzten Byte, Abbau, Manifestbestätigung, niedrigste Poolreserve und externe SQL-Latenz messen. Dieselbe Last mit und ohne Backup vergleichen. Keine VM- oder Auftrags-IDs als Prometheus-Labels.
+2. Auf einem Wegwerf-Primary zwei schreibgeschützte Thin-Snapshots desselben Replikat-LVs unter fortlaufenden Gastschreibvorgängen vergleichen. Nur den ersten nach dem Lesen inaktiv halten. Prüfen, wie LVM beide Nachkommen, UUIDs, Thin-IDs, Tags und Mapper vor und nach Runner-Neustart meldet. `thin_delta` nach bestätigter Gastfreigabe ausführen. Die aus erster Kopie und Änderungen rekonstruierte Gastdisk byteweise mit dem zweiten Schnitt vergleichen.
+3. Metadatenänderungen außerhalb der Gastdisk, einen grenzüberschreitenden letzten Chunk, Discards mit unveränderten Nachbarbytes und einen leeren Unterschied erzwingen. Unter Platzdruck die Referenz entfernen und anschließend Start, Switch, Rejoin und `disable` prüfen. Einen fremden Snapshot als Negativkontrolle stehen lassen: srv muss ihn ablehnen und unangetastet lassen.
+
+**Messung im HA-Cluster.** Bei drei Live-Backups ins Verzeichnis las und streamte srv jeweils 120 MiB (80 MiB Root, 24 MiB Archiv, 16 MiB Datenbank). Beim Wechsel auf B speicherte der Store nur 512.608 Byte neue komprimierte Chunks. Der Restore bis zur SQL-Probe dauerte 12,53 s. Die kleinsten beobachteten Reserven betrugen 4.840 Daten- und 896 Metadatenblöcke. Zwischen zwei Messungen lagen mindestens 100 ms.
+
+| Primary | Freeze (ms) | Letztes Runner-Byte ab Schnitt (ms) | Abbaudauer (ms) | Freigabe ab Schnitt (ms) | Manifest ab Schnitt (ms) | Neue Chunks (Byte) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 1.216 | 1.565 | 862 | 2.891 | 3.227 | 7.868.133 |
+| B | 1.368 | 1.871 | 686 | 3.086 | 3.435 | 512.608 |
+| A | 1.130 | 1.395 | 1.299 | 3.164 | 3.517 | 28.427 |
+
+**Separater Thin-Pilot mit DRBD 9.2.21.** `drbd-vm --snapshot-load delta` sicherte jeden Schnitt zuerst vollständig und danach in einen zweiten, unabhängigen Store. Alle fünf Wiederherstellungen booteten mit der extern bestätigten Sequenz und dem passenden Token. Alle 15 Gastdisks stimmten byteweise mit dem jeweiligen Schnitt überein. Der Vollscan las pro Schnitt 234.758.144 Byte über alle drei Disks, davon 33.513.472 Byte im abgehängten Archiv. Die Tabelle zeigt die vom Writer angeforderten und gestreamten Bytes, ohne Prüflesungen und Kernel-Readahead.
+
+| Archivänderung | Delta Archiv (Byte) | Delta alle Disks (Byte) | Lesefenster Vollscan / Delta (ms) |
+| --- | ---: | ---: | ---: |
+| Erstkopie | 33.513.472 | 234.758.144 | 2.881 / 1.025 |
+| Keine | 0 | 37.748.736 | 2.104 / 411 |
+| 4 MiB geschrieben | 8.347.648 | 41.902.080 | 1.887 / 819 |
+| 1 MiB Discard | 4.194.304 | 37.748.736 | 2.076 / 719 |
+| Gastende | 4.153.344 | 37.707.776 | 2.098 / 683 |
+
+Beim 4-MiB-Schreibtest änderte DRBD auch den letzten Thin-Chunk. Von dessen 64 KiB gehören 24 KiB dem Gast und 40 KiB den Metadaten. Der Writer liest deshalb zusätzlich den am Gastende gekürzten Prüfblock. Änderungen vollständig jenseits des Gastendes erzeugten auf einer isolierten Kopie keinen Gastbereich. Beim Discard blieben beide Nachbarn erhalten.
+
+Der zweite Store profitierte vom warmen Cache, wie schon die gleich große Erstkopie zeigt. Die Zeiten belegen keine Beschleunigung auf Hardware. Ohne Backup betrug der externe p95-Abstand zwischen SQL-Bestätigungen 119,51 ms, in der gesamten Versuchsreihe einschließlich Prüfungen und Restore-Boots 145,01 ms. Von 499 Bestätigungen lag keine Lücke über 859,62 ms. Der Durchsatz sank von 10,53 auf 9,33 Transaktionen/s.
+
+**Entscheidung:** Nach 6.4.2 mit der Referenzverwaltung in 6.4.3 fortfahren. Im Cluster behielten der aktive, schreibgeschützte Schnitt und die inaktive Referenz ihre Identität über den Runner-Neustart. Nach Entfernen der Referenz unter Platzdruck lehnte srv einen fremden Snapshot mit wiederverwendeter Thin-ID und anderer UUID ab und ließ ihn bestehen. Start, Wechsel, Rejoin und Rückbau gelangen nach Bereinigung der Test-LVs. Die produktive Nachkommenprüfung bleibt strikt. DRBD-Resync-Bitmaps belegen keine Änderungen seit einem bestimmten Backup.
+
+#### 6.4.2: Das Lesefenster vom Freeze trennen
+
+Der [Runner](../../internal/vmrunner/ha_capture_stream.go), der Client und der [Provisioner](../../internal/provision/ha_offsite.go) rechnen heute jeweils mit 30 Minuten ab `Captured`. Der Runner soll vor dem Freeze eine Dauer festlegen und am Schnitt genau eine absolute Frist bilden. Diese Frist gilt im Journal, im Stream, beim Client und beim Abbruch eines blockierten Store-Uploads. Wiederholungen, Fortschritt und Dienstneustart verlängern sie nicht.
+
+- Für die Zulassung alle Gastgrößen einschließlich abgehängter Volumes addieren. Reserve für die tatsächlichen Backing-LVs, Snapshot-Schreiblast und Thin-Metadaten separat prüfen. Bei hartem Leselimit die Mindestdauer des Vollscans berechnen. Für den Zielstore den langsameren Wert aus gemessenem End-to-End-Durchsatz und wirksamer Drossel verwenden. Ein Netzlimit betrifft nur entfernte Ziele. Unbegrenzte oder unbekannte Raten sind kein Durchsatznachweis.
+- **Versuchswerte:** 30 Minuten Mindestfenster, 25 % Zeitreserve, zwei Stunden harte Obergrenze. Auf volle Minuten aufrunden. Beispiel: 1 TiB bei 256 MiB/s braucht 4.096 Sekunden, mit Reserve 5.120 Sekunden, also 86 Minuten. Bei 128 MiB/s wären es 171 Minuten: vor dem Freeze ablehnen und benötigte Rate melden. Ohne belastbare Messung zunächst beim bisherigen Fenster bleiben und die fehlende Prognose ausweisen. Ein bekanntes Limit, das den Vollscan darin ausschließt, sperrt die Aufnahme. Vor Festlegung der Standardwerte die Messreihe aus 6.4.6 auswerten.
+- Das Gastfenster von zwölf Sekunden, sofortiges Thaw auch bei Verbindungsabbruch, die laufende Besitzer-, Quorum- und Platzprüfung sowie die separate Minute für den Abbau bleiben bestehen. Auch die Fortschrittsgrenzen für einzelne I/O-Vorgänge bleiben bestehen. `HAStreamTimeout` für die private Pre-Copy-Rückgabe nicht global erhöhen. Abbruch bei fehlender Reserve unabhängig von der Restzeit. Keine erzwungene LV-Löschung bei festhängendem Kernel-I/O.
+- Zuerst nur mit vollständigem Datenstrom testen. Die neue Runner-Fähigkeit vor der Reservierung aushandeln. Ein alter Runner darf nur den bisherigen v1-Vollscan mit 30 Minuten erhalten, wenn er dafür geeignet ist und keine neuen Referenzen existieren. Kein zweiter Capture-Versuch nach unklarer Antwort.
+
+#### 6.4.3: Eine begrenzte Referenz pro Thin-Disk verwalten
+
+Pro Ressource und Disk bleibt höchstens ein inaktiver, schreibgeschützter Referenz-Snapshot auf dem aktuellen Primary. Während der Aufnahme darf genau der neue Schnitt hinzukommen. Verschiedene Stores teilen dieses Platzlimit: Passt die letzte Referenz nicht zum Zielstore, liest srv vollständig. Damit können wechselnde Ziele mehr Vollscans auslösen, aber keine unbeschränkte Zahl lokaler Snapshots erzeugen. Thick behält keine Referenz.
+
+Der Runner führt den Referenzbeleg im Ressourcenverzeichnis getrennt vom laufenden `backup-v1.json`. Die vorhandenen [Thin-Identitätsprüfungen](../../internal/vmrunner/block_snapshot_refs.go) und die Poolreservierung wiederverwenden. Der Beleg bindet Ressource, HA-Generation, Besitzer und Boot-ID, Disk-ID, Gastgröße, VG-, Pool-, Origin- und Snapshot-UUID, Thin-ID und Tags an Store-UUID, Serie, Manifest-ID und Indexprüfsumme. Ein Pfad oder eine wiederverwendete Thin-ID allein reicht nie. Nur srv verwaltet diese LVs.
+
+| Zeitpunkt | Zulässiger Zustand und Aktion |
+| --- | --- |
+| Vor der Aufnahme | Unter Ressourcen- und Poolsperre Inventar mit Beleg abgleichen. Ohne passende Basis vollständig lesen. Bei unbekannten Nachkommen, Schreibzugriff oder unklarer Identität sperren, statt sie als fehlende Basis zu behandeln. |
+| Während der Aufnahme | Nur die belegte Referenz und den aktuellen Schnitt zulassen. Beide gegen die Reserve rechnen. Die alte Referenz erst freigeben, wenn die vollständige Bereichsliste vorliegt und die Metadatenreservierung nachweislich gelöst ist. |
+| Nach dem Stream | Handles schließen. Neuen Schnitt entweder kontrolliert löschen oder als inaktiven Kandidaten dauerhaft belegen. Erst nach geprüftem Inventar und Freigabe der aktiven Aufnahmesperre `released` melden. Ein Kandidat ist noch keine nutzbare Basis. |
+| Nach Veröffentlichung | Nur den exakt passenden Kandidaten nach bestätigtem Manifest und Index als Referenz markieren. Bei verlorener Bestätigung darf die nächste Aufnahme vollständig lesen. Ein publiziertes Backup bleibt auch ohne Referenz gültig. |
+| Vor Besitzerwechsel oder Abbau | Vor geplantem Switch, Disable, Rejoin und Purge belegte Referenzen kontrolliert entfernen. Nach Takeover auf dem neuen Besitzer vollständig lesen. Der ausgefallene Host darf dafür nicht erreichbar sein müssen. Seine Referenzen erst beim isolierten Rejoin bereinigen. |
+
+Die Prüfung der erlaubten Nachkommen für Inventar, Start, Aufnahme, [Recovery](../../internal/vmrunner/ha_backup_recovery.go) und Abbau zentralisieren. Keine pauschale Ausnahme für `srv-*`. Bei Bootwechsel, Resync, geänderter Geometrie oder nicht belegbarer Kontinuität keine Wiederverwendung. Vor der Implementierung zeigen, wie auch ein zwischen zwei Aufnahmen abgeschlossener Resync erkannt wird. Fehlt dieser Nachweis, bleibt der Vollscan aktiv. Bei Platzdruck darf srv unbenutzte, eindeutig eigene Referenzen ohne Store-Zugriff verwerfen. Aktive Leser bleiben geschützt. Nach einem Crash nie einen begonnenen Stream fortsetzen.
+
+#### 6.4.4: Nur geänderte Gastbereiche übertragen
+
+Den HA-Einstieg in `internal/offsite/store.go` so erweitern, dass er wie `createSeries` die Manifest-ID, `SaveDisk` und optional den vorhandenen [DeltaWriter](../../internal/offsite/delta.go) bereitstellt. Store-Identität, Policy-Prüfung, Slot-Wiederholung und `LivePublication` bleiben an derselben Stelle. Kein zweites Manifestformat und keine neue Restore-Implementierung. Die Bereichsübergabe aus [OffsiteBlocks](../../internal/provision/offsite.go) auch für HA nutzen.
+
+1. Unter Store-Sperre zuerst einen bereits veröffentlichten Slot erkennen. Sonst vor dem Freeze den neuesten Index der Serie prüfen und nur passende Kandidaten anbieten. Store- und Pool-Schalter respektieren. Bei fehlender oder älterer Basis, nach spätestens 168 Stunden seit dem letzten Volllesen oder bei nicht passendem Index vollständig lesen. Das Alter am tatsächlichen Schnitt erneut prüfen. Ein Delta setzt `FullReadAt` nicht zurück.
+2. Das neue Runner-Protokoll ausdrücklich versionieren. Den bisherigen v1-Bytestrom unverändert lassen. Job, Manifest, Nonce, Schnittzeit und Frist binden. Nach `thawed` pro Disk in der vereinbarten Reihenfolge ID, Gastgröße, Modus und gegebenenfalls Parent-ID senden. Danach geordnete Bereiche mit Offset, Länge und exakt diesen Bytes, gefolgt von einem eindeutigen Diskende. Abschließend `released` und EOF verlangen. Keine Zugangsdaten oder Store-Pfade an den Runner senden.
+3. [thinPool.delta](../../internal/vmrunner/block_snapshot_delta.go) auf die volle Backing-Größe anwenden. Danach Bereiche auf die Gastgröße beschneiden, reine DRBD-Metadaten verwerfen, mit `offsiteRanges` auf 4-MiB-Prüfblöcke erweitern und zusammenführen. Auch bei `left_only` den aktuellen Block aus dem unveränderlichen Snapshot lesen. Nie den ganzen Block aufgrund eines einzelnen Discards nullen. Bestehende 1-MiB-Chunks und die 256-MiB-Indexgrenze beibehalten.
+4. `DeltaWriter.Begin` auch für die erste geeignete Thin-Vollsicherung verwenden, damit der Folgeindex vorliegt. Unveränderte Bereiche ausschließlich aus dem bestätigten Parent übernehmen. Ein leeres Delta braucht einen erfolgreichen Vergleich und einen vollständigen Abschluss. Thick und Disks außerhalb der Delta-Grenze über `SaveDisk` lesen. Bei Überschreitung auch der Vollindexgrenze sowie für Dumps bleibt der Parts-Writer erhalten.
+5. Vor der Moduswahl ist ein Vollscan desselben Schnitts erlaubt, wenn Zeit und Reserve reichen. Nach `Begin` führen ein veränderter Index, falsche ID, überlappende Bereiche, fehlende Bytes, zusätzliche Daten oder ein abgebrochener Vergleich zum Abbruch der gesamten Generation. Kein stiller Wechsel des Formats und kein zweiter Freeze im selben Versuch.
+
+#### 6.4.5: Veröffentlichung, Wiederanlauf und Rückweg
+
+Der Dienst hält die VM-Sperre vor der Store-Sperre. Keine erneute VM-Sperre im Store-Callback, kein Store-Zugriff unter dem globalen LV-Register. Den Metadaten-Snapshot nur für `thin_delta` halten, nie über einen Upload. Den bestehenden Snapshot-Monitor auch während Vergleich und leerem Delta ausführen.
+
+| Fehler | Erwartetes Ergebnis |
+| --- | --- |
+| Freeze, Schnitt oder Thaw unbestätigt | Bestehende Gastfreigabe und Recovery anwenden. Keine Veröffentlichung, kein neuer Parent. Eine abgelaufene Frist beweist kein Thaw. |
+| Schreibstau, Quorumverlust, geänderter Besitzer oder voller Pool | Stream abbrechen, Leser beenden und nur belegte Snapshots abbauen. Unklaren Abbau sichtbar sperren. Letzte bestätigte Sicherung bleibt lesbar. |
+| Manifest noch nicht geschrieben | Nach `released` alle Objekte auf Vorhandensein prüfen, Besitzer und Policy erneut bestätigen und den Publikationsbeleg vor dem Manifest dauerhaft speichern. Ohne diese Nachweise nicht veröffentlichen. |
+| Manifestantwort verloren | `ha-publish-*` behalten. Die [Publikationsprüfung](../../internal/offsite/publication.go) liefert heute sowohl bei exaktem Treffer als auch bei bestätigter Abwesenheit `nil`. Für die Referenzbestätigung beide Ergebnisse explizit unterscheiden oder den Kandidaten verwerfen. Bei unklarem Ergebnis dieselbe Serie weiter sperren. |
+| Manifest bestätigt, lokaler Beleg fehlt | Den Slot nicht erneut aufnehmen. Nur bei exakt nachgewiesener Zuordnung die Referenz bestätigen, sonst beim nächsten Mal vollständig lesen. Retention und Restore dürfen von keiner lokalen Referenz abhängen. |
+
+**Einführung:** Zuerst Runner und Dienste beider Datenhosts aktualisieren, dann eine Testserie mit dem neuen Vollscan betreiben. Erst nach isoliertem Restore Thin-Deltas für diese Serie erproben. Für die spätere Standardaktivierung die bestehenden Store- und Pool-Vorgaben verwenden. Bei Problemen neue Delta-Aufträge sperren, laufende Aufnahmen und Veröffentlichungen klären, lokale Referenzen mit dem neuen Runner abbauen und den Vollpfad samt Restore prüfen. Auf v1 nur zurückgehen, wenn 30 Minuten reichen. Kein Binärdowngrade mit offenen Journalen oder unbekannten LV-Nachkommen.
+
+#### 6.4.6: Messreihe und Freigabekriterien
+
+Die vorhandenen `ha-restore`- und `ha-cluster`-Fälle erweitern. Nicht jede Last mit jedem Ausfall kombinieren. Pro Messpaar denselben unveränderlichen Ausgangsstand und dieselbe Schreibfolge für Vollscan und Delta verwenden. Fehlversuche mitprotokollieren.
+
+| Nachweis | Fälle und Erfolgskriterium |
+| --- | --- |
+| Korrektheit | In QEMU 8 GiB Thin und Thick, auf geeigneter Hardware zusätzlich 100 GiB und 1 TiB. Erste Aufnahme, 0, 4 und 256 MiB Änderungen, verteilte kleine Schreibvorgänge, Discard und vollständiges Überschreiben. Jede rekonstruierte Disk einschließlich abgehängter Volumes mit dem Referenzschnitt vergleichen. |
+| Einsparung | Auf einer unveränderten Thin-Disk nach dem Erstlauf null Gastbytes lesen. Bei einem einzelnen geänderten, ausgerichteten 4-MiB-Prüfblock genau diesen Block lesen. Metadaten-I/O, unvermeidbare Änderungen anderer Disks, Indexzugriffe und Uploads separat ausweisen. Thick als Vollscan-Kontrolle. |
+| Restore und Retention | Verzeichnis, SSH und S3 jeweils manuell und per Policy prüfen. Parent-Manifest regulär auslaufen lassen, unreferenzierte Objekte bereinigen, beide Datenhosts abschalten und auf einem isolierten dritten Host wiederherstellen. Diskvergleich vor dem Boot, danach SQL-Marker vor und nach dem Schnitt prüfen. |
+| Unterbrechungen | Absturz vor und nach Referenzwechsel, Metadatenfreigabe, `released`, Manifest-Put und Bestätigung. Zweimalige Recovery, verlorene Antwort, konkurrierender Slot, falsche UUID, fremder Nachkomme, fehlender Chunk, abgelaufener Parent und alte Runner-Version. Kein Doppelbackup, keine fremde Löschung, kein Startrecht aus einem Backup. |
+| Fristen und Betrieb | Mit kontrollierter Uhr knapp unter, auf und über der Frist testen. Reale Drosselung, blockierten Store, Resync und beide Wechselrichtungen prüfen. Unverändertes Freeze-Fenster und unveränderte Pre-Copy-Rückgabe belegen. Warnungen für Vollscan-Grund, letzte bestätigte Sicherung, Reserve und offenen Abbau in die bestehende HA-Überwachung einordnen. |
+
+Go-, Race-, Zustandsmodell- und Mutationstests um die neuen Übergänge erweitern. Zwei unabhängige Reviews prüfen einerseits Besitz, Referenzabbau und Recovery, andererseits Datenvollständigkeit, Fristen und Restore. Die Laborergebnisse und die großen Hardwareläufe getrennt ausweisen. Für den betreuten Einsatz gelten weiterhin die [Abnahmekriterien aus 6.8](../tasks/drbd-ha.md#vom-labor-zum-einzelpilot).
 
 ### Vorschlag nach der HA-Abnahme: Orb-Start aus dem Objektstore
 

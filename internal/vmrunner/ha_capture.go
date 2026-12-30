@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"srv/internal/transfer"
 )
 
 const haCaptureEndpoint = "/vm/ha-capture-v1"
@@ -189,6 +190,9 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 	if _, err := body.ReadByte(); err != io.EOF || !timer.Stop() || ctx.Err() != nil {
 		return time.Time{}, errors.New("invalid HA stream termination")
 	}
+	if transfer.QEMUHAProbe {
+		fmt.Printf("HA-RELEASED %s since_cut_us=%d\n", done.Manifest, time.Since(done.Captured).Microseconds())
+	}
 	return done.Captured, nil
 }
 
@@ -304,6 +308,10 @@ func captureSet(ctx context.Context, intent *haBackupIntent, pin func(context.Co
 	if err := exchange("freeze", "frozen"); err != nil {
 		return errors.Join(err, errors.New("guest thaw unconfirmed; manual recovery required"))
 	}
+	var frozen time.Time
+	if transfer.QEMUHAProbe {
+		frozen = time.Now()
+	}
 	var pinned []pinnedSnapshot
 	cutCtx, cancel := context.WithDeadline(ctx, limit)
 	defer cancel()
@@ -318,6 +326,9 @@ func captureSet(ctx context.Context, intent *haBackupIntent, pin func(context.Co
 		}
 	}
 	thawErr := exchange("thaw", "thawed")
+	if transfer.QEMUHAProbe && thawErr == nil {
+		fmt.Printf("HA-THAW %s frozen_us=%d\n", cut.Manifest, time.Since(frozen).Microseconds())
+	}
 	if cut.Captured.IsZero() {
 		err = errors.Join(err, errors.New("incomplete or late HA snapshot set"))
 	}

@@ -559,8 +559,12 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 			delta = writer
 		}
 		save := func(id string, size int64, stream Stream) error {
+			before := m.UploadedBytes
 			if err := writer.save(id, size, stream); err != nil {
 				return fmt.Errorf("save %s: %w", id, err)
+			}
+			if transfer.QEMUHAProbe && opts.Live != nil {
+				fmt.Printf("HA-CHUNKS %s %s uploaded=%d\n", m.ID, id, m.UploadedBytes-before)
 			}
 			return nil
 		}
@@ -604,6 +608,9 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 			}
 		}
 		err = s.publishManifest(ctx, m, opts.Live)
+		if transfer.QEMUHAProbe && opts.Live != nil && err == nil {
+			fmt.Printf("HA-PUBLISHED %s since_cut_us=%d stream=%d uploaded=%d\n", m.ID, time.Since(m.CreatedAt).Microseconds(), m.SourceBytes, m.UploadedBytes)
+		}
 		if err == nil || errors.Is(err, ErrPublishUnknown) {
 			committed = m.Info
 		}

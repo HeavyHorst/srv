@@ -209,6 +209,8 @@ def initramfs(args, base, mode):
         binaries.update({name: tool(name) for name in ('lvm', 'dmsetup')})
         if ha_runner:
             binaries['thin_check'] = tool('thin_check')
+        if args.snapshot_load == 'delta':
+            binaries.update({name: tool(name) for name in ('thin_delta', 'blkdiscard', 'cmp')})
         for name in ('vgcreate', 'lvs', 'lvcreate', 'lvextend', 'lvremove', 'lvchange'):
             (root / 'sbin' / name).symlink_to('lvm')
     if mode == 'lifecycle':
@@ -341,10 +343,17 @@ def initramfs(args, base, mode):
     (root / 'init').write_text(init)
     (root / 'init').chmod(0o755)
     env = {**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'}
+    capture = args.ha_restore == 'directory' and os.getenv('SRV_HA_LIVE_POLICY') == '1'
+    if capture or args.snapshot_load == 'delta':
+        copy(REPO / 'test/qemu/ha-reserve.sh', root / 'ha-reserve.sh')
+    capture_tags = ['-tags', 'srv_qemu_ha_capture'] if capture else []
     if args.mode == 'drbd':
         command('go', 'build', '-tags', 'srv_qemu_ha', '-o', root / 'ha-inventory', './test/qemu', cwd=REPO, env=env)
     if ha_runner:
         command('go', 'build', '-tags', 'srv_qemu_ha_runner', '-o', root / 'ha-runner', './test/qemu', cwd=REPO, env=env)
+    if args.snapshot_load == 'delta':
+        command('go', 'test', '-c', '-o', root / 'vmrunner.test', './internal/vmrunner', cwd=REPO, env=env)
+        libraries(root / 'vmrunner.test', root)
     if mode_btrfs or args.mode in ('orb-cold', 'cluster', 'backup'):
         command('go', 'build', '-o', root / 'cold-store', './cmd/srv-cold-store', cwd=REPO, env=env)
     if mode in ('backup', 'lifecycle'):
@@ -355,7 +364,7 @@ def initramfs(args, base, mode):
             else:
                 packages.append('./cmd/srv-front')
             command('go', 'build', '-o', str(root) + '/', *packages, cwd=REPO, env=env)
-        tags = ['-tags', 'srv_qemu_lifecycle'] if args.mode == 'lifecycle' else []
+        tags = ['-tags', 'srv_qemu_lifecycle'] if args.mode == 'lifecycle' else capture_tags
         command('go', 'build', *tags, '-o', root / 'runner', './cmd/srv-vm-runner', cwd=REPO, env=env)
     if mode == 'lifecycle' and args.mode != 'cluster':
         if args.mode == 'lifecycle':
@@ -369,7 +378,7 @@ def initramfs(args, base, mode):
     if mode_front:
         command('go', 'build', '-o', str(root) + '/', './cmd/srv', './cmd/srv-front', cwd=REPO, env=env)
     if mode in ('backup', 'lifecycle'):
-        command('go', 'build', '-o', root / 'srv', './cmd/srv', cwd=REPO, env=env)
+        command('go', 'build', *capture_tags, '-o', root / 'srv', './cmd/srv', cwd=REPO, env=env)
     if mode == 'backup':
         command('go', 'build', '-o', root / 'srv-store', './cmd/srv-store', cwd=REPO, env=env)
     if mode_front or mode in ('backup', 'lifecycle'):
@@ -1223,7 +1232,7 @@ def main():
     parser.add_argument('--live-rejoin', type=int, metavar='REPEATS', help='drbd-vm: live fault matrix plus N benchmark rounds (0 for faults only)')
     parser.add_argument('--live-snapshot', type=int, metavar='CYCLES', help='drbd-vm: native LVM snapshot pilot per host and backend')
     parser.add_argument('--snapshot-large', action='store_true', help='use fresh sparse 100 GiB volumes for the snapshot pilot')
-    parser.add_argument('--snapshot-load', choices=('smoke', '5', '80'),
+    parser.add_argument('--snapshot-load', choices=('smoke', 'delta', '5', '80'),
                         help='Primary offsite benchmark: small CI case or GiB written on 100 GiB disks')
     parser.add_argument('--snapshot-endurance', action='store_true',
                         help='with --snapshot-load 5 or 80: five live restores and a stopped control per case')
@@ -1242,8 +1251,8 @@ def main():
     if args.snapshot_load:
         if args.snapshot_large or args.snapshot_faults or args.live_snapshot is not None:
             parser.error('--snapshot-load runs separately from the snapshot pilot')
-        args.snapshot_large = args.snapshot_load != 'smoke'
-        args.live_snapshot = 100 if args.snapshot_large else 2
+        args.snapshot_large = args.snapshot_load in ('5', '80')
+        args.live_snapshot = 100 if args.snapshot_large else 5 if args.snapshot_load == 'delta' else 2
     if args.snapshot_faults:
         if args.snapshot_large or args.live_snapshot is not None:
             parser.error('--snapshot-faults runs separately from the timing matrix')

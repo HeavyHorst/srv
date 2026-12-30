@@ -158,6 +158,16 @@ def run(base, guest, args, archive, *, bench=None):
         def ledger_digest(name):
             return hashlib.sha256(''.join(x + '\n' for x in ledgers[name]).encode()).hexdigest()
 
+        def thin_reference(host):
+            inspect(host, 'alpha', 'stopped')
+            action(host, 'ha-thin-pair ' + resources['alpha'])
+            action(host, 'ha-thin-foreign ' + resources['alpha'])
+            error = ssh(host, 'start alpha', fail=True)
+            require('unexpected HA LV identity or snapshot relationship' in error, error)
+            inspect(host, 'alpha', 'stopped')
+            action(host, 'ha-thin-clean ' + resources['alpha'])
+            print('PASS ha-thin-reference', host, resources['alpha'], flush=True)
+
         def proof(host, name):
             inspect(host, name, 'ready')
             logs = ssh(host, f'logs {name} serial')
@@ -1715,12 +1725,26 @@ def run(base, guest, args, archive, *, bench=None):
 
         def live_slot(host, slot, hooks=1, *, advance=False):
             action(host, 'ha-live-before ' + identities['alpha'][2].split('/')[0])
+            if transport == 'directory':
+                action(host, 'ha-reserve-start')
             ssh(host, 'start alpha')
             proof(host, 'alpha')
             pid = inspect(host, 'alpha', 'ready')['firecracker_pid']
             if advance:
                 restart(host, slot, *hosts)
             result = scheduled(host, slot)
+            if transport == 'directory':
+                action(host, 'ha-reserve-end')
+                lines = logs[host].read_text(errors='replace').splitlines()
+                trace = [line for line in lines if line.startswith('HA-') and f' {result} ' in line]
+                for event in ('HA-THAW', 'HA-CLEANUP', 'HA-RELEASED', 'HA-PUBLISHED'):
+                    require(sum(line.startswith(event+' ') for line in trace) == 1, (event, trace))
+                reads = [line for line in trace if line.startswith('HA-READ ')]
+                chunks = [line for line in trace if line.startswith('HA-CHUNKS ')]
+                require(len(reads) == len(chunks) >= 2, trace)
+                for line in reads:
+                    require(re.search(r'logical=([1-9]\d*) read=\1 sent=\1 ', line), line)
+                print(*trace, sep='\n', flush=True)
             action(host, f'ha-policy-hooks {hooks}')
             action(host, f'ha-live-clean {resources["alpha"]} {ledgers["alpha"][-1]}')
             require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == pid, pid)
@@ -1848,6 +1872,8 @@ def run(base, guest, args, archive, *, bench=None):
                 restart('b')
                 require(scheduled('b', slot) == first, first)
                 action('b', 'ha-policy-hooks 0')
+                if transport == 'directory':
+                    thin_reference('b')
                 second = live_slot('b', slot + 3600, advance=True)
                 ssh('b', 'stop alpha')
                 lose_owner('b', 'a', 'alpha', 2)
@@ -2136,6 +2162,7 @@ def run(base, guest, args, archive, *, bench=None):
         require(resources['alpha'] != resources['beta'] and macs['alpha'] != macs['beta'], resources)
         placement({'alpha': 'a', 'beta': 'b'})
         if precopy:
+            thin_reference('a')
             ssh('a', 'start alpha')
             proof('a', 'alpha')
             precopy_control(enable=False, end='kill')

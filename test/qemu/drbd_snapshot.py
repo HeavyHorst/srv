@@ -130,7 +130,7 @@ def bench(a, b, source, sizes, cycles, label, interval, load, endurance):
     from concurrent.futures import ThreadPoolExecutor
     require(call(a, 'boot').splitlines()[-1] == 'SNAP-READY 0 empty', label)
     if load:
-        mib = 8 if load == 'smoke' else int(load)*1024
+        mib = 8 if load in ('smoke', 'delta') else int(load)*1024
         require(call(a, 'load').endswith(f'SNAP-LOADED {mib}'), label)
         before = counters(a)
     rows, samples = [], []
@@ -146,7 +146,7 @@ def bench(a, b, source, sizes, cycles, label, interval, load, endurance):
                 before = counters(a)
             baseline = len(rows)
             require(baseline >= 2, 'missing external ACKs')
-            copies = 1 if load and load != 'smoke' and not endurance else min(5, cycles)
+            copies = 1 if load and load not in ('smoke', 'delta') and not endurance else min(5, cycles)
             measure(a, b, source, sizes, cycles, label, rows, samples, load, copies if sizes else 0)
             if load:
                 print(label, 'series', usage(a, before), flush=True)
@@ -164,7 +164,7 @@ def bench(a, b, source, sizes, cycles, label, interval, load, endurance):
                   'ack_ms', dist((y[0]-x[0])/1e6 for x, y in zip(batch, batch[1:])), flush=True)
     # A stopped guest has no write interval. One control per backend and fill suffices.
     stopped = False
-    if load and (interval == 0 or endurance or load == 'smoke'):
+    if load and load != 'delta' and (interval == 0 or endurance or load == 'smoke'):
         print(label, 'stopped', save_store(a, sizes, False), flush=True)
         recover_store(a, rows, len(rows), rows[-1][1][2])
         stopped = True
@@ -199,17 +199,40 @@ def measure(a, b, source, sizes, cycles, label, rows, samples, load, copies):
             time.sleep(.001)
 
     for i in range(cycles):
+        if load == 'delta':
+            case = ('base', 'empty', 'write', 'discard', 'tail')[i]
+            if i >= 2:
+                call(a, 'delta-'+case)
+            call(a, 'delta-start')
         require(healthy(call(a, 'status')) and healthy(call(b, 'status')), 'unsynchronized')
         start = time.monotonic_ns()
         seq, token = freeze(a, str(i), latest)
         call(source, 'take')
+        cut = time.monotonic_ns()
         if call(a, f'thaw {i}') != f'SNAP-THAW {i}':
             call(source, 'clean')
             raise RuntimeError(('watchdog abort', label, i))
         end = time.monotonic_ns()
         sample = dict(seq=seq, freeze=(start, end))
         follow(end)
-        if i < copies:
+        if load == 'delta':
+            result = list(store_call(a, 'delta-save '+case, 60))
+            markers = [(t, line) for t, line in result if line.startswith('PILOT ')]
+            require([line.split()[1:3] for _, line in markers] == [[case, m] for m in ('full', 'delta')], result[-10:])
+            starts = [t for t, line in result if line == 'FIRST-READ']
+            commits = [t for t, line in result if line == 'COMMITTED']
+            require(len(starts) == len(commits) == 2, result[-10:])
+            for begin, commit, (_, line) in zip(starts, commits, markers):
+                mode = line.split()[2]
+                duration = int(re.search(r'read_us=(\d+)', line)[1])*1000
+                last = min(begin+duration, commit-int(re.search(r'after_data_us=(\d+)', line)[1])*1000)
+                sample[mode] = begin, last, commit
+                acks = [ts for ts, _ in rows[seq:] if begin < ts < last]
+                require(acks, ('no concurrent writes', line))
+                gaps = [(t-u)/1e6 for (u, _), (t, _) in zip(rows, rows[1:]) if begin < t and u < last]
+                print(line, 'last_ms', round((last-cut)/1e6, 2), 'commit_ms', round((commit-cut)/1e6, 2),
+                      'acks', len(acks), 'ack_ms', dist(gaps), flush=True)
+        elif i < copies:
             if load:
                 sample.update(save_store(a, sizes, True))
             else:
@@ -226,8 +249,12 @@ def measure(a, b, source, sizes, cycles, label, rows, samples, load, copies):
         health = call(source, 'health')
         require('Invalid' not in health and len(re.findall(r'^vg-s[012]: ', health, re.M)) == 3, health)
         drop = time.monotonic_ns()
-        call(source, 'drop')
+        if load == 'delta' and i:
+            call(a, 'delta-drop')
+        call(source, 'delta-rotate' if load == 'delta' and i+1 < cycles else 'drop')
         sample['drop'] = drop, time.monotonic_ns()
+        if load == 'delta':
+            print(call(a, 'delta-end'), flush=True)
         if load:
             sample['hold_ms'] = round((sample['drop'][1]-end)/1e6, 2)
             reserve = []
@@ -241,11 +268,11 @@ def measure(a, b, source, sizes, cycles, label, rows, samples, load, copies):
         follow(sample['drop'][1])
         samples.append(sample)
         print(label, i, sample, flush=True)
-        if 'read' in sample:
-            if load:
+        if 'read' in sample or load == 'delta':
+            if load and load != 'delta':
                 recover_store(a, rows, seq, token)
             else:
-                result = call(source, 'restore')
+                result = call(source, 'delta-restore' if load == 'delta' else 'restore')
                 require(result == f'SNAP-READY {seq} {token}', (seq, token, result))
                 print('RESTORE', result, flush=True)
             sample['restored'] = seq
@@ -476,7 +503,16 @@ def run_snapshots(base, guest, args, archive):
     digest = hashlib.sha256()
     for name in ('drbd_snapshot.py', 'drbd_snap_guest.go', 'drbd_snap_store.go', 'drbd-snapshot.sh', 'drbd_vm.py', 'run.py'):
         digest.update(Path(__file__).with_name(name).read_bytes())
+    if args.snapshot_load == 'delta':
+        digest.update(Path(__file__).with_name('ha-reserve.sh').read_bytes())
+        digest.update((Path(__file__).resolve().parents[2]/'internal/vmrunner/ha_delta_qemu_test.go').read_bytes())
+        print('DELTA BINARY', hashlib.sha256((base/'initroot/vmrunner.test').read_bytes()).hexdigest(), flush=True)
     print('SNAPSHOT SOURCE', digest.hexdigest(), flush=True)
+    if args.snapshot_load == 'delta':
+        with ExitStack() as stack:
+            result = run_case(base, guest, args, archive, 'thin', 'delta', 'primary', 0, stack)
+            require(result == (5, False), result)
+        return
     cases = [(n, interval, role) for n in (1, 2) for interval in (100, 0)
              for role in (('primary', 'secondary') if n == 1 else ('secondary', 'primary'))]
     if args.snapshot_load:

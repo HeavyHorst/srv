@@ -11,9 +11,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"srv/internal/storage"
+	"srv/internal/transfer"
 )
 
 // The registry lock excludes allocators only while the runner (or a child)
@@ -165,6 +167,10 @@ func (r blockRegistry) withHACapacity(ctx context.Context, haRoot string, intent
 // The monitor has joined. Close all readers before waiting for another VM's
 // registry operation. Never remove an LV with claims cached before the upload.
 func (r blockRegistry) finishHAStream(ctx context.Context, b *haBackupIntent) error {
+	if transfer.QEMUHAProbe {
+		start := time.Now()
+		defer func() { fmt.Printf("HA-CLEANUP %s elapsed_us=%d\n", b.ManifestID, time.Since(start).Microseconds()) }()
+	}
 	journal := filepath.Join(b.guard.dir, "backup-v1.json")
 	err := b.markCleanup(journal)
 	for _, pin := range slices.Backward(b.pins) {

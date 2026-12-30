@@ -357,6 +357,60 @@ capture_inventory() {
     dmsetup info -c --noheadings -o name,uuid >>/run/ha-devices
     sort /run/ha-devices
 }
+thin_inventory() {
+    origin=$1
+    inactive=$2
+    set -- "vg/$origin" "vg/$inactive"
+    if [ "$inactive" = reference ]; then set -- "$@" vg/cut; fi
+    lvs --noheadings --separator : -o lv_name,lv_uuid,thin_id,pool_lv_uuid,origin_uuid,lv_attr,lv_tags,lv_descendants,vg_uuid \
+        "$@" >/run/thin-lvs
+    dmsetup info -c --noheadings -o name,uuid,attr >/run/thin-maps
+    cat /run/thin-lvs
+    sort /run/thin-maps
+    awk -F: -v lv="$origin" -v inactive="$inactive" -v expected="$#" '
+        NR == FNR {maps[$1]=$2; attr[$1]=$3; next}
+        {
+            sub(/^ +/, "", $1)
+            if (!$2 || uuid[$2]++ || $3 !~ /^[1-9][0-9]*$/ || thin[$3]++ || !$4 || (pool && pool != $4)) exit 1
+            pool=$4
+            name=$1; gsub(/-/, "--", name); name="vg-" name
+            dm=$9 $2; gsub(/-/, "", dm)
+            if ($1 == inactive) {
+                if ($6 != "Vri---tz-k" || name in maps) exit 1
+            } else if (maps[name] != "LVM-" dm || attr[name] != ($1 == lv ? "L--w" : "L--r")) exit 1
+            if ($1 == lv) {
+                if ($5 || $6 !~ /^Vw..a/ || !$7) exit 1
+                id=$2; children=$8
+            } else {
+                if ($7 != "lab." $1 || $8 || !$5 || (parent && parent != $5)) exit 1
+                if ($1 == "cut" && $6 != "Vri-a-tz-k") exit 1
+                parent=$5
+            }
+        }
+        END {
+            if (FNR != expected || !id || id != parent) exit 1
+            if (expected == 2 && children != "foreign") exit 1
+            if (expected == 3 && children != "reference,cut" && children != "cut,reference") exit 1
+        }' /run/thin-maps /run/thin-lvs
+}
+restart_thin_runner() {
+    thin_inventory "$lv" "$1" >/run/thin-saved
+    cat /run/thin-saved
+    kill "$runner"
+    wait "$runner" || :
+    rm -f /run/runner.sock
+    start_runner
+}
+check_thin_restart() {
+    thin_inventory "$lv" "$1" >/run/thin-restarted
+    cat /run/thin-restarted
+    cmp /run/thin-saved /run/thin-restarted
+}
+remove_thin_snapshot() {
+    id=$(awk -F: -v name="$1" '$7 == "lab." name {print $2}' /run/thin-lvs)
+    test -n "$id"
+    lvremove -y --select "vg_name=vg && lv_name=$1 && lv_uuid=$id && origin=$lv && lv_tags={lab.$1} && lv_descendants=[]"
+}
 origin_lv() {
     # Matrix origins have distinct sizes. Ignore retained snapshots and
     # don't trust a migration manifest to select the source LV.
@@ -407,6 +461,8 @@ while read -r action; do
         archive-off) mount -o move /archive /run/hidden ;;
         archive-on) mount -o move /run/hidden /archive ;;
         ha-sync) sync ;;
+        ha-reserve-start) . /ha-reserve.sh; reserve_start ;;
+        ha-reserve-end) reserve_end ;;
         ha-cut-inventory\ *)
             echo "$daemon ${action#* }" >/run/cut-inventory
             cat >/run/drbdsetup <<'EOF'
@@ -430,6 +486,38 @@ EOF
             dd if=/dev/zero of=/dev/vg/filler bs=1M count=384 conv=fsync
             test "$(lvs --noheadings -o data_percent vg/pool | awk '{print $1}')" = 100.00 ;;
         ha-free-pool) lvremove -fy vg/filler ;;
+        ha-thin-pair\ *)
+            lv=srv-ha-${action#* }-1
+            capture_inventory >/run/thin-before
+            lvcreate -s -pr -an -ky -n reference --addtag lab.reference "vg/$lv"
+            lvcreate -s -pr -K -n cut --addtag lab.cut "vg/$lv"
+            restart_thin_runner reference
+            check_thin_restart reference
+            remove_thin_snapshot cut
+            # Fill to 90% with the guest stopped; never exhaust the DRBD pool.
+            count=$(lvs --noheadings --units m --nosuffix -o lv_size,data_percent vg/pool |
+                awk '{print int($1 * (90 - $2) / 100)}')
+            test "$count" -gt 0
+            lvcreate -y -V "${count}M" -T vg/pool -n pressure
+            dd if=/dev/zero of=/dev/vg/pressure bs=1M count="$count" conv=fsync
+            lvs --noheadings -o data_percent vg/pool >/run/thin-pressure
+            echo HA-THIN-PRESSURE "$(cat /run/thin-pressure)"
+            awk '$1 >= 89 && $1 < 95 {ok=1} END {exit !ok}' /run/thin-pressure
+            remove_thin_snapshot reference
+            lvremove -fy vg/pressure
+            capture_inventory >/run/thin-after
+            cmp /run/thin-before /run/thin-after ;;
+        ha-thin-foreign\ *)
+            lv=srv-ha-${action#* }-1
+            capture_inventory >/run/thin-before
+            lvcreate -s -pr -an -ky -n foreign --addtag lab.foreign "vg/$lv"
+            restart_thin_runner foreign ;;
+        ha-thin-clean\ *)
+            lv=srv-ha-${action#* }-1
+            check_thin_restart foreign
+            remove_thin_snapshot foreign
+            capture_inventory >/run/thin-after
+            cmp /run/thin-before /run/thin-after ;;
         ha-compare\ *)
             # Both guests are stopped and all volumes are synchronized. Read
             # just the logical guest bytes, excluding local DRBD metadata.

@@ -22,6 +22,10 @@ run() {
 }
 
 check_result() {
+  case "$2" in
+    'reverse precopy') grep -q '^PASS ha-thin-reference a ' "$1" || return 1 ;;
+    ha-live-policy-directory) grep -q '^PASS ha-thin-reference b ' "$1" || return 1 ;;
+  esac
   if [[ $2 == handoffs ]]; then
     grep -Fxq 'PASS ha-bench smoke 4' "$1"
   elif [[ $suite == ha-cluster ]]; then

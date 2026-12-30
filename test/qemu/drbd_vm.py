@@ -36,7 +36,9 @@ def prepare(args, base, root, libraries):
                        env={**os.environ, 'CGO_ENABLED': '0'}, check=True)
         if args.snapshot_large:
             (root / 'large').touch()
-        if args.snapshot_load:
+        if args.snapshot_load == 'delta':
+            (root / 'load-mib').write_text('8')
+        elif args.snapshot_load:
             subprocess.run(['go', 'build', '-o', root / 'snap-store', Path(__file__).with_name('drbd_snap_store.go')],
                            env={**os.environ, 'CGO_ENABLED': '0'}, check=True)
             (root / 'load-mib').write_text(str(8 if args.snapshot_load == 'smoke' else int(args.snapshot_load)*1024))

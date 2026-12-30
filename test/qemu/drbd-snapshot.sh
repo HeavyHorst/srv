@@ -104,6 +104,40 @@ while read -r cmd; do
         stats) grep '^cpu ' /proc/stat
             for i in 0 1 2; do cat /sys/block/drbd$i/stat; done
             dmsetup status ;;
+        delta-start) . /ha-reserve.sh; reserve_start ;;
+        delta-end) reserve_end ;;
+        delta-write) dd if=/dev/urandom of=/dev/drbd2 bs=1M seek=4 count=4 conv=fsync ;;
+        delta-discard) blkdiscard -o 5242880 -l 1048576 /dev/drbd2 ;;
+        delta-tail) dd if=/dev/urandom of=/dev/drbd2 bs=4096 seek=$(($(cat /sys/block/drbd2/size)/8-1)) count=1 conv=fsync ;;
+        delta-save\ *)
+            CASE=${cmd#* } /vmrunner.test -test.run '^TestQEMUHAThinDelta$' -test.v 3>&-
+            if [ "$cmd" = 'delta-save tail' ]; then
+                # Only mutate a detached clone, never a DRBD backing device.
+                lvcreate -y -K -s -prw -n meta vg/s2 3>&-
+                sectors=$(cat /sys/block/drbd2/size)
+                dd if=/dev/urandom of=/dev/vg/meta bs=4096 seek=$((sectors/8)) count=1 conv=fsync
+                cmp -n "$((sectors*512))" /dev/vg/s2 /dev/vg/meta
+                lvchange -an vg/meta 3>&-
+                CASE=metadata /vmrunner.test -test.run '^TestQEMUHAThinDelta$' -test.v 3>&-
+                lvchange -ay -K vg/meta 3>&-
+                lvextend -L +4M vg/meta 3>&-
+                lvcreate -y -K -s -pr -n padded vg/meta 3>&-
+                dd if=/dev/urandom of=/dev/vg/meta bs=4096 seek=8192 count=1 conv=fsync
+                cmp -n "$((sectors*512))" /dev/vg/padded /dev/vg/meta
+                CASE=padding /vmrunner.test -test.run '^TestQEMUHAThinDelta$' -test.v 3>&-
+                lvremove -fy vg/padded 3>&-
+                lvremove -fy vg/meta 3>&-
+            fi ;;
+        delta-rotate)
+            for i in 0 1 2; do
+                lvchange -an vg/s$i 3>&-
+                lvm lvrename vg s$i p$i 3>&-
+            done ;;
+        delta-drop) lvremove -fy vg/p0 vg/p1 vg/p2 3>&- ;;
+        delta-restore)
+            echo stop | /fc --no-api --config-file /restore-a.json >/tmp/restored 2>&1 || { tail /tmp/restored; exit 1; }
+            grep '^SNAP-READY ' /tmp/restored || { tail /tmp/restored; exit 1; }
+            rm /bench/copy0 /bench/copy1 /bench/copy2 ;;
         save\ *) /snap-store $cmd 3>&- ;;
         recover-store) /snap-store restore 3>&-
             echo stop | /fc --no-api --config-file /restore-a.json >/tmp/restored 2>&1 || { tail /tmp/restored; exit 1; }

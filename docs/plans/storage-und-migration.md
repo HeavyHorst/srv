@@ -1,6 +1,6 @@
 # Storage, Pre-Copy und HA für srv
 
-**Stand: 22. Dezember 2026.** Phase 5.9.1 ist abgeschlossen. Der DRBD-Pilot hat die Übernahme in QEMU gezeigt. Die produktive Integration ab Abschnitt 6.3 ist ein Entwurf. Für produktive VMs ändert sich noch nichts.
+**Stand: 30. Dezember 2026.** Die Softwareabnahme bis 6.3g ist im Labor abgeschlossen. Die [Roadmap für LVM und HA](#612-roadmap-für-lvm-und-ha) trennt die nächsten Entwicklungsarbeiten von den Voraussetzungen für den ersten Pilotbetrieb. Eine Produktionsfreigabe steht aus.
 
 Dieses Dokument beschreibt den Zielzustand. Die Befehle, Konfigurationsschlüssel und Zahlenbeispiele sind Entwürfe. Für den heutigen Betrieb gelten [Cold Migration](../getting-started/multi-host.md), [Volumes](../tasks/volumes.md) und [Backup und Restore](../tasks/backup-and-restore.md).
 
@@ -1564,6 +1564,52 @@ Am 30.12.2026 bestanden alle 19 Clusterfälle und sechs Restore-Varianten mit DR
 Go 1.27.1: Tests, Race-Detektor, Vet und privilegierte Prüfungen bestanden. Die zehn Zustandsmodelle liefen mit je 500 Fällen (Seed 20261230). Beim ersten Mutationslauf überschritten acht Fälle das Zeitlimit. Mit `GOTMPDIR=/tmp` erkannte der vollständige zweite Lauf alle 63 Mutationen bei gleichem Zeitlimit.
 
 Die [physische Ausfallübung und der Einzelpilot](../tasks/drbd-ha.md#vom-labor-zum-einzelpilot) bleiben getrennte Entscheidungen. Die Softwaretests belegen weder die Abschaltung eines Hosts noch seine Neustartsperre. Automatische Übernahmen bleiben ausgeschlossen.
+
+### 6.12. Roadmap für LVM und HA
+
+**Zuerst große HA-Backups absichern und den Platzbedarf auf beiden Hosts sichtbar machen.** Ein voller Thin-Pool kann mehrere VMs gleichzeitig treffen. Ein fehlgeschlagenes Backup lässt sich auch mit zwei synchronen Replikaten nicht ersetzen: DRBD repliziert versehentliche Löschungen mit.
+
+Die Phasennummern in der Tabelle bezeichnen Arbeitspakete, die gleich nummerierten Abschnitte weiter oben beschreiben die Architektur. P0 sperrt den ersten betreuten Einsatz, bis der Nachweis für die konkrete VM vorliegt. P1 folgt im Ausbau, P2 braucht eine eigene Entscheidung. Alle Arbeitspakete sind offen.
+
+| Priorität | Phase | Was vor dem nächsten Schritt nachzuweisen ist |
+| --- | --- | --- |
+| P0 | 6.4: HA-Backups | Sicherung und unabhängiger Restore passen auf beiden möglichen Besitzern ins Betriebsfenster. |
+| P0 | 6.6: Kapazität und Alarme | Beide Hosts haben nachweislich Reserve. Der Betrieb erkennt Platzmangel und blockierte Gast-I/O rechtzeitig. Parallel zu 6.4 beginnen. |
+| P0 | 6.8: Hardware und Einzelpilot | Physische Abschaltung, Neustartsperre, Rejoin und Wiederherstellung auf der Zielhardware belegen. Erst danach über eine einzelne Pilot-VM entscheiden. |
+| P1 | 6.5: Volumes ändern | Zuerst vergrößern, dann hinzufügen, abgleichen, abtrennen und entfernen. Poolwechsel zuletzt. Kapazitätsprüfung aus 6.6 verwenden. |
+| P1 | 6.7: Konfiguration ändern | Backup-Policy und Hooks auf beiden Hosts gemeinsam umstellen. Danach weitere Einstellungen einzeln zulassen. |
+| P2 | 7: Automatische Übernahme | Erst nach ausgewertetem Einzelpilot über Automatisierung entscheiden. Bis dahin bleibt die Übernahme manuell. |
+
+#### P0: Backup und Kapazität unter Last prüfen
+
+- **6.4 – Lesefenster.** Das [Live-Backup](../tasks/offsite-backups.md#live-backups-on-a-drbd-primary) hat ab dem Snapshot einschließlich Gastfreigabe 30 Minuten zum Lesen. Für 1 TiB sind das bereits rund 583 MiB/s ohne Reserve. Deduplizierung spart Uploads, aber keinen vollständigen Quellscan. Vor der Aufnahme Größe, I/O-Limits und Snapshot-Reserve prüfen. Ein größenabhängiges Zeitlimit mit fester Obergrenze gegen den Platzbedarf bei hoher Schreibrate testen. Bei Zeitüberschreitung Gastfreigabe und Abbau nachweisen, keine unvollständige Generation veröffentlichen.
+- **6.4 – Folgesicherungen.** Die Blockindizes und Verifikation aus Phase 5 wiederverwenden. Für Thin zuerst nachweisen, dass `thin_delta` zwei unveränderliche Schnitte derselben Disk vergleichen kann. Referenz an Ressource, Generation, Besitzer und LV-Identität binden. Nach Wechsel, Resync oder unklarer Herkunft vollständig lesen. Für Thick den Vollscan einplanen. Gelesene und übertragene Bytes getrennt messen. Kleine Änderungen, Discards, verlorene Referenzen und abgehängte Disks vor und nach Hostwechsel über Verzeichnis, SSH und S3 bis zur SQL-Probe wiederherstellen. Für kleine VMs reicht vorerst ein nachgewiesener Vollscan im Zeitfenster.
+- **6.6 – Poolreserve.** Die [LVM-Prüfungen](../tasks/volumes.md) für lokale und replizierte Disks um eine gemeinsame Sicht auf freie VG-Extents, Thin-Daten und Thin-Metadaten ergänzen. Originale, gehaltene Referenzen, Snapshot-Schreiblast, Rückkopie und Resync einrechnen. Für HA auf beiden Seiten vollständige Belegung einplanen. Thin-Zeroing prüfen. Bei Thick Platz für den Snapshot im VG lassen. Getrennte Pools für kritische und überbuchte Gäste vorsehen.
+- **6.6 – Alarmprobe.** 70 % als Warnung und 85 % als kritische Schwelle für Daten und Metadaten getrennt erproben. Die heutige 90-%-Sperre für neue lokale Thin-Aufnahmen schützt laufende Gäste nicht. Auch schnell schrumpfende absolute Reserven melden. Daten und Metadaten getrennt unter Druck setzen, Alarmzustellung und Entwarnung prüfen. Optionale LVM-Erweiterung mit und ohne freie Extents testen. Sie darf keine Voraussetzung für einen sicheren Betrieb sein.
+
+#### P0: Einen laufenden Prozess von einer verfügbaren VM unterscheiden
+
+**6.8:** Die [Ausfallübung](../tasks/drbd-ha.md#vom-labor-zum-einzelpilot) auf freigegebener Hardware in beiden Richtungen ausführen. Vorher ein unabhängiges Verfahren für den vollständigen Diskvergleich festlegen. Für die drei häufig verwechselten Zustände gelten unterschiedliche Erwartungen:
+
+| Störung | Erwartung und Nachweis |
+| --- | --- |
+| Diskloser Witness fehlt | Bei zwei verbundenen aktuellen Replikaten können Schreibvorgänge weiterlaufen. Normaler Neustart und Live-Backup bleiben gesperrt. Mit einer separaten Test-VM prüfen. Der Witness enthält keine Datenkopie. |
+| Datenlink unterbrochen | Der Primary kann mit Quorum allein weiterschreiben. Bestätigte Transaktionen extern protokollieren. Eine veraltete Kopie darf auch bei lokalem `UpToDate` nicht übernehmen. |
+| Quorum oder Datenzugriff fehlt | `suspend-io` kann den Gast trotz laufendem Firecracker blockieren. Externe Schreibprobe, DRBD-Zustand und [Alarme](../tasks/prometheus.md) gemeinsam prüfen. Ein Timeout erlaubt keinen Start auf dem Peer. |
+
+Protocol C mit lokalen LVs unter identischer Datenbanklast vergleichen. Auf beiden Hosts `fsync`-Latenz (p95/p99), Durchsatz und Resync-Dauer messen. Langsameren Peer, Netzlatenz und begrenzte Resync-Bandbreite einbeziehen. Für Pre-Copy die externe HTTP-Lücke in beiden Richtungen messen: Der Gast bootet neu, das Budget ist eine Schätzung. Den Pre-Copy-Disable nach Hostwechsel um abgehängte Thin- und Thick-Volumes mit unabhängigem Referenzhash ergänzen. Vor dem Pilot Grenzwerte pro Anwendung festlegen und das Ergebnis mit zwei unabhängigen Reviews prüfen.
+
+#### P1: Änderungen ohne vollständigen HA-Rückbau ermöglichen
+
+**6.5:** Bis zur Freigabe einzelner Operationen gilt der [kontrollierte Rückbau](../tasks/drbd-ha.md#aufnahme-geplanter-wechsel-und-rückbau): `disable`, lokale Daten und Restore prüfen, `purge` vor Größenänderung oder Löschen, danach ändern und neu aufnehmen. Alte Originale nie direkt starten. Zuerst Änderungen mit gestopptem Gast planen. Nach jedem Teilschritt einen Hostausfall und Antwortverlust erzwingen. Beide Hosts müssen dieselben Disk-IDs, Größen, Reihenfolge und Generation bestätigen, bevor srv einen Start erlaubt. Nach dem Vergrößern auch das Dateisystem im Gast prüfen.
+
+**6.7:** Heute müssen Policy, Store-UUID und gegebenenfalls der `--ha-v1`-Freeze-Hook vor `enable` zusammenpassen. Während Pre-Copy sind Backups gesperrt. Eine neue Konfiguration erst nach Bestätigung beider Hosts aktivieren. Bei Abbruch muss die letzte bestätigte Version gelten oder der Auftrag gesperrt bleiben. Einen geplanten Slot über den Besitzerwechsel hinweg genau einmal veröffentlichen und isoliert wiederherstellen.
+
+**Bewusste Grenzen:** Btrfs bleibt als Host-Datenwurzel und für platzsparende Orb-Klone erhalten. Verwaltete LVs gehen direkt an Firecracker. Physische RAW-Geräte, ausgeschlossene Disks, lokale Integrationen und Wazuh-Bindungen bleiben von HA ausgeschlossen. Für HA gelten fester RAM, keine RAM-Snapshots, keine lokalen VM-Backups während der Bindung und kein automatischer Neustart. Jede Lockerung erfordert einen eigenen Nachweis für beide Hosts und den Rückweg.
+
+#### P2: Automatisierung erst nach dem Einzelpilot entscheiden
+
+**Phase 7:** Zuerst Entscheidungen parallel zum manuellen Betrieb protokollieren, ohne Hosts abzuschalten oder Gäste zu starten. Eine Übernahme braucht weiterhin unabhängiges Fencing mit bestätigter Neustartsperre, eindeutigen Besitz, Quorum und aktuelle Daten. Bei fehlender Historie, unerreichbarem Management, verlorener Abschaltantwort oder Ausfall während des Resyncs muss die Automatik anhalten. Keine automatische Rückschaltung. Ein aktiver Betrieb braucht eine eigene Freigabe.
 
 ### Vorschlag nach der HA-Abnahme: Orb-Start aus dem Objektstore
 

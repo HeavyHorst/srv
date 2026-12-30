@@ -22,7 +22,9 @@ run() {
 }
 
 check_result() {
-  if [[ $suite == ha-cluster ]]; then
+  if [[ $2 == handoffs ]]; then
+    grep -Fxq 'PASS ha-bench smoke 4' "$1"
+  elif [[ $suite == ha-cluster ]]; then
     grep -Fxq "PASS ha-cluster $2" "$1"
   else
     grep -q "^PASS ha-live-restore $SRV_HA_RESTORE " "$1" &&
@@ -45,6 +47,7 @@ case "$suite" in
     unset SRV_HA_LIVE_POLICY
     run regular "$@"
     SRV_HA_PRECOPY=1 run 'reverse precopy' "$@"
+    run handoffs --ha-bench smoke "$@"
     for direction in a-b b-a; do
       for scenario in stopped live isolated syncing partition device stale owner-loss; do
         live=0 fault='' exit_at=''

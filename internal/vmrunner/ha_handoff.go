@@ -8,9 +8,22 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"time"
 
 	"srv/internal/storage"
 )
+
+func (s *Server) haTimer(id, action string) func(string) {
+	if s.log == nil || action == "copy" || action == "cleanup" {
+		return func(string) {}
+	}
+	last := time.Now()
+	return func(step string) {
+		now := time.Now()
+		s.log.Info("HA runner timing", "operation", id, "action", action, "step", step, "duration_ms", now.Sub(last).Milliseconds())
+		last = now
+	}
+}
 
 func (req HARoundRequest) handoffBinding() string {
 	b, _ := json.Marshal(req)
@@ -19,9 +32,9 @@ func (req HARoundRequest) handoffBinding() string {
 
 var releaseHandoffSpace = (*Server).changeRoundSpace
 
-var inspectHandoff = func(d haDRBD, ctx context.Context, r haRecord, seq []uint64, result *HADataResult) error {
+var inspectHandoff = func(d haDRBD, ctx context.Context, r haRecord, seq []uint64) error {
 	if d.node == d.set.Source {
-		if err := d.verifyHAFinal(ctx, r.Request, seq, result); err != nil {
+		if err := d.verifyHAFinal(ctx, seq); err != nil {
 			return err
 		}
 	}
@@ -37,6 +50,7 @@ var inspectHandoff = func(d haDRBD, ctx context.Context, r haRecord, seq []uint6
 // The immutable decision survives conversion to an ordinary HA record. It
 // binds the commit ID separately from the enable operation (generation 1).
 func (s *Server) haHandoff(ctx context.Context, node int, req HARoundRequest) (HAResult, error) {
+	mark := s.haTimer(req.ID, req.Action)
 	var zero HAResult
 	job := req.Job
 	q := job
@@ -150,10 +164,15 @@ func (s *Server) haHandoff(ctx context.Context, node int, req HARoundRequest) (H
 		}
 		seq = state.Sequences
 	}
-	if err := inspectHandoff(d, ctx, r, seq, nil); err != nil {
+	mark("admission")
+	if err := inspectHandoff(d, ctx, r, seq); err != nil {
 		return zero, err
 	}
+	mark("inspect")
 	if !adopt {
+		if source {
+			return HAResult{Set: q.Set, BootID: boot, Step: "gated-incremental"}, nil
+		}
 		// Older runners publish standby immediately on adoption.
 		return HAResult{Set: q.Set, BootID: boot, Step: "gated"}, nil
 	}
@@ -171,18 +190,22 @@ func (s *Server) haHandoff(ctx context.Context, node int, req HARoundRequest) (H
 			if err := atomicColdJSON(s.haFencePath(q.Name), q.fence(), 0600); err != nil {
 				return zero, err
 			}
+			mark("fence")
 			if source {
 				if err := s.releaseHARound(ctx, job, dir, req.ID); err != nil {
 					return zero, err
 				}
+				mark("release")
 			}
 			if err := releaseHandoffSpace(s, ctx, node, job, true); err != nil {
 				return zero, err
 			}
+			mark("reserved-space-release")
 		}
-		if err := inspectHandoff(d, ctx, r, seq, nil); err != nil {
+		if err := inspectHandoff(d, ctx, r, seq); err != nil {
 			return zero, err
 		}
+		mark("recheck")
 		r.Request, r.Step, r.Digest, r.RoundTarget = next, step, digest, nil
 		if err := r.write(dir); err != nil {
 			return zero, err
@@ -204,5 +227,6 @@ func (s *Server) haHandoff(ctx context.Context, node int, req HARoundRequest) (H
 			return zero, err
 		}
 	}
+	mark("persist")
 	return r.result(), nil
 }

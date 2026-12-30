@@ -357,6 +357,17 @@ func (c *blockClaim) open(ctx context.Context, writable bool) (*os.File, error) 
 }
 
 func (c *blockClaim) inspect(ctx context.Context, fd int, expected uint64, idle, writable bool) error {
+	if err := c.inspectKernel(fd, expected, idle); err != nil {
+		return err
+	}
+	if c.Block.Device == "" {
+		return c.verifyLV(ctx, c.Rdev, writable)
+	}
+	return nil
+}
+
+// LV callers must also bind the pinned device to its LVM ownership report.
+func (c *blockClaim) inspectKernel(fd int, expected uint64, idle bool) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		return err
@@ -383,11 +394,8 @@ func (c *blockClaim) inspect(ctx context.Context, fd int, expected uint64, idle,
 			return err
 		}
 	}
-	if c.Block.Device == "" {
-		if c.Partition || !strings.HasPrefix(c.Identity, "dm/uuid:LVM-") {
-			return errors.New("not an LVM device")
-		}
-		return c.verifyLV(ctx, dev, writable)
+	if c.Block.Device == "" && (c.Partition || !strings.HasPrefix(c.Identity, "dm/uuid:LVM-")) {
+		return errors.New("not an LVM device")
 	}
 	return nil
 }
@@ -426,7 +434,9 @@ func checkBlockOpeners(devices map[uint64]bool, held, verifiedVMM int) error {
 				return fmt.Errorf("check block openers for pid %s: %w", pid, err)
 			}
 			if st.Mode&unix.S_IFMT == unix.S_IFBLK && devices[st.Rdev] {
-				return fmt.Errorf("block device is in use by pid %s", pid)
+				comm, _ := os.ReadFile(filepath.Join("/proc", pid, "comm"))
+				return fmt.Errorf("block device is in use by pid %s (%q, fd %s, device %d:%d)",
+					pid, strings.TrimSpace(string(comm)), fd.Name(), unix.Major(st.Rdev), unix.Minor(st.Rdev))
 			}
 		}
 	}

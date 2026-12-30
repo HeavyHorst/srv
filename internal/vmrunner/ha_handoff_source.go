@@ -70,19 +70,12 @@ func (s *Server) checkHARoundGuest(ctx context.Context, q HARequest, boot string
 	if _, err := os.Lstat(s.ramStateDir(q.Name)); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("HA final round requires absent RAM state")
 	}
-	source := haSourceRequest{Name: q.Name, Blocks: make(map[string]BlockVolume)}
-	for _, disk := range q.Disks {
-		if disk.Block.Token != "" {
-			source.Blocks[disk.ID] = disk.Block
-		}
-	}
-	return source.checkClaims(ctx, nil, 0)
+	return q.sourceClaims().checkClaims(ctx, nil, 0)
 }
 
-// Reopen all minors after flushing, with fresh exclusive descriptors. Only
-// the final round hashes every target byte without using the parent index.
-// Later admission checks still have to prove the same kernel identities.
-func (d haDRBD) verifyHAFinal(ctx context.Context, job HARequest, seq []uint64, result *HADataResult) (err error) {
+// copyHARoundBlocks already read back every write after flushing. Reopen
+// exclusively to prove the same target identities and replication state.
+func (d haDRBD) verifyHAFinal(ctx context.Context, seq []uint64) (err error) {
 	minors := d.set.Nodes[d.node].Minors
 	if len(seq) != len(minors) {
 		return errors.New("missing HA target pins")
@@ -94,23 +87,6 @@ func (d haDRBD) verifyHAFinal(ctx context.Context, job HARequest, seq []uint64, 
 	}
 	if err := d.pinCopyFiles(targets, unix.O_RDONLY); err != nil {
 		return err
-	}
-	if err := d.synced(ctx); err != nil || result == nil {
-		return err
-	}
-	layout, err := haCopyLayout(job)
-	if err != nil {
-		return err
-	}
-	digest, err := haCopyVerified(ctx, layout, targets, nil)
-	if err != nil || digest != result.Digest {
-		return errors.Join(err, errors.New("final HA target digest mismatch"))
-	}
-	if err := d.checkCopyFiles(targets); err != nil {
-		return err
-	}
-	for i := range minors {
-		result.Disks[i].VerifiedBytes = d.set.Sizes[i]
 	}
 	return d.synced(ctx)
 }
@@ -149,7 +125,7 @@ func (s *Server) replayHAFinal(ctx context.Context, req HARoundRequest, r haReco
 		return zero, err
 	}
 	d := haDRBD{h: s.config.HA, node: q.Set.Source, set: q.Set, lvs: r.LVs, dir: dir}
-	if err := inspectHandoff(d, ctx, r, state.Sequences, nil); err != nil {
+	if err := inspectHandoff(d, ctx, r, state.Sequences); err != nil {
 		return zero, err
 	}
 	return HAResult{Set: q.Set, Step: "verified", BootID: boot, Data: &state.Final.Data}, syncDirectory(dir)

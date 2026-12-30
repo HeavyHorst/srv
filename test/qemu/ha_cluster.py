@@ -13,7 +13,7 @@ from uuid import NAMESPACE_OID, uuid4, uuid5
 from cluster import require
 
 
-def run(base, guest, args, archive):
+def run(base, guest, args, archive, *, bench=None):
     # Separate takeover cases: only return the lost owner under isolation.
     takeover = os.environ.get('SRV_HA_TAKEOVER', '')
     require(takeover in ('', 'a-b', 'b-a'), 'SRV_HA_TAKEOVER must be a-b or b-a')
@@ -47,14 +47,24 @@ def run(base, guest, args, archive):
                 # The pre-copy fixture uses a larger Thin pool and still
                 # needs VG space for the detached Thick disk and its COW.
                 pv_mib = 1280 if precopy else 1024
+                data_mib = 4096
+                if bench:
+                    pv_mib = 1024 + 5 * (80 + bench['db_mib'])
+                    data_mib += 2 * bench['db_mib']
                 for path in disks:
                     with path.open('xb') as f:
-                        f.truncate((512 if host == 'witness' else 4096 if path == disk else pv_mib) << 20)
+                        f.truncate((512 if host == 'witness' else data_mib if path == disk else pv_mib) << 20)
                 subprocess.run(['mkfs.btrfs', '-q', disk], check=True)
             log = base / f'ha-{host}-{epoch}.log'
             logs[host] = log
+            # Throttle only the destination, never the running guest's source.
+            limits = {}
+            if bench and host == 'a' and 'candidate_write_bps' in bench:
+                limits[disk] = bench['candidate_write_bps']
+            if bench and host == 'b' and 'peer_write_bps' in bench:
+                limits[disks[1]] = bench['peer_write_bps']
             nodes[host] = stack.enter_context(guest(args, archive, log, 'cluster-' + host,
-                                                    extra_disks=disks, link=base))
+                                                    extra_disks=disks, link=base, write_limits=limits))
             return nodes[host]
 
         client = boot('store', 1)
@@ -80,6 +90,8 @@ def run(base, guest, args, archive):
             return admin_result(fail)
 
         def admin_result(fail, tag='admin', timeout=200):
+            if bench:
+                timeout = 35 * 60 + 20
             _, received, payload = client.until('RESULT ', timeout=timeout).split(' ', 2)
             require(received == tag, (received, payload))
             error, text = json.loads(payload)
@@ -197,7 +209,7 @@ def run(base, guest, args, archive):
             # Compare persistent state across retries, not sampling times or live DRBD counters.
             return {k: v for k, v in status.items() if k != 'health'}
 
-        def placement(owners):
+        def placement(owners, *, volume_count=2):
             report = query('a', 'ha status')
             require(not report['blockers'] and not report.get('warnings'), report)
             for host in ('a', 'b'):
@@ -209,7 +221,7 @@ def run(base, guest, args, archive):
                 for resource in node['resources']:
                     volumes = resource['volumes']
                     disk = 'Diskless' if node['host'] == 'witness' else 'UpToDate'
-                    require({v['number'] for v in volumes} == {0, 1} and
+                    require({v['number'] for v in volumes} == set(range(volume_count)) and
                             all(v['quorum'] == 'yes' and v['disk'] == disk for v in volumes), node)
 
         def backup_id(output):
@@ -282,6 +294,9 @@ def run(base, guest, args, archive):
                     require(matches, (backup, actual, expected))
                 ssh(host, 'volume detach livecopy db')
                 ssh(host, 'volume delete livecopy db --confirm')
+                if precopy and host == 'a' and probes:
+                    for extra in ('archive', 'scratch'):
+                        ssh(host, f'volume delete livecopy {extra} --confirm')
                 ssh(host, 'delete livecopy')
             inspect(host, name, 'stopped')
 
@@ -1399,7 +1414,36 @@ def run(base, guest, args, archive):
             commit_id = uuid4() if enable else uuid5(NAMESPACE_OID, 'ha-abort:' + job)
             commit = f'ha commit {job} --round 1 --request-id {commit_id}'
             action(host, f"ha-commit-{cmd.split()[1]} {receipt['resource_id']}")
-            if not enable:
+            if enable:
+                # The runner sealed the final copy before SQLite lost its receipt.
+                action(host, 'ha-lose-progress -1')
+                send(host, '--json ' + commit)
+                error = admin_result(True, timeout=620)
+                require('lost HA progress -1' in error, error)
+                nodes[host].advance('ha-final-readback')
+                sealed = json.loads(nodes[host].until('HA-FINAL ').split(' ', 1)[1])
+                nodes[host].until('DONE ha-final-readback')
+                stats = {d['id']: d for d in sealed['Final']['Data']['disks']}
+                require(sealed['Parent'] == str(commit_id) and stats['db']['read_bytes'] == 16 << 20, sealed)
+                for disk, mib in (('archive', 32), ('scratch', 4)):
+                    d = stats[disk]
+                    require(d['read_bytes'] == mib << 20 and d['written_bytes'] == d['verified_bytes'] == 4 << 20, d)
+                print('HA-FINAL', stats, flush=True)
+                action(host, 'ha-keep-progress')
+                pending = query(host, 'ha operation ' + job)
+                require(pending['phase'] == 'recovery_required' and pending['step'] == 'finalizing' and
+                        pending['round'] == 2, pending)
+                for _ in range(2):
+                    action(host, 'kill-source')
+                    action(host, 'restart-source')
+                    require(after_restart(host, 'ha operation ' + job) == pending, pending)
+                    abort_id = str(uuid4())
+                    ssh(host, f'ha abort {job} --round 2 --request-id {abort_id}', fail=True)
+                    require('no rows' in ssh(host, 'ha operation ' + abort_id, fail=True), abort_id)
+                    ssh(host, f'ha commit {job} --round 1 --request-id {uuid4()}', fail=True)
+                    require(query(host, 'ha operation ' + job) == pending, pending)
+                    fenced(host, 'alpha')
+            else:
                 # Reuse one stopped handover. Each retry must replay the last
                 # durable success, then reach the next source checkpoint.
                 steps = ('decision', 'reserve', 'restore', 'demote', 'down-a', 'down-b', 'down-witness',
@@ -1420,6 +1464,10 @@ def run(base, guest, args, archive):
                         abort_id = str(uuid4())
                         abort = f'ha abort {job} --round 2 --request-id {abort_id}'
                         for _ in range(2):
+                            action(host, 'kill-source')
+                            action(host, 'restart-source')
+                            require(after_restart(host, 'ha operation ' + job) == pending, pending)
+                            ssh(host, f'ha commit {job} --round 1 --request-id {uuid4()}', fail=True)
                             error = ssh(host, abort, fail=True)
                             require('HA' in error, error)
                             require(query(host, 'ha operation ' + job) == pending, pending)
@@ -1451,7 +1499,7 @@ def run(base, guest, args, archive):
             if enable:
                 resources['alpha'] = op['resource_id']
                 owned(host, 'alpha', generation)
-                placement({'alpha': host})
+                placement({'alpha': host}, volume_count=4)
             else:
                 require(query(host, 'ha status alpha')['phase'] == 'unbound', op)
                 action(host, 'disable-policy')
@@ -1996,6 +2044,37 @@ def run(base, guest, args, archive):
             restore_live(live_id, live_disks, live_acks, live_probes)
             return
 
+        if bench:
+            from ha_bench import measure
+            ssh('a', 'new alpha --guest-network host --ram 128M --cpus 1 --rootfs-size 80M --storage thin')
+            ssh('a', 'stop alpha')
+            ssh('a', f"volume create alpha db --size {bench['db_mib']}M --storage thin --backup offline")
+            inspect('a', 'alpha', 'stopped')
+            if bench['direction'] == 'disable':
+                for host in ('a', 'b'):
+                    # Only a pre-copy reservation fences scheduled live cuts.
+                    # Keep the store checks but avoid freezing the offline baseline.
+                    if bench['method'] == 'precopy':
+                        bind_live_policy(host)
+                    else:
+                        action(host, 'ha-policy')
+                change('a', 'alpha', 'enable alpha --to b', 1)
+                owned('a', 'alpha', 1)
+                placement({'alpha': 'a'})
+            ssh('a', 'start alpha')
+            proof('a', 'alpha')
+            vm = inspect('a', 'alpha', 'ready')
+            measure(bench, nodes, vm, ledgers['alpha'], ssh, query, reserve_precopy, proof)
+            if not bench['abort']:
+                if bench['direction'] == 'enable':
+                    resources['alpha'] = bench['resource_id']
+                    owned('a', 'alpha', 1)
+                    placement({'alpha': 'a'})
+                else:
+                    require(query('a', 'ha status alpha')['phase'] == 'unbound', bench)
+                    placement({})
+            return
+
         # Enable A first so B's allocator must respect A's reserved /30.
         pairs = [('alpha', 'a', 'b'), ('beta', 'b', 'a')]
         for name, host, peer in pairs:
@@ -2014,9 +2093,9 @@ def run(base, guest, args, archive):
                 interrupted_enable()
                 scheduled_enable()
                 precopy_control(enable=True, end='stop')
+                handover('a', 1, enable=True)
                 ssh(host, 'volume delete alpha scratch --confirm')
                 ssh(host, 'volume delete alpha archive --confirm')
-                handover('a', 1, enable=True)
                 # Bind the same trusted hook on both hosts before the next
                 # enable. Changing the policy after the switch is forbidden.
                 for data_host in ('a', 'b'):

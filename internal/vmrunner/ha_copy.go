@@ -19,11 +19,20 @@ func (s *Server) haLocalDigest(ctx context.Context, q HARequest) (string, error)
 	return s.haTransfer(ctx, q, nil, nil)
 }
 
+func (q HARequest) sourceClaims() haSourceRequest {
+	source := haSourceRequest{Name: q.Name, Blocks: make(map[string]BlockVolume)}
+	for _, d := range q.Disks {
+		if d.Block.Token != "" {
+			source.Blocks[d.ID] = d.Block
+		}
+	}
+	return source
+}
+
 func haCopyLayout(q HARequest) ([]diskhash.Disk, error) {
 	if !canonicalColdUUID(q.InstanceID) || len(q.Disks) == 0 || len(q.Disks) != len(q.Set.Sizes) || q.Disks[0].ID != RootClaimID(q.InstanceID) {
 		return nil, errors.New("invalid HA root or disk count")
 	}
-	source := haSourceRequest{Name: q.Name, Blocks: make(map[string]BlockVolume)}
 	seen := make(map[string]bool)
 	layout := make([]diskhash.Disk, len(q.Disks))
 	for i, d := range q.Disks {
@@ -35,14 +44,12 @@ func haCopyLayout(q HARequest) ([]diskhash.Disk, error) {
 		if d.Block.SizeBytes != size || d.Block.Device != "" {
 			return nil, fmt.Errorf("invalid HA disk descriptor at disk %d", i)
 		}
-		if d.Block.Token != "" {
-			source.Blocks[d.ID] = d.Block
-		} else if d.Block.Storage != "" && d.Block.Storage != "btrfs" {
+		if d.Block.Token == "" && d.Block.Storage != "" && d.Block.Storage != "btrfs" {
 			return nil, errors.New("HA LV missing claim token")
 		}
 		layout[i] = diskhash.Disk{Role: "data", ID: d.ID, Size: size, Span: size}
 	}
-	if !source.valid() {
+	if !q.sourceClaims().valid() {
 		return nil, errors.New("invalid HA source or unmanaged device")
 	}
 	layout[0].Role = "root"
@@ -58,11 +65,14 @@ type haCopyFile struct {
 }
 
 func closeHACopyFiles(files []haCopyFile) (err error) {
-	for _, d := range files {
+	for i := range files {
+		d := &files[i]
 		if d.file != nil {
 			err = errors.Join(err, d.file.Close())
+			d.file = nil
 		}
 		d.write.close()
+		d.write = thinWrite{}
 	}
 	return err
 }

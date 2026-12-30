@@ -89,6 +89,13 @@ the two data hosts are 0 and 1, the witness is 2. Replace the example IDs and
 public keys with the identities of the embedded srv nodes, not host tailscaled
 or the system SSH server.
 
+`SRV_HA_PRECOPY_ADMISSION` (`--ha-precopy-admission`) controls **new** pre-copy
+jobs on each data host. `both` (default) permits either direction, `enable`
+only moves into HA, `disable` only moves out of HA, and `none` closes both.
+Both data hosts must admit the direction. The setting belongs to `srv`, outside
+the topology JSON, so changing it leaves the topology digest intact.
+See [draining pre-copy jobs](ssh-commands.md#move-a-running-vm-to-or-from-ha-with-pre-copy).
+
 ```json
 {
   "data": [

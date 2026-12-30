@@ -75,7 +75,7 @@ func (d haDRBD) cleanupTarget(ctx context.Context, s *Server, req HARoundRequest
 			if i < len(r.LVs) {
 				lv = r.LVs[i]
 			}
-			if err := registry.checkReplica(ctx, pool, d.set, i, lv, true, t); err != nil {
+			if err := registry.purgeReplica(ctx, pool, d.set, i, lv, t); err != nil {
 				return HAResult{}, err
 			}
 		}

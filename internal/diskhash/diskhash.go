@@ -24,6 +24,16 @@ var zeroBlockHash = sync.OnceValue(func() [sha256.Size]byte {
 	return sha256.Sum256(make([]byte, BlockSize))
 })
 
+// BlockHash returns SHA-256 of the actual bytes, including short tails.
+// Comparing adjacent bytes proves a full block is zero without allocating
+// another block or trusting a device's allocation metadata.
+func BlockHash(p []byte) [sha256.Size]byte {
+	if len(p) == BlockSize && p[0] == 0 && p[len(p)-1] == 0 && bytes.Equal(p[1:], p[:len(p)-1]) {
+		return zeroBlockHash()
+	}
+	return sha256.Sum256(p)
+}
+
 // Disk occupies Span packed bytes, of which the first Size are logical data.
 // ID may be empty (for example, for the root disk).
 type Disk struct {
@@ -178,7 +188,7 @@ func (s *stream) run(ctx context.Context, disks []Disk) (string, error) {
 					if err != nil {
 						return "", err
 					}
-					hash = sha256.Sum256(p)
+					hash = BlockHash(p)
 				}
 			}
 			if s.out != nil {

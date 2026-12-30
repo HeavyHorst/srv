@@ -44,7 +44,7 @@ func TestHARoundTargetPurgeRecovery(t *testing.T) {
 	reg := blockRegistry{d.dir, func(bool) (blockPolicy, blockClaims, error) { return p, nil, nil }}
 	target := &haTargetState{Pool: "vg", Attempted: 1}
 	lv := haLV{Path: "/dev/" + c.lv(), Size: 96 << 20}
-	purge := func() error { return reg.checkReplica(t.Context(), "replica", d.set, 0, lv, true, target) }
+	purge := func() error { return reg.purgeReplica(t.Context(), "replica", d.set, 0, lv, target) }
 	if err := purge(); err == nil || !strings.Contains(err.Error(), "unconfirmed") {
 		t.Fatal(err)
 	}

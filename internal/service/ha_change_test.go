@@ -310,6 +310,13 @@ func TestHACoordination(t *testing.T) {
 					return err
 				}
 				prepare := "ha enable db --to a --pre-copy --request-id " + id
+				if fail == "precopy-rollback" {
+					a.cfg.HAPreCopyAdmission = "disable"
+					if err := run(prepare); err == nil || !strings.Contains(err.Error(), "precopy_admission_closed") || applies.Load() != 0 {
+						t.Fatal("new enable during drain", err)
+					}
+					a.cfg.HAPreCopyAdmission = "enable"
+				}
 				if fail == "precopy-legacy" {
 					for _, option := range []string{"--sync-interval 5s", "--max-downtime 2s"} {
 						if err := run(strings.Replace(prepare, "--request-id", option+" --request-id", 1)); err == nil {
@@ -334,12 +341,28 @@ func TestHACoordination(t *testing.T) {
 				}
 				upgraded.Store(true)
 				if fail == "precopy-rollback" {
+					prepare = strings.Replace(prepare, "--request-id", "--sync-interval 1m --request-id", 1)
 					if err := run(prepare); err != nil {
 						t.Fatal(err)
 					}
-					// Only the runners remember the targets. Restore the source to
-					// before sync and the peer to before the reservation itself.
 					peer := apps[0]
+					if jobs, err := a.store.ScheduledHARounds(ctx, a.cfg.Hostname); err != nil || len(jobs) != 1 || jobs[0].ID != id {
+						t.Fatal("expected scheduled round", jobs, err)
+					}
+					for _, app := range []*App{a, peer} {
+						app.cfg.HAPreCopyAdmission = "none"
+						if err := app.store.InterruptHA(ctx); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if jobs, err := a.store.ScheduledHARounds(ctx, a.cfg.Hostname); err != nil || len(jobs) != 0 {
+						t.Fatal("scheduled interrupted job", jobs, err)
+					}
+					if err := run(prepare); err != nil {
+						t.Fatal("lost existing receipt during drain", err)
+					}
+					// Only the runners remember the targets. Restore the peer to
+					// before the reservation itself.
 					job, err := peer.store.HAForName(ctx, inst.Name)
 					var binding haBinding
 					if err != nil || json.Unmarshal([]byte(job.Payload), &binding) != nil {

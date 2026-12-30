@@ -10,7 +10,7 @@ import (
 	"srv/internal/model"
 )
 
-func syncCommitJob(t *testing.T, s *Store, job HAOperation) HAOperation {
+func syncCommitJob(t testing.TB, s *Store, job HAOperation) HAOperation {
 	t.Helper()
 	ctx, id := t.Context(), uuid.NewString()
 	job, err := s.BeginHARound(ctx, job, id, job.Actor, job.Round)
@@ -26,7 +26,7 @@ func syncCommitJob(t *testing.T, s *Store, job HAOperation) HAOperation {
 	return job
 }
 
-func disableCommitJob(t *testing.T, s *Store) (HAOperation, HAOperation) {
+func disableCommitJob(t testing.TB, s *Store) (HAOperation, HAOperation) {
 	t.Helper()
 	ctx := t.Context()
 	prev := advanceTestHA(t, s, beginTestHA(t, s), "reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
@@ -50,7 +50,7 @@ func disableCommitJob(t *testing.T, s *Store) (HAOperation, HAOperation) {
 	return syncCommitJob(t, s, job), prev
 }
 
-func advanceCommitJob(t *testing.T, s *Store, job HAOperation, id, until string) HAOperation {
+func advanceCommitJob(t testing.TB, s *Store, job HAOperation, id, until string) HAOperation {
 	t.Helper()
 	ctx := t.Context()
 	job, err := s.BeginHACommit(ctx, job, id, job.Round-1)
@@ -133,6 +133,39 @@ func TestHACommitAdmission(t *testing.T) {
 	}
 	if _, err := s.HAOperation(ctx, id); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("leaked receipt", err)
+	}
+}
+
+func TestHACommitCompetingActions(t *testing.T) {
+	ctx, s := t.Context(), newTestStore(t)
+	prepared := syncCommitJob(t, s, runningHARoundSource(t, s))
+	blocked, id := uuid.NewString(), uuid.NewString()
+	if err := s.RejectHACommit(ctx, prepared, blocked, prepared.Round-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BeginHACommit(ctx, prepared, id, prepared.Round); err == nil {
+		t.Fatal("accepted wrong commit round")
+	}
+	job := advanceCommitJob(t, s, prepared, id, "stopping")
+	// All three contenders read the prepared snapshot before stop won.
+	other := uuid.NewString()
+	if _, err := s.BeginHARound(ctx, prepared, other, prepared.Actor, prepared.Round); err == nil {
+		t.Fatal("sync displaced active commit")
+	}
+	if _, err := s.BeginHACommit(ctx, prepared, other, prepared.Round-1); err == nil {
+		t.Fatal("granted second stop")
+	}
+	if s.BeginHAPreCopyAbort(ctx, prepared, other, prepared.Actor) == nil || s.BeginHAPreCopyAbort(ctx, job, other, job.Actor) == nil {
+		t.Fatal("aborted active stop")
+	}
+	if _, err := s.HAOperation(ctx, other); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("leaked competing receipt", err)
+	}
+	if _, err := s.SaveHACommit(ctx, job, blocked, "recovery_required", ""); err == nil {
+		t.Fatal("accepted blocked receipt for active commit")
+	}
+	if got, err := s.HAForName(ctx, job.Name); err != nil || got != job {
+		t.Fatal(got, err)
 	}
 }
 

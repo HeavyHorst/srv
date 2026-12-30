@@ -43,6 +43,7 @@ if [ "$1" = store ]; then
     if [ -f /ha-store.sh ]; then . /ha-store.sh; fi
     /sbin/sshd -e -f /dev/null -h /server -o AuthorizedKeysFile=/allowed -o PasswordAuthentication=no -o AllowUsers=root
     timeout=25m
+    if [ -f /ha-bench.sh ]; then timeout=4h; fi
     if [ -f /benchmark ]; then timeout=2h; fi
     if [ -f /benchmark-sparse ]; then timeout=12h; fi
     if [ -f /ha.template ]; then
@@ -214,6 +215,7 @@ EOF
         # Four replicas and two Thin origins, then two HA VMs plus the
         # reverse pilot's live capture and its full rewrite reserve.
         if [ -f /ha-precopy ]; then pool_size=896M; fi
+        if [ -f /ha-bench.sh ]; then pool_size=$(( $(blockdev --getsize64 /dev/vdb) / 1048576 - 512 ))M; fi
         if [ -f /restore-mode ] && [ "$1" = b ]; then pool_size=768M; fi
         if [ -f /benchmark-large ]; then pool_size=10G; fi
         lvcreate --type thin-pool -L "$pool_size" -n pool vg
@@ -303,6 +305,17 @@ install_ha_hook() {
 #!/bin/sh
 test "$2" = --ha-v1 || exit 1
 if [ -f /run/policy-hooks ]; then echo "$1" >>/run/policy-hooks; fi
+if [ -f /run/bench-freezes ]; then
+    /bin/busybox nc "$1" 7000 | while IFS= read -r line; do
+        case "$line" in
+            FROZEN\ *|THAWED\ *)
+                read -r now _ </proc/uptime
+                echo "BENCH-${line%% *} $now" >>/run/bench-freezes || exit 1 ;;
+        esac
+        printf '%s\n' "$line"
+    done
+    exit $?
+fi
 if [ "${HA_CUT:-}" = pending ]; then
     /bin/busybox nc "$1" 7000 | while read -r line; do
         case "$line" in
@@ -357,6 +370,7 @@ if [ -f /restore-mode ]; then
 fi
 while read -r action; do
     case "$action" in
+        bench-*) sh /ha-bench.sh $action ;;
         ha-hash-cut) ha_hash_cut ;;
         ha-disks\ cut)
             rm /run/lvremove
@@ -637,6 +651,21 @@ case "${0##*/} $*" in
     *) exec /sbin/lvremove "$@" ;;
 esac
 if mkdir /run/commit-once 2>/dev/null; then
+    if [ "${0##*/}" = drbdsetup ]; then
+        # The live copy is sealed. Count actual DRBD traffic until the
+        # final receipt is durable, before a guest can read its disks.
+        awk '{print FILENAME, $3, $7}' /sys/block/drbd*/stat >/run/commit-once/baseline
+        # Change just one comparison block per detached origin after the
+        # live cut. The next Thin delta (db) is malformed; scratch is real.
+        for disk in archive scratch; do
+            read -r src <"/run/ha-$disk-source"
+            dd if=/dev/urandom of="$src" bs=1M seek=8 count=4 conv=notrunc,fsync
+        done
+        test ! -e /run/lvcreate && test ! -e /run/thin_delta || exit 1
+        printf '%s\n' '#!/bin/sh' 'exit 1' >/run/lvcreate
+        printf '%s\n' '#!/bin/sh' 'if [ ! -e /run/commit-once/fallback ]; then touch /run/commit-once/fallback; echo truncated; exit 0; fi' 'exec /sbin/thin_delta "$@"' >/run/thin_delta
+        chmod 700 /run/lvcreate /run/thin_delta
+    fi
     timeout 10 nc "$(cat /run/ha-guest)" 7008 </dev/null >/run/commit-once/ack
     read -r marker boot rest </run/commit-once/ack
     test "$marker" = HA-STREAM
@@ -645,6 +674,36 @@ fi
 exec "/sbin/${0##*/}" "$@"
 EOF
             chmod 700 "/run/$tool" ;;
+        ha-final-readback)
+            (
+            disks=0 writes=0
+            while read -r path r w; do
+                read -r _ _ now_r _ _ _ now_w _ <"$path"
+                read -r sectors <"${path%/*}/size"
+                reads=$((now_r - r))
+                written=$((now_w - w))
+                echo "HA final sectors $path read=$reads written=$written size=$sectors"
+                test "$written" -ge 0
+                test "$reads" -ge "$written"
+                test "$reads" -lt "$sectors"
+                writes=$((writes + written))
+                disks=$((disks + 1))
+            done </run/commit-once/baseline
+            test "$disks" = 4
+            test "$writes" -gt 0
+            read -r dir </run/commit-dir
+            echo "HA-FINAL $(cat "$dir/copy-v1.json")"
+            drbdsetup events2 --now "srv-${dir##*/}" >/run/ha-primary
+            for disk in archive scratch; do
+                volume=1
+                if [ "$disk" = scratch ]; then volume=3; fi
+                minor=$(awk -v v="$volume" '/^exists device / && index($0," volume:" v " ") {
+                    for (i=1;i<=NF;i++) if ($i ~ /^minor:/) print substr($i,7)}' /run/ha-primary)
+                read -r src <"/run/ha-$disk-source"
+                cmp "$src" "/dev/drbd$minor"
+            done
+            rm /run/commit-once/baseline /run/commit-once/fallback /run/lvcreate /run/thin_delta
+            ) ;;
         ha-stream-commit)
             cat /run/commit-once/ack
             rm "/run/$tool" /run/commit-dir /run/commit-once/ack
@@ -656,7 +715,8 @@ EOF
             sqlite3 -bail -cmd '.timeout 5000' /disk/data/state/app.db "
                 DROP TRIGGER IF EXISTS lose_progress;
                 CREATE TRIGGER lose_progress BEFORE UPDATE OF round_data ON ha_operations
-                WHEN ($n=10 AND NEW.action='disable' AND NEW.step='retired' AND OLD.step='committing'
+                WHEN ($n=-1 AND NEW.action='precopy-enable' AND OLD.step='finalizing' AND NEW.step='verified')
+                    OR ($n=10 AND NEW.action='disable' AND NEW.step='retired' AND OLD.step='committing'
                     AND json_extract(OLD.round_data,'$.Released')=9)
                     OR (NEW.action='precopy-disable' AND NEW.step='committing'
                     AND OLD.step=CASE WHEN $n=0 THEN 'verified' ELSE 'committing' END

@@ -54,6 +54,24 @@ func (a *App) checkHACommit(ctx context.Context, job store.HAOperation, id strin
 func (a *App) commitHA(ctx context.Context, job store.HAOperation, b haBinding, id string, requested int64) (op store.HAOperation, err error) {
 	op = job
 	var state haRoundState
+	last := time.Now()
+	mark := func(step string, data *vmrunner.HADataResult) {
+		now := time.Now()
+		if a.log != nil {
+			fields := []any{"operation", id, "step", step, "duration_ms", now.Sub(last).Milliseconds()}
+			if data != nil {
+				var read, written, verified int64
+				for _, d := range data.Disks {
+					read += d.ReadBytes
+					written += d.WrittenBytes
+					verified += d.VerifiedBytes
+				}
+				fields = append(fields, "read_bytes", read, "written_bytes", written, "verified_bytes", verified)
+			}
+			a.log.Info("HA handoff", fields...)
+		}
+		last = now
+	}
 	source := b.Request.Set.Source
 	enable := op.Action == "precopy-enable"
 	b.Request.Action = "precopy-reserve"
@@ -87,6 +105,7 @@ func (a *App) commitHA(ctx context.Context, job store.HAOperation, b haBinding, 
 		}
 	}()
 	if op.Step == "preparing" || op.Step == "prepared" {
+		mark("live", state.Result)
 		cost, e := time.ParseDuration(state.Estimate)
 		if e != nil || cost <= 0 || b.Budget > 0 && cost > b.Budget {
 			return op, errors.Join(commitBlocked(op.RoundData), a.store.RejectHACommit(ctx, op, id, requested))
@@ -94,7 +113,12 @@ func (a *App) commitHA(ctx context.Context, job store.HAOperation, b haBinding, 
 		q.Digest = state.Result.Digest
 		if enable {
 			for node, boot := range state.Boots {
-				r, e := a.roundStep(ctx, b, node, "commit-probe", "gated")
+				step := "gated"
+				if node == source {
+					// An older runner would add an unbudgeted full target scan.
+					step = "gated-incremental"
+				}
+				r, e := a.roundStep(ctx, b, node, "commit-probe", step)
 				if e != nil || boot == "" || r.BootID != boot {
 					return op, errors.Join(e, errors.New("HA handoff preflight failed"))
 				}
@@ -118,6 +142,7 @@ func (a *App) commitHA(ctx context.Context, job store.HAOperation, b haBinding, 
 			return op, err
 		}
 		state.Commit = id
+		mark("preflight", nil)
 		inst, err = a.provisioner.StopWithOptions(ctx, op.Name, provision.StopOptions{})
 		if err != nil || inst.ID != op.InstanceID || inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
 			return op, errors.Join(err, errors.New("HA stop not confirmed"))
@@ -128,6 +153,7 @@ func (a *App) commitHA(ctx context.Context, job store.HAOperation, b haBinding, 
 		if err = save("finalizing"); err != nil {
 			return op, err
 		}
+		mark("stop", nil)
 	}
 	if state.Commit != id || op.Round < 1 || state.Result == nil {
 		return op, errors.New("HA commit binding changed")
@@ -157,6 +183,7 @@ func (a *App) commitHA(ctx context.Context, job store.HAOperation, b haBinding, 
 		if err = save("verified"); err != nil {
 			return op, err
 		}
+		mark("final", state.Result)
 	}
 	if state.Parent != id || op.Step != "verified" && op.Step != "committing" {
 		return op, errors.New("HA decision changed")
@@ -193,12 +220,14 @@ func (a *App) commitHA(ctx context.Context, job store.HAOperation, b haBinding, 
 			if e != nil || r.BootID != state.Boots[node] || node == source && r.Digest != final.Digest {
 				return op, errors.Join(e, errors.New("unconfirmed HA adoption"))
 			}
+			mark([3]string{"adopt-a", "adopt-b", "adopt-witness"}[node], nil)
 		}
 		final.Request.Action = "owned"
 	} else {
 		if err = a.retireHACommit(ctx, b, &final, &state, save); err != nil {
 			return op, err
 		}
+		mark("retire", nil)
 	}
 	payload, err := json.Marshal(final)
 	if err != nil {
@@ -213,9 +242,11 @@ func (a *App) commitHA(ctx context.Context, job store.HAOperation, b haBinding, 
 			return op, err
 		}
 	}
+	mark("publish", nil)
 	if _, err := a.provisioner.StartHACommit(ctx, op.Name, id); err != nil {
 		return op, fmt.Errorf("HA handoff completed; inspect guest before starting manually: %w", err)
 	}
+	mark("start", nil)
 	return op, nil
 }
 

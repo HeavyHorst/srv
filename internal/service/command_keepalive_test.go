@@ -38,6 +38,7 @@ func TestCommandKeepAliveOverSSH(t *testing.T) {
 		{"fsck vm", false, true},
 		{"project-template create vm template-id", false, true},
 		{"ha enable vm --to peer --request-id id", false, true},
+		{"ha commit vm --round 1 --request-id id", false, true},
 		{"ha switch vm --to peer --generation 1 --request-id id", false, true},
 		{"ha recover vm --generation 2 --request-id id", false, true},
 		{"ha rejoin vm --generation 2 --request-id id", false, true},

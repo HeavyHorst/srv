@@ -9,7 +9,7 @@ import (
 	"github.com/google/uuid"
 )
 
-func runningHARoundSource(t *testing.T, s *Store) HAOperation {
+func runningHARoundSource(t testing.TB, s *Store) HAOperation {
 	t.Helper()
 	ctx := t.Context()
 	op, inst := testHAPreCopy()

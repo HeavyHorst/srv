@@ -160,18 +160,16 @@ func pilotThinEmpty(ctx context.Context, pin *os.File, size int64, id, pool stri
 	if err != nil {
 		return false, err
 	}
-	// A sixth field would be an external origin supplying unmapped reads.
-	fields := strings.Fields(table)
-	prefix := fmt.Sprintf("0 %d thin ", size/512)
-	if len(fields) != 5 || id == "" || table != prefix+fields[3]+" "+id || strings.ContainsAny(fields[3], "/.") {
+	dev, thinID := thinOriginMapping(table, size)
+	if thinID == 0 || strconv.FormatInt(thinID, 10) != id {
 		return false, nil
 	}
-	uuid, err := os.ReadFile("/sys/dev/block/" + fields[3] + "/dm/uuid")
+	uuid, err := os.ReadFile("/sys/dev/block/" + dev + "/dm/uuid")
 	if err != nil || strings.TrimSpace(string(uuid)) != pool+"-tpool" {
 		return false, err
 	}
 	status, err := blockCommand(ctx, "dmsetup", "status", "--noflush", "-j", major, "-m", minor)
-	return status == prefix+"0 -", err
+	return status == fmt.Sprintf("0 %d thin 0 -", size/512), err
 }
 
 // Full readback never authorizes a skip on its own, even after a resync.

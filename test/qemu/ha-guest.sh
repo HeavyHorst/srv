@@ -53,7 +53,7 @@ if [ "${1:-}" = stop ]; then
     fi
     $bb rm -f /unclean
     # Give the independent SSH start a window inside the running switch.
-    $bb sleep 2
+    if [ ! -f /bench ]; then $bb sleep 2; fi
     $bb sync
     $bb reboot -f
 fi
@@ -86,7 +86,7 @@ if [ -b /dev/vdb ]; then
         # Signal the exact predecessor before readiness. The driver can
         # freeze the releasing daemon before it receives the peer reply.
         echo "HA-PREV $($bb tail -1 /ledger)"
-        $bb sleep 2
+        if [ ! -f /bench ]; then $bb sleep 2; fi
     fi
     # The driver retains each boot ID outside the cluster. Never repair a
     # missing ledger by copying it from the other volume.

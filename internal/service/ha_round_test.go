@@ -127,6 +127,11 @@ func TestHAReturnPeerReplay(t *testing.T) {
 	b.ReturnBinding = ""
 	cancel := b
 	cancel.Request.OperationID, cancel.Request.Action = uuid.NewString(), "precopy-reserve"
+	a.cfg.HAPreCopyAdmission = "enable"
+	if _, err := a.applyPeerHA(ctx, cancel); err == nil || !strings.Contains(err.Error(), "precopy_admission_closed") || calls.Load() != 0 {
+		t.Fatal("new reverse reservation during drain", err)
+	}
+	a.cfg.HAPreCopyAdmission = "disable"
 	if _, err := a.applyPeerHA(ctx, cancel); err != nil {
 		t.Fatal(err)
 	}
@@ -153,6 +158,7 @@ func TestHAReturnPeerReplay(t *testing.T) {
 		}
 		if action == "precopy-reserve" {
 			b.ReturnBinding = b.Request.PreCopy.Binding
+			a.cfg.HAPreCopyAdmission = "none" // Replays and the decision must still work.
 		}
 	}
 	b.Request.PreCopy, b.Digest, b.ReturnCommit = nil, strings.Repeat("b", 64), uuid.NewString()
@@ -216,39 +222,7 @@ func TestHARoundSchedulerProbeFailures(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, RoundID: q.ID, RoundAction: q.Action, Step: "supported", BootID: boot})
 	})
 	for i, name := range []string{"slow", "restarted", "rebooted", "unavailable"} {
-		vm := serviceTestInstance(name, model.StateReady, time.Now())
-		vm.StartRequestID, vm.StartBootID, vm.FirecrackerPID = uuid.NewString(), uuid.NewString(), 1234+i
-		vm.NetworkCIDR, vm.GuestMAC = fmt.Sprintf("172.28.%d.0/30", i), fmt.Sprintf("02:fc:aa:bb:cc:%02x", i)
-		if err := a.store.CreateInstance(ctx, vm); err != nil {
-			t.Fatal(err)
-		}
-		key := store.HAEnableRequest{ID: uuid.NewString(), Actor: "ops", InstanceID: vm.ID, Name: name, Source: "a", Target: "b", Topology: a.cfg.HA.Digest()}
-		b := haBinding{Interval: time.Second}
-		b.bindEnable(vm, key.ID, 0, key.Topology, []provision.VolumeInfo{{ID: "root", SizeBytes: 4096}})
-		b.Request.Set.ResourceID = uuid.NewString()
-		b.Request.PreCopy = &vmrunner.HAPreCopy{Version: 1, Direction: "enable", Actor: key.Actor}
-		set := b.Request.Set
-		payload, _ := json.Marshal(b)
-		op := store.HAOperation{HAEnableRequest: key, ResourceID: set.ResourceID, Generation: 1, Phase: "pending", Step: "preparing", Action: "precopy-enable", Payload: string(payload)}
-		if err := a.store.BeginHAPreCopy(ctx, op, "", &vm, nil); err != nil {
-			t.Fatal(err)
-		}
-		if err := a.store.SetHAPreCopyPhase(ctx, op, "running"); err != nil {
-			t.Fatal(err)
-		}
-		op.Phase = "running"
-		id := uuid.NewString()
-		op, err := a.store.BeginHARound(ctx, op, id, key.Actor, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		state, _ := json.Marshal(haRoundState{Set: set, Parent: id, Boots: [3]string{"original", "b", "w"}, Result: &vmrunner.HADataResult{}})
-		for _, step := range []string{"copying", "dirty", "prepared"} {
-			op, err = a.store.SaveHARound(ctx, op, id, step, string(state))
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
+		preparedHAEnable(t, &a, name, i)
 	}
 	done := make(chan error, 1)
 	go func() { done <- a.watchHARounds(ctx) }()
@@ -268,6 +242,86 @@ func TestHARoundSchedulerProbeFailures(t *testing.T) {
 		if err != nil || op.Phase != phase || op.Round != 1 {
 			t.Fatal(name, op.Phase, op.Round, err)
 		}
+	}
+}
+
+func preparedHAEnable(t *testing.T, a *App, name string, i int) (store.HAOperation, haBinding) {
+	t.Helper()
+	ctx := t.Context()
+	vm := serviceTestInstance(name, model.StateReady, time.Now())
+	vm.StartRequestID, vm.StartBootID, vm.FirecrackerPID = uuid.NewString(), uuid.NewString(), 1234+i
+	vm.NetworkCIDR, vm.GuestMAC = fmt.Sprintf("172.28.%d.0/30", i), fmt.Sprintf("02:fc:aa:bb:cc:%02x", i)
+	if err := a.store.CreateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	key := store.HAEnableRequest{ID: uuid.NewString(), Actor: "ops", InstanceID: vm.ID, Name: name, Source: "a", Target: "b", Topology: a.cfg.HA.Digest()}
+	b := haBinding{Interval: time.Second}
+	b.bindEnable(vm, key.ID, 0, key.Topology, []provision.VolumeInfo{{ID: "root", SizeBytes: 4096}})
+	b.Request.Set.ResourceID = uuid.NewString()
+	b.Request.PreCopy = &vmrunner.HAPreCopy{Version: 1, Direction: "enable", Actor: key.Actor}
+	set := b.Request.Set
+	payload, _ := json.Marshal(b)
+	op := store.HAOperation{HAEnableRequest: key, ResourceID: set.ResourceID, Generation: 1, Phase: "pending", Step: "preparing", Action: "precopy-enable", Payload: string(payload)}
+	if err := a.store.BeginHAPreCopy(ctx, op, "", &vm, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.store.SetHAPreCopyPhase(ctx, op, "running"); err != nil {
+		t.Fatal(err)
+	}
+	op.Phase = "running"
+	id := uuid.NewString()
+	op, err := a.store.BeginHARound(ctx, op, id, key.Actor, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, _ := json.Marshal(haRoundState{Set: set, Parent: id, Started: time.Now().Add(-time.Hour), FullPass: time.Minute, Boots: [3]string{"original", "b", "w"}, Result: &vmrunner.HADataResult{}})
+	for _, step := range []string{"copying", "dirty", "prepared"} {
+		op, err = a.store.SaveHARound(ctx, op, id, step, string(state))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return op, b
+}
+
+func TestHACommitLegacySource(t *testing.T) {
+	a := App{cfg: loadServiceTestConfig(t, nil), store: newServiceTestStore(t), migrationDial: (&net.Dialer{}).DialContext}
+	a.cfg.Hostname = "a"
+	a.cfg.HA = &config.HA{Data: [2]config.HANode{{Name: "a"}, {Name: "b"}}, Witness: config.HANode{Name: "w"}}
+	reply := func(q vmrunner.HARoundRequest, boot string) vmrunner.HAResult {
+		step := map[string]string{"probe": "supported", "check": "checked", "copy": "prepared", "commit-probe": "gated"}[q.Action]
+		r := vmrunner.HAResult{Step: step, RoundID: q.ID, RoundAction: q.Action, Set: q.Set, BootID: boot}
+		if q.Action == "copy" {
+			r.Data = &vmrunner.HADataResult{Digest: strings.Repeat("a", 64), Disks: []vmrunner.HADataDisk{{ID: "root"}}}
+		}
+		return r
+	}
+	for _, peer := range []*config.HANode{&a.cfg.HA.Data[1], &a.cfg.HA.Witness} {
+		testHAPeer(t, peer, func(s gssh.Session) {
+			var b haBinding
+			if json.NewDecoder(s).Decode(&b) != nil || b.Round == nil {
+				t.Error("unexpected HA probe")
+				return
+			}
+			_ = json.NewEncoder(s).Encode(reply(*b.Round, peer.Name))
+		})
+	}
+	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		var q vmrunner.HARoundRequest
+		if r.URL.Path != "/vm/ha-round-v1" || json.NewDecoder(r.Body).Decode(&q) != nil {
+			t.Error("unexpected guest action", r.URL.Path)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(reply(q, "original"))
+	})
+	op, b := preparedHAEnable(t, &a, "db", 0)
+	b.Budget = time.Minute
+	got, err := a.commitHA(t.Context(), op, b, uuid.NewString(), op.Round)
+	if err == nil || !strings.Contains(err.Error(), "invalid HA round commit-probe receipt on node 0") || got.Step != "prepared" || got.Round != 2 {
+		t.Fatal("legacy source did not block before stop", got.Step, got.Round, err)
+	}
+	if vm, err := a.store.GetInstance(t.Context(), op.Name); err != nil || vm.State != model.StateReady || vm.FirecrackerPID != 1234 {
+		t.Fatal("guest changed", vm.State, vm.FirecrackerPID, err)
 	}
 }
 
@@ -306,21 +360,26 @@ func TestHARoundBudget(t *testing.T) {
 }
 
 func TestHARoundIdleEnable(t *testing.T) {
-	// A Btrfs image and thin LV have no changed ranges, but the stopped
-	// handoff still scans both targets (128 GiB at 64 MiB/s takes 2048s).
+	// A large, idle Btrfs image and thin LV need no target readback.
 	start := time.Unix(10000, 0)
 	s := haRoundState{Started: start, Confirmed: start.Add(time.Second), FullPass: 25 * time.Minute,
 		Set: vmrunner.HASet{Sizes: []int64{32 << 30, 96 << 30}}, Result: &vmrunner.HADataResult{Disks: []vmrunner.HADataDisk{{}, {}}}}
 	b := haBinding{Budget: time.Minute, Request: vmrunner.HARequest{PreCopy: &vmrunner.HAPreCopy{Direction: "enable"},
 		Disks: []vmrunner.HADisk{{}, {Block: vmrunner.BlockVolume{Token: "lv", Storage: "thin"}}}}}
 	previous := start.Add(-time.Hour)
-	if got := s.estimate(previous, b, "ha", transfer.Budget{}); !strings.HasPrefix(got, "over budget:") {
-		t.Fatal("ignored measured full pass", got)
-	}
-	b.Budget = 30 * time.Minute
 	limits := transfer.Budget{Rates: map[string][4]int64{"ha": {64 << 20}}}
+	if got := s.estimate(previous, b, "ha", limits); got != "17.5s" {
+		t.Fatal("charged idle enable for a full scan", got)
+	}
+	// 1280 MiB of readback at 64 MiB/s alone raises the estimate to 65s.
+	s.Result.Disks[1] = vmrunner.HADataDisk{ReadBytes: 1280 << 20, WrittenBytes: 1280 << 20, VerifiedBytes: 1280 << 20}
 	if got := s.estimate(previous, b, "ha", limits); !strings.HasPrefix(got, "over budget:") {
-		t.Fatal("ignored target scan limit", got)
+		t.Fatal("ignored changed-block readback", got)
+	}
+	s.Result.Disks[1] = vmrunner.HADataDisk{ReadBytes: 96 << 30}
+	limits.Rates["thin"] = [4]int64{64 << 20}
+	if got := s.estimate(previous, b, "ha", limits); !strings.HasPrefix(got, "over budget:") {
+		t.Fatal("ignored source scan without writes", got)
 	}
 }
 

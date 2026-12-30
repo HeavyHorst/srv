@@ -229,8 +229,22 @@ func (a *App) cmdHAPreCopy(ctx context.Context, actor string, req commandRequest
 	return haOperationResult(req, op)
 }
 
+// Admission is local to each data host. Changing it must not invalidate the
+// topology digest or prevent an existing job from finishing or aborting.
+func (a *App) admitsHAPreCopy(direction string) bool {
+	mode := a.cfg.HAPreCopyAdmission
+	return mode == "" || mode == "both" || mode == direction
+}
+
 func (a *App) preflightHAPreCopy(ctx context.Context, inst model.Instance, key store.HAEnableRequest, source int, gen int64, disable bool, interval, budget time.Duration, r *haReport) (b haBinding, err error) {
 	direction := "enable"
+	if disable {
+		direction = "disable"
+	}
+	if !a.admitsHAPreCopy(direction) {
+		r.Blockers = append(r.Blockers, "precopy_admission_closed")
+		return b, nil
+	}
 	if !disable {
 		volumes, blockers := a.provisioner.HAPlanPreCopyDisks(ctx, inst)
 		r.Blockers = append(r.Blockers, blockers...)
@@ -250,7 +264,6 @@ func (a *App) preflightHAPreCopy(ctx context.Context, inst model.Instance, key s
 		b.bindEnable(inst, key.ID, source, key.Topology, volumes)
 		b.Request.Set.ResourceID = uuid.NewString()
 	} else {
-		direction = "disable"
 		old, e := a.store.HAForName(ctx, inst.Name)
 		if e != nil || old.Step != "owned" || old.Phase != "completed" || old.Action == "takeover" || old.Generation != gen || old.Source != key.Source || old.Target != key.Target || old.InstanceID != key.InstanceID || old.Topology != key.Topology || json.Unmarshal([]byte(old.Payload), &b) != nil || b.Request.OperationID != old.ID || b.Request.Set.ResourceID != old.ResourceID || b.Request.Set.Source != source || b.Request.Generation != gen {
 			return b, errors.New("stale HA owner or generation")
@@ -416,6 +429,12 @@ func (a *App) peerPreCopy(ctx context.Context, b haBinding, actor string, identi
 			}
 			return res, err
 		default:
+			if !a.admitsHAPreCopy(p.Direction) {
+				old, err := a.store.HAOperation(ctx, q.OperationID)
+				if err != nil || old != held {
+					return res, errors.New("precopy_admission_closed")
+				}
+			}
 			check := b
 			check.Request.Action = "standby-preflight"
 			check.Request.PreCopy = nil
@@ -495,6 +514,9 @@ func (a *App) peerPreCopy(ctx context.Context, b haBinding, actor string, identi
 		return res, errors.New("HA pre-copy no longer active")
 	}
 	if lookup != nil {
+		if !a.admitsHAPreCopy(p.Direction) {
+			return res, errors.New("precopy_admission_closed")
+		}
 		if err := a.store.CheckHAPreCopyStandby(ctx, op, identity); err != nil {
 			return res, err
 		}

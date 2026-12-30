@@ -309,6 +309,61 @@ func TestHARoundCopyBlocks(t *testing.T) {
 	}
 }
 
+func TestHARoundDeltaAcrossDiskBoundaries(t *testing.T) {
+	q := haCopyFixture()
+	attached := HADisk{ID: "data", Attached: true, Block: BlockVolume{SizeBytes: 1536}}
+	q.Disks = []HADisk{q.Disks[0], attached, q.Disks[1]}
+	q.Set.Sizes = []int64{q.Set.Sizes[0], attached.Block.SizeBytes, q.Set.Sizes[1]}
+	layout, err := haCopyLayout(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidate := invalidateHARoundTarget
+	t.Cleanup(func() { invalidateHARoundTarget = invalidate })
+	invalidateHARoundTarget = func(*os.File) error { return nil }
+	src, dst := haCopyFiles(t, layout, "source"), haCopyFiles(t, layout, "primary")
+	for i, d := range layout {
+		if _, err := src[i].file.WriteAt(bytes.Repeat([]byte{byte(i + 1)}, int(d.Size)), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var parent bytes.Buffer
+	if _, err := copyHARoundBlocks(t.Context(), layout, src, dst, nil, nil, &parent); err != nil {
+		t.Fatal(err)
+	}
+	// One packed change spans the root tail, a newly sparse attached
+	// disk and the first byte of the detached disk. Leave both guards intact.
+	if err := src[1].file.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := src[1].file.Truncate(layout[1].Size); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src[0].file.WriteAt([]byte{0}, layout[0].Size-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src[2].file.WriteAt([]byte{9}, 0); err != nil {
+		t.Fatal(err)
+	}
+	changes := []diskhash.Range{{Offset: layout[0].Size - 1, Length: layout[1].Size + 2}}
+	result, err := copyHARoundBlocks(t.Context(), layout, src, dst, parent.Bytes(), changes, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, size := range []int64{512, layout[1].Size, layout[2].Size} {
+		if result.Disks[i] != (HADataDisk{layout[i].ID, size, size, size}) {
+			t.Fatal(result.Disks)
+		}
+		want, err := os.ReadFile(src[i].file.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(dst[i].file.Name()); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("disk %d differs after cross-disk delta: %v", i, err)
+		}
+	}
+}
+
 func TestHARoundThinFollowupCapacity(t *testing.T) {
 	const pool = "vg/thin"
 	set := HASet{Sizes: []int64{1 << 30, 64 << 20}}
@@ -367,6 +422,18 @@ esac
 	inv.subtractHolds(got, pool, true)
 	if inv.FreeBytes != 4<<20 {
 		t.Fatal("unaligned replica hold", inv.FreeBytes)
+	}
+}
+
+func TestHAFinalThinMapping(t *testing.T) {
+	const table = "0 8192 thin 253:7 42"
+	if dev, id := thinOriginMapping(table, 4<<20); dev != "253:7" || id != 42 {
+		t.Fatal(dev, id)
+	}
+	for _, bad := range []string{table + " 253:9", table + "\n" + table, "0 8191 thin 253:7 42", "0 8192 thin 253:7 0", "0 8192 thin 253:7 16777216"} {
+		if _, id := thinOriginMapping(bad, 4<<20); id != 0 {
+			t.Fatalf("accepted unsupported origin: %q", bad)
+		}
 	}
 }
 

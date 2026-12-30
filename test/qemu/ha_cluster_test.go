@@ -627,12 +627,22 @@ func reverseRound(t *testing.T, c *vmrunner.Client, b vmrunner.HALiveBackup, mac
 		}
 	} else {
 		b.ManifestID = uuid.NewString()
-		at, err := provision.CaptureHALive(ctx, c, b, mac, hook, func(_ time.Time, stream io.Reader) error {
-			// CaptureHA authorizes this callback only after the THAWED receipt.
-			return consume(stream)
-		})
-		if err != nil || at.IsZero() {
-			t.Fatal(at, err)
+		for {
+			at, err := provision.CaptureHALive(ctx, c, b, mac, hook, func(_ time.Time, stream io.Reader) error {
+				// CaptureHA authorizes this callback only after the THAWED receipt.
+				return consume(stream)
+			})
+			// A previous kill can leave the runner finishing cleanup. Retry
+			// only an explicit refusal before it acquired the resource lock.
+			if at.IsZero() && errors.Is(err, vmrunner.ErrBlockRejected) &&
+				strings.Contains(err.Error(), "HA resource busy:") && time.Since(start) < 5*time.Second {
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			if err != nil || at.IsZero() {
+				t.Fatal(at, err)
+			}
+			break
 		}
 	}
 	fmt.Println("HA-PRECOPY", written, sizes[0]+sizes[1], time.Since(start))
@@ -877,7 +887,9 @@ func TestHAClient(t *testing.T) {
 			return nil, err
 		}
 		limit := 3 * time.Minute
-		if strings.HasPrefix(strings.TrimPrefix(command, "--json "), "ha sync ") {
+		if _, err := os.Stat("/ha-bench.sh"); err == nil {
+			limit = 35 * time.Minute // includes the 30-minute reverse live stream and cleanup
+		} else if strings.HasPrefix(strings.TrimPrefix(command, "--json "), "ha sync ") {
 			limit = 10 * time.Minute
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), limit)

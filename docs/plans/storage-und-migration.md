@@ -1442,7 +1442,7 @@ Ein zweiter Auftrag mit 8 Sekunden Intervall meldete das Testbudget von 1 ms als
 
 **Übergabe:** Nach mindestens einer bestätigten Runde misst [ha commit](../../internal/service/ha_commit.go) eine frische Live-Runde. Fehlt die Schätzung, konvergiert die Kopie nicht oder überschreitet sie das Budget, bleibt die VM aktiv. Ein neuer Versuch braucht die inzwischen bestätigte Rundennummer und eine neue Request-ID. Nur der explizite Commit darf die VM herunterfahren. Der [Store](../../internal/store/ha_precopy_commit.go) speichert den Fortschritt am Auftrag und am Beleg der Anfrage in derselben Transaktion.
 
-**Enable:** Der [Runner](../../internal/vmrunner/ha_handoff.go) prüft den gestoppten Gast, seine Originaldisks und den vollständigen Zielinhalt. Sobald der Runner die Schlussrunde versiegelt hat, verweigert er den Abbau. Peer und Witness bestätigen zuerst `adopted`. Erst nachdem die Quelle den Besitzer dauerhaft gespeichert hat, wechselt zuerst der Witness und dann der Peer auf `standby`. Bis dahin ist die Notübernahme gesperrt. Bei Antwortverlust ab `finalizing` denselben Commit mit ursprünglicher Rundennummer wiederholen. Das gilt auch bei ausstehender Aktivierung nach `completed`. Nur der Aufruf, der den Journalwechsel abschließt, darf den Gast automatisch starten. Nach einem Verbindungsabbruch den Gastzustand separat prüfen.
+**Enable:** Der [Runner](../../internal/vmrunner/ha_handoff.go) prüft den gestoppten Gast, seine Originaldisks und den Zielinhalt seit 6.3f.8 inkrementell. Sobald der Runner die Schlussrunde versiegelt hat, verweigert er den Abbau. Peer und Witness bestätigen zuerst `adopted`. Erst nachdem die Quelle den Besitzer dauerhaft gespeichert hat, wechselt zuerst der Witness und dann der Peer auf `standby`. Bis dahin ist die Notübernahme gesperrt. Bei Antwortverlust ab `finalizing` denselben Commit mit ursprünglicher Rundennummer wiederholen. Das gilt auch bei ausstehender Aktivierung nach `completed`. Nur der Aufruf, der den Journalwechsel abschließt, darf den Gast automatisch starten. Nach einem Verbindungsabbruch den Gastzustand separat prüfen.
 
 **Ab `committing`:** Bei widersprüchlichen Belegen beide Startwege blockieren. Erst Store, beide Runner, Witness und DRBD-Zustand abgleichen. Nach erteilter HA-Schreibberechtigung gelten die lokalen Originale als veraltet, auch wenn die Startantwort fehlt. Kein Zurückschalten auf diese Disks. Den bestätigten Besitzer wiederherstellen oder den regulären Rückweg ausführen. Bei unklarer Historie gilt das [Fencing-Runbook](../tasks/drbd-ha.md).
 
@@ -1452,7 +1452,7 @@ Vor dem Freeze prüft der Runner, ob die I/O-Limits die Live-Runde innerhalb von
 
 Der Peer reserviert vor dem Stop die Auftrags-ID. Der Standby bleibt bis zur Entscheidung für eine Notübernahme verfügbar. Der Peer bindet den Auftrag an den bisherigen Standby, die Commit-ID und die endgültige Prüfsumme, bevor die Quelle `committing` speichert. Nur `precopy-release` darf die aktive Reservierung atomar durch die Startsperre für den alten Besitzer ersetzen. Beim Entfernen der Kandidaten prüft der Runner Gerät, Inode und Erstellungszeit. Vor der Rückschreibung und bei jeder Wiederholung müssen Commit-ID und Prüfsumme zum Runner-Journal passen. Fehlt es, verweigert der Runner die Rückschreibung.
 
-Mit explizitem Budget braucht srv die Dauer der ersten Vollrunde. Auch bei leerem Delta zählt für Enable ein vollständiger Zielscan. Für Disable kalkuliert srv acht vollständige Lesedurchgänge und eine mögliche vollständige Rückschreibung. Fehlen für verwaltete Original-LVs Lese- oder Schreiblimits, bleibt der Gast bei gesetztem Budget aktiv.
+Mit explizitem Budget braucht srv die Dauer der ersten Vollrunde. Seit 6.3f.8 kalkuliert Enable mit der frischen Live-Runde und den I/O-Limits für die tatsächlich gelesenen, geschriebenen und zurückgelesenen Daten. Für Disable kalkuliert srv acht vollständige Lesedurchgänge und eine mögliche vollständige Rückschreibung. Fehlen für verwaltete Original-LVs Lese- oder Schreiblimits, bleibt der Gast bei gesetztem Budget aktiv.
 
 **Kosten nach dem Stop:** Der [Rückweg](../../internal/vmrunner/ha_return_copy.go) gleicht den Kandidaten mit dem gestoppten Primary ab. Nach der Entscheidung behält srv dessen Prüfsumme und entfernt die temporären Dateien. Vor dem ersten Schreibzugriff auf die gesperrten lokalen Originale prüft srv den Primary erneut gegen diese Prüfsumme. Dann vergleicht es den Primary mit den Originalen, schreibt abweichende Blöcke und liest das Ergebnis vollständig zurück. `retire` öffnet die lokalen Disks nochmals zur Kontrolle. Kleine Änderungen reduzieren die Schreibmenge, aber die Vollscans bleiben. Die Live-Runden garantieren daher keine kürzere Unterbrechung als die Offline-Rückgabe.
 
@@ -1468,6 +1468,82 @@ Nur vor der dauerhaften Entscheidung des Peers darf srv zum nachweislich intakte
 4. **Disable:** Lokale Kandidaten und Rückkehr auf A sowie nach Switch auf B. Abbruch nach jeder Disk, vor und nach Flush, `committing`, Demotion, `down`, Satzwechsel, `retire`, erstem Boot und `purge`. Nach einem Crash zwischen dauerhaftem `committing` und erstem `demote` muss auch die zweite Recovery einen Rücksprung zum HA-Besitzer verweigern. Auch Witness-Ausfall, Netztrennung und Besitzerverlust während jeder Phase prüfen. Nach jedem Fehler höchstens ein schreibberechtigter Satz, keine verlorene bestätigte Transaktion bei erfolgreicher Übergabe, keine Löschung aktiver oder ungeklärter Disks.
 5. **Vergleich:** Kleine CI-Fixtures und 8 GiB Thin mit 0, 4 und 256 MiB Änderungen, zusätzlich dauerhafte Schreiblast über der Kopierrate. Auf geeigneter Hardware 100 GiB und 1 TiB mit gleicher Belegung und Last. Je Variante mindestens fünf Läufe, Reihenfolge wechseln. HTTP-Unterbrechung extern, bestätigte Sequenzen, unabhängiger Vollvergleich nach Stilllegung, logische und physische Belegung, Netzwerkbytes, Disk-I/O, Bootzeit und Abbruchgrund protokollieren. Keine Verbesserung durch ausgelassene Prüfungen werten.
 6. **Freigabe:** [HA-Matrix](../../test/qemu/ha-matrix.sh), Restore über alle drei Stores, 100 Initialisierungen bei Bootstrap-Änderungen, Go, Vet, Race, Hegel, Mutationen und zwei unabhängige Reviews zu Schreibrecht und Messmethodik. Neue Varianten einzeln abschaltbar halten. Beim Rückzug neue Vorbereitungen sperren, offene Aufträge klären und bestehende HA-Sätze weiter bedienen. Keine automatische Umstellung vorhandener VMs.
+
+**Rückzug und Recovery:** Beide Datenhosts prüfen `SRV_HA_PRECOPY_ADMISSION` vor einem neuen Auftrag. `enable` und `disable` erlauben jeweils nur die genannte Richtung. `none` sperrt beide, ohne den Topologiedigest zu ändern. Nach einem Controller-Neustart laufen geplante Runden nicht von selbst weiter. Für offene Aufträge gilt der [Ablauf zur Wiederaufnahme](../reference/ssh-commands.md#move-a-running-vm-to-or-from-ha-with-pre-copy).
+
+Beim Rückweg binden die Datenknoten die Freigabe an den Auftrag im Namens- und Ressourcenjournal. Ein älterer SQLite-Stand darf diese Entscheidung nicht aufheben. Nach einem unterbrochenen `restore` muss der Runner den Inhalt erneut vergleichen. Bei `demote`, `down` und `retire` bestätigt er eine offene Aktion nur, wenn der tatsächliche Zustand sie belegt. Der Witness prüft beim Abbau, dass Ressource und Konfiguration fehlen. Die lokale Startsperre fällt frühestens nach dem dauerhaften `retired`-Beleg. Alte lokale Disks auf dem früheren Besitzer bleiben gesperrt.
+
+**Messverfahren:** Die [Vergleichsmatrix](../reference/testing.md) misst die HTTP-Lücke außerhalb des Gasts. Vor dem Start hält ein Test-Hook den Zielzustand mit Thin-Snapshots fest. Die Zeit dafür ist in der Lücke enthalten und separat ausgewiesen. Nach dem Boot vergleicht der Test beide Disks byteweise mit der stillgelegten Quelle und prüft die bestätigte Schreibfolge samt Nutzdaten im Gast. Ein abgelehnter Commit liefert keine Ausfallzeit von null. Für einen Median müssen beide Verfahren alle fünf Wiederholungen erfolgreich abschließen. Bei Dauerlast muss außerdem die bestätigte Schreibrate beider Varianten über derselben Vollrundenrate liegen.
+
+**Smoke-Test im verschachtelten Cluster:** Bei 80 MiB Root, 16 MiB Daten und 4 MiB Änderungen dauerte die HTTP-Unterbrechung beim Enable offline 19,10 s und mit Pre-Copy 9,84 s. Beim Disable waren es 7,86 s und 11,17 s. Alle acht Diskvergleiche und die Gastprüfungen bestanden. Das sind Einzelmessungen inklusive 0,24 bis 0,29 s für die Test-Snapshots. Daraus lässt sich keine Empfehlung für größere Disks ableiten.
+
+**Abnahme im verschachtelten Cluster (30.12.2026):** `PASS ha-bench quick 32`. Bei allen acht Enable-Vergleichen verkürzte Pre-Copy die HTTP-Unterbrechung. Bei allen acht Disable-Vergleichen war der Offline-Weg schneller. Alle 64 byteweisen Diskvergleiche und die Prüfungen der bestätigten Schreibfolgen und Nutzdaten bestanden. Die separate HA-Matrix bestand mit 19 Szenarien und sechs Restore-Varianten.
+
+HTTP-Unterbrechung in Sekunden, jeweils eine Messung pro Kombination mit 80 MiB Root und einem Thin-Datenvolume:
+
+| Daten | Änderungen | Enable offline | Enable Pre-Copy | Disable offline | Disable Pre-Copy |
+|---|---|---:|---:|---:|---:|
+| 384 MiB | 0 MiB | 35,01 | 10,59 | 13,37 | 19,49 |
+| 384 MiB | 4 MiB | 33,93 | 13,10 | 13,71 | 19,39 |
+| 384 MiB | 256 MiB | 33,09 | 10,71 | 14,17 | 21,82 |
+| 384 MiB | Dauerlast | 34,04 | 14,52 | 13,41 | 50,80 |
+| 8 GiB | 0 MiB | 344,17 | 35,85 | 136,96 | 209,94 |
+| 8 GiB | 4 MiB | 352,41 | 33,18 | 128,83 | 237,91 |
+| 8 GiB | 256 MiB | 355,82 | 29,79 | 129,43 | 236,69 |
+| 8 GiB | Dauerlast | 754,99 | 60,49 | 128,93 | 244,70 |
+
+**Lastnachweis:** Im ersten 8-GiB-Enable-Versuch erreichte der Gast während der Folgerunde nur 20,68 MiB/s bei 22,37 MiB/s Referenz. Deshalb ersetzt ein neues Messpaar mit 24 MiB/s Schreiblimit auf der Replikationsdisk von B beide Werte. Beim Disable begrenzte QEMU für beide Größen die Btrfs-Disk von A auf 10 MiB/s. Die Limits galten jeweils für beide Verfahren und nur bei Dauerlast. Im neuen Enable-Paar übertrafen 35,13 MiB/s offline und 22,45 MiB/s mit Pre-Copy die gemessene Vollrundenrate von 10,79 MiB/s. Alle vier Lastpaare erfüllten die Durchsatz- und Fortschrittsprüfungen. Der Gast überschrieb wiederholt dieselben 256 MiB. Eine hohe Schreibrate allein erzwingt daher keinen Abbruch wegen fehlender Konvergenz.
+
+**Grenzen:** Die Tabelle zeigt die externe Unterbrechung, nicht die gesamte Laufzeit einschließlich Vorabkopie und Wartezeit. Die gedrosselten Lastfälle lassen sich nur innerhalb des jeweiligen Paars vergleichen. Die 32 Einzelmessungen ersetzen weder die fünf wechselnden Wiederholungen je Variante noch die ausstehenden Hardwaretests mit 100 GiB und 1 TiB. Für eine kurze Unterbrechung spricht dieser Test beim Enable für Pre-Copy und beim Disable für den Offline-Weg.
+
+#### 6.3f.7: Latenz beim HA-Enable
+
+Im verschachtelten Firecracker-Cluster schrieb der Gast 256 MiB auf ein 8-GiB-Thin-Volume. Zusammen mit dem 80-MiB-Rootfs las srv in der letzten Live-Runde 292 MiB und schrieb 284 MiB. Nach dem Stop musste srv in beiden Läufen nur noch 12 MiB kopieren. Die abschließende Prüfung las trotzdem alle 8.272 MiB vom Primary zurück. DRBD übernimmt die Replikation. Der lokale Vergleich mit dem Quellindex erkennt auch falsche Daten, die DRBD korrekt auf beide Seiten geschrieben hat.
+
+| Messpunkt | Vorher | Mit Nullblockvergleich |
+|---|---:|---:|
+| Letzte Live-Runde | 10,83 s | 9,74 s |
+| Stop samt Journal | 0,50 s | 0,59 s |
+| Schlussrunde insgesamt | 24,49 s | 20,15 s |
+| Davon Zielprüfung einschließlich Zustandskontrollen | 20,81 s | 16,39 s |
+| Übernahme und Veröffentlichung | 2,64 s | 2,62 s |
+| Externe HTTP-Unterbrechung | 30,15 s | 25,72 s |
+
+Der [Blockvergleich](../../internal/diskhash/diskhash.go) verwendet den bekannten SHA-256-Wert eines 4-MiB-Nullblocks erst, wenn er alle gelesenen Bytes auf Null geprüft hat. Andere Blöcke und kurze Endstücke durchlaufen SHA-256 wie bisher. Die Prüfung spart CPU-Zeit, keine Lesezugriffe. Bei dichter Belegung ist kein entsprechender Gewinn zu erwarten.
+
+Je eine Messung vor und nach der Änderung, keine Hardware-Prognose. Beide Disks stimmten jeweils byteweise überein, der neue Gast bestätigte jeweils alle 64 Schreibvorgänge. Die HTTP-Messung umfasst auch den Test-Snapshot (je 0,28 s) und endet mit der ersten erfolgreichen Antwort, unabhängig vom Ende des Startbefehls. Der [Einzeltest](../reference/testing.md) ist mit `--ha-bench latency` wiederholbar.
+
+#### 6.3f.8: Inkrementelle Schlussprüfung beim Enable
+
+Die erste Runde liest das ganze Ziel zurück. Danach verwendet auch die Schlussrunde den [Kopierer der Live-Runden](../../internal/vmrunner/ha_round_copy.go). Er übernimmt unveränderte Hashes aus dem geprüften Parent. Nach `fsync` und `BLKFLSBUF` liest er jeden geschriebenen Block über den Primary zurück und vergleicht den Digest des gesamten Satzes mit dem Quellindex. Beim erneuten exklusiven Öffnen prüft der Runner Geräteidentität und DRBD-Zustand, ohne alle Daten nochmals zu lesen. Das gilt nur für Pre-Copy-Enable. Offline-Enable und Disable behalten ihre Prüfungen.
+
+**Vertrauensgrenze:** Nur srv verwaltet die Geräte, DRBD repliziert die Schreibvorgänge. Der Runner verlangt denselben Host-Boot, dieselben Geräte und einen unbeschädigten Index der bestätigten Generation. Eine unterbrochene Schreibphase sperrt die Wiederverwendung. Eine unbemerkte Beschädigung eines unveränderten Blocks nach dessen letzter Prüfung kann bis zum Start unerkannt bleiben. Wer nach dem Stopp jedes Byte prüfen muss, verwendet Offline-Enable.
+
+Der Latenztest aus 6.3f.7 lief erneut mit 8 GiB Thin, 80 MiB Rootfs und 256 MiB Gastschreiblast. Die letzte Live-Runde schrieb in beiden Fällen 284 MiB, die Schlussrunde 12 MiB. Der Test verglich danach beide Disks vollständig und fand keine Abweichung. Der neue Gast bestätigte alle 64 Schreibvorgänge.
+
+| Messpunkt | 6.3f.7 | 6.3f.8 |
+|---|---:|---:|
+| Nach dem Stopp zur Prüfung zurückgelesen | 8.272 MiB | 12 MiB |
+| Schlussrunde insgesamt | 20,15 s | 4,05 s |
+| Übernahme und Veröffentlichung | 2,62 s | 2,57 s |
+| Externe HTTP-Unterbrechung | 25,72 s | 9,56 s |
+
+Je ein Lauf im verschachtelten Firecracker-Cluster. Die Geräte- und DRBD-Kontrollen nach dem Rücklesen dauerten 0,23 s. Die erste vollständige Runde dauerte 345,76 s bei laufendem Gast. Die anschließende Wartezeit von 518,72 s gehört zum Lastprofil des Benchmarks, nicht zur HTTP-Unterbrechung.
+
+#### 6.3f.9: Schlussrunde direkt vom gestoppten LV
+
+Beim Pre-Copy-Enable öffnet der Runner nach bestätigtem Stopp die Original-LVs exklusiv und hält sie bis zum Ende der Rückleseprüfung offen. Damit entfallen Anlage und Abbau eines weiteren LV-Snapshots. Die Live-Runden, Btrfs-Quellen und der Rückweg bleiben unverändert. Für die Replika-Prüfung liest der Runner die LVs gemeinsam mit `lvs` aus und prüft weiterhin jedes Gerät einzeln. Die drei Knoten übernehmen ihre Rollen weiterhin nacheinander.
+
+Nach dem Flush vergleicht `thin_delta` den letzten bestätigten Snapshot mit dem aktiven Thin-Original. Der Runner prüft die Identität des Parents, die vollständige DM-Tabelle und die Pool-Zuordnung. Nach dem Rücklesen muss das Original noch dieselbe Identität haben. Eine abweichende Identität bricht die Runde ab. Bei unbrauchbarem Delta liest srv die ganze Quelle, ebenso bei Thick. Nur veränderte Blöcke gehen an DRBD. Es gelten die Vertrauensgrenzen aus 6.3f.8.
+
+| 8 GiB Thin, 80 MiB Rootfs, 256 MiB Schreiblast | 6.3f.8 | 6.3f.9 |
+|---|---:|---:|
+| Nach dem Stopp geschrieben und zurückgelesen | 12 MiB | 12 MiB |
+| Schlussrunde insgesamt | 4,05 s | 2,60 s |
+| Übernahme und Veröffentlichung | 2,57 s | 1,36 s |
+| Externe HTTP-Unterbrechung | 9,56 s | 6,50 s |
+
+Je ein [Latenztest](../reference/testing.md) im verschachtelten Cluster. Beide Diskvergleiche waren bytegleich, alle 64 bestätigten Schreibvorgänge blieben erhalten. Von den 2,60 s der neuen Schlussrunde entfielen 760 ms auf die Quellvorbereitung, 362 ms auf die Blockarbeit und 631 ms auf die Freigabe der Vorgängergeneration. Die erste Kopie dauerte 339,11 s bei laufendem Gast. Die HTTP-Probe misst unabhängig von den Befehlslaufzeiten bis zur ersten erfolgreichen Antwort.
 
 ### Vorschlag nach der HA-Abnahme: Orb-Start aus dem Objektstore
 

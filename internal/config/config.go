@@ -56,6 +56,7 @@ type Config struct {
 	MigrationHostsFile     string
 	MigrationSources       []string
 	HA                     *HA
+	HAPreCopyAdmission     string
 	Transfers              transfer.Limits
 	ProviderNodes          identity.Providers
 
@@ -122,6 +123,7 @@ func (c Config) ResolveImage(name string) (Image, error) {
 func Load() (Config, error) {
 	var cfg Config
 	haFile := flag.String("ha-file", os.Getenv("SRV_HA_FILE"), "JSON file describing the fixed HA data pair and witness")
+	flag.StringVar(&cfg.HAPreCopyAdmission, "ha-precopy-admission", getenv("SRV_HA_PRECOPY_ADMISSION", "both"), "allow new HA pre-copy jobs: both, enable, disable or none")
 	providerNodes := flag.String("provider-nodes", os.Getenv("SRV_PROVIDER_NODES"), "JSON object mapping stable Tailscale node IDs to service owner names")
 	imagesFile := flag.String("images-file", os.Getenv("SRV_IMAGES_FILE"), "JSON file mapping image names to kernel, initrd and rootfs paths")
 
@@ -257,6 +259,11 @@ func (c Config) Validate() error {
 	}
 	if c.DataDir == "" {
 		return errors.New("data dir is required")
+	}
+	switch c.HAPreCopyAdmission {
+	case "", "both", "enable", "disable", "none":
+	default:
+		return errors.New("ha-precopy-admission must be both, enable, disable or none")
 	}
 	if c.HA != nil {
 		if err := c.HA.validate(c.Hostname); err != nil {

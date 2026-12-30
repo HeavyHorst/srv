@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 	"srv/internal/diskhash"
 	"srv/internal/storage"
 	"srv/internal/transfer"
@@ -62,6 +63,36 @@ func haCopyFiles(t *testing.T, layout []diskhash.Disk, pool string) []haCopyFile
 		disks[i] = haCopyFile{file: f, pool: pool}
 	}
 	return disks
+}
+
+func TestHACopyPartialCleanup(t *testing.T) {
+	files := haCopyFiles(t, []diskhash.Disk{{}, {}, {}}, "thin")
+	lock := files[2].file
+	files[2] = haCopyFile{write: thinWrite{lock: lock}, seq: 17}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := os.Open(lock.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if err := files[0].file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second := files[1].file
+	if err := closeHACopyFiles(files); !errors.Is(err, os.ErrClosed) {
+		t.Fatal("lost first close error", err)
+	}
+	if _, err := second.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatal("leaked second disk", err)
+	}
+	if err := unix.Flock(int(probe.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal("leaked thin reservation", err)
+	}
+	if err := closeHACopyFiles(files); err != nil || files[2].seq != 17 {
+		t.Fatal("repeated cleanup failed or lost identity", err)
+	}
 }
 
 func TestHACopyRestorePayload(t *testing.T) {

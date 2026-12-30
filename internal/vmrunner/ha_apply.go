@@ -90,6 +90,7 @@ type haRecord struct {
 	LiveReservation               *HALiveReservation `json:",omitempty"`
 	LiveStopped                   bool               `json:",omitempty"`
 	RoundTarget                   *haTargetState     `json:",omitempty"`
+	Disable                       *preCopyAbort      `json:",omitempty"`
 }
 
 func (r haRecord) result() HAResult {
@@ -345,9 +346,6 @@ func (s *Server) inspectHAOwner(ctx context.Context, req StartRequest, pinned bo
 	if j, err := s.readPreCopy(req.Name); err != nil || j.Disable != nil {
 		return HARequest{}, errors.Join(err, errors.New("cannot confirm HA owner during disable"))
 	}
-	if _, err := loadedHAVersion(); err != nil {
-		return HARequest{}, err
-	}
 	dir := filepath.Join(s.haRoot(), req.HAResource)
 	if err := s.recoverBackupIntent(dir, true); err != nil {
 		return HARequest{}, fmt.Errorf("HA backup recovery required: %w", err)
@@ -358,8 +356,11 @@ func (s *Server) inspectHAOwner(ctx context.Context, req StartRequest, pinned bo
 	}
 	q := r.Request
 	boot, err := hostBootID()
-	if err != nil || boot != r.BootID || r.Step != "owned" || r.Pending != "" || node != q.Set.Source || q.Name != req.Name || q.InstanceID != req.InstanceID || q.Generation != req.HAGeneration || q.validate(s.config.HA, node) != nil {
+	if err != nil || boot != r.BootID || r.Step != "owned" || r.Pending != "" || r.Disable != nil || node != q.Set.Source || q.Name != req.Name || q.InstanceID != req.InstanceID || q.Generation != req.HAGeneration || q.validate(s.config.HA, node) != nil {
 		return HARequest{}, errors.New("HA ownership not confirmed for this boot")
+	}
+	if _, err := loadedHAVersion(); err != nil {
+		return HARequest{}, err
 	}
 	if err := s.matchHAFence(q); err != nil {
 		return HARequest{}, err
@@ -412,15 +413,7 @@ func (r haRecord) verifyLVs(ctx context.Context, d haDRBD) error {
 		}
 		return nil
 	}
-	if len(r.LVs) != len(d.set.Sizes) {
-		return errors.New("missing HA replica")
-	}
-	for i, lv := range r.LVs {
-		if err := haVerifyLV(ctx, d.h.Data[d.node].Pool, d.set, i, lv); err != nil {
-			return err
-		}
-	}
-	return nil
+	return verifyHAReplicas(ctx, d.h.Data[d.node].Pool, d.set, r.LVs)
 }
 
 func (r haRecord) takeoverReceipt(node int) bool {
@@ -509,6 +502,9 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 	if !reflect.DeepEqual(old, q) {
 		return "", errors.New("HA journal binding mismatch")
 	}
+	if q.disableStep() {
+		return r.nextDisable(q, node)
+	}
 	switch r.Step + "/" + q.Action {
 	case "reserved/allocate":
 		return "allocated", nil
@@ -582,18 +578,6 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 		if !source {
 			return "standby", nil
 		}
-	case "owned/restore":
-		if source {
-			return "restored", nil
-		}
-	case "restored/demote":
-		if source {
-			return "demoted", nil
-		}
-	case "demoted/down", "standby/down":
-		return "down", nil
-	case "down/retire":
-		return "retired", nil
 	case "retired/purge":
 		return "purged", nil
 	}
@@ -602,6 +586,29 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 
 func (q HARequest) disableStep() bool {
 	return q.Action == "restore" || q.Action == "demote" || q.Action == "down" || q.Action == "retire"
+}
+
+func (r haRecord) nextDisable(q HARequest, node int) (string, error) {
+	source := node == q.Set.Source
+	switch {
+	case r.Step == "owned" && q.Action == "restore" && source:
+		return "restored", nil
+	case r.Step == "restored" && q.Action == "demote" && source:
+		return "demoted", nil
+	case q.Action == "down" && (r.Step == "demoted" && source || r.Step == "standby" && !source):
+		return "down", nil
+	case r.Step == "down" && q.Action == "retire":
+		return "retired", nil
+	}
+	return "", fmt.Errorf("invalid HA transition %s/%s", r.Step, q.Action)
+}
+
+// Once both hosts have held the guest, keep the standby's local disks
+// fenced through purge and later enable cycles, including on replay.
+func (r *haRecord) retireLocal(q HARequest, node int) {
+	if node != 2 {
+		r.RetainedLocal = node != q.Set.Source && (q.Generation > 1 || r.RetainedLocal)
+	}
 }
 
 // Only the last confirmed operation is replayable. Never dispatch a command
@@ -698,6 +705,7 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 		return HAResult{}, errors.New("HA pre-copy target is not a committed replica")
 	}
 	replay := r.replayPhase(q, node)
+	completePending := false
 	var journal preCopyJournal
 	if node != 2 {
 		journal, err = s.readPreCopy(q.Name)
@@ -713,6 +721,28 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 				return HAResult{}, errors.New("missing or mismatched HA return proof")
 			}
 		}
+	} else if r.Disable != nil {
+		return HAResult{}, errors.New("unexpected witness disable binding")
+	}
+	// The witness has only the resource journal. Reconcile an exact intent
+	// only if the resource and its configuration are already absent.
+	witnessTeardown := node == 2 && (q.Action == "down" || q.Action == "retire")
+	if (journal.Disable != nil || witnessTeardown) && r.Pending == q.Action && q.Action != "restore" {
+		// Propose a receipt only. Verify its postcondition before writing it,
+		// never dispatch the pending command a second time.
+		r.Step, err = r.nextDisable(q, node)
+		if err != nil {
+			return HAResult{}, err
+		}
+		if r.Step == "retired" {
+			r.retireLocal(q, node)
+		}
+		r.Pending = ""
+		replay = r.replayPhase(q, node)
+		if replay == "" {
+			return HAResult{}, errors.New("missing disable recovery phase")
+		}
+		completePending = true
 	}
 	// Inspect the durable intent under the same resource lock as capture,
 	// before replay, journal writes or device commands. Fenced takeover
@@ -756,7 +786,18 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 	r.LiveOwner, r.LivePrevious, r.LiveReservation, r.LiveStopped = nil, "", nil, false
 	var next string
 	if replay == "" {
-		next, err = r.next(q, node)
+		switch {
+		case journal.Disable != nil && r.Pending == "precopy-release":
+			// admitDisable already matched both receipts and the first action.
+			previous := r
+			previous.Pending = ""
+			next, err = previous.next(q, node)
+		case journal.Disable != nil && r.Pending == "restore" && q.Action == "restore" && reflect.DeepEqual(r.Request, q):
+			// Repeat the full comparison, never trust partially written locals.
+			next, err = r.nextDisable(q, node)
+		default:
+			next, err = r.next(q, node)
+		}
 		if err != nil {
 			return HAResult{}, err
 		}
@@ -776,7 +817,8 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 			if node != q.Set.Source && q.Generation > 1 {
 				return HAResult{}, errors.New("missing retained HA standby disks")
 			}
-			if _, err := os.Lstat(s.haFencePath(q.Name)); !errors.Is(err, os.ErrNotExist) {
+			if info, err := os.Lstat(s.haFencePath(q.Name)); !errors.Is(err, os.ErrNotExist) &&
+				(err != nil || !info.Mode().IsRegular() || journal.Disable == nil || s.matchHAFence(q) != nil) {
 				return HAResult{}, errors.New("unexpected HA start fence after retirement")
 			}
 		} else if q.Action != "purge" || r.RetainedLocal {
@@ -793,12 +835,18 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 		if err := s.verifyHAReplay(ctx, r, d, replay, journal); err != nil {
 			return HAResult{}, err
 		}
-		if err := syncDirectory(dir); err != nil {
+		if completePending {
+			if err := r.write(dir); err != nil {
+				return HAResult{}, err
+			}
+		} else if err := syncDirectory(dir); err != nil {
 			return HAResult{}, err
 		}
 		return r.result(), s.finishDisable(r, journal)
 	}
-	if q.Action != "allocate" {
+	// A sealed restore verifies the replica LVs together with the Primary
+	// before and after the copy, including under the exclusive pins.
+	if q.Action != "allocate" && proof == nil {
 		if err := r.verifyLVs(ctx, d); err != nil {
 			return HAResult{}, err
 		}
@@ -863,13 +911,21 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 	}
 	begin := func() error {
 		r.Request, r.Pending, r.BootID = q, q.Action, boot
+		if proof != nil {
+			r.Digest = proof.Digest
+		}
 		return r.write(dir)
 	}
 	if q.Action == "restore" {
-		if err := d.synced(ctx); err != nil {
+		check, pinned := d.synced, d.synced
+		if proof != nil {
+			check = func(ctx context.Context) error { return inspectHAReplay(ctx, r, d, "primary-idle") }
+			pinned = func(ctx context.Context) error { return inspectHAReplay(ctx, r, d, "synced") }
+		}
+		if err := check(ctx); err != nil {
 			return HAResult{}, err
 		}
-		digest, e := s.restoreHAReturn(ctx, q, journal, d.synced, begin)
+		digest, e := s.restoreHAReturn(ctx, q, journal, pinned, begin)
 		// Even a failed journal write is ambiguous. Only attest rejection
 		// while the original owner receipt is still untouched.
 		if e != nil && r.Pending == "" {
@@ -878,8 +934,11 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 		if e != nil {
 			return HAResult{}, fmt.Errorf("HA restore: %w", e)
 		}
+		if r.Pending != "restore" || proof != nil && digest != proof.Digest {
+			return HAResult{}, errors.New("unconfirmed HA restore intent or digest")
+		}
 		r.Digest = digest
-		err = d.synced(ctx)
+		err = check(ctx)
 	} else {
 		if err := begin(); err != nil {
 			return HAResult{}, err
@@ -901,6 +960,22 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 func (s *Server) finishDisable(r haRecord, j preCopyJournal) error {
 	if r.Step != "retired" || j.Disable == nil {
 		return nil
+	}
+	if !r.RetainedLocal {
+		// The resource receipt is durable. A replay may already have
+		// unlinked the matching fence but not yet synced its directory.
+		path := s.haFencePath(j.Name)
+		if info, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			if err != nil || !info.Mode().IsRegular() || s.matchHAFence(r.Request) != nil {
+				return errors.New("HA start fence changed during retirement")
+			}
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+		}
+		if err := syncDirectory(s.receiptDir(j.Name)); err != nil {
+			return err
+		}
 	}
 	j.Disable, j.Version = nil, 1
 	return atomicColdJSON(s.preCopyPath(j.Name), j, 0600)
@@ -1029,10 +1104,8 @@ func (s *Server) executeHA(ctx context.Context, r *haRecord, d haDRBD) error {
 	case "down":
 		return d.down(ctx)
 	case "retire":
-		// Once both hosts have held the guest, the standby's local disks
-		// must stay fenced, even through purge and later enable cycles.
-		if d.node != 2 && d.node != q.Set.Source && (q.Generation > 1 || r.RetainedLocal) {
-			r.RetainedLocal = true
+		r.retireLocal(q, d.node)
+		if r.RetainedLocal {
 			return nil
 		}
 		// Reopen the actual local paths before lifting the start fence. A
@@ -1045,9 +1118,8 @@ func (s *Server) executeHA(ctx context.Context, r *haRecord, d haDRBD) error {
 			if digest == "" || digest != r.Digest {
 				return errors.New("local disks changed after HA restore")
 			}
-			r.RetainedLocal = false
 		}
-		if d.node != 2 {
+		if d.node != 2 && r.Disable == nil {
 			path := s.haFencePath(q.Name)
 			if err := os.Remove(path); err != nil {
 				return err

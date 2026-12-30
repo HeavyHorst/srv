@@ -80,7 +80,7 @@ The storage models check generated operations against expected data or ownership
 | `TestMigrationStateMachine` | At most one host can start the guest. Live rounds preserve the confirmed parent across lost acknowledgements and database reopens. A stale commit cannot override an abort or a failed budget check. |
 | `TestBackupGCStateMachine` | Purging one VM or expiring a generation keeps every referenced object readable. A successful sweep removes unreachable objects. |
 | `TestHAStateMachine` | Interrupt switches, recoveries and live rejoins at journal boundaries on both hosts. Reopen both databases twice. At most one host owns the VM. A pending live rejoin preserves the original process but blocks a restart after guest exit. |
-| `TestHAPreCopyStateMachine` | Roll either journal back to an earlier preparation or abort step. Replay the abort twice and check both reservations. |
+| `TestHAPreCopyStateMachine` | Roll either journal back and replay abort twice. In both directions reopen the source twice at `stopping`, `stopped`, `finalizing`, `verified` and `committing`. Recovery must preserve the receipt, block automatic starts and reject rollback after the decision. |
 | `TestHABackupStateMachine` | Interrupt capture and cleanup at eleven boundaries. Replay recovery twice. An empty snapshot inventory alone cannot prove that the guest resumed writes. |
 | `TestHAPublicationStateMachine` | Interrupt publication at five boundaries. Reconcile the journal against the actual manifest bytes and replay the same policy slot without publishing twice. |
 
@@ -173,7 +173,7 @@ for live in 0 1; do
 done
 ```
 
-Require 18 cluster passes (regular, reverse precopy and eight scenarios in both directions)
+Require 19 cluster passes (regular, reverse precopy, handoffs and eight scenarios in both directions)
 and three passes per restore mode. Each matrix writes `results`, a driver log
 per case and a separate directory of guest logs. Keep failed attempts. Check
 `HA-DRAIN` against the ledger, not the sum of successive `HA-TX` counters.
@@ -189,6 +189,60 @@ reverse `ha-cluster` case alone. It repeats both kills and a complete copy
 on A and again after switching to B. Expect `PASS ha-cluster reverse precopy`.
 `HA-PRECOPY` reports logical bytes written, not bytes scanned or network
 traffic. Neither pilot publishes the targets or boots them.
+
+For a paired handoff measurement, run `python3 -Bu test/qemu/run.py ha-cluster
+"${nested[@]}" --ha-bench smoke --logs "$out/smoke"` with a new output directory.
+The smoke test exercises both directions and both methods once. `quick` runs
+all 32 combinations once (384 MiB and 8 GiB, four loads, both directions and
+both methods). Treat its timing fields as individual samples. `small` and
+`8192` each run 80 fresh clusters, alternating the order of offline and pre-copy
+over five repetitions. `all` runs both sizes. Recompute the results with
+`python3 -B test/qemu/ha_bench.py "$out/smoke/ha-bench.jsonl"`.
+
+Use `--ha-bench latency` to isolate the 8 GiB pre-copy enable case with
+256 MiB of acknowledged writes. It runs once, with the same guest checks and
+both byte comparisons as `quick`. Match `HA handoff` entries by operation ID
+on host A. The live round and preflight precede the stop. The runner's
+`HA runner timing` step `target-verification` is part of `final`, not additional
+downtime. Byte counts describe the logical round, not physical disk traffic.
+Use `HA runner timing` to split the final copy into source preparation,
+block processing and cleanup. These steps are inside `copy-total`; do not
+add them to the service timings. The `SRV_HA_PRECOPY=1` cluster checks
+source reads separately from DRBD sectors: after the live cut it changes
+one 4 MiB block each on detached Thick and Thin volumes, blocks `lvcreate`,
+and injects a malformed delta on a different Thin disk. The sealed receipt
+must show a full source read for Thick and the fallback disk, but only
+4 MiB for the healthy Thin delta. The lifecycle test also substitutes
+incorrect Thin IDs before comparison and before the final receipt.
+
+Both return methods use the same backup store. Pre-copy needs a live policy
+for its snapshot hook. The offline baseline uses a stopped-only policy so a
+scheduled live backup cannot freeze the writer during the measurement.
+
+The HTTP gap runs from the last successful sample on the old boot to the first
+on the new boot. It includes the measurement hook that takes Thin snapshots
+before launch. `total_s` ends at that first new HTTP response. `command_total_s`
+ends when the command returns, which can precede application readiness.
+The byte comparison runs after boot, outside that gap. Network
+and disk counters cover both outer data hosts, including control traffic and
+the live rounds. They do not measure physical writes on bare metal. A refused
+commit has no downtime sample.
+
+Each overload pair uses the first full pre-copy round as its reference rate.
+For the 8 GiB enable pair, QEMU caps writes to host B's replication PV at
+24 MiB/s for both methods. The cap covers initial resync and replication.
+The guest writes to host A without a cap during pre-copy.
+For both reverse overload runs, QEMU caps writes to host A's Btrfs disk at
+10 MiB/s so the guest can outpace the local candidate copy. This also limits
+host journal writes on that disk. The guest's Thin pool uses a separate
+uncapped device. These runs measure overload, not normal handoff performance.
+The writer must sustain a higher confirmed rate through drain. Successful
+HTTP probes must stay within 1.5 seconds of each other, even during a snapshot.
+The same limit applies to write progress outside confirmed `FROZEN` to
+`THAWED` intervals. The report retains the raw gap and includes the entire
+freeze in throughput and availability measurements. Rewriting the same 256 MiB can produce
+more traffic than the copy rate while the dirty set stays small. Only the
+commit decision tells you whether srv refused the handoff for that reason.
 
 Before the reverse pilot, the same case exercises live enable over SSH.
 A busy detached thick LV must block both plan and enable. The test interrupts
@@ -208,8 +262,11 @@ the latter uses the new owner after a switch. Check the guest PID on budget
 refusal and on commit replay, then verify both journals and the acknowledged
 payload in a fresh isolated restore before purging the retired set.
 For both directions, verify the root and database writes acknowledged after
-the last live capture. Disable must reject an ID already used on the peer.
-Expect eleven `HA-PRECOPY lost progress` lines. First roll back the source's
+the last live capture. Lose the enable acknowledgement after the runner sealed
+the final disks. Restart the source controller twice. Neither an abort nor a
+different commit ID may displace the original receipt. Disable must reject an
+ID already used on the peer. Expect eleven `HA-PRECOPY lost progress` lines.
+First roll back the source's
 transition to `committing` after the peer has bound the decision. Two aborts
 must leave the job at `verified` without creating an abort receipt. Both
 hosts must refuse starts. Then interrupt release, restore, demotion and each

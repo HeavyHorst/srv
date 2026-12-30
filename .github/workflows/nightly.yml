@@ -63,6 +63,7 @@ jobs:
                        volume-{retry,lost-ack,grant-revoked,precopy-fence,precopy-recovery} migration-retry migration-start-grant \
                        migration-live-{delta,lost-ack,reopen,abort-first,commit-first,budget,terminal-recovery} gc-shared-purge \
                        ha-cut/switch/{prepared,releasing,released,materialize,acquiring,owned} ha-cut/recover/recovering ha-precopy-rollback/{source,peer} \
+                       precopy-{enable,disable}/{stopping,stopped,finalizing,verified,committing} \
                        ha-cut/live/{reserved,peer-reserved,peer-isolated,isolated,connecting,peer-standby} \
                        ha-backup-cut/{empty,reserved,fenced,capturing,partial,complete,streaming,cleanup_pending,cleared,unfenced,removed} \
                        ha-backup-lvs/{0,1,2,3}'->0' ha-backup-lvs/{'1->1','2->2','3->3'} \

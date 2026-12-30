@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"srv/internal/config"
 )
 
@@ -131,6 +132,25 @@ func TestHAReplicaOwnership(t *testing.T) {
 	report := base + "Vwi-aotz--:thin::"
 	if got, err := haMatchReplica(c, set.RequestID, report); err != nil || got != lv {
 		t.Fatal(got, err)
+	}
+	c.Rdev = unix.Mkdev(253, 12)
+	other := c
+	other.Rdev = unix.Mkdev(253, 8)
+	other.Block.Token += "1"
+	otherID := strings.Replace(lv, "1111", "1234", 1)
+	other.Identity = "dm/uuid:LVM-" + strings.ReplaceAll(vg+otherID, "-", "")
+	first := "vg:" + filepath.Base(c.lv()) + ":253:12:" + report
+	second := "vg:" + filepath.Base(other.lv()) + ":253:8:" + strings.NewReplacer(lv, otherID, c.Block.Token, other.Block.Token).Replace(report)
+	check := func(rows string) error {
+		return matchHAReplicas([]blockClaim{c, other}, []haLV{{UUID: lv}, {UUID: otherID}}, set.RequestID, rows)
+	}
+	if err := check(second + "\n  " + first); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{first, first + "\n" + first, first + "\n" + strings.Replace(second, ":253:8:", ":253:12:", 1), first + "\n" + strings.Replace(second, otherID, lv, 1)} {
+		if check(bad) == nil {
+			t.Fatalf("accepted mismatched HA replica set: %s", bad)
+		}
 	}
 	for _, bad := range []string{
 		strings.Replace(report, lv, vg, 1), strings.Replace(report, set.RequestID, set.ResourceID, 1),

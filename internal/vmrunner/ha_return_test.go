@@ -134,6 +134,83 @@ func TestHAReturnPrivateSet(t *testing.T) {
 	}
 }
 
+func TestHAReturnInterruptedDiskIO(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		direction transfer.Direction
+		disk      int
+	}{
+		{"write-root", transfer.Write, 0}, {"write-data", transfer.Write, 1},
+		{"readback-root", transfer.Read, 0}, {"readback-data", transfer.Read, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, q := preCopyFixture(t, 0, "disable")
+			q.Action = "precopy-reserve"
+			requirePreCopy(t, s, q, "reserved")
+			j, err := s.readPreCopy(q.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			layout, err := haCopyLayout(q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := haCopyFiles(t, layout, "snapshot")
+			for i := range src {
+				if _, err := src[i].file.WriteAt([]byte{byte(i + 1)}, layout[i].Size-1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Only private candidates use the default pool. Their first read
+			// in a full round is the independent readback after all Sync calls.
+			failAt := int64(diskhash.BlockSize)
+			if tc.disk == 1 {
+				failAt = layout[0].Size
+			}
+			var offset int64
+			failed := errors.New("candidate I/O interrupted")
+			ctx := transfer.WithGrant(t.Context(), func(_ context.Context, r transfer.Request) error {
+				if r.Pool == "" && r.Direction == tc.direction {
+					if offset == failAt {
+						return failed
+					}
+					offset += int64(r.Bytes)
+				}
+				return nil
+			}, "ha")
+			req := haReturnRequest{Job: q, ID: uuid.NewString()}
+			got, err := s.performHAReturn(ctx, req, j, func(ctx context.Context, _ string, copySet func(context.Context, []haCopyFile) error) error {
+				return copySet(ctx, src)
+			})
+			if got != nil || !errors.Is(err, failed) {
+				t.Fatal(got, err)
+			}
+			for range 2 {
+				s = NewServer(s.log, s.config)
+				if data, err := s.runHAReturn(t.Context(), req, nil); data != nil || err == nil || !strings.Contains(err.Error(), "abort required") {
+					t.Fatal(data, err)
+				}
+				j, err := s.readPreCopy(q.Name)
+				if err != nil || j.Return == nil || !j.Return.Dirty || j.Return.Data.Digest != "" || j.Disable != nil || s.matchHAFence(q) != nil || s.checkLocalDiskLocked(q.Name) == nil {
+					t.Fatal("lost interrupted return fence", j, err)
+				}
+				for i := range src {
+					want := byte(i + 1)
+					if tc.direction == transfer.Write && i >= tc.disk {
+						want = 0
+					}
+					b, err := os.ReadFile(s.returnPath(q, i))
+					if err != nil || int64(len(b)) != layout[i].Size || b[len(b)-1] != want {
+						t.Fatalf("unexpected candidate at disk %d: %v", i, err)
+					}
+				}
+			}
+			q.Action, q.PreCopy.AbortID = "precopy-abort", uuid.NewString()
+			requirePreCopy(t, s, q, "aborted")
+		})
+	}
+}
+
 func TestHAReturnFenceAndReplay(t *testing.T) {
 	s, q := preCopyFixture(t, 0, "disable")
 	q.Action = "precopy-reserve"
@@ -165,6 +242,28 @@ func TestHAReturnFenceAndReplay(t *testing.T) {
 	}
 	j.Return.Data, j.Return.Dirty = data, false
 	if err := s.saveHAReturn(j); err != nil {
+		t.Fatal(err)
+	}
+	// A lost response must not make the old receipt replayable under a
+	// different owner, even when the original guest is still running.
+	dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
+	owner, err := readHARecord(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := owner
+	other.Request.OperationID = uuid.NewString()
+	if err := other.write(dir); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		s = NewServer(s.log, s.config)
+		c = receiptHTTPClient(t, s.Handler())
+		if got, err := c.HAReturnReceipt(ctx, q, id, 0); got != nil || err == nil || !strings.Contains(err.Error(), "owner changed") {
+			t.Fatal(got, err)
+		}
+	}
+	if err := owner.write(dir); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := c.HAReturnReceipt(ctx, q, id, 0); err != nil || !reflect.DeepEqual(got, &data) {

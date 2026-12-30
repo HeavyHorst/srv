@@ -1179,7 +1179,12 @@ func startCommandKeepAlive(sess gssh.Session, args []string, interval time.Durat
 	switch args[0] {
 	case "start", "stop", "restart", "disk", "volume", "delete", "resize", "upgrade", "fsck", "backup", "restore", "export", "migration", "migrate", "project-template":
 	case "ha":
-		if len(args) < 2 || (args[1] != "sync" && args[1] != "abort" && args[1] != "enable" && args[1] != "disable" && args[1] != "purge" && args[1] != "switch" && args[1] != "recover" && args[1] != "takeover" && args[1] != "rejoin") {
+		if len(args) < 2 {
+			return func() {}
+		}
+		switch args[1] {
+		case "sync", "commit", "abort", "enable", "disable", "purge", "switch", "recover", "takeover", "rejoin":
+		default:
 			return func() {}
 		}
 	case "orb":

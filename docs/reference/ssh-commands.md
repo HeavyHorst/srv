@@ -449,6 +449,16 @@ copies a running VM to new DRBD replicas. The original VM keeps writing
 to its local disks until an administrator issues `ha commit`. This is a
 disk-only handoff: the guest shuts down and boots again on the same host.
 
+Before a planned withdrawal, finish or abort open jobs. Set
+`SRV_HA_PRECOPY_ADMISSION=none` on both data hosts and restart the `srv`
+controllers one at a time. Keep the current runners, topology and journals.
+A restart marks interrupted jobs `recovery_required` and stops scheduled
+syncs. Check `ha operation ID` again. Abort reversible preparations at their
+current round. If the peer has already committed, retry only the original
+commit with its original request ID and round. If recovery cannot confirm
+the previous step, leave both sides fenced. Do not downgrade while jobs
+remain unresolved. Existing HA sets and offline commands stay available.
+
 ```sh
 ssh a -- --json ha plan pg --to b --pre-copy
 ssh a ha enable pg --to b --pre-copy --request-id "$job"
@@ -490,7 +500,18 @@ Disable checks the stopped Primary, restores the fenced local disks and
 retires all replicas before local startup. Purge remains a separate command.
 
 With an explicit budget, srv requires the first full round's timing even
-when later rounds copy nothing. Enable still reads the entire target.
+when later rounds copy nothing. Enable estimates the final round from the
+fresh live round, including source reads, writes and changed-block readback.
+Upgrade the source daemon and runner together. If the runner cannot confirm
+incremental verification, the daemon refuses the stop.
+
+Only srv may manage the prepared devices. After the first full readback,
+enable reuses the verified index for unchanged target blocks, including at
+handoff. It flushes and rereads every changed block through DRBD. A missing
+parent proof, changed device identity or interrupted write blocks handoff.
+Silent damage to an unchanged block after its last read may go undetected.
+Use offline enable if every target byte must be read after shutdown.
+
 Disable budgets for eight full reads and a possible full rewrite of the
 original disks. For managed LVs, configure both read and write limits for
 the original storage pool or host. Without them, srv cannot estimate the

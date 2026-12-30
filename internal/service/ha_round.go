@@ -247,8 +247,8 @@ func (s haRoundState) estimate(previous time.Time, b haBinding, pool string, lim
 		local := rates(b.Request.Disks[i].Block.Storage)
 		changed += float64(d.WrittenBytes)
 		total += float64(size)
-		read := ioTime(size, drbd[transfer.Read])
 		if reverse {
+			read := ioTime(size, drbd[transfer.Read])
 			// Live rounds exercise the private candidate, not the fenced LVs.
 			if b.Budget > 0 && b.Request.Disks[i].Block.Token != "" && (local[transfer.Read] <= 0 || local[transfer.Write] <= 0) {
 				return "unknown: missing original disk I/O limits"
@@ -258,7 +258,6 @@ func (s haRoundState) estimate(previous time.Time, b haBinding, pool string, lim
 			restoreIO += ioTime(size, local[transfer.Write])
 		} else {
 			copyIO += ioTime(d.ReadBytes, local[transfer.Read]) + ioTime(d.WrittenBytes, drbd[transfer.Write]) + ioTime(d.VerifiedBytes, drbd[transfer.Read])
-			scanIO += read
 		}
 	}
 	if changed >= total || changed > 0 && elapsed >= gap {
@@ -267,15 +266,15 @@ func (s haRoundState) estimate(previous time.Time, b haBinding, pool string, lim
 	if b.Budget > 0 && s.FullPass <= 0 {
 		return "unknown: missing full copy measurement"
 	}
-	// Enable must reopen and scan every target even after an empty delta.
-	// Use the first round's end-to-end throughput, not the delta's duration.
-	full, fresh := float64(s.FullPass), max(float64(elapsed), copyIO)
-	handoff := max(full, fresh, scanIO)
+	// Enable uses the same source scan and changed-block readback as the
+	// fresh round. Keep one round of margin, independent of target size.
+	fresh := max(float64(elapsed), copyIO)
+	handoff := fresh
 	if reverse {
 		// Beyond the three reads in the final candidate round, restore reads
 		// the Primary twice and originals twice; retire reads originals again.
 		// All originals may need rewriting, independent of candidate churn.
-		handoff = max(5*fresh/3, scanIO) + max(full, restoreIO)
+		handoff = max(5*fresh/3, scanIO) + max(float64(s.FullPass), restoreIO)
 	}
 	const reserve = 15 * time.Second
 	cost := float64(reserve) + handoff + 1.5*fresh*max(1, (fresh+float64(reserve))/float64(gap))

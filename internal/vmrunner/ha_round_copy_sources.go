@@ -25,17 +25,6 @@ type haRoundSources struct {
 	stopped bool
 }
 
-func (r *haRoundSources) close() error {
-	var err error
-	for i, f := range r.files {
-		if f.file != nil {
-			err = errors.Join(err, f.file.Close())
-			r.files[i].file = nil
-		}
-	}
-	return err
-}
-
 // Keep reflinks on the instance filesystem even when the HA journal is on
 // a separate mount. A private group is owned before the first subvolume cut.
 func (s *Server) haRoundImages(binding string) string {
@@ -55,8 +44,9 @@ func haRoundLVGeneration(binding string) string {
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("srv/ha-round/"+binding)).String()
 }
 
+// Fill the caller's preallocated disk slots in place: its deferred cleanup
+// owns that slice even when only some of the pins succeed.
 func (r *haRoundSources) pin(ctx context.Context, s *Server, q HARequest, proof *haRoundProof, old haRoundProof) error {
-	r.files = make([]haCopyFile, len(q.Disks))
 	var imageSize int64
 	for _, d := range q.Disks {
 		if d.Block.Token == "" {
@@ -238,19 +228,23 @@ func (r *haRoundSources) pinLVs(ctx context.Context, p blockPolicy, claims block
 		j++
 		c := claims[disk.Block.Token]
 		var err error
-		if size := cow[c.Block.Token]; size != 0 {
+		if d.parent != "" && strings.Contains(c.Target, "/") && (old.Thin[i].Generation != d.parent || !slices.Contains(c.MigrationRefs[:], old.Thin[i])) {
+			return errors.New("HA thin parent binding changed")
+		}
+		if r.stopped {
+			err = d.pinFinalLV(ctx, c, old.Thin[i])
+		} else if size := cow[c.Block.Token]; size != 0 {
 			d.file, err = pinHAThick(ctx, claims, c, d.generation, size)
 		} else {
-			if d.parent != "" && (old.Thin[i].Generation != d.parent || !slices.Contains(c.MigrationRefs[:], old.Thin[i])) {
-				return errors.New("HA thin parent binding changed")
-			}
 			err = d.pinMigration(ctx, p, claims, true, nil)
 		}
 		r.files[i] = haCopyFile{file: d.file, pool: disk.Block.Storage}
 		if err != nil {
 			return err
 		}
-		proof.Thin[i] = d.ref
+		if !r.stopped {
+			proof.Thin[i] = d.ref
+		}
 		if !d.delta {
 			r.changes = append(r.changes, diskhash.Range{Offset: start, Length: disk.Block.SizeBytes})
 			continue
@@ -264,6 +258,70 @@ func (r *haRoundSources) pinLVs(ctx context.Context, p blockPolicy, claims block
 		}
 	}
 	return nil
+}
+
+// After stop the name fence excludes managed writers. Hold the idle origin
+// exclusively through readback. The sealed final index is never a live parent.
+func (d *backupDisk) pinFinalLV(ctx context.Context, c blockClaim, parent backupRef) error {
+	var err error
+	d.file, err = c.open(ctx, false)
+	if err != nil {
+		return err
+	}
+	// Buffered guest writes can be readable before DM reports the mapping.
+	if err := d.file.Sync(); err != nil {
+		return err
+	}
+	var pool thinPool
+	d.ref, pool, err = c.finalOrigin(ctx)
+	if err != nil || d.ref.ThinID == 0 {
+		return err // thick: compare every block
+	}
+	c.SnapshotToken = parent.Token
+	left, err := c.backupIdentity(ctx, pool, d.parent, false)
+	if err != nil || left != parent || left.ThinID == d.ref.ThinID {
+		return errors.Join(err, errors.New("HA final thin parent changed"))
+	}
+	d.ranges, d.delta, err = pool.delta(ctx, blockDir, left, d.ref, &d.probe)
+	return err
+}
+
+func (c blockClaim) finalOrigin(ctx context.Context) (backupRef, thinPool, error) {
+	ref := backupRef{Token: c.Block.Token, Identity: c.Identity, Size: c.Block.SizeBytes}
+	if !strings.Contains(c.Target, "/") {
+		return ref, thinPool{}, nil
+	}
+	pool, err := c.backupPool(ctx)
+	if err != nil || pool.pressure {
+		return ref, pool, errors.Join(err, errors.New("HA final thin pool unavailable"))
+	}
+	table, err := blockCommand(ctx, "dmsetup", "table", "-j", fmt.Sprint(unix.Major(c.Rdev)), "-m", fmt.Sprint(unix.Minor(c.Rdev)))
+	if err != nil {
+		return ref, pool, err
+	}
+	dev, id := thinOriginMapping(table, ref.Size)
+	if id == 0 {
+		return ref, pool, errors.New("invalid HA thin mapping")
+	}
+	uuid, err := os.ReadFile("/sys/dev/block/" + dev + "/dm/uuid")
+	if err != nil || strings.TrimSpace(string(uuid)) != pool.uuid+"-tpool" {
+		return ref, pool, errors.Join(err, errors.New("HA thin pool changed"))
+	}
+	ref.PoolUUID, ref.ThinID = pool.uuid, id
+	return ref, pool, nil
+}
+
+func thinOriginMapping(table string, size int64) (string, int64) {
+	// Require a single full-length thin target, with no external origin.
+	f := strings.Fields(table)
+	if len(f) != 5 || table != fmt.Sprintf("0 %d thin %s %s", size/512, f[3], f[4]) || strings.ContainsAny(f[3], "/.") {
+		return "", 0
+	}
+	id, err := strconv.ParseUint(f[4], 10, 24)
+	if err != nil || id == 0 {
+		return "", 0
+	}
+	return f[3], int64(id)
 }
 
 // Ordinary migration reserves only 25% COW. Use the HA full-size margin and
@@ -301,7 +359,27 @@ func pinHAThick(ctx context.Context, claims blockClaims, c blockClaim, generatio
 }
 
 func (r *haRoundSources) finish(ctx context.Context, s *Server, proof haRoundProof) error {
-	if err := r.close(); err != nil {
+	if r.stopped && len(r.lvs) != 0 {
+		err := withBlockRegistry(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+			for _, d := range r.lvs {
+				c, err := claims.haSnapshotOrigin(p, d.request)
+				if err != nil {
+					return err
+				}
+				if err := c.inspect(ctx, int(d.file.Fd()), 0, true, false); err != nil {
+					return err
+				}
+				if ref, _, err := c.finalOrigin(ctx); err != nil || ref != d.ref {
+					return errors.Join(err, errors.New("HA final origin changed"))
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if err := closeHACopyFiles(r.files); err != nil {
 		return err
 	}
 	for i, ref := range proof.Images {
@@ -319,7 +397,7 @@ func (r *haRoundSources) finish(ctx context.Context, s *Server, proof haRoundPro
 			return err
 		}
 	}
-	if len(r.lvs) == 0 {
+	if len(r.lvs) == 0 || r.stopped {
 		return ctx.Err()
 	}
 	return withBlockRegistry(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {

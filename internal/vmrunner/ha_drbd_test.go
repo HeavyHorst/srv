@@ -277,6 +277,10 @@ func TestHATakeoverEvents(t *testing.T) {
 	}
 }
 
+func haInitialEvents(d haDRBD) string {
+	return strings.NewReplacer("pilot", d.name(), "suspended:quorum", "suspended:no", "Connecting role:Unknown", "Connected role:Secondary", "minor:5", "minor:1", "UpToDate", "Inconsistent", "quorum:no", "quorum:yes", "replication:Off", "replication:Established", "DUnknown", "Inconsistent", ".3:7790", ".3:7791", "ipv6:[::1]:7791", "ipv4:192.0.2.1:7789", "ipv6:[::2]:7792", "ipv4:192.0.2.2:7790", "established:no", "established:yes").Replace(haEvents)
+}
+
 func TestHADRBDStates(t *testing.T) {
 	d := testDRBD(t, 0)
 	barrier := strings.NewReplacer("pilot", d.name(), "Connecting", "StandAlone", "minor:5", "minor:1", "UpToDate", "Inconsistent", "quorum:yes", "quorum:no", ".3:7790", ".3:7791", "ipv6:[::1]:7791", "ipv4:192.0.2.1:7789", "ipv6:[::2]:7792", "ipv4:192.0.2.2:7790").Replace(haEvents)
@@ -294,7 +298,7 @@ func TestHADRBDStates(t *testing.T) {
 			t.Errorf("accepted %s instead of %s before data link", to, from)
 		}
 	}
-	initial := strings.NewReplacer("pilot", d.name(), "suspended:quorum", "suspended:no", "Connecting role:Unknown", "Connected role:Secondary", "minor:5", "minor:1", "UpToDate", "Inconsistent", "quorum:no", "quorum:yes", "replication:Off", "replication:Established", "DUnknown", "Inconsistent", ".3:7790", ".3:7791", "ipv6:[::1]:7791", "ipv4:192.0.2.1:7789", "ipv6:[::2]:7792", "ipv4:192.0.2.2:7790", "established:no", "established:yes").Replace(haEvents)
+	initial := haInitialEvents(d)
 	if err := d.checkEvents(initial, "initial"); err != nil {
 		t.Fatal(err)
 	}

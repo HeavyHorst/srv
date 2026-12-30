@@ -224,6 +224,10 @@ def initramfs(args, base, mode):
             prepare_orb(base, root, libraries)
         if args.mode == 'cluster':
             from cluster import prepare_cluster
+            if args.ha_bench:
+                from ha_bench import prepare
+                prepare(base, root)
+                binaries['cmp'] = tool('cmp')
             prepare_cluster(base, root, args.migration_bench, args.migration_large, ha=args.ha_cluster)
             (root / 'drivers').write_text(' '.join(NET_MODULES))
             binaries.update({name: tool(name) for name in ('setpriv', 'fallocate')})
@@ -538,7 +542,8 @@ class Console:
 
 
 @contextmanager
-def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=None, boot=None, link=None, extra_disks=()):
+def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=None, boot=None, link=None,
+          extra_disks=(), write_limits=None):
     cmdline = f'console=ttyS0 quiet panic=1 srv.mode={mode}'
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
@@ -561,6 +566,8 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
         sparse = ',discard=unmap,detect-zeroes=unmap' if args.migration_large == '102400' else ''
         if cut in ('live', 'live-return'):
             sparse = ',discard=unmap'
+        if write_limits and path in write_limits:
+            sparse += f',throttling.bps-write={write_limits[path]}'
         cmd += ['-drive', f'if=none,id={path.name},format=raw{sparse},file={path}',
                 '-device', f'virtio-blk-pci,drive={path.name},serial=srv-test-{path.name}']
     if mode.startswith('cluster-'):
@@ -1207,6 +1214,8 @@ def main():
     parser.add_argument('--busybox', required=True, type=Path, help='static x86-64 BusyBox')
     parser.add_argument('--nft', type=Path, help='use this nft binary instead of PATH lookup')
     parser.add_argument('--logs', type=Path, help='copy serial logs, HA timings and failure diagnostics here')
+    parser.add_argument('--ha-bench', choices=('smoke', 'small', '8192', 'quick', 'all', 'latency'),
+                        help='ha-cluster: paired handoffs or one pre-copy enable latency trace; requires --logs')
     parser.add_argument('--init-stress', type=int, nargs='?', const=100, metavar='REPEATS',
                         help='drbd-runner: run only repeated fresh HA initializations in one guest trio (default 100)')
     parser.add_argument('--init-pilot', type=int, metavar='REPEATS', help='drbd-runner: blank replica faults and paired benchmarks (0 for faults only)')
@@ -1270,9 +1279,14 @@ def main():
 
     # Keep sparse raw images off the orb's small /tmp tmpfs. Keep paths short
     # for the cluster's Unix network sockets and clean up on exit as usual.
-    scratch = '/var/tmp' if args.mode in ('drbd', 'drbd-runner', 'drbd-vm', 'ha-cluster') or args.migration_large == '102400' else '/tmp'
+    scratch = '/var/tmp' if args.mode in ('drbd', 'drbd-runner', 'drbd-vm', 'ha-cluster', 'lifecycle') or args.migration_large == '102400' else '/tmp'
     # Share cluster's host image, nested guest and private network setup.
     args.ha_cluster = args.mode == 'ha-cluster'
+    if args.ha_bench:
+        if not args.ha_cluster or not args.logs or any(os.getenv('SRV_HA_' + key) for key in
+                ('TAKEOVER', 'FAULT', 'LIVE', 'RESTORE', 'LIVE_POLICY', 'LIVE_EXIT')):
+            parser.error('--ha-bench requires isolated ha-cluster and --logs')
+        os.environ['SRV_HA_PRECOPY'] = '1'  # Thin topology on both data hosts
     args.ha_restore = os.environ.get('SRV_HA_RESTORE', '') if args.ha_cluster else ''
     if args.ha_restore not in ('', 'ssh', 'directory', 's3'):
         parser.error('SRV_HA_RESTORE must be ssh, directory or s3')
@@ -1310,6 +1324,10 @@ def main():
                     if not args.upgrade_kernel:
                         parser.error('lifecycle needs --upgrade-kernel')
                 archive = initramfs(args, base, mode)
+                if args.ha_bench:
+                    from ha_bench import matrix
+                    matrix(base, guest, args, archive, run)
+                    return
                 if args.precopy:
                     for scenario in ('complete', 'first', 'later'):
                         drbd_runner_case(args, archive, base, 'pilot-thin-dense-precopy' + scenario)

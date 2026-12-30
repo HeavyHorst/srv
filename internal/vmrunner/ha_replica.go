@@ -269,8 +269,10 @@ func (r blockRegistry) allocateReplicaWithIntent(ctx context.Context, pool strin
 
 var haLVMID = regexp.MustCompile(`^[a-zA-Z0-9]{6}(-[a-zA-Z0-9]{4}){5}-[a-zA-Z0-9]{6}$`)
 
+const haReplicaColumns = "vg_uuid,lv_uuid,lv_tags,lv_attr,pool_lv,origin_uuid,lv_descendants"
+
 func haReplicaUUID(ctx context.Context, c blockClaim, request string) (string, error) {
-	report, err := blockCommand(ctx, "lvs", "--noheadings", "--separator", ":", "-o", "vg_uuid,lv_uuid,lv_tags,lv_attr,pool_lv,origin_uuid,lv_descendants", c.lv())
+	report, err := blockCommand(ctx, "lvs", "--noheadings", "--separator", ":", "-o", haReplicaColumns, c.lv())
 	if err != nil {
 		return "", err
 	}
@@ -296,24 +298,95 @@ func haMatchReplica(c blockClaim, request, report string) (string, error) {
 	return f[1], nil
 }
 
-func haVerifyLV(ctx context.Context, pool string, set HASet, index int, lv haLV) error {
-	return (blockRegistry{blockDir, loadBlockState}).checkReplica(ctx, pool, set, index, lv, false, nil)
+func (c *blockClaim) bindReplica(size int64, lv haLV) error {
+	minimum, err := haReplicaSize(size, 1)
+	if err != nil || lv.Size < minimum || lv.Path != "/dev/"+c.lv() || !haLVMID.MatchString(lv.UUID) {
+		return errors.New("invalid HA LV receipt")
+	}
+	c.Block.SizeBytes = lv.Size
+	return nil
+}
+
+// Keep all lower devices pinned under the registry lock until one fresh LVM
+// report has matched every kernel identity. LVM may reorder the rows.
+func verifyHAReplicas(ctx context.Context, pool string, set HASet, lvs []haLV) error {
+	if len(lvs) == 0 || len(lvs) != len(set.Sizes) {
+		return errors.New("missing HA replica")
+	}
+	return withBlockRegistry(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+		args := []string{"--noheadings", "--separator", ":", "-o", "vg_name,lv_name,lv_kernel_major,lv_kernel_minor," + haReplicaColumns}
+		pins := make([]blockClaim, len(lvs))
+		for i, lv := range lvs {
+			c, err := haReplicaClaim(p, pool, set, i)
+			if err != nil {
+				return err
+			}
+			if err := c.bindReplica(set.Sizes[i], lv); err != nil {
+				return err
+			}
+			f, err := os.Open(lv.Path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if err := c.inspectKernel(int(f.Fd()), 0, false); err != nil {
+				return err
+			}
+			if err := claims.available(c); err != nil {
+				return err
+			}
+			pins[i] = c
+			args = append(args, c.lv())
+		}
+		report, err := blockCommand(ctx, "lvs", args...)
+		if err != nil {
+			return err
+		}
+		return matchHAReplicas(pins, lvs, set.RequestID, report)
+	})
+}
+
+func matchHAReplicas(pins []blockClaim, lvs []haLV, request, report string) error {
+	rows := make(map[string]string, len(pins))
+	for line := range strings.SplitSeq(report, "\n") {
+		key, data, ok := strings.Cut(strings.TrimSpace(line), ":")
+		name, data, named := strings.Cut(data, ":")
+		path := key + "/" + name
+		if !ok || !named || data == "" || rows[path] != "" {
+			return errors.New("ambiguous HA replica report")
+		}
+		rows[path] = data
+	}
+	if len(rows) != len(pins) {
+		return errors.New("incomplete HA replica report")
+	}
+	for i, c := range pins {
+		data, ok := strings.CutPrefix(rows[c.lv()], fmt.Sprintf("%d:%d:", unix.Major(c.Rdev), unix.Minor(c.Rdev)))
+		if !ok {
+			return errors.New("HA replica device changed")
+		}
+		id, err := haMatchReplica(c, request, data)
+		if err != nil || id != lvs[i].UUID {
+			return errors.Join(err, errors.New("HA LV UUID changed"))
+		}
+	}
+	return nil
 }
 
 func haPurgeLV(ctx context.Context, pool string, set HASet, index int, lv haLV) error {
-	return (blockRegistry{blockDir, loadBlockState}).checkReplica(ctx, pool, set, index, lv, true, nil)
+	return (blockRegistry{blockDir, loadBlockState}).purgeReplica(ctx, pool, set, index, lv, nil)
 }
 
 var openHAPurgeLV = (*blockClaim).open
 
-func (r blockRegistry) checkReplica(ctx context.Context, pool string, set HASet, index int, lv haLV, purge bool, target *haTargetState) error {
+func (r blockRegistry) purgeReplica(ctx context.Context, pool string, set HASet, index int, lv haLV, target *haTargetState) error {
 	return r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		c, err := haReplicaClaim(p, pool, set, index)
 		if err != nil {
 			return err
 		}
 		if target != nil {
-			if !purge || c.Target != target.Pool {
+			if c.Target != target.Pool {
 				return errors.New("HA target pool changed before purge")
 			}
 			present, err := c.lvPresent(ctx, claims)
@@ -324,27 +397,14 @@ func (r blockRegistry) checkReplica(ctx context.Context, pool string, set HASet,
 				return errors.New("unconfirmed HA target allocation; manual recovery required")
 			}
 		}
-		minimum, err := haReplicaSize(set.Sizes[index], 1)
-		if err != nil || lv.Size < minimum || lv.Path != "/dev/"+c.lv() || !haLVMID.MatchString(lv.UUID) {
-			return errors.New("invalid HA LV receipt")
+		if err := c.bindReplica(set.Sizes[index], lv); err != nil {
+			return err
 		}
-		c.Block.SizeBytes = lv.Size
-		var f *os.File
-		if purge {
-			f, err = openHAPurgeLV(&c, ctx, false)
-		} else {
-			// DRBD holds the lower device exclusively while attached.
-			f, err = os.Open(lv.Path)
-		}
+		f, err := openHAPurgeLV(&c, ctx, false)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
-		if !purge {
-			if err := c.inspect(ctx, int(f.Fd()), 0, false, false); err != nil {
-				return err
-			}
-		}
 		if err := claims.available(c); err != nil {
 			return err
 		}
@@ -354,9 +414,6 @@ func (r blockRegistry) checkReplica(ctx context.Context, pool string, set HASet,
 		}
 		if id != lv.UUID {
 			return errors.New("HA LV UUID changed")
-		}
-		if !purge {
-			return nil
 		}
 		if err := f.Close(); err != nil {
 			return err

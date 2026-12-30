@@ -122,10 +122,13 @@ func (s *Server) returnCapacity(ctx context.Context, q HARequest, candidates boo
 func (s *Server) restoreHAReturn(ctx context.Context, q HARequest, j preCopyJournal, synced func(context.Context) error, begin func() error) (digest string, err error) {
 	want := j.Aborted[q.OperationID].Verified
 	if want == "" {
-		if _, closed := j.Aborted[q.OperationID]; closed {
+		if _, closed := j.Aborted[q.OperationID]; closed || j.Disable != nil {
 			return "", errors.New("unverified HA return cannot authorize restore")
 		}
 		return s.haTransfer(ctx, q, synced, begin)
+	}
+	if j.Disable == nil || j.Disable.OperationID != q.OperationID || begin == nil {
+		return "", errors.New("missing HA disable intent")
 	}
 	layout, err := haCopyLayout(q)
 	if err != nil {
@@ -144,23 +147,40 @@ func (s *Server) restoreHAReturn(ctx context.Context, q HARequest, j preCopyJour
 		return "", err
 	}
 	defer release()
-	if err := s.returnCapacity(ctx, q, false); err != nil {
-		return "", err
-	}
-	local := make([]haCopyFile, len(layout))
-	defer func() { err = errors.Join(err, closeHACopyFiles(local)) }()
-	if err := s.haPinLocal(ctx, q, local, true); err != nil {
-		return "", err
-	}
-	err = s.withHAPrimary(ctx, q, synced, func(ctx context.Context, src []haCopyFile) error {
-		data, err := compareHAReturn(ctx, layout, src, local, "", want, begin)
+	err = withHAReturnDisks(s, ctx, q, synced, func(ctx context.Context, src, local []haCopyFile) error {
+		// Both scans can take minutes. Recheck the pinned Primary after
+		// hashing it, immediately before the first write on every attempt.
+		data, err := compareHAReturn(ctx, layout, src, local, "", want, func() error {
+			if err := synced(ctx); err != nil {
+				return err
+			}
+			return begin()
+		})
 		digest = data.Digest
 		return err
 	})
 	if err != nil {
 		return "", err
 	}
-	return digest, s.haPinLocal(ctx, q, local, true)
+	return digest, nil
+}
+
+var withHAReturnDisks = func(s *Server, ctx context.Context, q HARequest, synced func(context.Context) error, use func(context.Context, []haCopyFile, []haCopyFile) error) (err error) {
+	if err := s.returnCapacity(ctx, q, false); err != nil {
+		return err
+	}
+	local := make([]haCopyFile, len(q.Disks))
+	defer func() { err = errors.Join(err, closeHACopyFiles(local)) }()
+	if err := s.haPinLocal(ctx, q, local, true); err != nil {
+		return err
+	}
+	err = s.withHAPrimary(ctx, q, synced, func(ctx context.Context, src []haCopyFile) error {
+		return use(ctx, src, local)
+	})
+	if err != nil {
+		return err
+	}
+	return s.haPinLocal(ctx, q, local, true)
 }
 
 func (s *Server) copyHAReturn(ctx context.Context, j preCopyJournal, src []haCopyFile, parent string) (data HADataResult, err error) {

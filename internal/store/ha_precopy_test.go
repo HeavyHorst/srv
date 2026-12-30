@@ -21,11 +21,15 @@ func testHAPreCopy() (HAOperation, model.Instance) {
 	return op, inst
 }
 
-// Each host can lose its last SQLite updates independently. The only safe
-// convergence after an interruption is an explicit abort, peer first.
 func TestHAPreCopyStateMachine(t *testing.T) {
-	limit, opts := lifecycle.Profile(t, 30, 2, 6)
+	limit, opts := lifecycle.Profile(t, 60, 2, 6)
 	hegel.Test(t, func(t *hegel.T) {
+		if hegel.Draw(t, hegel.Booleans()) {
+			checkHACommitRecovery(t, limit)
+			return
+		}
+		// Before cutover each host can lose its last SQLite updates
+		// independently. Abort the peer before releasing the source.
 		ctx := t.Context()
 		must := func(err error) {
 			if err != nil {
@@ -108,6 +112,96 @@ func TestHAPreCopyStateMachine(t *testing.T) {
 			}
 		}
 	}, opts...)
+}
+
+// Reopen twice without any runner progress. In particular, committing is
+// durable even when the first demotion has not been attempted yet.
+func checkHACommitRecovery(t *hegel.T, limit int) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "srv.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.Close() }()
+	var job, prev HAOperation
+	if hegel.Draw(t, hegel.Booleans()) {
+		job, prev = disableCommitJob(t, s)
+	} else {
+		job = syncCommitJob(t, s, runningHARoundSource(t, s))
+	}
+	for range hegel.Draw(t, hegel.Integers(0, limit)) {
+		job = syncCommitJob(t, s, job)
+	}
+	steps := []string{"stopping", "stopped", "finalizing", "verified", "committing"}
+	cut := steps[hegel.Draw(t, hegel.Integers(0, len(steps)-1))]
+	t.Event(job.Action + "/" + cut)
+	id, abort := uuid.NewString(), uuid.NewString()
+	job = advanceCommitJob(t, s, job, id, cut)
+	now := time.Now()
+	if cut != "stopping" {
+		if err := s.SetVMPolicy(ctx, job.InstanceID, VMPolicy{Restart: "always"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.QueueRestart(ctx, job.InstanceID, false, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	job.Phase = "recovery_required"
+	for range 2 {
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s = reopened
+		if err := s.InterruptHA(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.HAForName(ctx, job.Name); err != nil || got != job || s.CheckHAFence(ctx, job.Name) == nil {
+			t.Fatal("lost commit binding", got, err)
+		}
+		r, err := s.HAOperation(ctx, id)
+		if err != nil || !r.MatchesPreCopyRequest(job, "commit", job.Round-1) || r.Step != cut || r.Phase != job.Phase || r.Round != job.Round || r.RoundData != job.RoundData {
+			t.Fatal("lost commit receipt", r, err)
+		}
+		if started, err := s.BeginRestart(ctx, job.InstanceID, now); err != nil || started {
+			t.Fatal("restart during commit", err)
+		}
+		if s.CheckHAPreCopyAbort(ctx, job, id, job.Actor) == nil {
+			t.Fatal("commit ID accepted for abort")
+		}
+		if prev.ID != "" {
+			got, err := s.DisplacedHAOwner(ctx, job, prev.ID)
+			if cut == "committing" && err == nil || cut != "committing" && (err != nil || got != prev) {
+				t.Fatal("wrong displaced owner", cut, got, err)
+			}
+		}
+		if cut == "committing" {
+			if s.BeginHAPreCopyAbort(ctx, job, abort, job.Actor) == nil {
+				t.Fatal("rolled back durable decision")
+			}
+		} else if err := s.CheckHAPreCopyAbort(ctx, job, abort, job.Actor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cut == "committing" {
+		if _, err := s.FinishHACommit(ctx, job, id, `{}`); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err := s.BeginHAPreCopyAbort(ctx, job, abort, job.Actor); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishHAPreCopyAbort(ctx, job, abort, job.Actor); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.HAReservation(ctx, job.Name); err != nil || got != prev.ID {
+		t.Fatal("wrong owner after abort", got, err)
+	}
 }
 
 func TestHAPreCopyAdmission(t *testing.T) {

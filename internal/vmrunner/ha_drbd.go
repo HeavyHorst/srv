@@ -226,11 +226,11 @@ func (d haDRBD) attach(ctx context.Context, initialize bool, activate func(conte
 	if err := d.adm(ctx, "-d", "up"); err != nil {
 		return err
 	}
+	if err := (haRecord{LVs: d.lvs}).verifyLVs(ctx, d); err != nil {
+		return err
+	}
 	pins := make([]*os.File, len(d.lvs))
 	for i, lv := range d.lvs {
-		if err := haVerifyLV(ctx, d.h.Data[d.node].Pool, d.set, i, lv); err != nil {
-			return err
-		}
 		pin, err := os.Open(lv.Path)
 		if err != nil {
 			return err

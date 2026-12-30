@@ -203,6 +203,7 @@ func readHARoundJournal(dir string, req HARoundRequest) (haRoundJournal, error) 
 }
 
 func (s *Server) localHARound(ctx context.Context, req HARoundRequest) (out HAResult, err error) {
+	mark := s.haTimer(req.ID, req.Action)
 	j := req.Job
 	dir := filepath.Join(s.haRoot(), j.Set.ResourceID)
 	lock, err := lockHADir(ctx, dir)
@@ -330,23 +331,24 @@ func (s *Server) localHARound(ctx context.Context, req HARoundRequest) (out HARe
 	if final {
 		state.Final = &haFinalReceipt{Binding: req.handoffBinding()}
 	}
+	mark("admission")
 	result, err := s.copyHARound(ctx, j, dir, state, targets, check)
 	if err != nil {
 		return out, err
 	}
+	mark("copy-total")
 	if err := check(ctx); err != nil {
 		return out, err
 	}
 	if final {
-		for i := range targets {
-			if err := targets[i].file.Close(); err != nil {
-				return out, err
-			}
-			targets[i].file = nil
-		}
-		if err := inspectHandoff(d, ctx, r, seq, &result); err != nil {
+		if err := closeHACopyFiles(targets); err != nil {
 			return out, err
 		}
+		mark("unpin")
+		if err := inspectHandoff(d, ctx, r, seq); err != nil {
+			return out, err
+		}
+		mark("target-verification")
 	}
 	if err := s.checkHARoundGuest(ctx, j, boot, final); err != nil {
 		return out, err
@@ -354,11 +356,13 @@ func (s *Server) localHARound(ctx context.Context, req HARoundRequest) (out HARe
 	if _, err := s.haRoundOrigins(j, state.Origins, final); err != nil {
 		return out, err
 	}
+	mark("recheck")
 	if state.Parent != "" {
 		if err := s.releaseHARound(ctx, j, dir, state.Parent); err != nil {
 			return out, err
 		}
 	}
+	mark("release")
 	step := "prepared"
 	if final {
 		state.Final.Data, step = result, "verified"

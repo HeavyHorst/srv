@@ -21,6 +21,72 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTANTS = [
     {
+        "name": "ha-precopy-stale-writer",
+        "file": "internal/store/ha_precopy_round.go",
+        "old": "if err := currentHAPreCopy(ctx, tx, op); err != nil {",
+        "new": "if err := currentHAPreCopy(ctx, tx, op); false && err != nil {",
+        "package": "./internal/store",
+        "test": "TestHACommitCompetingActions",
+        "assertion": "sync displaced active commit",
+    },
+    {
+        "name": "ha-precopy-wrong-round",
+        "file": "internal/store/ha_precopy_commit.go",
+        "old": "job.Round < 1 || requested != job.Round-1 ||",
+        "new": "job.Round < 1 ||",
+        "package": "./internal/store",
+        "test": "TestHACommitCompetingActions",
+        "assertion": "accepted wrong commit round",
+    },
+    {
+        "name": "ha-precopy-wrong-receipt",
+        "file": "internal/store/ha_precopy_commit.go",
+        "old": 'err != nil || receipt != job.preCopyReceipt(id, job.Actor, "commit", job.Round-1)',
+        "new": 'err != nil || receipt.Action != "precopy-commit"',
+        "package": "./internal/store",
+        "test": "TestHACommitCompetingActions",
+        "assertion": "accepted blocked receipt for active commit",
+    },
+    {
+        "name": "ha-precopy-changed-proof",
+        "file": "internal/store/ha_precopy_commit.go",
+        "old": 'if step == "committing" && data != job.RoundData {',
+        "new": "if false {",
+        "package": "./internal/store",
+        "test": "TestHACommitLostFinalResponse",
+        "assertion": "changed verified proof",
+    },
+    {
+        "name": "ha-precopy-second-recovery-rewinds",
+        "file": "internal/store/ha.go",
+        "old": "SET phase='recovery_required' WHERE phase IN ('pending','running')",
+        "new": (
+            "SET phase='recovery_required', step=CASE WHEN phase='recovery_required' THEN 'verified' ELSE step END "
+            "WHERE phase IN ('pending','running') OR (phase='recovery_required' AND step='committing')"
+        ),
+        "package": "./internal/store",
+        "test": "TestHAPreCopyStateMachine",
+        "assertion": r"lost commit binding\{\{.+ recovery_required verified precopy-(enable|disable) .+\} <nil>",
+    },
+    {
+        "name": "ha-precopy-abort-decision",
+        "file": "internal/store/ha_precopy.go",
+        "old": 'stopped := job.Step == "stopped" ||',
+        "new": 'stopped := job.Step == "committing" || job.Step == "stopped" ||',
+        "package": "./internal/store",
+        "test": "TestHAPreCopyStateMachine",
+        "assertion": "rolled back durable decision",
+    },
+    {
+        "name": "ha-precopy-revive-displaced-owner",
+        "file": "internal/store/ha_rejoin.go",
+        "old": '"finalizing", "verified", "aborting"}, job.Step)',
+        "new": '"finalizing", "verified", "committing", "aborting"}, job.Step)',
+        "package": "./internal/store",
+        "test": "TestHACommitDecision/disable",
+        "assertion": "resurrected displaced owner",
+    },
+    {
         "name": "ha-standby-cold-access",
         "file": "internal/provision/cold_disk.go",
         "old": "if err := p.store.CheckHAFence(ctx, name); err != nil {",

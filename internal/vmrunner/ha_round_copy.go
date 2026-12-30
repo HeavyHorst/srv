@@ -98,6 +98,10 @@ func loadHARound(path, binding string, layout []diskhash.Disk, sequences []uint6
 // resumption. The check callback covers both the VM and the whole DRBD set.
 func (s *Server) copyHARound(ctx context.Context, q HARequest, dir string, state haRoundJournal, targets []haCopyFile, check func(context.Context) error) (HADataResult, error) {
 	parent, generation := state.Parent, state.Candidate
+	mark := func(string) {}
+	if state.Final != nil {
+		mark = s.haTimer(generation, "final-copy")
+	}
 	var empty HADataResult
 	layout, err := haCopyLayout(q)
 	if err != nil {
@@ -173,26 +177,31 @@ func (s *Server) copyHARound(ctx context.Context, q HARequest, dir string, state
 	if err != nil {
 		return empty, err
 	}
-	sources := haRoundSources{origins: state.Origins, stopped: stopped}
-	defer sources.close()
+	sources := haRoundSources{files: make([]haCopyFile, len(q.Disks)), origins: state.Origins, stopped: stopped}
+	defer closeHACopyFiles(sources.files)
 	result, err := func() (HADataResult, error) {
 		if err := unix.Fallocate(int(f.Fd()), 0, 0, n); err != nil {
 			return empty, fmt.Errorf("reserve HA index: %w", err)
 		}
+		mark("prepare")
 		if err := sources.pin(ctx, s, q, &proof, old); err != nil {
 			return empty, err
 		}
+		mark("pin")
 		if err := check(ctx); err != nil {
 			return empty, err
 		}
+		mark("check")
 		return copyHARoundBlocks(ctx, layout, sources.files, targets, index, sources.changes, f)
 	}()
+	mark("blocks")
 	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return empty, err
 	}
 	if err := sources.finish(ctx, s, proof); err != nil {
 		return empty, err
 	}
+	mark("finish")
 	if err := check(ctx); err != nil {
 		return empty, err
 	}
@@ -286,7 +295,7 @@ func (r *haRoundReader) ReadAt(p []byte, off int64) (int, error) {
 		}
 		if r.parent != nil {
 			start := (hashBase + pos/diskhash.BlockSize) * sha256.Size
-			hash := sha256.Sum256(p)
+			hash := diskhash.BlockHash(p)
 			if bytes.Equal(hash[:], r.parent[start:start+sha256.Size]) {
 				return n, nil
 			}

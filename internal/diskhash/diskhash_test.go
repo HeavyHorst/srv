@@ -81,6 +81,7 @@ func TestBuildHoles(t *testing.T) {
 		{"tail", b + 1, nil, []Range{{b, 1}}, 1},
 		{"last byte", 2 * b, []int64{b - 1}, []Range{{0, b}}, b},
 		{"first byte", 2 * b, []int64{b}, []Range{{b, b}}, b},
+		{"interior byte", b, []int64{b/2 + 17}, []Range{{0, b}}, b},
 		{"both edges", 4*b + 512, []int64{2*b - 1, 2 * b}, []Range{{b, b}, {2 * b, b}, {4 * b, 512}}, 2*b + 512},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -288,6 +289,30 @@ func FuzzIndexAndPadding(f *testing.F) {
 			t.Fatal(digest, n, err)
 		}
 	})
+}
+
+func BenchmarkFullScan(b *testing.B) {
+	for _, name := range []string{"zero", "dense", "last-byte"} {
+		b.Run(name, func(b *testing.B) {
+			block := make([]byte, BlockSize)
+			switch name {
+			case "dense":
+				for i := range block {
+					block[i] = byte(i)
+				}
+			case "last-byte":
+				block[len(block)-1] = 1
+			}
+			image := bytes.NewReader(block)
+			disks := []Disk{{"root", "", BlockSize, BlockSize}}
+			b.SetBytes(BlockSize)
+			for b.Loop() {
+				if _, n, err := Build(b.Context(), image, disks, nil, nil, io.Discard); err != nil || n != BlockSize {
+					b.Fatal(n, err)
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkIndex1TiB(b *testing.B) {

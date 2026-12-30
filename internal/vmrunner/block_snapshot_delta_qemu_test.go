@@ -66,6 +66,34 @@ func TestQEMUMigrationSnapshots(t *testing.T) {
 			}
 			_, err = copyMigrationLV(ctx, q, gen, "", true, apply)
 			must(err)
+			// The stopped HA round must reject both a substituted live
+			// parent and an origin that no longer matches its pinned ID.
+			_, current, err := readBlockState()
+			must(err)
+			origin = current[b.Token]
+			var parent backupRef
+			for _, ref := range origin.MigrationRefs {
+				if ref.Generation == gen {
+					parent = ref
+				}
+			}
+			if parent.ThinID == 0 {
+				t.Fatal("missing thin parent")
+			}
+			d := &backupDisk{request: q, parent: gen}
+			wrong := parent
+			wrong.ThinID++
+			if err := d.pinFinalLV(ctx, origin, wrong); err == nil || !strings.Contains(err.Error(), "HA final thin parent changed") {
+				t.Fatal("accepted changed parent", err)
+			}
+			must(d.file.Close())
+			must(d.pinFinalLV(ctx, origin, parent))
+			r := haRoundSources{stopped: true, lvs: []*backupDisk{d}, files: []haCopyFile{{file: d.file}}}
+			d.ref.ThinID++
+			if err := r.finish(ctx, nil, haRoundProof{}); err == nil || !strings.Contains(err.Error(), "HA final origin changed") {
+				t.Fatal("accepted changed origin", err)
+			}
+			must(closeHACopyFiles(r.files))
 			f, err := origin.open(ctx, true)
 			must(err)
 			discard := [2]uint64{1 << 20, 1 << 20}

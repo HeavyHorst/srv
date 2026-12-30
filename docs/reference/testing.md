@@ -541,6 +541,13 @@ needs neither root nor KVM. QEMU has no external NIC.
   The directory live-policy case builds srv and its runner with
   `srv_qemu_ha_capture`. Match `HA-THAW`, `HA-READ`, `HA-CHUNKS`, `HA-CLEANUP`,
   `HA-RELEASED` and `HA-PUBLISHED` by manifest in each data host's serial log.
+  Check `HA-WINDOW` for the same manifests: the first scans on A and B
+  must report `measured_bps=0`. After restart, A must report the sum of its
+  first scan's `HA-READ` logical bytes divided by `HA-PUBLISHED` elapsed time
+  in seconds, allowing for microsecond truncation. All three small scans
+  should report `minutes=30`. `TestHAReadWindow` covers larger inputs and
+  the exact two-hour boundary. `TestHACaptureStreamWindow` advances a test
+  clock past 30 minutes and checks the journal and stream deadline together.
   The runner times the confirmed freeze and cleanup separately. Read, release
   and publication times share the recorded cut as their origin. `HA-RESERVE`
   reports the minimum observed free metadata and data blocks, with 100 ms

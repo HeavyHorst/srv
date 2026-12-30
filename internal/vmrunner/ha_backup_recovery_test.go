@@ -174,7 +174,7 @@ func writeRecoveryOwner(s *Server, b *haBackupIntent, q HARequest, owner HALiveO
 }
 
 func TestHABackupReconcile(t *testing.T) {
-	for _, mode := range []string{"previous-boot", "streaming", "dead", "live", "reader", "foreign", "mapper", "uuid-missing", "claimed", "fence", "journal", "start-fence", "locked", "removed", "cleared", "reserved",
+	for _, mode := range []string{"previous-boot", "streaming", "streaming-window", "dead", "live", "reader", "foreign", "mapper", "uuid-missing", "claimed", "fence", "journal", "start-fence", "locked", "removed", "cleared", "reserved",
 		"foreign-second", "unjournaled-second", "removed-mapper",
 		"inactive", "inactive-name", "inactive-id", "inactive-reader", "inactive-claim", "inactive-tag", "inactive-uuid", "inactive-write", "inactive-status", "inactive-no-skip", "inactive-size", "stop", "resolved", "replay", "stale-stop"} {
 		t.Run(mode, func(t *testing.T) {
@@ -223,8 +223,13 @@ func TestHABackupReconcile(t *testing.T) {
 				b.Phase, present = "capturing", 3
 			case "foreign-second":
 				b.Origins[1].SnapshotUUID, present = recoveryIDs[1], 3
-			case "streaming":
+			case "streaming", "streaming-window":
 				b.Phase = "streaming"
+				if mode == "streaming-window" {
+					// Losing the runner ends the stream even with time left.
+					b.Window = &HAReadWindow{MeasuredBPS: 256 << 20, Duration: 86 * time.Minute}
+					b.Expires = time.Now().UTC().Add(time.Hour)
+				}
 				b.Origins[1].SnapshotUUID = recoveryIDs[1]
 			case "removed", "removed-mapper":
 				present = 0
@@ -369,7 +374,7 @@ func TestHABackupReconcile(t *testing.T) {
 			if mode == "stale-stop" {
 				stopped = &startReceipt{StartResultRequest: StartResultRequest{q.Name, q.InstanceID, uuid.NewString(), boot}, State: "closed", PID: pid, Ticks: owner.Ticks, HAResource: q.Set.ResourceID, HAGeneration: q.Generation}
 			}
-			ok := mode == "cleared" || mode == "removed" || mode == "reserved" || mode == "streaming" || mode == "previous-boot" || mode == "dead" || mode == "inactive" || mode == "stop" || mode == "resolved" || mode == "replay"
+			ok := mode == "cleared" || mode == "removed" || mode == "reserved" || mode == "streaming" || mode == "streaming-window" || mode == "previous-boot" || mode == "dead" || mode == "inactive" || mode == "stop" || mode == "resolved" || mode == "replay"
 			fence := haPoolFence(registry.dir, target)
 			var want map[string]string
 			if !ok {

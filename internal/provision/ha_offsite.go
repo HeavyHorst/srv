@@ -287,6 +287,34 @@ func readHAJournal(f *os.File) (haPublication, error) {
 	return pub, nil
 }
 
+var ErrHAReadWindow = errors.New("HA read window insufficient")
+
+// Local forecast only. Losing this sample reverts to the 30-minute window;
+// neither publication nor recovery depends on it.
+type haReadSample struct {
+	At  time.Time
+	BPS int64
+}
+
+func (p *Provisioner) haReadSamplePath(storeID, pool string, remote bool) string {
+	scope := offsiteScope(storeID, fmt.Sprintf("%s:%s:%t", p.cfg.Hostname, pool, remote))
+	return filepath.Join(p.cfg.StateDir(), "ha-read-"+scope+".json")
+}
+
+func measuredHARead(path string) int64 {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	var sample haReadSample
+	data, err := io.ReadAll(io.LimitReader(f, 513))
+	if err != nil || len(data) > 512 || json.Unmarshal(data, &sample) != nil || sample.BPS <= 0 || sample.At.After(time.Now()) || time.Since(sample.At) > 7*24*time.Hour {
+		return 0
+	}
+	return sample.BPS
+}
+
 // The caller already holds the instance lock. Never reacquire it from the store callback.
 func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze []string, s *offsite.Store, storeID string, opts offsite.CreateOptions) (offsite.Info, error) {
 	if opts.Slot != 0 {
@@ -308,9 +336,15 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 		opts.JobID = uuid.NewString()
 	}
 	b := vmrunner.HALiveBackup{Binding: h.q, Owner: *h.owner, JobID: opts.JobID, SeriesID: opts.SeriesID, StoreID: storeID, PolicyHash: opts.PolicyHash, Slot: opts.Slot}
-	if err := r.LiveBackup(ctx, b, nil); err != nil {
+	supported, err := r.ProbeHALive(ctx, b)
+	if err != nil {
 		return offsite.Info{}, OffsiteBlocked{errors.New("runner cannot confirm synchronized live HA owner")}
 	}
+	if h.q.Set.Source < 0 || h.q.Set.Source >= len(p.cfg.HA.Data) {
+		return offsite.Info{}, OffsiteBlocked{errors.New("invalid HA backup source")}
+	}
+	pool := p.cfg.HA.Data[h.q.Set.Source].Pool
+	samplePath := p.haReadSamplePath(storeID, pool, s.Remote())
 	if err := CheckHAHook(freeze); err != nil {
 		return offsite.Info{}, OffsiteBlocked{err}
 	}
@@ -324,10 +358,23 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 		}
 		return nil
 	}
-	var captured time.Time
+	var captured, confirmed time.Time
 	var publishing *os.File
 	journal := p.haPublishReceipt(storeID, opts.SeriesID)
 	opts.Live = &offsite.LivePublication{
+		BeforeDump: func() error {
+			measured := measuredHARead(samplePath)
+			window, err := vmrunner.PlanHARead(ctx, pool, b.Binding.Set.Sizes, s.Remote(), measured, supported)
+			if err != nil {
+				return OffsiteBlocked{fmt.Errorf("%w: %v", ErrHAReadWindow, err)}
+			}
+			b.Window = window
+			if measured == 0 && p.log != nil {
+				p.log.Info("no recent HA full scan measurement; using 30-minute read window", "pool", pool, "store", storeID)
+			}
+			return nil
+		},
+		Confirmed:  func(at time.Time) { confirmed = at },
 		CapturedAt: func() time.Time { return captured },
 		Record: func(info offsite.Info, digest string) error {
 			if captured.IsZero() || !info.CreatedAt.Equal(captured) || info.ID != b.ManifestID || info.InstanceID != h.inst.ID || info.SeriesID != b.SeriesID || info.PolicyHash != b.PolicyHash || info.Slot != b.Slot {
@@ -342,8 +389,9 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 				return err
 			}
 			probe := b
-			probe.ManifestID = ""
-			return r.LiveBackup(ctx, probe, nil)
+			probe.ManifestID, probe.Window = "", nil
+			_, err := r.ProbeHALive(ctx, probe)
+			return err
 		},
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -354,9 +402,9 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 		}
 		b.ManifestID = info.ID
 		var streamed time.Time
-		at, err := CaptureHALive(ctx, r, b, h.inst.GuestMAC, freeze, func(at time.Time, src io.Reader) error {
+		at, err := CaptureHALive(ctx, r, b, h.inst.GuestMAC, freeze, func(at, until time.Time, src io.Reader) error {
 			// A stalled store may be blocked inside Put, not reading the runner.
-			timer := time.AfterFunc(time.Until(at.Add(vmrunner.HAStreamTimeout)), cancel)
+			timer := time.AfterFunc(time.Until(until), cancel)
 			defer timer.Stop()
 			streamed = at
 			return h.saveDisks(ctx, src, save)
@@ -375,6 +423,20 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 		if !errors.Is(err, offsite.ErrPublishUnknown) {
 			if cleanup := removeHAJournal(journal, publishing); cleanup != nil {
 				err = errors.Join(err, ErrHAPublishReceipt, cleanup)
+			}
+		}
+	}
+	// A replay, failed upload or ambiguous publication must never train the
+	// forecast. Count logical guest bytes, excluding dumps and dedup savings.
+	if err == nil && !captured.IsZero() {
+		var total int64
+		for _, n := range h.q.Set.Sizes {
+			total += n
+		}
+		if elapsed := confirmed.Sub(captured); elapsed >= time.Second {
+			sample := haReadSample{At: confirmed, BPS: int64(float64(total) / elapsed.Seconds())}
+			if e := publishVolumeJSON(samplePath, samplePath, ".ha-read-", sample); e != nil && p.log != nil {
+				p.log.Warn("cannot save HA full scan measurement", "err", e)
 			}
 		}
 	}

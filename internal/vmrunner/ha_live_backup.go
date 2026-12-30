@@ -48,9 +48,15 @@ type HALiveBackup struct {
 	Owner                                            HALiveOwner
 	JobID, SeriesID, StoreID, PolicyHash, ManifestID string
 	Slot                                             int64
+	Window                                           *HAReadWindow `json:",omitempty"`
 }
 
 func (b HALiveBackup) valid() bool {
+	if w := b.Window; w != nil && (b.Binding.PreCopy != nil || b.ManifestID == "" || w.MeasuredBPS < 0 ||
+		w.Duration < HAStreamTimeout || w.Duration > maxHAReadWindow || w.Duration%time.Minute != 0 ||
+		w.MeasuredBPS == 0 && w.Duration != HAStreamTimeout) {
+		return false
+	}
 	hash, err := hex.DecodeString(b.PolicyHash)
 	return canonicalColdUUID(b.JobID) && canonicalColdUUID(b.SeriesID) && canonicalColdUUID(b.StoreID) &&
 		(b.ManifestID == "" || canonicalColdUUID(b.ManifestID)) && b.Slot >= 0 &&
@@ -191,10 +197,40 @@ func (s *Server) backupBlocked(dir string, obs *HAReceipt) bool {
 	return !errors.Is(busy, unix.EWOULDBLOCK) || !time.Now().Before(intent.Expires)
 }
 
+// ProbeHALive negotiates the read window without reserving a snapshot. Only
+// an exact v1 echo without the capability header identifies an older runner.
+func (c *Client) ProbeHALive(ctx context.Context, b HALiveBackup) (bool, error) {
+	if !b.valid() || b.ManifestID != "" || b.Window != nil {
+		return false, errors.New("invalid HA live backup probe")
+	}
+	ctx, stop := context.WithTimeout(ctx, time.Minute)
+	defer stop()
+	resp, err := c.postBlock(ctx, haLiveBackupEndpoint, b)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if err := checkBackupEcho(resp.Body, b.JobID); err != nil {
+		return false, err
+	}
+	versions := resp.Header.Values("Srv-HA-Read-Window")
+	if len(versions) == 0 {
+		return false, nil
+	}
+	if len(versions) != 1 || versions[0] != "1" {
+		return false, errors.New("unsupported HA read window")
+	}
+	return true, nil
+}
+
 // LiveBackup holds the reservation only for the lifetime of use. The reply
 // is not a token for a subsequent operation, nor permission to publish.
 func (c *Client) LiveBackup(ctx context.Context, b HALiveBackup, use func(context.Context) error) error {
-	if !b.valid() || (use == nil) != (b.ManifestID == "") {
+	if use == nil {
+		_, err := c.ProbeHALive(ctx, b)
+		return err
+	}
+	if !b.valid() || b.ManifestID == "" || b.Window != nil {
 		return errors.New("invalid HA live backup binding")
 	}
 	ctx, stop := context.WithTimeout(ctx, time.Minute)
@@ -204,9 +240,6 @@ func (c *Client) LiveBackup(ctx context.Context, b HALiveBackup, use func(contex
 		return err
 	}
 	defer resp.Body.Close()
-	if use == nil {
-		return checkBackupEcho(resp.Body, b.JobID)
-	}
 	buf := make([]byte, len(b.ManifestID))
 	if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != b.ManifestID || resp.ContentLength >= 0 {
 		return errors.New("missing HA backup reservation")
@@ -226,7 +259,7 @@ func (s *Server) handleLiveBackup(w http.ResponseWriter, r *http.Request) {
 	var b HALiveBackup
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	d.DisallowUnknownFields()
-	if r.Method != http.MethodPost || d.Decode(&b) != nil || d.Decode(new(any)) != io.EOF || !b.valid() {
+	if r.Method != http.MethodPost || d.Decode(&b) != nil || d.Decode(new(any)) != io.EOF || !b.valid() || b.Window != nil {
 		respondError(w, 400, errors.New("invalid live HA backup request"))
 		return
 	}
@@ -249,6 +282,7 @@ func (s *Server) handleLiveBackup(w http.ResponseWriter, r *http.Request) {
 			respondError(w, 409, err)
 			return
 		}
+		w.Header().Set("Srv-HA-Read-Window", "1")
 		_, _ = io.WriteString(w, b.JobID)
 	}
 }

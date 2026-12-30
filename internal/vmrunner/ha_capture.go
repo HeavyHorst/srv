@@ -19,8 +19,60 @@ import (
 const haCaptureEndpoint = "/vm/ha-capture-v1"
 const haCutWindow = 12 * time.Second
 
-// HAStreamTimeout bounds snapshot reads from the cut, including guest thaw.
+// Private returns and legacy streams keep their fixed timeout.
 const HAStreamTimeout = 30 * time.Minute
+const maxHAReadWindow = 2 * time.Hour
+
+type HAReadWindow struct {
+	Remote      bool
+	MeasuredBPS int64
+	Duration    time.Duration
+}
+
+// PlanHARead counts the guest payload, including detached volumes. Capacity
+// admission independently charges the larger backing LVs and COW space.
+func PlanHARead(ctx context.Context, pool string, sizes []int64, remote bool, measured int64, supported bool) (*HAReadWindow, error) {
+	var total int64
+	for _, n := range sizes {
+		if n <= 0 || total+n <= total {
+			return nil, errors.New("invalid HA read size")
+		}
+		total += n
+	}
+	if total == 0 || measured < 0 {
+		return nil, errors.New("invalid HA read forecast")
+	}
+	dest := transfer.Write
+	if remote {
+		dest = transfer.Send
+	}
+	rate := measured
+	for _, limit := range []int64{transfer.Rate(ctx, transfer.Read, pool), transfer.Rate(ctx, dest, "")} {
+		if limit > 0 && (rate == 0 || limit < rate) {
+			rate = limit
+		}
+	}
+	ceiling := maxHAReadWindow
+	if measured == 0 || !supported {
+		ceiling = HAStreamTimeout
+	}
+	duration := HAStreamTimeout
+	if rate > 0 {
+		// With 25% headroom each minute buys 48 seconds of payload.
+		// Round up without multiplying a disk size or unbounded rate.
+		units := (total-1)/48 + 1
+		minutes := (units-1)/rate + 1
+		if minutes > int64(ceiling/time.Minute) {
+			need := (units-1)/int64(ceiling/time.Minute) + 1
+			return nil, fmt.Errorf("HA full scan needs %d minutes at %d B/s; %s window requires at least %d B/s (measurement=%d B/s, window support=%t)", minutes, rate, ceiling, need, measured, supported)
+		}
+		duration = max(duration, time.Duration(minutes)*time.Minute)
+	}
+	if !supported {
+		return nil, nil // preserve the exact legacy request and control records
+	}
+	return &HAReadWindow{Remote: remote, MeasuredBPS: measured, Duration: duration}, nil
+}
 
 type haCaptureRequest struct {
 	HALiveBackup
@@ -30,22 +82,26 @@ type haCaptureRequest struct {
 
 // Newline-framed control records bracket the exact-length binary payload.
 type haCut struct {
-	Step     string
-	JobID    string
-	Manifest string
-	Nonce    string
-	Expires  time.Time
-	Captured time.Time
+	Step      string
+	JobID     string
+	Manifest  string
+	Nonce     string
+	Expires   time.Time
+	Captured  time.Time
+	ReadUntil time.Time `json:",omitzero"`
 }
 
 // CaptureHA never receives a command, guest path or credential. The caller
 // owns the guest channel; even a broken runner connection must release it.
-func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(context.Context) (func() error, error), consume func(time.Time, io.Reader) error) (time.Time, error) {
+func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(context.Context) (func() error, error), consume func(time.Time, time.Time, io.Reader) error) (time.Time, error) {
 	if !b.valid() || b.ManifestID == "" || freeze == nil {
 		return time.Time{}, errors.New("invalid HA capture request")
 	}
 	if _, err := haCopyLayout(b.Binding); err != nil {
 		return time.Time{}, err
+	}
+	if b.Window != nil && consume == nil {
+		return time.Time{}, errors.New("invalid HA stream window")
 	}
 	request := haCaptureRequest{b, uuid.NewString(), consume != nil}
 	first, err := json.Marshal(request)
@@ -97,7 +153,7 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 		return nil
 	}
 	var cut haCut
-	if receive(&cut) != nil || cut.Step != "freeze" || cut.JobID != b.JobID || cut.Manifest != b.ManifestID || cut.Nonce != request.Nonce || !cut.Captured.IsZero() {
+	if receive(&cut) != nil || cut.Step != "freeze" || cut.JobID != b.JobID || cut.Manifest != b.ManifestID || cut.Nonce != request.Nonce || !cut.Captured.IsZero() || !cut.ReadUntil.IsZero() {
 		return time.Time{}, errors.New("missing HA freeze authorization")
 	}
 	if remaining := time.Until(cut.Expires); remaining <= 0 || remaining > haCutWindow {
@@ -143,9 +199,25 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 	if result.JobID != cut.JobID || result.Manifest != cut.Manifest || result.Nonce != cut.Nonce || result.Expires != cut.Expires || result.Step != "thaw" || !result.Captured.Before(cut.Expires) {
 		return time.Time{}, errors.New("invalid HA snapshot response")
 	}
+	readUntil := result.Captured.Add(HAStreamTimeout)
+	if b.Window != nil && !result.Captured.IsZero() {
+		readUntil = result.Captured.Add(b.Window.Duration)
+		if result.ReadUntil != readUntil {
+			return time.Time{}, errors.New("wrong HA stream deadline")
+		}
+	} else if !result.ReadUntil.IsZero() {
+		return time.Time{}, errors.New("unexpected HA stream deadline")
+	}
 	result.Step = "thawed"
 	if err := json.NewEncoder(writer).Encode(result); err != nil {
 		return time.Time{}, err
+	}
+	if result.Captured.IsZero() {
+		// A failed cut still needs the thaw receipt to release the pool.
+		// Let HTTP flush it before canceling, bounded by the cut deadline.
+		writer.Close()
+		_, _ = body.ReadByte()
+		return time.Time{}, errors.New("incomplete HA snapshot set")
 	}
 	if !stopCut() || !reservation.Stop() || !time.Now().Before(cut.Expires) {
 		return time.Time{}, context.DeadlineExceeded
@@ -156,7 +228,7 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 	}
 	timeout := time.Minute
 	if consume != nil {
-		timeout = time.Until(result.Captured.Add(HAStreamTimeout))
+		timeout = time.Until(readUntil)
 	} else if b.Binding.PreCopy != nil {
 		// Private copies have no payload boundary here. The runner enforces
 		// the copy deadline; allow teardown before it sends the release.
@@ -174,10 +246,10 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 		for _, size := range b.Binding.Set.Sizes { // overflow checked by haCopyLayout
 			payload.N += size
 		}
-		if err := consume(start.Captured, payload); err != nil {
+		if err := consume(start.Captured, readUntil, payload); err != nil {
 			return time.Time{}, err
 		}
-		if payload.N != 0 || !timer.Stop() || !time.Now().Before(start.Captured.Add(HAStreamTimeout)) {
+		if payload.N != 0 || !timer.Stop() || !time.Now().Before(readUntil) {
 			return time.Time{}, errors.New("incomplete or late HA stream")
 		}
 		timer.Reset(time.Minute) // separate bounded teardown window
@@ -218,6 +290,20 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 	if d.Decode(&b) != nil || !b.valid() || b.ManifestID == "" || !canonicalColdUUID(b.Nonce) {
 		respondError(w, 400, errors.New("invalid HA capture binding"))
 		return
+	}
+	// A v1 request without a window describes no destination. Keep its
+	// original deadline; never assume it writes to a local directory.
+	if requested := b.Window; requested != nil {
+		node, err := s.haNode()
+		if !b.Stream || err != nil || node != b.Binding.Set.Source || node >= len(s.config.HA.Data) {
+			respondError(w, 409, errors.New("invalid HA stream placement"))
+			return
+		}
+		plan, err := PlanHARead(ctx, s.config.HA.Data[node].Pool, b.Binding.Set.Sizes, requested.Remote, requested.MeasuredBPS, true)
+		if err != nil || *plan != *requested {
+			respondError(w, 409, errors.Join(err, errors.New("HA read window rejected")))
+			return
+		}
 	}
 	cut := haCut{JobID: b.JobID, Manifest: b.ManifestID, Nonce: b.Nonce}
 	enc := json.NewEncoder(w)
@@ -323,6 +409,9 @@ func captureSet(ctx context.Context, intent *haBackupIntent, pin func(context.Co
 		err = d.inspect(cutCtx, "backup-live")
 		if err == nil && time.Now().Before(limit) {
 			cut.Captured = time.Now().UTC()
+			if intent.Window != nil {
+				cut.ReadUntil = cut.Captured.Add(intent.Window.Duration)
+			}
 		}
 	}
 	thawErr := exchange("thaw", "thawed")

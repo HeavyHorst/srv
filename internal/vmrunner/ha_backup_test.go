@@ -98,6 +98,34 @@ func TestHALiveBackupRecovery(t *testing.T) {
 	}
 }
 
+func TestHAWindowNegotiation(t *testing.T) {
+	q := haCopyFixture()
+	q.Set.ResourceID, q.Generation = uuid.NewString(), 1
+	b := HALiveBackup{Binding: q, Owner: HALiveOwner{RequestID: uuid.NewString(), BootID: uuid.NewString(), PID: 77, Ticks: 91},
+		JobID: uuid.NewString(), SeriesID: uuid.NewString(), StoreID: uuid.NewString()}
+	for _, version := range []string{"legacy", "1", "unknown", "lost"} {
+		t.Run(version, func(t *testing.T) {
+			c := receiptHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, err := io.ReadAll(r.Body)
+				if err != nil || r.URL.Path != haLiveBackupEndpoint || strings.Contains(string(data), "Window") {
+					t.Error("probe incompatible with v1", err)
+				}
+				if version == "lost" {
+					return
+				}
+				if version != "legacy" {
+					w.Header().Set("Srv-HA-Read-Window", version)
+				}
+				io.WriteString(w, b.JobID)
+			}))
+			ok, err := c.ProbeHALive(t.Context(), b)
+			if ok != (version == "1") || (err != nil) != (version == "unknown" || version == "lost") {
+				t.Fatal(ok, err)
+			}
+		})
+	}
+}
+
 func TestHALiveBackupRunnerLoss(t *testing.T) {
 	q := haCopyFixture()
 	q.Set.ResourceID, q.Generation = uuid.NewString(), 1

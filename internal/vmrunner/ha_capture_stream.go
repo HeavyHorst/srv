@@ -17,17 +17,31 @@ import (
 	"srv/internal/transfer"
 )
 
+func (b *haBackupIntent) startHAStream(ctx context.Context, journal string, cut haCut) (context.Context, context.CancelFunc, error) {
+	b.Phase, b.Expires = "streaming", cut.ReadUntil
+	if b.Window == nil {
+		b.Expires = cut.Captured.Add(HAStreamTimeout)
+	}
+	if err := atomicColdJSON(journal, b, 0600); err != nil {
+		return nil, nil, err
+	}
+	if transfer.QEMUHAProbe && b.Window != nil {
+		fmt.Printf("HA-WINDOW %s minutes=%d measured_bps=%d\n", b.ManifestID, b.Expires.Sub(cut.Captured)/time.Minute, b.Window.MeasuredBPS)
+	}
+	ctx, stop := context.WithDeadline(ctx, b.Expires)
+	return ctx, stop, nil
+}
+
 func (s *Server) streamHACapture(ctx context.Context, w http.ResponseWriter, b *haBackupIntent, pins []pinnedSnapshot, cut haCut, local func(context.Context, []pinnedSnapshot) error) error {
 	d := b.guard
 	if len(pins) == 0 || len(pins) != len(b.disks) || len(pins) != len(d.set.Sizes) {
 		return errors.New("incomplete HA stream set")
 	}
 	fence := haPoolReservation{b.disks[0].origin.Target, filepath.Join(d.dir, "backup-v1.json"), b.JobID}
-	b.Phase, b.Expires = "streaming", cut.Captured.Add(HAStreamTimeout)
-	if err := atomicColdJSON(fence.Journal, b, 0600); err != nil {
+	ctx, stop, err := b.startHAStream(ctx, fence.Journal, cut)
+	if err != nil {
 		return err
 	}
-	ctx, stop := context.WithDeadline(ctx, b.Expires)
 	defer stop()
 	persisted, lastWrite := b.ReserveBytes, time.Now()
 	check := func(ctx context.Context) error {

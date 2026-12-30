@@ -9,13 +9,161 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
+	"srv/internal/transfer"
 )
+
+func TestHAReadWindow(t *testing.T) {
+	const mib = 1 << 20
+	const tib = 1 << 40
+	for _, tc := range []struct {
+		name                               string
+		bytes, measured, read, write, send int64
+		remote, legacy                     bool
+		minutes                            int64 // zero means refuse before freeze
+	}{
+		{"unknown", tib, 0, 0, 0, 0, false, false, 30},
+		{"unmeasured limit", tib, 0, 256, 0, 0, false, false, 0},
+		{"detached included", tib, 256, 0, 0, 1, false, false, 86},
+		{"read group", tib, 512, 256, 0, 0, true, false, 86},
+		{"directory write", tib, 512, 0, 256, 1, false, false, 86},
+		{"network send", tib, 512, 0, 1, 128, true, false, 0},
+		{"legacy overrun", tib, 256, 0, 0, 0, false, true, 0},
+		{"legacy fits", 1440 * mib, 1, 0, 0, 0, true, true, 30},
+		{"round up", 1440*mib + 512, 1, 0, 0, 0, true, false, 31},
+		{"exact ceiling", 5760 * mib, 1, 0, 0, 0, false, false, 120},
+		{"one more sector", 5760*mib + 512, 1, 0, 0, 0, false, false, 0},
+		{"large quotient", 1 << 62, 1, 0, 0, 0, false, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var group transfer.Group
+			if tc.read > 0 {
+				group.Read = fmt.Sprintf("%dMiB/s", tc.read)
+			}
+			s, err := transfer.New(transfer.Limits{Rates: [4]int64{0, tc.write * mib, tc.send * mib}, Concurrency: 1},
+				map[string]transfer.Group{"data": group}, map[string]string{"fast": "data"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			window, err := PlanHARead(s.Budget.Context(t.Context(), ""), "fast", []int64{mib, tc.bytes - mib}, tc.remote, tc.measured*mib, !tc.legacy)
+			if tc.minutes == 0 {
+				if err == nil || !strings.Contains(err.Error(), "requires at least") {
+					t.Fatal(window, err)
+				}
+			} else if err != nil || (window == nil) != tc.legacy || window != nil && window.Duration != time.Duration(tc.minutes)*time.Minute {
+				t.Fatal(window, err)
+			}
+		})
+	}
+}
+
+func TestHACaptureWindowAdmission(t *testing.T) {
+	d := testDRBD(t, 0)
+	d.h.Data[0].Name, d.h.Data[0].Pool = "owner", "fast"
+	s := NewServer(nil, ServerConfig{JailerBaseDir: d.dir, HA: d.h, HAHost: "owner"})
+	q := haCopyFixture()
+	q.Set.ResourceID, q.Generation = d.set.ResourceID, 1
+	q.Set.Sizes[0], q.Disks[0].Block.SizeBytes = 1<<40, 1<<40
+	b := HALiveBackup{Binding: q, Owner: HALiveOwner{RequestID: uuid.NewString(), BootID: uuid.NewString(), PID: 77, Ticks: 91},
+		JobID: uuid.NewString(), SeriesID: uuid.NewString(), StoreID: uuid.NewString(), ManifestID: uuid.NewString(),
+		Window: &HAReadWindow{MeasuredBPS: 256 << 20, Duration: 86 * time.Minute}}
+	// Stop the admitted request at the first liveBackup lock, before device access.
+	dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ read, want string }{{"256MiB/s", "HA resource busy"}, {"224MiB/s", "HA read window rejected"}} {
+		t.Run(tc.read, func(t *testing.T) {
+			scheduler, err := transfer.New(transfer.Limits{Concurrency: 1}, map[string]transfer.Group{"data": {Read: tc.read}}, map[string]string{"fast": "data"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.transfers = scheduler
+			c := receiptHTTPClient(t, s.Handler())
+			_, err = c.CaptureHA(t.Context(), b, func(context.Context) (func() error, error) {
+				t.Fatal("unexpected freeze")
+				return nil, nil
+			}, func(time.Time, time.Time, io.Reader) error { return errors.New("unexpected consumer") })
+			if !errors.Is(err, ErrBlockRejected) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestHACaptureFailedWindowCut(t *testing.T) {
+	d := testDRBD(t, 0) // No valid DRBD config: inspection after freeze fails.
+	q := haCopyFixture()
+	q.Set.ResourceID, q.Generation = d.set.ResourceID, 1
+	b := HALiveBackup{Binding: q, Owner: HALiveOwner{RequestID: uuid.NewString(), BootID: uuid.NewString(), PID: 77, Ticks: 91},
+		JobID: uuid.NewString(), SeriesID: uuid.NewString(), StoreID: uuid.NewString(), ManifestID: uuid.NewString(),
+		Window: &HAReadWindow{MeasuredBPS: 256 << 20, Duration: 86 * time.Minute}}
+	journal := filepath.Join(d.dir, "backup-v1.json")
+	done := make(chan struct{})
+	var acknowledged bool
+	c := receiptHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		rc := http.NewResponseController(w)
+		dec, enc := json.NewDecoder(r.Body), json.NewEncoder(w)
+		var req haCaptureRequest
+		if rc.EnableFullDuplex() != nil || dec.Decode(&req) != nil || !req.Stream || req.Window == nil {
+			t.Error("missing window request")
+			return
+		}
+		intent := haBackupIntent{HALiveBackup: req.HALiveBackup, guard: &d, Phase: "reserved"}
+		cut := haCut{Manifest: b.ManifestID, JobID: b.JobID, Nonce: req.Nonce}
+		err := withHAPoolFence(d.dir, "vg/thin", journal, &intent, func() error {
+			return captureSet(r.Context(), &intent, nil, &cut, func(step, reply string) error {
+				cut.Step = step
+				if enc.Encode(cut) != nil || rc.Flush() != nil {
+					return errors.New("send failed")
+				}
+				cut.Step = reply
+				var got haCut
+				if dec.Decode(&got) != nil || got != cut {
+					return fmt.Errorf("missing %s", reply)
+				}
+				acknowledged = got.Step == "thawed" && got.Captured.IsZero() && got.ReadUntil.IsZero()
+				return nil
+			}, time.Now().Add(haCutWindow), nil)
+		})
+		if err == nil || !intent.Cleared {
+			t.Error("failed capture not cleared", err)
+		}
+	}))
+	thawed, consumed := false, false
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	at, err := c.CaptureHA(ctx, b, func(context.Context) (func() error, error) {
+		return func() error { thawed = true; return nil }, nil
+	}, func(time.Time, time.Time, io.Reader) error { consumed = true; return nil })
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("capture cleanup timed out", err)
+	}
+	if err == nil || !at.IsZero() || !thawed || !acknowledged || consumed || ctx.Err() != nil {
+		t.Fatal(at, err, thawed, acknowledged, consumed, ctx.Err())
+	}
+	if files := recoveryEvidence(t, journal, haPoolFence(d.dir, "vg/thin")); len(files) != 0 {
+		t.Fatal("retained capture state", files)
+	}
+}
 
 func TestHACapturePrivateCleanup(t *testing.T) {
 	for _, cleanup := range []time.Duration{time.Minute, time.Minute + 2*time.Second} {
@@ -79,8 +227,14 @@ func TestHACaptureStream(t *testing.T) {
 	b := HALiveBackup{Binding: q, Owner: HALiveOwner{RequestID: uuid.NewString(), BootID: uuid.NewString(), PID: 77, Ticks: 91},
 		JobID: uuid.NewString(), SeriesID: uuid.NewString(), StoreID: uuid.NewString(), ManifestID: uuid.NewString()}
 	root, data := strings.Repeat("\n", 512), strings.Repeat("\x00", 1024)
-	for _, mode := range []string{"ok", "short", "wrong-start", "wrong-job", "wrong-nonce", "missing-release", "extra", "unread", "consumer-failure", "final-check"} {
+	for _, mode := range []string{"ok", "extended", "extended-late", "short", "wrong-start", "wrong-job", "wrong-nonce", "missing-release", "extra", "unread", "consumer-failure", "final-check"} {
 		t.Run(mode, func(t *testing.T) {
+			b := b
+			duration := HAStreamTimeout
+			if strings.HasPrefix(mode, "extended") {
+				duration = 86 * time.Minute
+				b.Window = &HAReadWindow{MeasuredBPS: 256 << 20, Duration: duration}
+			}
 			var pins []pinnedSnapshot
 			for _, payload := range []string{root, data} {
 				f, err := os.CreateTemp(t.TempDir(), "pin")
@@ -117,12 +271,18 @@ func TestHACaptureStream(t *testing.T) {
 						return
 					}
 					cut.Step, cut.Captured = "thaw", captured
+					if req.Window != nil {
+						cut.ReadUntil = captured.Add(req.Window.Duration)
+					}
 				}
 				if d.Decode(new(any)) != io.EOF {
 					t.Error("incomplete request")
 					return
 				}
 				cut.Step = "streaming"
+				if mode == "extended-late" {
+					cut.ReadUntil = cut.ReadUntil.Add(time.Second)
+				}
 				if mode == "wrong-start" {
 					cut.JobID = uuid.NewString()
 				}
@@ -153,9 +313,9 @@ func TestHACaptureStream(t *testing.T) {
 			defer cancel()
 			at, err := c.CaptureHA(ctx, b, func(context.Context) (func() error, error) {
 				return func() error { thawed = true; return nil }, nil
-			}, func(at time.Time, r io.Reader) error {
+			}, func(at, until time.Time, r io.Reader) error {
 				consumed = true
-				if !thawed || at != captured {
+				if !thawed || at != captured || until != captured.Add(duration) {
 					t.Fatal("premature or foreign stream", at)
 				}
 				if mode == "unread" {
@@ -170,10 +330,8 @@ func TestHACaptureStream(t *testing.T) {
 				}
 				return err
 			})
-			if err == nil && mode != "ok" {
-				t.Fatal("accepted HA stream:", mode)
-			}
-			if err != nil && mode == "ok" || at.IsZero() != (err != nil) || err == nil && at != captured || consumed != (mode != "wrong-start") || ctx.Err() != nil {
+			wantOK := mode == "ok" || mode == "extended"
+			if (err == nil) != wantOK || at.IsZero() != (err != nil) || err == nil && at != captured || consumed != (mode != "wrong-start" && mode != "extended-late") || ctx.Err() != nil {
 				t.Fatal(at, err, consumed, ctx.Err())
 			}
 		})
@@ -203,6 +361,62 @@ func (w stalledHAWriter) Write(p []byte) (int, error) {
 type haTestPin struct{ *strings.Reader }
 
 func (haTestPin) Close() error { return nil }
+
+type progressingHAWriter struct {
+	stalledHAWriter
+	lastWrite time.Time
+}
+
+func (w *progressingHAWriter) Write(p []byte) (int, error) {
+	if !w.Flushed {
+		return w.ResponseRecorder.Write(p)
+	}
+	select {
+	case <-time.After(45 * time.Second):
+		w.lastWrite = time.Now().UTC()
+		return len(p), nil
+	case <-w.interrupt:
+		return 0, os.ErrDeadlineExceeded
+	}
+}
+
+func TestHACaptureStreamWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		journal := filepath.Join(t.TempDir(), "backup-v1.json")
+		var b haBackupIntent
+		b.Window = &HAReadWindow{MeasuredBPS: 1 << 20, Duration: 31 * time.Minute}
+		captured := time.Now().UTC()
+		cut := haCut{Step: "streaming", Captured: captured, ReadUntil: captured.Add(b.Window.Duration)}
+		time.Sleep(time.Second) // Streaming starts after the cut.
+		ctx, stop, err := b.startHAStream(t.Context(), journal, cut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop()
+		checkJournal := func() {
+			t.Helper()
+			var got haBackupIntent
+			data, err := os.ReadFile(journal)
+			if err != nil || json.Unmarshal(data, &got) != nil || got.Phase != "streaming" || got.Expires != cut.ReadUntil {
+				t.Fatal(got.Phase, got.Expires, err)
+			}
+		}
+		checkJournal()
+		w := &progressingHAWriter{stalledHAWriter: stalledHAWriter{httptest.NewRecorder(), make(chan struct{})}}
+		payload := strings.Repeat("x", 12<<20)
+		pins := []pinnedSnapshot{{file: haTestPin{strings.NewReader(payload)}}}
+		err = writeHAStream(ctx, w, cut, pins, []int64{int64(len(payload))}, "fast", func(ctx context.Context) error {
+			if deadline, _ := ctx.Deadline(); deadline != cut.ReadUntil {
+				return fmt.Errorf("changed stream deadline: %v", deadline)
+			}
+			return nil
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || time.Now().UTC() != cut.ReadUntil || !w.lastWrite.After(captured.Add(HAStreamTimeout)) {
+			t.Fatal(err, time.Now(), w.lastWrite)
+		}
+		checkJournal()
+	})
+}
 
 func TestHACaptureStalledWriter(t *testing.T) {
 	for _, mode := range []string{"danger", "deadline", "stuck-check"} {

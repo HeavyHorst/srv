@@ -17,8 +17,8 @@ import (
 )
 
 type liveHARunner interface {
-	LiveBackup(context.Context, vmrunner.HALiveBackup, func(context.Context) error) error
-	CaptureHA(context.Context, vmrunner.HALiveBackup, func(context.Context) (func() error, error), func(time.Time, io.Reader) error) (time.Time, error)
+	ProbeHALive(context.Context, vmrunner.HALiveBackup) (bool, error)
+	CaptureHA(context.Context, vmrunner.HALiveBackup, func(context.Context) (func() error, error), func(time.Time, time.Time, io.Reader) error) (time.Time, error)
 }
 
 func CheckHAHook(argv []string) error {
@@ -30,7 +30,7 @@ func CheckHAHook(argv []string) error {
 
 // Only the trusted store hook chooses the guest connection and mount paths.
 // The runner starts the optional stream only after a confirmed thaw.
-func CaptureHALive(ctx context.Context, c liveHARunner, b vmrunner.HALiveBackup, mac string, argv []string, consume func(time.Time, io.Reader) error) (time.Time, error) {
+func CaptureHALive(ctx context.Context, c liveHARunner, b vmrunner.HALiveBackup, mac string, argv []string, consume func(time.Time, time.Time, io.Reader) error) (time.Time, error) {
 	if err := CheckHAHook(argv); err != nil {
 		return time.Time{}, err
 	}

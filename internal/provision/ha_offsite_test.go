@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"srv/internal/model"
 	"srv/internal/offsite"
 	"srv/internal/store"
+	"srv/internal/transfer"
 	"srv/internal/vmrunner"
 )
 
@@ -47,20 +49,22 @@ func (r *haStreamRunner) BackupHA(_ context.Context, q vmrunner.HARequest, consu
 type liveBackupRunner struct {
 	*bootReportRunner
 	requests []vmrunner.HALiveBackup
-	capture  func() error
+	capture  func(func(time.Time, time.Time, io.Reader) error) error
 }
 
-func (r *liveBackupRunner) CaptureHA(_ context.Context, b vmrunner.HALiveBackup, _ func(context.Context) (func() error, error), _ func(time.Time, io.Reader) error) (time.Time, error) {
+func (r *liveBackupRunner) CaptureHA(_ context.Context, b vmrunner.HALiveBackup, _ func(context.Context) (func() error, error), consume func(time.Time, time.Time, io.Reader) error) (time.Time, error) {
 	r.requests = append(r.requests, b)
-	return time.Time{}, r.capture()
+	var cut time.Time
+	err := r.capture(func(at, until time.Time, src io.Reader) error {
+		cut = at
+		return consume(at, until, src)
+	})
+	return cut, err
 }
 
-func (r *liveBackupRunner) LiveBackup(ctx context.Context, b vmrunner.HALiveBackup, use func(context.Context) error) error {
+func (r *liveBackupRunner) ProbeHALive(ctx context.Context, b vmrunner.HALiveBackup) (bool, error) {
 	r.requests = append(r.requests, b)
-	if use != nil {
-		return use(ctx)
-	}
-	return nil
+	return true, nil
 }
 
 func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootReportRunner, name string) {
@@ -103,7 +107,7 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 		t.Fatal(err)
 	}
 	stop := errors.New("stop before freeze")
-	r.capture = func() error {
+	r.capture = func(func(time.Time, time.Time, io.Reader) error) error {
 		if _, err := os.Stat(marker); err != nil {
 			t.Fatal("reservation before dump", err)
 		}
@@ -149,9 +153,83 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 		t.Fatal("reservation missing", err)
 	}
 	b := r.requests[1]
+	if b.Window == nil || b.Window.Duration != 30*time.Minute || b.Window.Remote || b.Window.MeasuredBPS != 0 {
+		t.Fatal("wrong initial read window", b.Window)
+	}
 	if b.JobID != opts.JobID || b.StoreID != cfg.StoreID || b.SeriesID != vm.BackupSeries() || b.ManifestID == "" || b.Owner != *h.owner || b.Binding.Generation != h.q.Generation {
 		t.Fatal("lost live backup identity", b)
 	}
+	// A hard read limit cannot count as evidence for a longer first scan.
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	limited, err := transfer.New(transfer.Limits{Rates: [4]int64{transfer.Read: 8192}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.requests = nil
+	if _, err := p.createHAOffsite(limited.Budget.Context(ctx, ""), h, freeze, s, cfg.StoreID, opts); !errors.Is(err, ErrHAReadWindow) || !strings.Contains(err.Error(), "requires at least") || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
+		t.Fatal("insufficient rate reached capture", err)
+	}
+	noDump()
+	// The dump contributes five bytes to the store, but not to the guest rate.
+	cut := time.Now().UTC().Add(-2 * time.Second)
+	r.capture = func(consume func(time.Time, time.Time, io.Reader) error) error {
+		f, err := os.Open("/dev/zero")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		return consume(cut, cut.Add(30*time.Minute), f)
+	}
+	saved, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts)
+	if err != nil || saved.SourceBytes != (28<<20)+5 {
+		t.Fatal(saved, err)
+	}
+	pool := p.cfg.HA.Data[h.q.Set.Source].Pool
+	path := p.haReadSamplePath(cfg.StoreID, pool, false)
+	original, err := os.ReadFile(path)
+	var sample haReadSample
+	if err != nil || json.Unmarshal(original, &sample) != nil || sample.BPS <= 0 || sample.BPS != int64((28<<20)/sample.At.Sub(cut).Seconds()) {
+		t.Fatal("wrong guest throughput", sample, err)
+	}
+	for _, other := range []string{p.haReadSamplePath(cfg.StoreID, pool, true), p.haReadSamplePath(cfg.StoreID, "other", false), p.haReadSamplePath(uuid.NewString(), pool, false)} {
+		if measuredHARead(other) != 0 {
+			t.Fatal("reused unrelated sample", other)
+		}
+	}
+	unchanged := func() {
+		t.Helper()
+		if data, err := os.ReadFile(path); err != nil || string(data) != string(original) {
+			t.Fatal("changed measurement", string(data), err)
+		}
+	}
+	// Stall a real directory PUT, leaving the runner reader idle. Only the
+	// absolute deadline passed to the store can interrupt the transfer grant.
+	var started, blocked atomic.Bool
+	r.capture = func(consume func(time.Time, time.Time, io.Reader) error) error {
+		f, err := os.Open("/dev/urandom")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		started.Store(true)
+		return consume(cut, time.Now().Add(500*time.Millisecond), f)
+	}
+	parent, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stalled := transfer.WithGrant(parent, func(work context.Context, req transfer.Request) error {
+		if req.Direction == transfer.Write && started.Load() {
+			blocked.Store(true)
+			<-work.Done()
+			return work.Err()
+		}
+		return nil
+	}, "stall")
+	if info, err := p.createHAOffsite(stalled, h, freeze, s, cfg.StoreID, opts); err == nil || info.ID != "" || parent.Err() != nil || !blocked.Load() {
+		t.Fatal("stalled upload did not abort before publication", info.ID, err, parent.Err())
+	}
+	unchanged()
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
@@ -175,9 +253,14 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 	}
 	h.policy = opts.PolicyHash
 	r.requests = nil
-	if replay, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts); err != nil || replay.ID != first.ID || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
+	tooSlow, err := transfer.New(transfer.Limits{Rates: [4]int64{transfer.Read: 1024}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replay, err := p.createHAOffsite(tooSlow.Budget.Context(ctx, ""), h, freeze, s, cfg.StoreID, opts); err != nil || replay.ID != first.ID || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
 		t.Fatal("live slot replay", replay, err)
 	}
+	unchanged()
 	noDump()
 	r.requests = nil
 	conflict := opts
@@ -209,8 +292,28 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts); err == nil || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
 		t.Fatal("stale start reached reservation", err)
 	}
-	if rows, err := s.List(ctx, name); err != nil || len(rows) != 1 || rows[0].ID != first.ID {
+	if rows, err := s.List(ctx, name); err != nil || len(rows) != 2 || rows[0].ID != first.ID || rows[1].ID != saved.ID {
 		t.Fatal("published reservation", rows, err)
+	}
+}
+
+func TestHAReadSampleAge(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample.json")
+	for _, tc := range []struct {
+		age  time.Duration
+		want int64
+	}{
+		{7*24*time.Hour - time.Minute, 1234}, {7*24*time.Hour + time.Minute, 0}, {-time.Minute, 0},
+	} {
+		if err := publishVolumeJSON(path, path, ".sample-", haReadSample{At: time.Now().Add(-tc.age), BPS: 1234}); err != nil {
+			t.Fatal(err)
+		}
+		if got := measuredHARead(path); got != tc.want {
+			t.Fatal(tc.age, got)
+		}
+	}
+	if err := os.WriteFile(path, []byte(`{"BPS":1234`), 0600); err != nil || measuredHARead(path) != 0 {
+		t.Fatal("invalid sample", err)
 	}
 }
 

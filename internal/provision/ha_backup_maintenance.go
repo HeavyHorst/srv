@@ -28,7 +28,10 @@ func (p *Provisioner) CheckHABackupMaintenance(ctx context.Context, expected mod
 	}
 	probe := vmrunner.HALiveBackup{Binding: h.q, Owner: *h.owner, JobID: uuid.NewString(), SeriesID: h.inst.BackupSeries(), StoreID: storeID, PolicyHash: hash}
 	r, ok := p.vmRunner.(liveHARunner)
-	if !ok || r.LiveBackup(ctx, probe, nil) != nil {
+	if !ok {
+		return errors.New("runner lacks HA live backup support")
+	}
+	if _, err := r.ProbeHALive(ctx, probe); err != nil {
 		return errors.New("runner cannot confirm synchronized live HA owner")
 	}
 	return nil

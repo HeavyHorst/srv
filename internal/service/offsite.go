@@ -546,6 +546,9 @@ func (a *App) applyRestoredVolumeTargets(ctx context.Context, inst model.Instanc
 }
 
 func (r *backupResult) created(info offsite.Info, err error) error {
+	if errors.Is(err, provision.ErrHAReadWindow) {
+		r.blocked = "read_window_insufficient"
+	}
 	if blocked, ok := err.(provision.OffsiteBlocked); ok {
 		return blocked
 	}

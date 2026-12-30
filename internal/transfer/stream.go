@@ -133,16 +133,25 @@ type meter struct {
 	until             time.Time
 }
 
+// Rate returns the configured host/group ceiling, not measured throughput.
+func Rate(ctx context.Context, d Direction, pool string) int64 {
+	return current(ctx).rate(d, pool)
+}
+
+func (b Budget) rate(d Direction, pool string) int64 {
+	rates, ok := b.Rates[pool]
+	if !ok {
+		rates = b.Rates[""]
+	}
+	return rates[d]
+}
+
 func newMeter(ctx context.Context, d Direction, pool string) *meter {
 	j := current(ctx)
 	if d == Read || d == Write {
 		j.cap = nil
 	}
-	rates, ok := j.Rates[pool]
-	if !ok {
-		rates = j.Rates[""]
-	}
-	n := rates[d]
+	n := j.rate(d, pool)
 	if j.Rates != nil && n == 0 {
 		j.Acquire = nil
 	}

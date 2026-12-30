@@ -1723,6 +1723,8 @@ def run(base, guest, args, archive, *, bench=None):
             action(host, 'ha-live-store ' + store_id)
             action(host, 'ha-live-policy')
 
+        previous_scan = {}
+
         def live_slot(host, slot, hooks=1, *, advance=False):
             action(host, 'ha-live-before ' + identities['alpha'][2].split('/')[0])
             if transport == 'directory':
@@ -1737,13 +1739,33 @@ def run(base, guest, args, archive, *, bench=None):
                 action(host, 'ha-reserve-end')
                 lines = logs[host].read_text(errors='replace').splitlines()
                 trace = [line for line in lines if line.startswith('HA-') and f' {result} ' in line]
-                for event in ('HA-THAW', 'HA-CLEANUP', 'HA-RELEASED', 'HA-PUBLISHED'):
+                for event in ('HA-THAW', 'HA-WINDOW', 'HA-CLEANUP', 'HA-RELEASED', 'HA-PUBLISHED'):
                     require(sum(line.startswith(event+' ') for line in trace) == 1, (event, trace))
+                # The returning owner reuses its own confirmed full scan after
+                # restart. Neither a replay nor the switch trains the other host.
+                window = next(line for line in trace if line.startswith('HA-WINDOW '))
+                match = re.fullmatch(rf'HA-WINDOW {result} minutes=30 measured_bps=(\d+)', window)
+                require(match, trace)
+                rate = int(match[1])
+                if host in previous_scan:
+                    size, micros = previous_scan[host]
+                    # The publication trace truncates sub-microsecond precision.
+                    require(size * 1000000 // (micros + 1) <= rate <= size * 1000000 // micros,
+                            (window, size, micros))
+                else:
+                    require(rate == 0, window)
                 reads = [line for line in trace if line.startswith('HA-READ ')]
                 chunks = [line for line in trace if line.startswith('HA-CHUNKS ')]
                 require(len(reads) == len(chunks) >= 2, trace)
+                logical = 0
                 for line in reads:
-                    require(re.search(r'logical=([1-9]\d*) read=\1 sent=\1 ', line), line)
+                    disk = re.search(r'logical=([1-9]\d*) read=\1 sent=\1 ', line)
+                    require(disk, line)
+                    logical += int(disk[1])
+                published = next(line for line in trace if line.startswith('HA-PUBLISHED '))
+                micros = int(re.search(r'since_cut_us=(\d+)', published)[1])
+                require(micros >= 1000000, published)
+                previous_scan[host] = logical, micros
                 print(*trace, sep='\n', flush=True)
             action(host, f'ha-policy-hooks {hooks}')
             action(host, f'ha-live-clean {resources["alpha"]} {ledgers["alpha"][-1]}')

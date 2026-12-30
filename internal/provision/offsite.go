@@ -173,6 +173,8 @@ func offsiteKey(inst model.Instance, id string) string {
 // a local lifecycle fence from a potentially sensitive remote error.
 type OffsiteBlocked struct{ error }
 
+func (e OffsiteBlocked) Unwrap() error { return e.error }
+
 func (p *Provisioner) ResolveHAPublication(ctx context.Context, inst model.Instance, s *offsite.Store, storeID string) error {
 	// Disabling HA does not change the series or resolve an ambiguous PUT.
 	if storeID != "" {

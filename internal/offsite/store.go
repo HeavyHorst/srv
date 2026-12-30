@@ -44,6 +44,11 @@ type Store struct {
 	dump       []string
 }
 
+func (s *Store) Remote() bool {
+	_, local := s.objects.(*directoryObjects)
+	return !local
+}
+
 type Info struct {
 	ID            string    `json:"id"`
 	Name          string    `json:"name"`
@@ -76,14 +81,16 @@ type CreateOptions struct {
 	CheckStore           func(string) error `json:"-"`
 }
 
-// LivePublication requires both callbacks and a pinned store in CreateFullSeries.
-// Slot replays skip both. BeforePublish runs under the store lock.
+// LivePublication requires CapturedAt, BeforePublish and a pinned store.
+// All callbacks run under the store lock. Slot replays skip them.
 type LivePublication struct {
+	BeforeDump func() error
 	CapturedAt func() time.Time
 	// Record persists the digest of the final (possibly encrypted) envelope
 	// before the last owner and policy checks.
 	Record        func(Info, string) error
 	BeforePublish func(context.Context, Info) error
+	Confirmed     func(time.Time)
 	uncertain     []byte // exact envelope for one read-only reconciliation
 }
 
@@ -509,6 +516,15 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 		return Info{}, errors.New("invalid backup series or slot")
 	}
 	var committed Info
+	confirmed := func() {
+		at := time.Now().UTC()
+		if opts.Live.Confirmed != nil {
+			opts.Live.Confirmed(at)
+		}
+		if transfer.QEMUHAProbe {
+			fmt.Printf("HA-PUBLISHED %s since_cut_us=%d stream=%d uploaded=%d\n", committed.ID, at.Sub(committed.CreatedAt).Microseconds(), committed.SourceBytes, committed.UploadedBytes)
+		}
+	}
 	err := s.locked(ctx, true, func() error {
 		if opts.CheckStore != nil {
 			id := s.storeID
@@ -539,6 +555,11 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 			}
 			if incremental && len(history) > 0 {
 				latest = history[0]
+			}
+		}
+		if opts.Live != nil && opts.Live.BeforeDump != nil {
+			if err := opts.Live.BeforeDump(); err != nil {
+				return err
 			}
 		}
 		m := manifest{
@@ -608,24 +629,27 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 			}
 		}
 		err = s.publishManifest(ctx, m, opts.Live)
-		if transfer.QEMUHAProbe && opts.Live != nil && err == nil {
-			fmt.Printf("HA-PUBLISHED %s since_cut_us=%d stream=%d uploaded=%d\n", m.ID, time.Since(m.CreatedAt).Microseconds(), m.SourceBytes, m.UploadedBytes)
-		}
 		if err == nil || errors.Is(err, ErrPublishUnknown) {
 			committed = m.Info
+		}
+		if err == nil && opts.Live != nil {
+			confirmed()
 		}
 		return err
 	})
 	// A broken SSH session loses both the response and its lock. Only a
 	// fresh lock on the same store can confirm the write. Never resend it.
 	if _, ssh := s.objects.(*sshObjects); ssh && errors.Is(err, ErrPublishUnknown) && ctx.Err() == nil {
-		confirmed := false
+		reconciled := false
 		checkErr := s.locked(ctx, false, func() error {
 			e := s.confirmManifest(ctx, manifestKey(committed.ID), opts.Live.uncertain, true)
-			confirmed = e == nil
+			if e == nil {
+				reconciled = true
+				confirmed()
+			}
 			return e
 		})
-		if confirmed {
+		if reconciled {
 			return committed, checkErr
 		}
 		err = errors.Join(err, checkErr)

@@ -115,7 +115,13 @@ exec ssh -T -o BatchMode=yes mysql01-freeze /usr/local/bin/srv-backup-freeze --h
 
 Run `ssh srv backup create mysql01 --store remote --freeze --wait` on the healthy Primary. List attached disks in guest order. srv includes detached volumes in the backup without asking the guest to freeze them. Both replicas must be current and the witness connected. Use the same srv and runner build and the HA-aware guest helper. A legacy hook cannot authorize this operation.
 
-The guest resumes writes before the upload. Allow enough pool space for a complete rewrite and enough bandwidth to read all disks within 30 minutes. Deduplication still applies. The backup timestamp records the disk cut. If publication is unconfirmed, keep the reported ID and follow the [HA recovery procedure](drbd-ha.md#ausfall-und-abbruchmatrix) before retrying.
+The guest resumes writes before the upload. Allow enough pool space for a complete rewrite. Deduplication saves uploads, but srv still reads every guest disk. The backup timestamp marks the disk cut, when the read deadline starts. If publication is unconfirmed, keep the reported ID and follow the [HA recovery procedure](drbd-ha.md#ausfall-und-abbruchmatrix) before retrying.
+
+Plan for a **30-minute first scan** on each host. After a confirmed scan lasting at least one second, srv remembers the logical bytes per second from cut through publication for seven days. The sample applies to the same host, pool, store UUID and destination type (local or remote). A new owner cannot use the previous owner's sample.
+
+With a recent sample and a compatible runner, srv allows 30 to 120 minutes. It uses the slowest of the measured rate, the pool read limit and the destination limit (directory writes or SSH/S3 sends), adds 25% to the estimated time and rounds up to whole minutes. Without a sample or with an older runner, the window stays at 30 minutes. Progress never extends it.
+
+If a known limit or measurement rules out completion, srv reports the required rate before running `dump_command` or freezing the guest. The scheduler waits five minutes before retrying the same blocked slot under unchanged conditions. An already published slot needs no new scan. To establish a first measurement for a large guest, back up a smaller HA guest on the same host and pool to the same store.
 
 For scheduled live backups, configure `"freeze": true` and the same `--ha-v1` hook on both data hosts **before enabling HA**. Changing an existing policy or its hook changes the binding and can prevent a switch. Test the manual command first. A stopped owner can confirm an existing live slot, but cannot fill a new one. For a manual backup while stopped, omit `--freeze`. Policies without freeze still require a stopped owner for a new capture. The scheduler never starts or stops a guest.
 

@@ -278,6 +278,14 @@ func TestOffsiteForegroundShutdown(t *testing.T) {
 	})
 }
 
+func TestOffsiteReadWindowBackoff(t *testing.T) {
+	r := backupResult{Action: "create"}
+	r.finish(r.created(offsite.Info{}, errors.Join(provision.ErrHAReadWindow, offsite.ErrUnlock, errors.New("secret-url"))))
+	if r.blocked != "read_window_insufficient" || !strings.Contains(r.Error, "store lock") || strings.Contains(r.Error, "secret-url") {
+		t.Fatal(r)
+	}
+}
+
 func TestOffsiteThawWarning(t *testing.T) {
 	for _, lockErr := range []error{nil, offsite.ErrUnlock} {
 		r := backupResult{Action: "create"}

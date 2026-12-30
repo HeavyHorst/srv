@@ -628,7 +628,7 @@ func reverseRound(t *testing.T, c *vmrunner.Client, b vmrunner.HALiveBackup, mac
 	} else {
 		b.ManifestID = uuid.NewString()
 		for {
-			at, err := provision.CaptureHALive(ctx, c, b, mac, hook, func(_ time.Time, stream io.Reader) error {
+			at, err := provision.CaptureHALive(ctx, c, b, mac, hook, func(_, _ time.Time, stream io.Reader) error {
 				// CaptureHA authorizes this callback only after the THAWED receipt.
 				return consume(stream)
 			})
@@ -714,9 +714,9 @@ exec /sbin/%s "$@"
 			t.Fatal(err)
 		}
 		b.ManifestID = uuid.NewString()
-		var consume func(time.Time, io.Reader) error
+		var consume func(time.Time, time.Time, io.Reader) error
 		if cut == "streaming" {
-			consume = func(_ time.Time, stream io.Reader) error {
+			consume = func(_, _ time.Time, stream io.Reader) error {
 				if _, err := io.CopyN(io.Discard, stream, 4096); err != nil {
 					t.Fatal(err)
 				}

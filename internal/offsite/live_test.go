@@ -19,6 +19,8 @@ import (
 
 	gssh "github.com/gliderlabs/ssh"
 	"github.com/google/uuid"
+
+	"srv/internal/transfer"
 )
 
 func liveStore(t *testing.T) *Store {
@@ -104,8 +106,15 @@ func TestLiveManifestResponse(t *testing.T) {
 			at := time.Now().Add(-time.Minute).UTC()
 			var allocated string
 			var approved Info
+			var confirmed time.Time
 			opts := CreateOptions{SeriesID: uuid.NewString(), Slot: tc.slot, PolicyHash: "daily", Incremental: true, ImageMode: "delta"}
 			opts.Live = &LivePublication{
+				Confirmed: func(when time.Time) {
+					if d.lock == nil || !confirmed.IsZero() || d.writes != 1 || !when.After(at) {
+						t.Fatal("late or duplicate confirmation", when)
+					}
+					confirmed = when
+				},
 				CapturedAt: func() time.Time {
 					if allocated == "" || approved.ID != "" {
 						t.Fatal("unexpected capture time request")
@@ -124,7 +133,7 @@ func TestLiveManifestResponse(t *testing.T) {
 				allocated = i.ID
 				return liveDisk(i, save)
 			})
-			if i != approved || i.ID == "" || d.writes != 1 {
+			if i != approved || i.ID == "" || d.writes != 1 || confirmed.IsZero() != tc.wrongPolicy {
 				t.Fatal(i, approved, d.writes, err)
 			}
 			if tc.wrongPolicy {
@@ -205,17 +214,109 @@ func TestLiveSSHManifestReconnect(t *testing.T) {
 					sess.Exit(1)
 				}
 			})
-			opts := CreateOptions{Live: &LivePublication{CapturedAt: time.Now, BeforePublish: func(context.Context, Info) error { return nil }}}
+			var confirmed time.Time
+			opts := CreateOptions{Live: &LivePublication{CapturedAt: time.Now, BeforePublish: func(context.Context, Info) error { return nil },
+				Confirmed: func(at time.Time) { confirmed = at }}}
 			i, err := s.CreateFullSeries(ctx, "vm", s.storeID, opts, liveDisk)
-			if sessions.Load() != 2 || i.ID == "" || role == "append" && err != nil || role == "read" && !errors.Is(err, ErrPublishUnknown) {
+			if sessions.Load() != 2 || i.ID == "" || confirmed.IsZero() != (role == "read") || role == "append" && err != nil || role == "read" && !errors.Is(err, ErrPublishUnknown) {
 				t.Fatal(sessions.Load(), i, err)
 			}
 		})
 	}
 }
 
+func checkLivePutDeadline(t *testing.T, s, local *Store) error {
+	t.Helper()
+	if !s.Remote() || local.Remote() {
+		t.Fatalf("remote classification: %T=%t, directory=%t", s.objects, s.Remote(), local.Remote())
+	}
+	// The encrypted chunk exceeds the initial send burst. It must obtain
+	// more credit before the server can receive the complete PUT.
+	scheduler, err := transfer.New(transfer.Limits{Rates: [4]int64{transfer.Send: 400}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent atomic.Int64
+	budget := scheduler.Budget
+	start := time.Now()
+	budget.Acquire = func(ctx context.Context, r transfer.Request) (time.Time, error) {
+		issued, err := scheduler.Acquire(ctx, r)
+		if err == nil && r.Direction == transfer.Send {
+			if n := sent.Add(int64(r.Bytes)); n > 40+issued.Sub(start).Nanoseconds()*400/int64(time.Second) {
+				t.Errorf("granted %d bytes after %s at 400 B/s", n, issued.Sub(start))
+			}
+		}
+		return issued, err
+	}
+	ctx, cancel := context.WithTimeout(budget.Context(t.Context(), "live"), 500*time.Millisecond)
+	defer cancel()
+	opts := CreateOptions{Live: &LivePublication{CapturedAt: time.Now, BeforePublish: func(context.Context, Info) error {
+		t.Error("reached publication gate after stalled PUT")
+		return nil
+	}}}
+	i, err := s.CreateFullSeries(ctx, "vm", s.storeID, opts, liveDisk)
+	if sent.Load() <= 40 || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrPublishUnknown) || i.ID != "" {
+		t.Fatalf("send bytes=%d, generation=%q, err=%v", sent.Load(), i.ID, err)
+	}
+	if ids, err := local.manifestIDs(t.Context()); err != nil || len(ids) != 0 {
+		t.Fatal(ids, err)
+	}
+	return err
+}
+
+func TestLiveSSHPutDeadline(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Directory: dir, EncryptionKey: base64.StdEncoding.EncodeToString(make([]byte, 32))}
+	local, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.StoreID, err = local.Initialize(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	s.objects = testSSHClient(t, func(sess gssh.Session) {
+		defer close(done)
+		var requests bytes.Buffer
+		blocked := false
+		ctx := transfer.WithGrant(sess.Context(), func(ctx context.Context, r transfer.Request) error {
+			if r.Direction == transfer.Write {
+				blocked = true
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(3 * time.Second):
+					t.Error("SSH PUT outlived deadline")
+				}
+			}
+			return nil
+		}, "vault")
+		serveSSH(ctx, "vault", dir, "append", sess.RawCommand(), io.TeeReader(sess, &requests), sess)
+		if !blocked || !strings.Contains(requests.String(), "\nput chunks/") {
+			t.Error("no blocked SSH chunk PUT")
+		}
+	})
+	checkLivePutDeadline(t, s, local)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("SSH session still active")
+	}
+	if _, err := local.List(t.Context(), "vm"); err != nil {
+		t.Fatal("SSH directory lock not released", err)
+	}
+}
+
 func TestLiveS3ManifestResponse(t *testing.T) {
-	for _, outcome := range []string{"visible", "missing"} {
+	for _, outcome := range []string{"visible", "missing", "chunk deadline"} {
 		t.Run(outcome, func(t *testing.T) {
 			ctx := t.Context()
 			key := base64.StdEncoding.EncodeToString(make([]byte, 32))
@@ -229,8 +330,14 @@ func TestLiveS3ManifestResponse(t *testing.T) {
 			}
 			var locked atomic.Bool
 			var writes, reads atomic.Int32
+			canceled := make(chan struct{}, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				k := strings.TrimPrefix(r.URL.Path, "/bucket/")
+				if k == lockKey && r.Method == "DELETE" {
+					locked.Store(false)
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
 				if k == lockKey && r.Method == "PUT" {
 					if locked.Swap(true) {
 						w.WriteHeader(412)
@@ -246,6 +353,16 @@ func TestLiveS3ManifestResponse(t *testing.T) {
 						src = httputil.NewChunkedReader(src)
 					}
 					b, err := io.ReadAll(src)
+					if outcome == "chunk deadline" && strings.HasPrefix(k, "chunks/") && err == nil {
+						io.Copy(io.Discard, r.Body)
+						select {
+						case <-r.Context().Done():
+							canceled <- struct{}{}
+						case <-time.After(3 * time.Second):
+							t.Error("S3 PUT outlived deadline")
+						}
+						return
+					}
 					if err == nil && (!manifest || outcome == "visible") {
 						err = local.Put(ctx, k, b)
 					}
@@ -280,6 +397,18 @@ func TestLiveS3ManifestResponse(t *testing.T) {
 			s, err := Open(Config{Endpoint: server.URL, Region: "us-east-1", Bucket: "bucket", AccessKey: "access", SecretKey: "secret", EncryptionKey: key, StoreID: id})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if outcome == "chunk deadline" {
+				err := checkLivePutDeadline(t, s, local)
+				select {
+				case <-canceled:
+				case <-time.After(time.Second):
+					t.Fatal("S3 chunk PUT not canceled")
+				}
+				if writes.Load() != 0 || !locked.Load() || !errors.Is(err, ErrUnlock) || !strings.Contains(err.Error(), "manual recovery") {
+					t.Fatal("expected no publication and retained S3 lock", writes.Load(), locked.Load(), err)
+				}
+				return
 			}
 			opts := CreateOptions{Live: &LivePublication{CapturedAt: time.Now, BeforePublish: func(context.Context, Info) error { return nil }}}
 			i, err := s.CreateFullSeries(ctx, "vm", id, opts, liveDisk)

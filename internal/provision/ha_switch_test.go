@@ -44,6 +44,12 @@ func testHAMaterialize(t *testing.T, stage string) {
 		t.Fatal(err)
 	}
 	guest := provisionTestInstance(cfg, "demo", model.StateStopped, time.Now())
+	// The normal takeover streams the complete fixture into a live backup.
+	unit := int64(1 << 30)
+	if stage == "normal" {
+		unit = 4 << 20
+		guest.RootFSSizeBytes = 4 * unit
+	}
 	cfg.BaseKernelPath, cfg.BaseInitrdPath = guest.KernelPath, guest.InitrdPath
 	templateTestBootFiles(t, guest)
 	runner := &bootReportRunner{serial: guest.SerialLogPath, report: true}
@@ -66,8 +72,8 @@ func testHAMaterialize(t *testing.T, stage string) {
 	}
 	disks := []vmrunner.HADisk{
 		{ID: vmrunner.RootClaimID(c.ID), Attached: true, Block: vmrunner.BlockVolume{SizeBytes: c.RootBytes}},
-		{ID: "archive", Block: vmrunner.BlockVolume{SizeBytes: 1 << 30}},
-		{ID: "db", Attached: true, Block: vmrunner.BlockVolume{SizeBytes: 2 << 30}},
+		{ID: "archive", Block: vmrunner.BlockVolume{SizeBytes: unit}},
+		{ID: "db", Attached: true, Block: vmrunner.BlockVolume{SizeBytes: 2 * unit}},
 	}
 	payload, err := json.Marshal(haEnvelope{Config: data, Request: vmrunner.HARequest{Disks: disks}})
 	if err != nil {

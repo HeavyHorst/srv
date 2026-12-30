@@ -107,13 +107,14 @@ func TestLiveManifestResponse(t *testing.T) {
 			var allocated string
 			var approved Info
 			var confirmed time.Time
+			var indexes map[string]string
 			opts := CreateOptions{SeriesID: uuid.NewString(), Slot: tc.slot, PolicyHash: "daily", Incremental: true, ImageMode: "delta"}
 			opts.Live = &LivePublication{
-				Confirmed: func(when time.Time) {
+				Confirmed: func(when time.Time, hashes map[string]string) {
 					if d.lock == nil || !confirmed.IsZero() || d.writes != 1 || !when.After(at) {
 						t.Fatal("late or duplicate confirmation", when)
 					}
-					confirmed = when
+					confirmed, indexes = when, hashes
 				},
 				CapturedAt: func() time.Time {
 					if allocated == "" || approved.ID != "" {
@@ -148,6 +149,9 @@ func TestLiveManifestResponse(t *testing.T) {
 			m, err := s.read(t.Context(), i.ID)
 			if err != nil || m.Info != approved || m.Version != 1 {
 				t.Fatal(m, err)
+			}
+			if len(indexes) != 1 || indexes["rootfs"] != m.Disks["rootfs"].IndexHash {
+				t.Fatal("wrong confirmed index", indexes)
 			}
 			if tc.slot != 0 {
 				replay, err := s.CreateFullSeries(t.Context(), "vm", s.storeID, opts, nil)
@@ -216,7 +220,12 @@ func TestLiveSSHManifestReconnect(t *testing.T) {
 			})
 			var confirmed time.Time
 			opts := CreateOptions{Live: &LivePublication{CapturedAt: time.Now, BeforePublish: func(context.Context, Info) error { return nil },
-				Confirmed: func(at time.Time) { confirmed = at }}}
+				Confirmed: func(at time.Time, hashes map[string]string) {
+					if !digestPattern.MatchString(hashes["rootfs"]) {
+						t.Fatal("missing reconciled index", hashes)
+					}
+					confirmed = at
+				}}}
 			i, err := s.CreateFullSeries(ctx, "vm", s.storeID, opts, liveDisk)
 			if sessions.Load() != 2 || i.ID == "" || confirmed.IsZero() != (role == "read") || role == "append" && err != nil || role == "read" && !errors.Is(err, ErrPublishUnknown) {
 				t.Fatal(sessions.Load(), i, err)

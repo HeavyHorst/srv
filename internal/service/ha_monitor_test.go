@@ -54,6 +54,9 @@ func TestHAHealth(t *testing.T) {
 	proof.BackupBlocked = true
 	read(0, "backup_recovery")
 	proof.BackupBlocked = false
+	proof.ReferenceUnknown = true
+	read(0, "inventory_unavailable")
+	proof.ReferenceUnknown = false
 	standby := op
 	standby.Source, standby.Target = "a", "b"
 	standby.Payload = `{"request":{"operation_id":"previous","set":{"source":0,"resource_id":"r","sizes":[1,2]}}}`

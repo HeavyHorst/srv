@@ -117,6 +117,8 @@ Run `ssh srv backup create mysql01 --store remote --freeze --wait` on the health
 
 The guest resumes writes before the upload. Allow enough pool space for a complete rewrite. Deduplication saves uploads, but srv still reads every guest disk. The backup timestamp marks the disk cut, when the read deadline starts. If publication is unconfirmed, keep the reported ID and follow the [HA recovery procedure](drbd-ha.md#ausfall-und-abbruchmatrix) before retrying.
 
+On Thin, the Primary can keep one inactive, read-only snapshot per disk across all stores. It consumes pool space as the guest overwrites data. Set `"incremental": false` on the store to skip retention on the next live capture. Thick keeps no reference. The runner can discard references under pool pressure or before a switch. Restores never need them. Do not activate, retag or delete these LVs manually: an unexpected descendant or identity change blocks HA operations.
+
 Plan for a **30-minute first scan** on each host. After a confirmed scan lasting at least one second, srv remembers the logical bytes per second from cut through publication for seven days. The sample applies to the same host, pool, store UUID and destination type (local or remote). A new owner cannot use the previous owner's sample.
 
 With a recent sample and a compatible runner, srv allows 30 to 120 minutes. It uses the slowest of the measured rate, the pool read limit and the destination limit (directory writes or SSH/S3 sends), adds 25% to the estimated time and rounds up to whole minutes. Without a sample or with an older runner, the window stays at 30 minutes. Progress never extends it.
@@ -152,7 +154,7 @@ Wait for the command to succeed before importing the dump. A failed check can le
 
 ## Choose how to back up Btrfs images
 
-With a configured `store_id`, srv defaults to incremental reads for Btrfs and Thin. Without it, srv reads all disks in full. Upgrade the runner, backend and recovery tools on every participating host first. Test a restore before changing retention.
+For non-HA guests with a configured `store_id`, srv defaults to incremental reads for Btrfs and Thin. Without it, srv reads all disks in full. HA guests still use full reads. Upgrade the runner, backend and recovery tools on every participating host first. Test a restore before changing retention.
 
 | `image_mode` | What srv reads | What the store keeps |
 | --- | --- | --- |

@@ -46,6 +46,7 @@ type HAReceipt struct {
 	Source             int       `json:"source"`
 	FenceOK            bool      `json:"fence_ok"`
 	BackupBlocked      bool      `json:"backup_blocked,omitempty"`
+	ReferenceUnknown   bool      `json:"reference_unknown,omitempty"`
 	BackupPhase        string    `json:"backup_phase,omitempty"`
 	BackupStarted      time.Time `json:"backup_started,omitzero"`
 	BackupReserveBytes int64     `json:"backup_reserve_bytes,omitempty"`
@@ -167,20 +168,21 @@ func (s *Server) handleHAInventory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	inv.WitnessFirst = true
-	inv.Receipts = s.observeHAReceipts(inv.Resources)
+	inv.Receipts = s.observeHAReceipts(r.Context(), inv.Resources)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(inv)
 }
 
 // Journals are replaced atomically. Never wait for an apply lock: DRBD,
 // journal and fence observations may legitimately describe different moments.
-func (s *Server) observeHAReceipts(resources []HAResource) map[string]HAReceipt {
+func (s *Server) observeHAReceipts(ctx context.Context, resources []HAResource) map[string]HAReceipt {
 	node, err := s.haNode()
 	if err != nil || node == 2 {
 		return nil
 	}
 	boot, bootErr := hostBootID()
 	receipts := make(map[string]HAReceipt)
+	var refs []string
 	for _, resource := range resources {
 		id := resource.ManagedID()
 		if id == "" {
@@ -199,10 +201,68 @@ func (s *Server) observeHAReceipts(resources []HAResource) map[string]HAReceipt 
 			FenceOK: s.matchHAFence(q) == nil, Topology: q.Set.Topology,
 		}
 		obs.BackupBlocked = s.backupBlocked(dir, &obs)
+		if !obs.BackupBlocked && obs.BackupPhase == "" {
+			if _, err := os.Lstat(filepath.Join(dir, haReferenceFile)); !errors.Is(err, os.ErrNotExist) {
+				refs = append(refs, id)
+				obs.ReferenceUnknown = true
+			}
+		}
 		obs.BackupCleanup = obs.BackupBlocked || obs.BackupPhase == "cleanup_pending"
 		receipts[id] = obs
 	}
+	if len(refs) != 0 {
+		s.observeHAReferences(ctx, s.config.HA.Data[node].Pool, refs, receipts)
+	}
 	return receipts
+}
+
+// All local HA resources share a pool. Take one read-only observation under
+// a single budget. Contention or a failed report is not proof of corruption.
+func (s *Server) observeHAReferences(ctx context.Context, pool string, ids []string, receipts map[string]HAReceipt) {
+	ctx, cancel := context.WithTimeout(haProbeContext(ctx), 2*time.Second)
+	defer cancel()
+	_ = s.haRecoveryRegistry.withLock(ctx, unix.LOCK_SH|unix.LOCK_NB, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+		target, err := p.target(BlockVolume{Storage: pool})
+		if err != nil {
+			return err
+		}
+		vg, _, _ := strings.Cut(target, "/")
+		volumes, err := haVGInventory(ctx, vg, "")
+		if err != nil {
+			return err
+		}
+		maps, err := haMapperReport(ctx)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			dir := filepath.Join(s.haRoot(), id)
+			r, err := readHARecord(dir)
+			if err != nil {
+				continue
+			}
+			ref, err := s.readHAReference(dir, r)
+			if err == nil && ref != nil && !ref.Removing {
+				var disks []haCaptureDisk
+				disks, err = ref.Backup.bindReplicas(p, claims, pool, r.LVs)
+				if err == nil {
+					err = ref.Backup.inspectSnapshotReport(ctx, disks, claims, ref, "", volumes, maps)
+				}
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			obs := receipts[id]
+			obs.ReferenceUnknown = false
+			obs.BackupBlocked = err != nil || ref != nil && ref.Removing
+			obs.BackupCleanup = obs.BackupBlocked
+			receipts[id] = obs
+		}
+		return nil
+	})
 }
 
 func haCapacity(ctx context.Context, target string) (int64, int64, error) {

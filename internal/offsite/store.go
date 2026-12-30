@@ -90,8 +90,9 @@ type LivePublication struct {
 	// before the last owner and policy checks.
 	Record        func(Info, string) error
 	BeforePublish func(context.Context, Info) error
-	Confirmed     func(time.Time)
-	uncertain     []byte // exact envelope for one read-only reconciliation
+	// Confirmed receives guest disk index hashes keyed by manifest disk name.
+	Confirmed func(time.Time, map[string]string)
+	uncertain []byte // exact envelope for one read-only reconciliation
 }
 
 type manifest struct {
@@ -516,10 +517,17 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 		return Info{}, errors.New("invalid backup series or slot")
 	}
 	var committed Info
+	var committedDisks map[string]disk
 	confirmed := func() {
 		at := time.Now().UTC()
 		if opts.Live.Confirmed != nil {
-			opts.Live.Confirmed(at)
+			hashes := make(map[string]string, len(committedDisks))
+			for key, d := range committedDisks {
+				if key != "dump" {
+					hashes[key] = d.IndexHash
+				}
+			}
+			opts.Live.Confirmed(at, hashes)
 		}
 		if transfer.QEMUHAProbe {
 			fmt.Printf("HA-PUBLISHED %s since_cut_us=%d stream=%d uploaded=%d\n", committed.ID, at.Sub(committed.CreatedAt).Microseconds(), committed.SourceBytes, committed.UploadedBytes)
@@ -630,7 +638,7 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 		}
 		err = s.publishManifest(ctx, m, opts.Live)
 		if err == nil || errors.Is(err, ErrPublishUnknown) {
-			committed = m.Info
+			committed, committedDisks = m.Info, m.Disks
 		}
 		if err == nil && opts.Live != nil {
 			confirmed()

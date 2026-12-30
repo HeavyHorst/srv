@@ -49,6 +49,7 @@ type HALiveBackup struct {
 	JobID, SeriesID, StoreID, PolicyHash, ManifestID string
 	Slot                                             int64
 	Window                                           *HAReadWindow `json:",omitempty"`
+	RetainReference                                  bool          `json:"-"` // Client-only request header, not part of the v1 binding.
 }
 
 func (b HALiveBackup) valid() bool {
@@ -72,15 +73,16 @@ type haBackupOrigin struct {
 
 type haBackupIntent struct {
 	HALiveBackup
-	Phase        string
-	Expires      time.Time `json:",omitzero"`
-	Origins      []haBackupOrigin
-	Started      time.Time `json:",omitzero"`
-	ReserveBytes int64     `json:",omitempty"`
-	Cleared      bool      `json:",omitempty"`
-	guard        *haDRBD
-	disks        []haCaptureDisk  // verified in-memory handles; never recovered for reading
-	pins         []pinnedSnapshot // transferred to the stream only after confirmed thaw
+	Phase         string
+	Expires       time.Time `json:",omitzero"`
+	Origins       []haBackupOrigin
+	Started       time.Time `json:",omitzero"`
+	ReserveBytes  int64     `json:",omitempty"`
+	Cleared       bool      `json:",omitempty"`
+	guard         *haDRBD
+	keepReference bool
+	disks         []haCaptureDisk  // verified in-memory handles; never recovered for reading
+	pins          []pinnedSnapshot // transferred to the stream only after confirmed thaw
 }
 
 func (b *haBackupIntent) snapshotNameTag(i int) (string, string) {
@@ -133,7 +135,14 @@ func (s *Server) decodeBackup(dir string, data []byte, old *haBackupIntent) erro
 	// Only discard the exact format atomicColdJSON writes. This also rejects
 	// duplicate keys, missing fields and unknown future extensions.
 	canonical, err := json.Marshal(old)
-	if err != nil || !bytes.Equal(data, canonical) || !old.valid() || old.ReserveBytes < 0 ||
+	if err != nil || !bytes.Equal(data, canonical) {
+		return errors.New("noncanonical HA backup state")
+	}
+	return s.validateBackup(dir, old)
+}
+
+func (s *Server) validateBackup(dir string, old *haBackupIntent) error {
+	if !old.valid() || old.ReserveBytes < 0 ||
 		(old.Phase == "reserved") != old.Expires.IsZero() || old.Cleared && old.Phase != "cleanup_pending" ||
 		old.ManifestID == "" || old.Binding.Set.ResourceID != filepath.Base(dir) || len(old.Origins) != len(old.Binding.Disks) {
 		return errors.New("unknown HA backup state; manual recovery required")
@@ -331,6 +340,10 @@ func (s *Server) liveBackup(ctx context.Context, b HALiveBackup, use func(contex
 		return err
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Only the verified live owner may replace the previous full scan.
+	if err := s.dropHAReference(ctx, dir, false); err != nil {
 		return err
 	}
 	if err := atomicColdJSON(filepath.Join(dir, "backup-v1.json"), intent, 0600); err != nil {

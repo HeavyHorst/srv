@@ -175,6 +175,13 @@ func (c blockClaim) backupIdentity(ctx context.Context, pool thinPool, generatio
 	if !canonicalColdUUID(c.SnapshotToken) {
 		return empty, errors.New("invalid backup token")
 	}
+	return c.thinIdentity(ctx, pool, generation, active)
+}
+
+// HA derives its snapshot token from the job and disk ordinal instead of
+// using a bare UUID. Both paths must bind the same LVM mapping identity.
+func (c blockClaim) thinIdentity(ctx context.Context, pool thinPool, generation string, active bool) (backupRef, error) {
+	var empty backupRef
 	s, err := c.snapshotStatus(ctx)
 	if err != nil {
 		return empty, err
@@ -408,6 +415,7 @@ func (s *Server) watchBackupPools(ctx context.Context) {
 		// Don't create a registry on hosts without block volumes.
 		if _, err := os.Stat(blockDir); err == nil {
 			seen = s.checkBackupPools(ctx, blockRegistry{blockDir, loadBlockState}, seen)
+			s.reapHAReferences(ctx)
 		}
 		select {
 		case <-ctx.Done():

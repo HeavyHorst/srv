@@ -10,8 +10,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 )
 
 func preCopyFixture(t *testing.T, node int, direction string) (*Server, HARequest) {
@@ -76,6 +78,80 @@ func requirePreCopy(t *testing.T, s *Server, q HARequest, step string) {
 	result, err := s.applyHA(t.Context(), q)
 	if err != nil || result.Step != step || !reflect.DeepEqual(result.PreCopy, q.PreCopy) || !reflect.DeepEqual(q.Set, result.Set) {
 		t.Fatal(q.Action, result, err)
+	}
+}
+
+func TestHAPreCopyDisableLocks(t *testing.T) {
+	var job struct {
+		Config   ServerConfig
+		Request  HARequest
+		Registry string
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if payload := os.Getenv("SRV_TEST_PRECOPY_DISABLE"); payload != "" {
+		must(json.Unmarshal([]byte(payload), &job))
+		s := NewServer(nil, job.Config)
+		s.haRecoveryRegistry = blockRegistry{job.Registry, func(bool) (blockPolicy, blockClaims, error) {
+			return blockPolicy{Pools: map[string]string{"fast": "vg/thin"}}, blockClaims{}, nil
+		}}
+		_, err := s.applyHA(t.Context(), job.Request)
+		t.Fatalf("unexpected reserve exit: %v", err)
+	}
+
+	s, q := preCopyFixture(t, 0, "disable")
+	b, d, old := backupRecoveryFixture(t)
+	s.config.HA, s.config.HAHost = d.h, d.h.Data[0].Name
+	old.InstanceID, old.Disks = q.InstanceID, q.Disks
+	q.Action, q.Set, q.Generation, q.PreCopy.Previous = "precopy-reserve", old.Set, old.Generation, old.OperationID
+	must(writeRecoveryOwner(s, b, old, q.PreCopy.Owner, "started"))
+	dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
+	must((haRecord{Request: old, BootID: b.Owner.BootID, Step: "owned", LVs: d.lvs}).write(dir))
+	b.Phase, b.Expires = "cleanup_pending", time.Now().UTC()
+	ref := haReference{}
+	for i := range b.Origins {
+		o := &b.Origins[i]
+		o.SnapshotUUID = recoveryIDs[i]
+		ref.Disks = append(ref.Disks, backupRef{b.ManifestID, strings.TrimPrefix(o.Snapshot, "srv-"), "dm/uuid:LVM-" + o.VG + strings.ReplaceAll(o.SnapshotUUID, "-", ""), "LVM-" + o.VG + "lv", d.lvs[i].Size, 7})
+	}
+	ref.Backup = *b
+	must(atomicColdJSON(filepath.Join(dir, haReferenceFile), ref, 0600))
+
+	// Like LVM, close inherited descriptors. The waiting shell must keep
+	// both locks until the reference cleanup command exits.
+	script := `#!/bin/sh
+exec 3>&- 4>&- 5>&-
+: > "$READY"
+while test -f "$READY"; do /bin/sleep 0.01; done
+`
+	must(os.WriteFile(filepath.Join(os.Getenv("PATH"), "lvs"), []byte(script), 0700))
+	job.Config, job.Request, job.Registry = s.config, q, t.TempDir()
+	payload, err := json.Marshal(job)
+	must(err)
+	ready := filepath.Join(job.Registry, "ready")
+	child := startCrashChild(t, t.Name(), "SRV_TEST_PRECOPY_DISABLE="+string(payload), "READY="+ready)
+	child.waitReady(t, ready)
+	defer os.Remove(ready)
+	child.killAndWait(t)
+	var locks []*os.File
+	for _, path := range []string{dir, filepath.Join(s.receiptDir(q.Name), "lock")} {
+		f, err := os.Open(path)
+		must(err)
+		defer f.Close()
+		locks = append(locks, f)
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+			t.Errorf("%s not held after runner death: %v", path, err)
+		}
+	}
+	must(os.Remove(ready))
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for _, f := range locks {
+		must(flockContext(ctx, f, unix.LOCK_EX))
 	}
 }
 

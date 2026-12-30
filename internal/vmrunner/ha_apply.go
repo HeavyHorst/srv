@@ -366,6 +366,10 @@ func (s *Server) inspectHAOwner(ctx context.Context, req StartRequest, pinned bo
 		return HARequest{}, err
 	}
 	d := haDRBD{h: s.config.HA, node: node, set: q.Set, lvs: r.LVs, dir: dir}
+	d.reference, err = s.readHAReference(dir, r)
+	if err != nil {
+		return HARequest{}, err
+	}
 	if err := r.verifyLVs(ctx, d); err != nil {
 		return HARequest{}, err
 	}
@@ -413,7 +417,7 @@ func (r haRecord) verifyLVs(ctx context.Context, d haDRBD) error {
 		}
 		return nil
 	}
-	return verifyHAReplicas(ctx, d.h.Data[d.node].Pool, d.set, r.LVs)
+	return verifyHAReplicas(ctx, d.h.Data[d.node].Pool, d.set, r.LVs, d.reference)
 }
 
 func (r haRecord) takeoverReceipt(node int) bool {
@@ -771,6 +775,9 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 			!reflect.DeepEqual(r.Request.Set, q.Set) || !reflect.DeepEqual(r.Request.Disks, q.Disks) || r.BootID == "" {
 			return HAResult{}, errors.New("HA backup check binding mismatch")
 		}
+		if err := s.checkHAReference(ctx, dir, r); err != nil {
+			return HAResult{}, err
+		}
 		return HAResult{Set: q.Set, Step: "backup-clear", BootID: r.BootID}, nil
 	}
 	if rejoin {
@@ -828,6 +835,11 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 		}
 		if err := s.storageIdleLocked(q.Name); err != nil {
 			return HAResult{}, err
+		}
+		if !strings.HasPrefix(q.Action, "takeover") && replay == "" {
+			if err := s.dropHAReference(ctx, dir, false); err != nil {
+				return HAResult{}, err
+			}
 		}
 	}
 	d := haDRBD{h: s.config.HA, node: node, set: q.Set, lvs: r.LVs, dir: dir}
@@ -1001,6 +1013,13 @@ var inspectHAReplay = func(ctx context.Context, r haRecord, d haDRBD, phase stri
 var replayLocalDigest = (*Server).haLocalDigest
 
 func (s *Server) verifyHAReplay(ctx context.Context, r haRecord, d haDRBD, phase string, j preCopyJournal) error {
+	if r.Step == "owned" && d.node == r.Request.Set.Source {
+		ref, err := s.readHAReference(d.dir, r)
+		if err != nil {
+			return err
+		}
+		d.reference = ref
+	}
 	if err := inspectHAReplay(ctx, r, d, phase); err != nil {
 		return err
 	}

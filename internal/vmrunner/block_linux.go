@@ -36,6 +36,8 @@ func haProbeReport(name string, args []string) bool {
 	switch name {
 	case "lvs":
 		return true
+	case "dmsetup":
+		return len(args) > 0 && args[0] == "info"
 	case "lvm":
 		return len(args) > 0 && args[0] == "vgs"
 	case "drbdsetup":

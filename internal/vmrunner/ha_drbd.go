@@ -30,6 +30,7 @@ type haDRBD struct {
 	guest          *startReceipt
 	drives         ramDrives
 	backup         *haBackupIntent
+	reference      *haReference
 	beforeActivate func() error
 }
 

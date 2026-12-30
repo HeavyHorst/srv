@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -194,7 +195,20 @@ func (s *Server) reconcileBackup(ctx context.Context, dir string, stopped *start
 				return err
 			}
 		}
-		if err := b.cleanupLVs(ctx, disks, claims); err != nil {
+		ref, err := s.readHAReference(dir, r)
+		if err != nil {
+			return err
+		}
+		if ref != nil {
+			// The runner may die between publishing the candidate and
+			// clearing the fence. Never resume or promote that stream.
+			if b.Phase != "cleanup_pending" || !reflect.DeepEqual(ref.Backup.HALiveBackup, b.HALiveBackup) || !slices.Equal(ref.Backup.Origins, b.Origins) {
+				return errors.New("conflicting HA reference and capture")
+			}
+			if err := ref.check(ctx, disks, claims, ""); err != nil {
+				return err
+			}
+		} else if err := b.inspectSnapshots(ctx, disks, claims, nil, ""); err != nil {
 			return err
 		}
 		if missing {
@@ -257,7 +271,7 @@ const inactiveHAThin = "Vri---tz-k"
 // Preflight the complete set before any mutation. A missing UUID is never
 // filled in from a name, even if creation probably succeeded. An already
 // removed LV must also have lost all its mappings and descendants.
-func (b *haBackupIntent) cleanupLVs(ctx context.Context, disks []haCaptureDisk, claims blockClaims) error {
+func (b *haBackupIntent) inspectSnapshots(ctx context.Context, disks []haCaptureDisk, claims blockClaims, ref *haReference, removalPath string) error {
 	volumes, err := disks[0].inventory(ctx)
 	if err != nil {
 		return err
@@ -266,9 +280,16 @@ func (b *haBackupIntent) cleanupLVs(ctx context.Context, disks []haCaptureDisk, 
 	if err != nil {
 		return err
 	}
+	return b.inspectSnapshotReport(ctx, disks, claims, ref, removalPath, volumes, maps)
+}
+
+func (b *haBackupIntent) inspectSnapshotReport(ctx context.Context, disks []haCaptureDisk, claims blockClaims, ref *haReference, removalPath string, volumes map[string]haCaptureLV, maps string) error {
 	vg, pool, thin := strings.Cut(disks[0].origin.Target, "/")
 	var pending []haCaptureDisk
-	for _, d := range disks {
+	for i, d := range disks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		o := d.receipt
 		name := filepath.Base(d.origin.lv())
 		lv, snap := volumes[name], volumes[o.Snapshot]
@@ -283,6 +304,9 @@ func (b *haBackupIntent) cleanupLVs(ctx context.Context, disks []haCaptureDisk, 
 			}
 		}
 		if snap.id == "" {
+			if ref != nil && !ref.Removing {
+				return errors.New("missing HA reference")
+			}
 			if err := d.verifyOrigin(ctx, volumes, maps); err != nil {
 				return err
 			}
@@ -293,6 +317,9 @@ func (b *haBackupIntent) cleanupLVs(ctx context.Context, disks []haCaptureDisk, 
 			len(snapTags) != 2 || !slices.Contains(snapTags, o.Tag) || !slices.Contains(snapTags, "srv."+d.origin.SnapshotToken) ||
 			thin && (snap.size != lv.size || lv.attr[0] != 'V' || lv.attr[6:8] != "tz") || !thin && lv.attr[0] != 'o' {
 			return errors.New("unsafe or unidentified HA backup snapshot")
+		}
+		if ref != nil && (!thin || snap.attr != inactiveHAThin) {
+			return errors.New("HA reference is not inactive and read-only")
 		}
 		if !thin {
 			extent, _, err := vgCapacity(ctx, vg)
@@ -305,12 +332,28 @@ func (b *haBackupIntent) cleanupLVs(ctx context.Context, disks []haCaptureDisk, 
 			}
 		}
 		d.inactive = thin && snap.attr == inactiveHAThin
-		_, status, err := d.status(ctx)
-		if err != nil || status.attr != snap.attr || !d.inactive && status.healthy() != nil {
-			return errors.Join(err, errors.New("unsafe HA snapshot state"))
-		}
 		c := d.origin.snapshotLV()
-		c.Identity = status.identity
+		switch {
+		case ref != nil && removalPath == "" && snap.poolUUID != "":
+			// The monitoring report contains all mappings for this host.
+			id := ref.Disks[i]
+			if snap.poolUUID != id.PoolUUID || lv.poolUUID != id.PoolUUID || snap.thinID != strconv.FormatInt(id.ThinID, 10) {
+				return errors.New("HA thin reference mapping changed")
+			}
+			c.Identity = id.Identity
+		default:
+			_, status, err := d.status(ctx)
+			if err != nil || status.attr != snap.attr || !d.inactive && status.healthy() != nil {
+				return errors.Join(err, errors.New("unsafe HA snapshot state"))
+			}
+			if ref != nil {
+				got, err := d.origin.thinIdentity(ctx, disks[0].pool, b.ManifestID, false)
+				if err != nil || got != ref.Disks[i] {
+					return errors.Join(err, errors.New("HA thin reference changed"))
+				}
+			}
+			c.Identity = status.identity
+		}
 		if err := claims.available(c); err != nil {
 			return err
 		}
@@ -325,6 +368,15 @@ func (b *haBackupIntent) cleanupLVs(ctx context.Context, disks []haCaptureDisk, 
 			return err
 		}
 		pending = append(pending, d)
+	}
+	if ref != nil {
+		if removalPath == "" {
+			return nil
+		}
+		ref.Removing = true
+		if err := atomicColdJSON(removalPath, ref, 0600); err != nil {
+			return err
+		}
 	}
 	for _, d := range slices.Backward(pending) {
 		if err := d.remove(ctx, claims); err != nil {

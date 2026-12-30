@@ -20,6 +20,7 @@ func TestHAStreamProbeCommands(t *testing.T) {
 		args        []string
 	}{
 		{"initial", "lvs", []string{"--noheadings"}},
+		{"initial", "dmsetup", []string{"info", "-c"}},
 		{"periodic", "lvm", []string{"vgs", "--noheadings"}},
 		{"final", "drbdsetup", []string{"show", "test"}},
 		{"final", "drbdsetup", []string{"events2", "--now", "--statistics", "test"}},

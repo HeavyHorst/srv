@@ -116,13 +116,13 @@ func TestHAInventoryReceipts(t *testing.T) {
 	}
 	defer lock.Close()
 	resources := []HAResource{{Name: d.set.ResourceID}, {Name: "srv-../" + d.set.ResourceID}, {Name: "srv-" + uuid.NewString()}}
-	if got := s.observeHAReceipts(resources); len(got) != 0 {
+	if got := s.observeHAReceipts(t.Context(), resources); len(got) != 0 {
 		t.Fatal(got)
 	}
 	resources = append(resources, HAResource{Name: d.name()})
 	want := HAReceipt{Step: "standby", Pending: true, CurrentBoot: true, Generation: 2, InstanceID: q.InstanceID, Source: 1, Topology: d.set.Topology}
 	want.OperationHash = sha256.Sum256([]byte(q.OperationID))
-	got := s.observeHAReceipts(resources)
+	got := s.observeHAReceipts(t.Context(), resources)
 	if len(got) != 1 || got[d.set.ResourceID] != want {
 		t.Fatal(got)
 	}
@@ -149,7 +149,7 @@ func TestHAInventoryReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	want.Step, want.Pending, want.CurrentBoot, want.FenceOK = "owned", false, false, true
-	if got := s.observeHAReceipts(resources); got[d.set.ResourceID] != want {
+	if got := s.observeHAReceipts(t.Context(), resources); got[d.set.ResourceID] != want {
 		t.Fatal(got)
 	}
 	for _, phase := range []string{"capturing", "cleanup_pending"} {
@@ -158,17 +158,17 @@ func TestHAInventoryReceipts(t *testing.T) {
 			if err := atomicColdJSON(filepath.Join(dir, "backup-v1.json"), intent, 0600); err != nil {
 				t.Fatal(err)
 			}
-			if s.observeHAReceipts(resources)[d.set.ResourceID].BackupBlocked != (ttl < 0) {
+			if s.observeHAReceipts(t.Context(), resources)[d.set.ResourceID].BackupBlocked != (ttl < 0) {
 				t.Fatal("wrong alarm under inherited lock", phase, ttl)
 			}
 		}
 	}
 	lock.Close()
-	if !s.observeHAReceipts(resources)[d.set.ResourceID].BackupBlocked {
+	if !s.observeHAReceipts(t.Context(), resources)[d.set.ResourceID].BackupBlocked {
 		t.Fatal("missing abandoned capture alarm")
 	}
 	s.config.HA = nil
-	if got := s.observeHAReceipts(resources); got != nil {
+	if got := s.observeHAReceipts(t.Context(), resources); got != nil {
 		t.Fatal(got)
 	}
 }

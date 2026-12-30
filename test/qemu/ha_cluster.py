@@ -5,6 +5,7 @@ from datetime import datetime
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import time
@@ -33,6 +34,10 @@ def run(base, guest, args, archive, *, bench=None):
     require(fault in ('', 'partition', 'device', 'stale', 'owner-loss'), 'invalid SRV_HA_FAULT')
     require(not fault or takeover and not live_exit and live_rejoin == (fault == 'owner-loss'),
             'fault requires takeover; only owner-loss requires live rejoin')
+    if transport == 'directory':
+        subprocess.run(['go', 'build', '-o', base.resolve() / 'archive/reference-probe', './test/qemu/ha_reference.go'],
+                       cwd=Path(__file__).resolve().parents[2], check=True,
+                       env=dict(os.environ, CGO_ENABLED='0', GOOS='linux', GOARCH='amd64'))
     with ExitStack() as stack:
         nodes = {}
         logs = {}
@@ -1623,13 +1628,98 @@ def run(base, guest, args, archive, *, bench=None):
                 restart(host)
             require(stream_marker(host, 'after') == acknowledged and manifests(host) == before, fault)
 
+        def reference_request(node, endpoint, request, status, reason=''):
+            (base / 'archive/request.json').write_text(json.dumps(request))
+            cmd = f'ha-ref-request {resources["alpha"]} {endpoint}'
+            node.advance(cmd)
+            response = node.until('HA-REPLY ').removeprefix('HA-REPLY ')
+            node.until('DONE ' + cmd)
+            code, _, body = response.partition(' ')
+            require(code == str(status) and reason in body, response)
+
+        reference_bindings = {}
+
+        def check_directory_reference(node, ref, manifest):
+            cmd = 'ha-ref-manifest ' + manifest
+            node.advance(cmd)
+            published = json.loads(node.until('HA-MANIFEST ').removeprefix('HA-MANIFEST '))
+            node.until('DONE ' + cmd)
+            receipt = ref['Backup']
+            binding = receipt['Binding']
+            root = '@rootfs:' + binding['instance_id']
+            disks = binding['disks']
+            require({d['id']: d['attached'] for d in disks} == {root: True, 'archive': False, 'db': True}, disks)
+            keys = ['rootfs' if d['id'] == root else 'volume-' + d['id'] for d in disks]
+            require(published['id'] == manifest and set(published['disks']) == set(keys), published['disks'])
+            hashes = [published['disks'][key]['index_sha256'] for key in keys]
+            require(ref['IndexHashes'] == hashes, (keys, hashes, ref['IndexHashes']))
+            reference_bindings[manifest] = binding
+
+            # Only HALiveBackup belongs on the wire, not the runner's intent fields.
+            fields = ('Binding', 'Owner', 'JobID', 'SeriesID', 'StoreID', 'PolicyHash', 'ManifestID', 'Slot', 'Window')
+            backup = {key: receipt[key] for key in fields if key in receipt}
+            conflict = hashes.copy()
+            i = keys.index('volume-archive')
+            conflict[i] = ('1' if hashes[i][0] == '0' else '0') + hashes[i][1:]
+            reference_request(node, 'backup-confirm', dict(Backup=backup, IndexHashes=hashes), 204)
+            reference_request(node, 'backup-confirm', dict(Backup=backup, IndexHashes=conflict),
+                              409, 'HA confirmation does not match candidate')
+            stale = dict(backup, Owner=dict(backup['Owner'], ticks=backup['Owner']['ticks'] + 1))
+            stale.pop('Window', None)
+            reference_request(node, 'backup-live', stale, 409, 'live HA start receipt mismatch')
+
+        def check_live_cut(host, manifest, generation, pid):
+            resource = resources['alpha']
+            args = f'{resource} {ledgers["alpha"][-1]}'
+            # The restore topology places all HA replicas on Thick on A and
+            # Thin on B, independently of the VM's original storage pools.
+            if not (transport and host == 'b' or precopy or fault == 'device'):
+                action(host, 'ha-live-clean ' + args)
+                return
+            node = nodes[host]
+            cmd = 'ha-ref-clean ' + args
+            node.advance(cmd)
+            ref = json.loads(node.until('HA-REFERENCE ').removeprefix('HA-REFERENCE '))
+            lvs = {}
+            while (line := node.until('HA-LV ')) != 'HA-LV end':
+                name, *fields = line.removeprefix('HA-LV ').split(':')
+                require(name not in lvs, line)
+                lvs[name] = fields
+            node.until('DONE ' + cmd)
+            receipt = ref['Backup']
+            binding = receipt['Binding']
+            require(binding['set']['resource_id'] == resource and binding['generation'] == generation and
+                    receipt['Owner']['pid'] == pid and receipt['ManifestID'] and
+                    receipt['SeriesID'] == identities['alpha'][0] and receipt['StoreID'] == store_id, ref)
+            count = 3 if transport else 2
+            require(len(lvs) == 2 * count and len(receipt['Origins']) == len(ref['Disks']) == count, ref)
+            require(receipt['ManifestID'] == manifest and len(ref['IndexHashes']) == count and
+                    all(re.fullmatch('[0-9a-f]{64}', digest) for digest in ref['IndexHashes']), ref)
+            if transport == 'directory':
+                check_directory_reference(node, ref, manifest)
+            job = receipt['JobID']
+            for i, origin in enumerate(receipt['Origins']):
+                parent = f'srv-ha-{resource}-{i}'
+                snap = f'srv-backup-{job}-{i}'
+                tag = 'srv.backup.' + job
+                require(origin['Snapshot'] == snap and origin['Tag'] == tag and
+                        lvs[parent][0] == origin['UUID'] and lvs[parent][6] == snap, (origin, lvs))
+                uuid, name, parent_uuid, attr, pool, tags, children, thin_id = lvs[snap]
+                require(uuid == origin['SnapshotUUID'] and name == parent and parent_uuid == origin['UUID'] and
+                        attr == 'Vri---tz-k' and pool == 'pool' and not children and
+                        int(thin_id) == ref['Disks'][i]['ThinID'] > 0 and
+                        sorted(tags.split(',')) == sorted([tag, f'srv.backup-{job}-{i}']), (origin, lvs))
+
         def live_backup(host, generation):
             vm = inspect(host, 'alpha', 'ready')
             action(host, 'ha-live-before ' + vm['guest_ip'].split('/')[0])
             action(host, 'ha-live-store ' + store_id)
 
-            def clean():
-                action(host, f'ha-live-clean {resources["alpha"]} {ledgers["alpha"][-1]}')
+            def clean(manifest=None):
+                if manifest:
+                    check_live_cut(host, manifest, generation, vm['firecracker_pid'])
+                else:
+                    action(host, f'ha-live-clean {resources["alpha"]} {ledgers["alpha"][-1]}')
                 owned(host, 'alpha', generation)
                 require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == vm['firecracker_pid'], vm)
 
@@ -1666,7 +1756,7 @@ def run(base, guest, args, archive, *, bench=None):
                     action(host, 'ha-hash-cut')
                 saved = backup_id(ssh(host, probe))
                 changed = stream_marker(host, 'before', probes)
-            clean()
+            clean(saved)
             rows = manifests(host)
             require(saved not in before and rows.keys() == before.keys() | {saved}, rows)
             row = rows[saved]
@@ -1689,7 +1779,7 @@ def run(base, guest, args, archive, *, bench=None):
                 ssh(host, 'volume detach livecopy db')
                 ssh(host, 'volume delete livecopy db --confirm')
                 ssh(host, 'delete livecopy')
-                clean()
+                clean(saved)
             require(stream_marker(host, 'after') == changed, 'original lost post-thaw writes')
             if transport == 'ssh':
                 # Both commands must finish while the relay is still withholding
@@ -1725,8 +1815,9 @@ def run(base, guest, args, archive, *, bench=None):
 
         previous_scan = {}
 
-        def live_slot(host, slot, hooks=1, *, advance=False):
-            action(host, 'ha-live-before ' + identities['alpha'][2].split('/')[0])
+        def live_slot(host, slot, hooks=1, *, advance=False, replace=False):
+            if not replace:  # Compare both generations against the original, reference-free inventory.
+                action(host, 'ha-live-before ' + identities['alpha'][2].split('/')[0])
             if transport == 'directory':
                 action(host, 'ha-reserve-start')
             ssh(host, 'start alpha')
@@ -1768,7 +1859,7 @@ def run(base, guest, args, archive, *, bench=None):
                 previous_scan[host] = logical, micros
                 print(*trace, sep='\n', flush=True)
             action(host, f'ha-policy-hooks {hooks}')
-            action(host, f'ha-live-clean {resources["alpha"]} {ledgers["alpha"][-1]}')
+            check_live_cut(host, result, query(host, 'ha status alpha')['generation'], pid)
             require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == pid, pid)
             return result
 
@@ -1891,14 +1982,42 @@ def run(base, guest, args, archive, *, bench=None):
                 first = live_slot('a', slot)
                 ssh('a', 'stop alpha')
                 change('a', 'alpha', 'switch alpha --to b --generation 1', 2)
+                resource = resources['alpha']
+                action('a', 'ha-ref-absent ' + resource)
                 restart('b')
                 require(scheduled('b', slot) == first, first)
                 action('b', 'ha-policy-hooks 0')
                 if transport == 'directory':
                     thin_reference('b')
-                second = live_slot('b', slot + 3600, advance=True)
+                thin_base = live_slot('b', slot + 3600, advance=True)
                 ssh('b', 'stop alpha')
-                lose_owner('b', 'a', 'alpha', 2)
+                action('b', 'ha-ref-restart ' + resource)
+                if transport == 'directory':
+                    acquire = reference_bindings[thin_base]
+                    reference_request(nodes['b'], 'apply', acquire, 200)
+                    invalid = dict(acquire, action='rejoin-isolate', operation_id=str(uuid4()),
+                                   rejoin=dict(previous=str(uuid4()), resources=[resource]))
+                    reference_request(nodes['b'], 'apply', invalid, 409, 'wrong rejoin predecessor or boot')
+                for damage in ('foreign', 'tag'):
+                    action('b', f'ha-ref-{damage} {resource}')
+                    if transport == 'directory':
+                        reference_request(nodes['b'], 'apply', acquire, 409)
+                    fenced('b', 'alpha')
+                    action('b', 'ha-ref-undo ' + resource)
+                replacement = live_slot('b', slot + 7200, hooks=2, advance=True, replace=True)
+                ssh('b', 'stop alpha')
+                change('b', 'alpha', 'switch alpha --to a --generation 2', 3)
+                action('b', 'ha-ref-absent ' + resource)
+                action('a', 'ha-ref-absent ' + resource)
+                owned('a', 'alpha', 3)
+
+                # Return to Thin with a fresh reference before the unplanned
+                # loss. Takeover must not depend on reaching B for cleanup.
+                change('a', 'alpha', 'switch alpha --to b --generation 3', 4)
+                slot += 7200
+                second = live_slot('b', slot + 3600, hooks=3, advance=True)
+                ssh('b', 'stop alpha')
+                lose_owner('b', 'a', 'alpha', 4)
                 restart('a')
                 require(scheduled('a', slot + 3600) == second, second)
                 action('a', 'ha-policy-hooks 1')
@@ -1910,7 +2029,8 @@ def run(base, guest, args, archive, *, bench=None):
                 restart('a', slot + 7200, 'a', 'witness')
                 wait_log('a', 'msg="scheduled backup deferred" instance=alpha reason="runner cannot confirm synchronized live HA owner')
                 action('a', 'ha-policy-hooks 1')
-                require(set(manifests('a')) == {first, second}, second)
+                covered = {first, thin_base, replacement, second}
+                require(len(covered) == 4 and set(manifests('a')) == covered, covered)
                 ssh('a', 'stop alpha')
 
                 # Boot B in maintenance with both DRBD paths blocked. Only
@@ -1929,12 +2049,13 @@ def run(base, guest, args, archive, *, bench=None):
                 after_restart('b', 'ha status alpha')
                 action('b', 'ha-isolated')
                 request = str(uuid4())
-                cmd = 'ha rejoin alpha --generation 3 --request-id ' + request
+                cmd = 'ha rejoin alpha --generation 5 --request-id ' + request
                 isolated = query('a', cmd)
                 require(isolated['step'] == 'isolated' and query('b', 'ha operation ' + request) == isolated, isolated)
                 for peer in ('a', 'witness'):
                     action(peer, 'ha-filter -D ' + link)
                 require(query('a', cmd) == dict(isolated, phase='completed', step='owned'), isolated)
+                action('b', 'ha-ref-absent ' + resource)
                 action('b', 'ha-resume')
                 after_restart('b', 'list')
                 fenced('b', 'alpha')
@@ -1946,14 +2067,14 @@ def run(base, guest, args, archive, *, bench=None):
                 cut = disks('a', 'cut')
                 require(cut['archive'] == original['archive'], (cut, original))
                 rows = manifests('a')
-                require(set(rows) == {first, second, third} and len(rows) == 3, rows)
+                require(set(rows) == covered | {third} and len(rows) == 5, rows)
                 require(len({r['policy_hash'] for r in rows.values()}) == 1, rows)
                 action('a', 'stop-scheduler')
                 isolated_import(slot + 7200)
-                for saved in (first, second):
+                for saved in (first, thin_base, replacement, second):
                     ssh('restore', f'backup restore-test {saved} --store shared --wait')
                 restore_live(third, cut, ledgers['alpha'].copy())
-                print('PASS ha-live-policy', transport, first, second, third, flush=True)
+                print('PASS ha-live-policy', transport, first, thin_base, replacement, second, third, flush=True)
                 return
             for host in ('a', 'b'):
                 action(host, 'ha-policy')

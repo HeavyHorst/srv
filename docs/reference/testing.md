@@ -617,9 +617,14 @@ needs neither root nor KVM. QEMU has no external NIC.
   Leave takeover, live rejoin and fault overrides unset. Both runs switch from A
   to B, power off B and take over on A. With `SRV_HA_LIVE_POLICY=1`, the test
   checks that a covered slot never freezes the guest twice and that a new slot
-  waits for the missing replica to rejoin. The isolated importer runs
-  `restore-test` on the first two slots, then restores the third, compares all
-  three disks with the source snapshots and boots the VM to check SQLite.
+  waits for the missing replica to rejoin. On Thin it checks the inactive LVs
+  after runner restart, rejects foreign descendants and altered tags, replaces
+  the reference set and verifies removal on switch and isolated rejoin.
+  The directory test compares each index hash with the decrypted manifest,
+  replays the owner request and checks that stale capture and rejoin requests
+  leave the reference intact. The isolated importer runs `restore-test` on the
+  first four slots, restores the fifth, compares all three disks with the
+  source snapshots and boots the VM to check SQLite.
   The default run advances the guest clocks by 31 days.
   The scheduler must reuse each published slot, expire the old backups and
   run the next restore test. The importer starts with an empty disk and a new

@@ -348,6 +348,10 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 		} else if err := s.storageIdleLocked(q.Name); err != nil {
 			return zero, err
 		}
+		d.reference, err = s.readHAReference(dir, r)
+		if err != nil {
+			return zero, err
+		}
 	}
 	if err := r.verifyLVs(ctx, d); err != nil {
 		return zero, err
@@ -380,9 +384,13 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 	if action == "rejoin-probe" {
 		// The maintenance marker and the old boot on the receipt already
 		// prohibit starts. Leave the predecessor intact for a stopped retry.
-		if !returning || !r.acceptsRejoin(q, node, boot, proof.Previous) {
+		if !returning || proof.Grant != nil || !r.acceptsRejoin(q, node, boot, proof.Previous) {
 			return zero, errors.New("invalid isolated rejoin probe")
 		}
+		if err := s.dropHAReference(ctx, dir, false); err != nil {
+			return zero, err
+		}
+		d.reference = nil
 		if err := d.attachIsolated(ctx); err != nil {
 			return zero, err
 		}
@@ -449,6 +457,12 @@ func (s *Server) rejoinHA(ctx context.Context, node int, q HARequest, r haRecord
 		}
 	}
 	if first {
+		if d.reference != nil {
+			if err := s.dropHAReference(ctx, dir, false); err != nil {
+				return zero, err
+			}
+			d.reference = nil
+		}
 		// Revoke the old grant before attaching any devices, even if srv's
 		// SQLite database is later rolled back to the previous generation.
 		r.Request, r.Step, r.BootID, r.StandbyOperation, r.TakeoverRechecked = q, "isolated", boot, "", false

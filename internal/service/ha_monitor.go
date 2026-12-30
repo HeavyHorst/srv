@@ -96,6 +96,9 @@ func (a *App) localHealth(op store.HAOperation, inv haObservation, now time.Time
 		return h
 	}
 	proof, ok := inv.receipts[op.ResourceID]
+	if proof.ReferenceUnknown {
+		h.flag("inventory_unavailable")
+	}
 	if proof.BackupBlocked {
 		h.flag("backup_recovery")
 	}
@@ -360,6 +363,8 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 			counts["receipt_missing"]++
 		} else if proof.BackupBlocked {
 			counts["backup_recovery"]++
+		} else if proof.ReferenceUnknown {
+			counts["inventory_unavailable"]++
 		}
 		var h haHealth
 		h.physical(r)

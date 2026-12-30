@@ -80,6 +80,7 @@ func (r blockRegistry) runHACapture(ctx context.Context, root string, b *haBacku
 	if err == nil && ctx.Err() == nil {
 		err = stream()
 	}
+	b.keepReference = b.keepReference && err == nil && ctx.Err() == nil && b.disks[0].pool.uuid != ""
 	return errors.Join(err, r.finishHAStream(context.WithoutCancel(ctx), b), ctx.Err())
 }
 
@@ -139,6 +140,7 @@ func (r blockRegistry) withHACapacity(ctx context.Context, haRoot string, intent
 			return err
 		}
 		intent.ReserveBytes = disks[0].remaining
+		intent.keepReference = intent.keepReference && p.trackBackup(disks[0].origin.Target)
 		journal := filepath.Join(d.dir, "backup-v1.json")
 		started := false
 		pin := func(ctx context.Context) ([]pinnedSnapshot, error) {
@@ -181,6 +183,12 @@ func (r blockRegistry) finishHAStream(ctx context.Context, b *haBackupIntent) er
 		if e := fence.verify(r.dir); e != nil {
 			return errors.Join(err, e)
 		}
+		if err == nil && b.keepReference {
+			if err := b.retainHAReference(ctx, claims); err != nil {
+				return err
+			}
+			return fence.clear(r.dir, b)
+		}
 		for _, disk := range slices.Backward(b.disks) {
 			if e := claims.available(disk.origin); e != nil {
 				err = errors.Join(err, e)
@@ -211,11 +219,24 @@ type haCaptureDisk struct {
 type haCaptureLV struct {
 	id, pool, attr, origin, tags, descendants string
 	size                                      int64
+	poolUUID, thinID                          string
 }
 
 func (d haCaptureDisk) inventory(ctx context.Context) (map[string]haCaptureLV, error) {
 	vg, _, _ := strings.Cut(d.origin.Target, "/")
-	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "vg_uuid,lv_count,lv_name,lv_uuid,pool_lv,lv_size,lv_attr,origin_uuid,lv_tags,lv_descendants", vg)
+	return haVGInventory(ctx, vg, d.receipt.VG)
+}
+
+// Monitoring reads all mappings in one report. Mutations pin the VG UUID
+// up front and recheck each snapshot separately before acting on it.
+func haVGInventory(ctx context.Context, vg, expected string) (map[string]haCaptureLV, error) {
+	columns := "vg_uuid,lv_count,lv_name,lv_uuid,pool_lv,lv_size,lv_attr,origin_uuid,lv_tags,lv_descendants"
+	fields := 10
+	if expected == "" {
+		columns += ",pool_lv_uuid,thin_id"
+		fields = 12
+	}
+	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", columns, vg)
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +244,7 @@ func (d haCaptureDisk) inventory(ctx context.Context) (map[string]haCaptureLV, e
 	volumes := make(map[string]haCaptureLV, len(rows))
 	for _, row := range rows {
 		f := strings.Split(strings.TrimSpace(row), ":")
-		if len(f) != 10 || !haLVMID.MatchString(f[0]) || strings.ReplaceAll(f[0], "-", "") != d.receipt.VG || f[1] != strconv.Itoa(len(rows)) ||
+		if len(f) != fields || !haLVMID.MatchString(f[0]) || expected != "" && strings.ReplaceAll(f[0], "-", "") != expected || f[1] != strconv.Itoa(len(rows)) ||
 			f[2] == "" || volumes[f[2]].id != "" || !haLVMID.MatchString(f[3]) || len(f[6]) != 10 {
 			return nil, errors.New("invalid HA VG inventory")
 		}
@@ -231,7 +252,11 @@ func (d haCaptureDisk) inventory(ctx context.Context) (map[string]haCaptureLV, e
 		if err != nil || size <= 0 || size%512 != 0 {
 			return nil, errors.New("invalid HA VG volume size")
 		}
-		volumes[f[2]] = haCaptureLV{f[3], f[4], f[6], f[7], f[8], f[9], size}
+		lv := haCaptureLV{id: f[3], pool: f[4], attr: f[6], origin: f[7], tags: f[8], descendants: f[9], size: size}
+		if fields == 12 {
+			lv.poolUUID, lv.thinID = "LVM-"+strings.ReplaceAll(f[0]+f[10], "-", ""), f[11]
+		}
+		volumes[f[2]] = lv
 	}
 	return volumes, nil
 }

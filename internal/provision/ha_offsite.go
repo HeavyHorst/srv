@@ -25,6 +25,10 @@ type haOffsiteRunner interface {
 	BackupHA(context.Context, vmrunner.HARequest, func(io.Reader) error) error
 }
 
+type haReferenceConfirmer interface {
+	ConfirmHAReference(context.Context, vmrunner.HALiveBackup, []string) error
+}
+
 type haCapture struct {
 	runner haOffsiteRunner
 	q      vmrunner.HARequest
@@ -359,6 +363,7 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 		return nil
 	}
 	var captured, confirmed time.Time
+	var indexes map[string]string
 	var publishing *os.File
 	journal := p.haPublishReceipt(storeID, opts.SeriesID)
 	opts.Live = &offsite.LivePublication{
@@ -374,7 +379,9 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 			}
 			return nil
 		},
-		Confirmed:  func(at time.Time) { confirmed = at },
+		Confirmed: func(at time.Time, hashes map[string]string) {
+			confirmed, indexes = at, hashes
+		},
 		CapturedAt: func() time.Time { return captured },
 		Record: func(info offsite.Info, digest string) error {
 			if captured.IsZero() || !info.CreatedAt.Equal(captured) || info.ID != b.ManifestID || info.InstanceID != h.inst.ID || info.SeriesID != b.SeriesID || info.PolicyHash != b.PolicyHash || info.Slot != b.Slot {
@@ -401,6 +408,10 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 			return nil, err
 		}
 		b.ManifestID = info.ID
+		b.RetainReference = opts.Incremental
+		for _, size := range b.Binding.Set.Sizes {
+			b.RetainReference = b.RetainReference && offsite.FitsIndex(size, true)
+		}
 		var streamed time.Time
 		at, err := CaptureHALive(ctx, r, b, h.inst.GuestMAC, freeze, func(at, until time.Time, src io.Reader) error {
 			// A stalled store may be blocked inside Put, not reading the runner.
@@ -437,6 +448,21 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 			sample := haReadSample{At: confirmed, BPS: int64(float64(total) / elapsed.Seconds())}
 			if e := publishVolumeJSON(samplePath, samplePath, ".ha-read-", sample); e != nil && p.log != nil {
 				p.log.Warn("cannot save HA full scan measurement", "err", e)
+			}
+		}
+		// Never hold the store lock for the optional runner round trip.
+		if c, ok := r.(haReferenceConfirmer); ok && b.RetainReference && len(indexes) == len(b.Binding.Disks) {
+			hashes := make([]string, len(b.Binding.Disks))
+			for i, disk := range b.Binding.Disks {
+				hashes[i] = indexes[offsiteKey(h.inst, disk.ID)]
+				if hashes[i] == "" {
+					return info, nil
+				}
+			}
+			confirmCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+			defer stop()
+			if e := c.ConfirmHAReference(confirmCtx, b, hashes); e != nil && p.log != nil {
+				p.log.Warn("cannot confirm HA backup reference", "manifest", info.ID, "err", e)
 			}
 		}
 	}

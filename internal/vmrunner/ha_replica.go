@@ -309,7 +309,7 @@ func (c *blockClaim) bindReplica(size int64, lv haLV) error {
 
 // Keep all lower devices pinned under the registry lock until one fresh LVM
 // report has matched every kernel identity. LVM may reorder the rows.
-func verifyHAReplicas(ctx context.Context, pool string, set HASet, lvs []haLV) error {
+func verifyHAReplicas(ctx context.Context, pool string, set HASet, lvs []haLV, ref *haReference) error {
 	if len(lvs) == 0 || len(lvs) != len(set.Sizes) {
 		return errors.New("missing HA replica")
 	}
@@ -338,6 +338,18 @@ func verifyHAReplicas(ctx context.Context, pool string, set HASet, lvs []haLV) e
 			pins[i] = c
 			args = append(args, c.lv())
 		}
+		if ref != nil {
+			disks, err := ref.Backup.bindReplicas(p, claims, pool, lvs)
+			if err != nil {
+				return err
+			}
+			if err := ref.check(ctx, disks, claims, ""); err != nil {
+				return err
+			}
+			for i, disk := range disks {
+				pins[i].SnapshotToken = disk.origin.SnapshotToken
+			}
+		}
 		report, err := blockCommand(ctx, "lvs", args...)
 		if err != nil {
 			return err
@@ -364,6 +376,13 @@ func matchHAReplicas(pins []blockClaim, lvs []haLV, request, report string) erro
 		data, ok := strings.CutPrefix(rows[c.lv()], fmt.Sprintf("%d:%d:", unix.Major(c.Rdev), unix.Minor(c.Rdev)))
 		if !ok {
 			return errors.New("HA replica device changed")
+		}
+		if c.SnapshotToken != "" {
+			data, ok = strings.CutSuffix(data, ":srv-"+c.SnapshotToken)
+			if !ok {
+				return errors.New("HA reference descendant changed")
+			}
+			data += ":"
 		}
 		id, err := haMatchReplica(c, request, data)
 		if err != nil || id != lvs[i].UUID {

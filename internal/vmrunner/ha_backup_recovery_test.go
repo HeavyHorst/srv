@@ -101,6 +101,13 @@ case "$*" in
     *"vg/` + b.Origins[0].Snapshot + `") [ $((mask & 1)) != 0 ] || exit 5; STATUS=$STATUS0;;
     *"vg/` + b.Origins[1].Snapshot + `") [ $((mask & 2)) != 0 ] || exit 5; STATUS=$STATUS1;;
 esac
+case "$*" in
+    *pool_lv_uuid,thin_id,lv_size*) echo "${STATUS%:67108864:}:lv:${THIN_ID:-7}:67108864"; exit;;
+    *metadata_lv_uuid*) echo "` + captureVG + `:lv:meta:thin:twi-aotz--:$DATA:$META:65536"; exit;;
+    info*uuid\ vg-thin-tpool) echo "$POOL_UUID-tpool"; exit;;
+    info*uuid\ vg-thin_tmeta) echo "${POOL_UUID%lv}meta"; exit;;
+    status*vg-thin-tpool) echo "0 1 thin-pool 1 10/100 10/100 ${HOLD:--} rw"; exit;;
+esac
 `
 	for _, tool := range []string{"lvs", "dmsetup"} {
 		file := filepath.Join(os.Getenv("PATH"), tool)
@@ -173,6 +180,188 @@ func writeRecoveryOwner(s *Server, b *haBackupIntent, q HARequest, owner HALiveO
 	return s.writeReceipt(startReceipt{StartResultRequest: StartResultRequest{q.Name, q.InstanceID, owner.RequestID, owner.BootID}, State: state, Digest: strings.Repeat("a", 64), PID: owner.PID, Ticks: owner.Ticks, HAResource: q.Set.ResourceID, HAGeneration: q.Generation})
 }
 
+func recoveryCheck(t *testing.T) func(error) {
+	return func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestHAReferenceRecovery(t *testing.T) {
+	b, d, q := backupRecoveryFixture(t)
+	s := NewServer(nil, ServerConfig{JailerBaseDir: d.dir, HA: d.h, HAHost: "owner"})
+	must := recoveryCheck(t)
+	boot, err := hostBootID()
+	must(err)
+	owner, err := ObserveHALiveOwner(uuid.NewString(), boot, os.Getpid())
+	must(err)
+	must(writeRecoveryOwner(s, b, q, owner, "started"))
+	dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
+	must(os.MkdirAll(dir, 0700))
+	r := haRecord{Request: q, BootID: boot, Step: "owned", LVs: d.lvs}
+	must(r.write(dir))
+	registry := blockRegistry{t.TempDir(), func(bool) (blockPolicy, blockClaims, error) {
+		return blockPolicy{Pools: map[string]string{"fast": "vg/thin"}}, blockClaims{}, nil
+	}}
+	s.haRecoveryRegistry = registry
+	b.Phase, b.Expires = "cleanup_pending", time.Now().UTC()
+	ref := haReference{}
+	pool := "LVM-" + b.Origins[0].VG + "lv"
+	t.Setenv("POOL_UUID", pool)
+	setRecoveryLVs(t, 3)
+	t.Setenv("MAPS", os.Getenv("MAPS0"))
+	t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INV3"), "Vri-a-tz--", inactiveHAThin))
+	for i := range b.Origins {
+		o := &b.Origins[i]
+		o.SnapshotUUID = recoveryIDs[i]
+		key := "STATUS" + strconv.Itoa(i)
+		t.Setenv(key, strings.ReplaceAll(os.Getenv(key), "Vri-a-tz--", inactiveHAThin))
+		ref.Disks = append(ref.Disks, backupRef{b.ManifestID, strings.TrimPrefix(o.Snapshot, "srv-"), "dm/uuid:LVM-" + o.VG + strings.ReplaceAll(o.SnapshotUUID, "-", ""), pool, d.lvs[i].Size, 7})
+	}
+	ref.Backup = *b
+	path := filepath.Join(dir, haReferenceFile)
+	must(atomicColdJSON(path, ref, 0600))
+	journal := filepath.Join(dir, "backup-v1.json")
+	f := haPoolReservation{"vg/thin", journal, b.JobID}
+	must(atomicColdJSON(haPoolFence(registry.dir, f.Target), f, 0600))
+	must(atomicColdJSON(journal, b, 0600))
+	ctx := t.Context()
+	client := receiptHTTPClient(t, s.Handler())
+	must(client.RecoverHABackups(ctx))
+	if len(recoveryEvidence(t, journal, haPoolFence(registry.dir, f.Target))) != 0 {
+		t.Fatal("capture not released")
+	}
+	must(s.checkHAReference(ctx, dir, r))
+	t.Run("stale capture", func(t *testing.T) {
+		before := recoveryEvidence(t, path, journal)
+		stale := b.HALiveBackup
+		stale.Binding.Generation--
+		err := s.liveBackup(ctx, stale, nil)
+		if err == nil || !strings.Contains(err.Error(), "ownership not confirmed") || !maps.Equal(before, recoveryEvidence(t, path, journal)) {
+			t.Fatal("stale request must preserve the current reference", err)
+		}
+		checkRecoveryRemovals(t, 0)
+	})
+	t.Run("owner replay", func(t *testing.T) {
+		must := recoveryCheck(t)
+		old := inspectHAReplay
+		defer func() { inspectHAReplay = old }()
+		inspectHAReplay = func(ctx context.Context, r haRecord, d haDRBD, phase string) error {
+			if phase != "synced" || d.reference == nil {
+				t.Fatal("replay lost the permitted snapshot set")
+			}
+			return s.checkHAReference(ctx, d.dir, r)
+		}
+		d := d
+		d.dir = dir
+		defer func() { must(atomicColdJSON(path, ref, 0600)) }()
+		for _, action := range []string{"acquire", "recover-owner"} {
+			record, saved := r, ref
+			record.Request.Action = action
+			saved.Backup.Binding = record.Request
+			phase := record.replayPhase(record.Request, d.node)
+			must(atomicColdJSON(path, saved, 0600))
+			must(s.verifyHAReplay(ctx, record, d, phase, preCopyJournal{}))
+			saved.Backup.Binding.Generation++
+			must(atomicColdJSON(path, saved, 0600))
+			if s.verifyHAReplay(ctx, record, d, phase, preCopyJournal{}) == nil {
+				t.Fatal("replayed with another generation's reference")
+			}
+		}
+		checkRecoveryRemovals(t, 0)
+	})
+	t.Run("inventory", func(t *testing.T) {
+		must := recoveryCheck(t)
+		id := q.Set.ResourceID
+		resources := []HAResource{{Name: d.name()}}
+		unknown := func(ctx context.Context) {
+			t.Helper()
+			obs := s.observeHAReceipts(ctx, resources)[id]
+			if !obs.ReferenceUnknown || obs.BackupCleanup || obs.BackupBlocked {
+				t.Fatalf("unavailable inventory reported as cleanup: %+v", obs)
+			}
+		}
+		lock, err := lockHADir(ctx, registry.dir)
+		must(err)
+		unknown(ctx)
+		must(lock.Close())
+		tools := t.TempDir()
+		t.Setenv("PATH", tools+":"+os.Getenv("PATH"))
+		lvs := filepath.Join(tools, "lvs")
+		must(os.WriteFile(lvs, []byte("#!/bin/sh\nexec /bin/sleep 8\n"), 0700))
+		short, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		unknown(short)
+		if short.Err() == nil || time.Since(start) > time.Second {
+			t.Fatal("inventory did not respect request deadline")
+		}
+		t.Setenv("SCANS", filepath.Join(tools, "scans"))
+		must(os.WriteFile(lvs, []byte("#!/bin/sh\necho scan >>\"$SCANS\"\necho \"$INVENTORY\" | /bin/sed 's/$/:lv:7/'\n"), 0700))
+		other := uuid.NewString()
+		otherDir := filepath.Join(s.haRoot(), other)
+		must(os.MkdirAll(otherDir, 0700))
+		bad := r
+		bad.Request.Set.ResourceID = other
+		must(bad.write(otherDir))
+		must(os.WriteFile(filepath.Join(otherDir, haReferenceFile), []byte("{"), 0600))
+		obs := s.observeHAReceipts(ctx, append(resources, HAResource{Name: "srv-" + other}))
+		scans, err := os.ReadFile(os.Getenv("SCANS"))
+		if err != nil || string(scans) != "scan\n" || obs[id].ReferenceUnknown || obs[id].BackupBlocked || !obs[other].BackupCleanup {
+			t.Fatalf("shared report: %q %v %+v", scans, err, obs)
+		}
+		must(os.RemoveAll(otherDir))
+	})
+	other := b.HALiveBackup
+	other.StoreID = uuid.NewString()
+	if client.ConfirmHAReference(ctx, other, []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}) == nil {
+		t.Fatal("accepted another store")
+	}
+	if got, err := s.readHAReference(dir, r); err != nil || got == nil || got.IndexHashes != nil {
+		t.Fatal("lost or promoted candidate", err)
+	}
+	s.reapHAReferences(ctx)
+	t.Setenv("DATA", "91")
+	lock, err := lockHADir(ctx, dir)
+	must(err)
+	s.reapHAReferences(ctx)
+	must(lock.Close())
+	for _, key := range []string{"THIN_ID", "HOLD"} {
+		t.Setenv(key, "42")
+		if s.dropHAReference(ctx, dir, false) == nil {
+			t.Fatal("unsafe removal", key)
+		}
+		t.Setenv(key, "")
+	}
+	checkRecoveryRemovals(t, 0)
+	// Simulate a crash after only the second disk was removed. Once the
+	// removal decision is durable, retry even after pressure subsides.
+	s.reapHAReferences(ctx)
+	checkRecoveryRemovals(t, 2)
+	if got, err := s.readHAReference(dir, r); err != nil || got == nil || !got.Removing {
+		t.Fatal("lost removal intent", err)
+	}
+	t.Setenv("DATA", "20")
+	t.Setenv("MAPS1", os.Getenv("MAPS0"))
+	t.Setenv("INV1", strings.ReplaceAll(os.Getenv("INV1"), "Vri-a-tz--", inactiveHAThin))
+	s.reapHAReferences(ctx)
+	checkRecoveryRemovals(t, 3)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("reference left after pressure", err)
+	}
+	// A crash after the last lvremove can leave just the removal receipt.
+	setRecoveryLVs(t, 0)
+	ref.Removing = true
+	must(atomicColdJSON(path, ref, 0600))
+	s.reapHAReferences(ctx)
+	checkRecoveryRemovals(t, 0)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("completed removal still pending", err)
+	}
+}
+
 func TestHABackupReconcile(t *testing.T) {
 	for _, mode := range []string{"previous-boot", "streaming", "streaming-window", "dead", "live", "reader", "foreign", "mapper", "uuid-missing", "claimed", "fence", "journal", "start-fence", "locked", "removed", "cleared", "reserved",
 		"foreign-second", "unjournaled-second", "removed-mapper",
@@ -184,12 +373,7 @@ func TestHABackupReconcile(t *testing.T) {
 				s, _, _ = newRunnerShutdownTestServer(t)
 				s.config.HA, s.config.HAHost = d.h, "owner"
 			}
-			must := func(err error) {
-				t.Helper()
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
+			must := recoveryCheck(t)
 			dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
 			must(os.MkdirAll(dir, 0700))
 			boot, err := hostBootID()
@@ -250,7 +434,7 @@ func TestHABackupReconcile(t *testing.T) {
 			must(r.write(dir))
 			path := filepath.Join(dir, "backup-v1.json")
 			must(atomicColdJSON(path, b, 0600))
-			obs := s.observeHAReceipts([]HAResource{{Name: "srv-" + q.Set.ResourceID}})[q.Set.ResourceID]
+			obs := s.observeHAReceipts(t.Context(), []HAResource{{Name: "srv-" + q.Set.ResourceID}})[q.Set.ResourceID]
 			if obs.BackupPhase != b.Phase || obs.BackupStarted != b.Started || obs.BackupReserveBytes != b.ReserveBytes || obs.BackupCleanup != (mode != "reserved") {
 				t.Fatal(obs)
 			}

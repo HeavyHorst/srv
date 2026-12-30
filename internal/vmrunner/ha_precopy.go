@@ -191,6 +191,7 @@ func (s *Server) applyPreCopy(ctx context.Context, node int, q HARequest) (HARes
 			return HAResult{}, err
 		}
 		defer lock.Close()
+		ctx = storage.WithInheritedLock(ctx, lock)
 	}
 	if q.Action == "precopy-check" {
 		lock, err := storage.OpenNoSymlinks(filepath.Join(s.receiptDir(q.Name), "lock"), unix.O_RDONLY|unix.O_NONBLOCK)
@@ -203,11 +204,12 @@ func (s *Server) applyPreCopy(ctx context.Context, node int, q HARequest) (HARes
 			return HAResult{}, err
 		}
 	} else {
-		unlock, err := s.lockNameContext(ctx, q.Name)
+		locked, unlock, err := s.lockNameInherited(ctx, q.Name)
 		if err != nil {
 			return HAResult{}, err
 		}
 		defer unlock()
+		ctx = locked
 	}
 	if q.Action == "precopy-abort-check" {
 		return s.preCopyAbortCheck(q)
@@ -403,6 +405,11 @@ func (s *Server) preCopyLocked(ctx context.Context, node int, q HARequest) error
 	defer leave()
 	if err := s.checkPreCopy(ctx, node, q); err != nil || action == "precopy-check" {
 		return err
+	}
+	if q.PreCopy.Direction == "disable" {
+		if err := s.dropHAReference(ctx, filepath.Join(s.haRoot(), q.Set.ResourceID), false); err != nil {
+			return err
+		}
 	}
 	j.Active = &q
 	return atomicColdJSON(s.preCopyPath(q.Name), j, 0600)

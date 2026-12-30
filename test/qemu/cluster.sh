@@ -355,7 +355,17 @@ clean_candidate() {
 capture_inventory() {
     lvs -a --noheadings -o lv_name,lv_uuid,lv_tags vg >/run/ha-devices
     dmsetup info -c --noheadings -o name,uuid >>/run/ha-devices
-    sort /run/ha-devices
+    # LVM pads every row to the longest name (including retained cuts).
+    awk '{$1=$1; print}' /run/ha-devices | sort
+}
+backup_inventory() {
+    lvs --noheadings --separator : -o lv_name,lv_uuid,origin,origin_uuid,lv_attr,pool_lv,lv_tags,lv_descendants,thin_id vg >/run/backup-lvs
+    sort /run/backup-lvs
+}
+without_references() {
+    # Only omit the exact name/UUID pairs checked by the controller. Keep
+    # every device-mapper entry, even one for a supposedly inactive cut.
+    awk 'NR==FNR {ref[$1]=$2; next} !($1 in ref && $2==ref[$1])' /run/checked-refs "$1"
 }
 thin_inventory() {
     origin=$1
@@ -435,9 +445,28 @@ fi
 while read -r action; do
     case "$action" in
         bench-*) sh /ha-bench.sh $action ;;
-        ha-hash-cut) ha_hash_cut ;;
+        ha-hash-cut)
+            if [ "$1" = b ]; then
+                # Thin cuts survive publication; there is no lvremove to intercept.
+                : >/run/cut-hashes
+            else
+                ha_hash_cut
+            fi ;;
         ha-disks\ cut)
-            rm /run/lvremove
+            if [ "$1" = b ]; then
+                while read -r snap uuid; do
+                    ha_disk_spec "${snap##*-}"
+                    test "$(lvs --noheadings -o lv_uuid "vg/$snap" | awk '{print $1}')" = "$uuid"
+                    lvchange -ay -K "vg/$snap"
+                    dd if="/dev/vg/$snap" iflag=direct of=/disk/cut.img bs=1M count="$mib"
+                    lvchange -an "vg/$snap"
+                    test "$(stat -c %s /disk/cut.img)" = "$((mib << 20))"
+                    ha_detached_hash "$id" /disk/cut.img >>/run/cut-hashes
+                    rm /disk/cut.img
+                done </run/checked-refs
+            else
+                rm /run/lvremove
+            fi
             test "$(wc -l </run/cut-hashes)" = 3
             cat /run/cut-hashes ;;
         ha-disks\ *) ha_disks ${action#* } ;;
@@ -1034,7 +1063,13 @@ EOF
                 # One UUID was journalled before the second lvcreate. Keep the
                 # same-boot thaw fence until the entire host kernel is gone.
                 cuts=between
-                lvs -a --noheadings -o lv_name,lv_uuid,lv_tags vg >/disk/pre-cut-lvs
+                lvs -a --noheadings -o lv_name,lv_uuid,lv_tags vg >/run/pre-cut-lvs
+                # The next full scan discards the old reference before capture.
+                if [ -s /run/checked-refs ]; then
+                    without_references /run/pre-cut-lvs >/disk/pre-cut-lvs
+                else
+                    cp /run/pre-cut-lvs /disk/pre-cut-lvs
+                fi
             fi
             capture_inventory >/run/pre-cut
             for cut in $cuts; do
@@ -1064,10 +1099,11 @@ EOF
             done ;;
         ha-check-old-boot\ *)
             test ! -e "/disk/data/jailer/.ha-v1/${action#* }/backup-v1.json"
+            test ! -e "/disk/data/jailer/.ha-v1/${action#* }/backup-reference-v1.json"
             test -z "$(find /var/lib/srv-block -name 'ha-capture-*.json')"
             lvs -a --noheadings -o lv_name,lv_uuid,lv_tags vg >/run/post-cut-lvs
-            sort /disk/pre-cut-lvs >/run/pre-cut
-            sort /run/post-cut-lvs >/run/post-cut
+            awk '{$1=$1; print}' /disk/pre-cut-lvs | sort >/run/pre-cut
+            awk '{$1=$1; print}' /run/post-cut-lvs | sort >/run/post-cut
             cmp /run/pre-cut /run/post-cut ;;
         ha-block-target) mkdir /disk/data/instances/alpha ;;
         ha-unblock-target) rmdir /disk/data/instances/alpha ;;
@@ -1246,14 +1282,79 @@ EOF
             lvcreate -y -V 768M -T vg/pool -n pressure
             timeout 15 sh -ec 'while [ -e "$1" ]; do sleep .05; done' sh "$intent"
             lvremove -fy vg/pressure ;;
-        ha-live-clean\ *|ha-stop-clean\ *)
+        ha-ref-restart\ *|ha-ref-foreign\ *|ha-ref-tag\ *|ha-ref-undo\ *)
+            ref=/disk/data/jailer/.ha-v1/${action#* }/backup-reference-v1.json
+            read -r snap uuid </run/checked-refs
+            case "$action" in
+                ha-ref-restart\ *)
+                    cp "$ref" /run/ref-saved
+                    backup_inventory >/run/ref-before
+                    kill "$runner"
+                    wait "$runner" || :
+                    rm -f /run/runner.sock
+                    start_runner
+                    cmp "$ref" /run/ref-saved
+                    backup_inventory >/run/ref-after
+                    cmp /run/ref-before /run/ref-after ;;
+                ha-ref-foreign\ *)
+                    lv=srv-ha-${action#* }-0
+                    lvcreate -s -pr -an -ky -n foreign --addtag lab.foreign "vg/$lv"
+                    lvs --noheadings --separator : -o lv_name,lv_uuid,thin_id,pool_lv_uuid,origin_uuid,lv_attr,lv_tags vg/foreign >/run/thin-lvs
+                    backup_inventory >/run/ref-blocked ;;
+                ha-ref-tag\ *)
+                    lvchange --addtag lab.foreign "vg/$snap"
+                    backup_inventory >/run/ref-blocked ;;
+                ha-ref-undo\ *)
+                    cmp "$ref" /run/ref-saved
+                    backup_inventory >/run/ref-after
+                    cmp /run/ref-blocked /run/ref-after
+                    if grep -q '^[ ]*foreign:' /run/ref-blocked; then
+                        lv=srv-ha-${action#* }-0
+                        remove_thin_snapshot foreign
+                    else
+                        lvchange --deltag lab.foreign "vg/$snap"
+                    fi
+                    backup_inventory >/run/ref-after
+                    cmp /run/ref-before /run/ref-after ;;
+            esac ;;
+        ha-ref-absent\ *)
+            test ! -e "/disk/data/jailer/.ha-v1/${action#* }/backup-v1.json"
+            test ! -e "/disk/data/jailer/.ha-v1/${action#* }/backup-reference-v1.json"
+            backup_inventory >/run/ref-after
+            awk -F: -v prefix="srv-ha-${action#* }-" '
+                /srv-backup-/ || (index($1,prefix) && $8 != "") {exit 1}' /run/ref-after ;;
+        ha-ref-manifest\ *)
+            cp /archive/reference-probe /run/reference-probe
+            chmod 700 /run/reference-probe
+            /run/reference-probe manifest "${action#* }" ;;
+        ha-ref-request\ *)
+            args=${action#* }
+            ref=/disk/data/jailer/.ha-v1/${args%% *}/backup-reference-v1.json
+            cp "$ref" /run/ref-before-confirm
+            /run/reference-probe "${args#* }" </archive/request.json
+            cmp "$ref" /run/ref-before-confirm ;;
+        ha-live-clean\ *|ha-stop-clean\ *|ha-ref-clean\ *)
             args=${action#* }
             # A failed upload closes the stream before runner cleanup completes.
             timeout 15 sh -ec 'while [ -e "$1" ]; do sleep .05; done' sh "/disk/data/jailer/.ha-v1/${args%% *}/backup-v1.json"
             test -z "$(find /var/lib/srv-block -name 'ha-capture-*.json')"
-            capture_inventory >/run/ha-after
+            ref=/disk/data/jailer/.ha-v1/${args%% *}/backup-reference-v1.json
+            capture_inventory >/run/ha-all
+            if [ "${action%% *}" = ha-ref-clean ]; then
+                echo HA-REFERENCE "$(cat "$ref")"
+                backup_inventory >/run/ref-lvs
+                awk -F: -v OFS=: -v prefix="srv-ha-${args%% *}-" '
+                    {sub(/^ +/, "", $1)}
+                    index($1,prefix)==1 || /^srv-backup-/ {print "HA-LV " $0}
+                    /^srv-backup-/ {print $1 " " $2 > "/run/checked-refs"}
+                    END {print "HA-LV end"}' /run/ref-lvs
+                without_references /run/ha-all >/run/ha-after
+            else
+                test ! -e "$ref"
+                mv /run/ha-all /run/ha-after
+            fi
             cmp /run/ha-before /run/ha-after
-            if [ "${action%% *}" = ha-live-clean ]; then
+            if [ "${action%% *}" != ha-stop-clean ]; then
                 for port in 7004 7007; do
                     test "$(timeout 5 nc "$(cat /run/ha-guest)" "$port" </dev/null)" = "WRITTEN ${args#* }"
                 done

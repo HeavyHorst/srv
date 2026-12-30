@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -50,6 +51,11 @@ type liveBackupRunner struct {
 	*bootReportRunner
 	requests []vmrunner.HALiveBackup
 	capture  func(func(time.Time, time.Time, io.Reader) error) error
+	confirm  func(context.Context, vmrunner.HALiveBackup, []string) error
+}
+
+func (r *liveBackupRunner) ConfirmHAReference(ctx context.Context, b vmrunner.HALiveBackup, hashes []string) error {
+	return r.confirm(ctx, b, hashes)
 }
 
 func (r *liveBackupRunner) CaptureHA(_ context.Context, b vmrunner.HALiveBackup, _ func(context.Context) (func() error, error), consume func(time.Time, time.Time, io.Reader) error) (time.Time, error) {
@@ -182,9 +188,39 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 		defer f.Close()
 		return consume(cut, cut.Add(30*time.Minute), f)
 	}
+	var confirmations int
+	r.confirm = func(ctx context.Context, b vmrunner.HALiveBackup, hashes []string) error {
+		confirmations++
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 5*time.Second || ctx.Err() != nil {
+			t.Fatal("unbounded or canceled reference confirmation", deadline, ctx.Err())
+		}
+		if !b.RetainReference || !reflect.DeepEqual(b, r.requests[len(r.requests)-2]) {
+			t.Fatal("confirmation does not match capture", b)
+		}
+		data, err := os.ReadFile(filepath.Join(cfg.Directory, "manifests", b.ManifestID+".json"))
+		var m struct {
+			Disks map[string]struct {
+				IndexHash string `json:"index_sha256"`
+			} `json:"disks"`
+		}
+		if err != nil || json.Unmarshal(data, &m) != nil {
+			t.Fatal("missing published manifest", err)
+		}
+		want := []string{m.Disks["rootfs"].IndexHash, m.Disks["volume-archive"].IndexHash, m.Disks["volume-db"].IndexHash}
+		if !slices.Equal(hashes, want) || slices.Contains(want, "") {
+			t.Fatal("wrong guest index order", hashes, want)
+		}
+		return errors.New("reference unavailable")
+	}
+	full, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts)
+	if err != nil || confirmations != 0 || r.requests[len(r.requests)-2].RetainReference {
+		t.Fatal("reference requested despite store opt-out", err, confirmations)
+	}
+	cut = cut.Add(time.Second)
+	opts.Incremental, opts.JobID = true, uuid.NewString()
 	saved, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts)
-	if err != nil || saved.SourceBytes != (28<<20)+5 {
-		t.Fatal(saved, err)
+	if err != nil || saved.SourceBytes != (28<<20)+5 || confirmations != 1 {
+		t.Fatal(saved, err, confirmations)
 	}
 	pool := p.cfg.HA.Data[h.q.Set.Source].Pool
 	path := p.haReadSamplePath(cfg.StoreID, pool, false)
@@ -292,8 +328,11 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 	if _, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts); err == nil || len(r.requests) != 1 || r.requests[0].ManifestID != "" {
 		t.Fatal("stale start reached reservation", err)
 	}
-	if rows, err := s.List(ctx, name); err != nil || len(rows) != 2 || rows[0].ID != first.ID || rows[1].ID != saved.ID {
+	if rows, err := s.List(ctx, name); err != nil || len(rows) != 3 || rows[0].ID != first.ID || rows[1].ID != saved.ID || rows[2].ID != full.ID {
 		t.Fatal("published reservation", rows, err)
+	}
+	if confirmations != 1 {
+		t.Fatal("confirmed failed upload or existing slot", confirmations)
 	}
 }
 

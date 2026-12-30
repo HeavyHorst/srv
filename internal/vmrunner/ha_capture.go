@@ -124,6 +124,9 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 		return time.Time{}, err
 	}
 	req.Close = true
+	if b.RetainReference && consume != nil && b.Binding.PreCopy == nil {
+		req.Header.Set("Srv-HA-Reference", "1")
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return time.Time{}, err
@@ -324,6 +327,7 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 	}
 	var local func(context.Context, []pinnedSnapshot) error
 	capture := func(ctx context.Context, intent *haBackupIntent) error {
+		intent.keepReference = b.Stream && b.Binding.PreCopy == nil && r.Header.Get("Srv-HA-Reference") == "1"
 		registry := blockRegistry{blockDir, loadBlockState}
 		return registry.runHACapture(ctx, s.haRoot(), intent, func(ctx context.Context, pin func(context.Context) ([]pinnedSnapshot, error)) error {
 			// The guest watchdog has its own independent 15 second limit.

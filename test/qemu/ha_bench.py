@@ -15,6 +15,9 @@ from uuid import uuid4
 
 from cluster import common_data, require
 
+# Probes sleep 100 ms between requests. Allow one 1 s wget timeout and jitter.
+PROBE_LIMIT_S = 1.5
+
 
 @cache
 def pattern():
@@ -65,6 +68,8 @@ def availability(samples, boots, launch, load, drain):
     require(all(math.isfinite(t) and ((boot is None and n is None) or
                 (boot in boots and type(n) is int and n >= 0)) for t, boot, n in samples), 'bad sample')
     require(all(a[0] < b[0] for a, b in zip(samples, samples[1:])), 'unordered samples')
+    # Even during the reboot we need evidence that the sampler kept running.
+    require(all(b[0]-a[0] <= PROBE_LIMIT_S for a, b in zip(samples, samples[1:])), 'missing HTTP probes')
     good = [(t, boot, n) for t, boot, n in samples if boot]
     require(len(good) >= 2 and all(a[0] < b[0] and a[2] <= b[2] for a, b in zip(good, good[1:])), good)
     old = [row for row in good if row[1] == boots[0]]
@@ -72,8 +77,12 @@ def availability(samples, boots, launch, load, drain):
     require(old and old == good[:len(old)] and old[0][2] == 0, good)
     require(drain >= 64 if load == 'overload' else drain*4 == load == old[-1][2]*4, old[-1])
     require(good[-1][2] == drain, (good[-1], drain))
+    # Recompute from raw samples, including preparation, not cached JSONL fields.
+    same_boot = max((b[0]-a[0] for a, b in zip(good, good[1:]) if a[1] == b[1]), default=0)
+    require(same_boot <= PROBE_LIMIT_S and samples[-1][0]-good[-1][0] <= PROBE_LIMIT_S,
+            'HTTP gap outside boot transition exceeds 1.5 s')
     result = dict(confirmed=old[-1][2], recovered=good[-1][2], failures=len(samples)-len(good),
-                  max_gap_s=max(b[0]-a[0] for a, b in zip(good, good[1:])))
+                  max_http_gap_s=max(b[0]-a[0] for a, b in zip(good, good[1:])))
     if launch is None:
         require(not new and len(boots) == 1, good)
         return result
@@ -93,8 +102,7 @@ def overload(row):
             (row['snapshot'] is None or drain < row['snapshot']), 'invalid writer window')
     points = [(t, n) for t, boot, n in row['samples'] if boot == row['boots'][0] and start <= t <= drain]
     measured = [(t, n) for t, n in points if t <= end]
-    # Allow one missed 1 s wget timeout plus scheduling jitter at 10 Hz.
-    limit = 1.5
+    limit = PROBE_LIMIT_S
     require(len(measured) >= 2 and measured[0][1] >= 64 and
             measured[0][0]-start <= limit and end-measured[-1][0] <= limit, 'missing writer coverage')
     advances = [t for (_, a), (t, b) in zip(points, points[1:]) if b > a]
@@ -191,6 +199,7 @@ def measure(row, nodes, vm, ledger, ssh, query, reserve, proof):
     pause = time.monotonic()
     if precopy:
         time.sleep(1.5 * row['sync_s'])
+    row['handoff_at'] = clock()
     started = time.monotonic()
     row['pause_s'] = started-pause
     if precopy:
@@ -273,11 +282,17 @@ def validate(row):
     require((row['payload_bytes'], row['payload_sha256']) == payload(row['drain']), 'payload mismatch')
     values = availability(row['samples'], boots, row['launch'], load, row['drain'])
     require(row['before']['a']['uptime'] <= row['begin_at'] < row['after']['a']['uptime'], 'invalid start')
+    require(next(t for t, boot, _ in row['samples'] if boot) <= row['begin_at'], 'missing HTTP baseline')
+    cut, end = row['handoff_at'], row['after']['a']['uptime']
+    require(row['begin_at'] <= cut <= end and any(boot == boots[0] and 0 <= cut-t <= PROBE_LIMIT_S
+            for t, boot, _ in row['samples']), 'missing HTTP coverage before handoff')
     if row['abort'] is not None:
+        require(any(boot == boots[0] and abs(end-t) <= PROBE_LIMIT_S for t, boot, _ in row['samples']),
+                'missing HTTP coverage at refusal')
         require(live and load == 'overload' and row['abort'] == 'not converging' and
                 row['launch'] is None and row['snapshot'] is None and row['comparisons'] == [], 'invalid refusal')
     else:
-        require(row['resource_id'] and row['begin_at'] < row['snapshot'] < row['launch'], 'missing launch')
+        require(row['resource_id'] and cut < row['snapshot'] < row['launch'], 'missing launch')
         values['total_s'] = next(t for t, boot, _ in row['samples'] if boot == boots[-1])-row['begin_at']
         values['snapshot_s'] = row['launch']-row['snapshot']
         comparisons = row['comparisons']
@@ -339,18 +354,25 @@ def summarize(rows):
         # Do not let a refusal or a missing comparison improve a median.
         result = dict(zip(('db_mib', 'load', 'direction', 'method'), key))
         result.update(attempts=len(values), completed=len(completed))
-        if rows[0]['suite'] == 'latency':
-            yield dict(result, **values[0])
-            continue
         if key[1] == 'overload':
             result['underdriven'] = sum(not v['overloaded'] for v in values)
             result['reference_mib_s_by_repeat'] = [v['reference_mib_s'] for v in values]
+        if len(values) == 1:
+            yield dict(result, **values[0])
+            continue
         pair = [groups[(*key[:3], method)] for method in ('offline', 'precopy')]
-        if all('http_s' in v and v.get('overloaded', True) for group in pair for v in group):
+        if all(len(group) == 5 and all('http_s' in v and v.get('overloaded', True) for v in group) for group in pair):
             for k in values[0]:
                 if k != 'overloaded':
                     result['median_'+k] = round(median(v[k] for v in values), 3)
         yield result
+
+
+def report(rows):
+    results = list(summarize(rows))
+    for result in results:
+        print(json.dumps(result, sort_keys=True))
+    require(not any(r.get('underdriven') for r in results), 'overload not reached; see writer and copy rates')
 
 
 def matrix(base, guest, args, archive, run):
@@ -371,13 +393,9 @@ def matrix(base, guest, args, archive, run):
                     for log in case.glob('*.log'):
                         shutil.copyfile(log, args.logs / f'{i:03}-{log.name}')
             rows.append(row)
-    results = list(summarize(rows))
-    for result in results:
-        print(json.dumps(result, sort_keys=True))
-    require(not any(r.get('underdriven') for r in results), 'overload not reached; see writer and copy rates')
+    report(rows)
     print('PASS ha-bench', args.ha_bench, len(rows), flush=True)
 
 
 if __name__ == '__main__':
-    for result in summarize([json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]):
-        print(json.dumps(result, sort_keys=True))
+    report([json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()])

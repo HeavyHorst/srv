@@ -89,6 +89,7 @@ func (a *App) commitHA(ctx context.Context, job store.HAOperation, b haBinding, 
 		b.Round = q
 	} else {
 		// Older peers reject the new field before we grant stop authority.
+		b.SealBeforeBind = true
 		b.ReturnBinding = b.Request.PreCopy.Binding
 	}
 	save := func(step string) error {
@@ -192,15 +193,11 @@ func (a *App) commitHA(ctx context.Context, job store.HAOperation, b haBinding, 
 	final.Request.Set, final.Request.PreCopy = state.Set, nil
 	if !enable && state.Released == 0 {
 		// Displace the standby before making the source ineligible for rejoin.
-		final.Request.Action = "disable-reserve"
-		final.ReturnBinding, final.ReturnCommit = b.ReturnBinding, id
-		r, e := a.callHA(ctx, 1-source, final)
-		if e != nil || r.Step != "reserved" || r.Previous != b.Previous || !reflect.DeepEqual(r.Set, state.Set) {
-			return op, errors.Join(e, errors.New("unconfirmed HA disable reservation"))
-		}
-		// The peer runner must also fence takeover across a SQLite rollback.
 		b.Request.Action, b.Request.PreCopy.AbortID = "precopy-release", id
-		if err = a.preCopyNode(ctx, b, 1-source); err != nil {
+		peer := final
+		peer.Request.Action, peer.Request.PreCopy = b.Request.Action, b.Request.PreCopy
+		peer.ReturnBinding, peer.ReturnCommit = b.ReturnBinding, id
+		if err = a.preCopyNode(ctx, peer, 1-source); err != nil {
 			return op, err
 		}
 	}

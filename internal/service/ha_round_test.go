@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -80,7 +82,8 @@ func TestHARoundPeerTeardownReusedID(t *testing.T) {
 
 func TestHAReturnPeerReplay(t *testing.T) {
 	ctx := t.Context()
-	a := App{cfg: loadServiceTestConfig(t, nil), store: newServiceTestStore(t)}
+	path := filepath.Join(t.TempDir(), "peer.db")
+	a := App{cfg: loadServiceTestConfig(t, nil), store: newServiceTestStoreAt(t, path)}
 	a.cfg.Hostname = "b"
 	a.cfg.HA = &config.HA{Data: [2]config.HANode{{Name: "a", NodeID: "id-a"}, {Name: "b"}}}
 	vm := serviceTestInstance("db", model.StateReady, time.Now())
@@ -107,6 +110,7 @@ func TestHAReturnPeerReplay(t *testing.T) {
 		}
 	}
 	var calls atomic.Int32
+	var aborted, sealed atomic.Value
 	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		var q vmrunner.HARequest
@@ -114,7 +118,22 @@ func TestHAReturnPeerReplay(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		step := map[string]string{"precopy-check": "checked", "precopy-reserve": "reserved", "precopy-abort": "aborted", "down": "down", "retire": "retired"}[q.Action]
+		if q.Action == "precopy-abort" && q.OperationID == sealed.Load() {
+			http.Error(w, "already sealed", http.StatusConflict)
+			return
+		}
+		if q.Action == "precopy-abort" && aborted.CompareAndSwap(nil, q.OperationID) {
+			http.Error(w, "lost abort reply", http.StatusInternalServerError)
+			return
+		}
+		if q.Action == "precopy-release" {
+			if q.OperationID == aborted.Load() || q.ReturnProof == nil || q.ReturnProof.Commit != q.PreCopy.AbortID {
+				http.Error(w, "invalid release", http.StatusConflict)
+				return
+			}
+			sealed.Store(q.OperationID)
+		}
+		step := map[string]string{"precopy-check": "checked", "precopy-reserve": "reserved", "precopy-abort": "aborted", "precopy-release": "released", "down": "down", "retire": "retired"}[q.Action]
 		_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, BootID: "boot", Step: step, PreCopy: q.PreCopy})
 	})
 	b.Previous, b.Request.OperationID = op.ID, uuid.NewString()
@@ -138,14 +157,29 @@ func TestHAReturnPeerReplay(t *testing.T) {
 	p := *cancel.Request.PreCopy
 	p.AbortID = uuid.NewString()
 	cancel.Request.PreCopy, cancel.Request.Action = &p, "precopy-abort"
+	if _, err := a.applyPeerHA(ctx, cancel); err == nil {
+		t.Fatal("missing abort reply accepted")
+	}
+	decision := cancel
+	decision.Request.Action = "disable-reserve"
+	decision.Request.PreCopy = nil
+	decision.ReturnBinding, decision.ReturnCommit, decision.Digest = p.Binding, uuid.NewString(), strings.Repeat("c", 64)
+	if _, err := a.applyPeerHA(ctx, decision); err == nil {
+		t.Fatal("decision displaced standby after interrupted abort")
+	}
+	decision.Request.Action = "precopy-release"
+	proof := p
+	proof.AbortID = decision.ReturnCommit
+	decision.Request.PreCopy = &proof
+	if _, err := a.applyPeerHA(ctx, decision); err == nil {
+		t.Fatal("released an aborted reservation")
+	}
 	for range 2 {
 		if _, err := a.applyPeerHA(ctx, cancel); err != nil {
 			t.Fatal(err)
 		}
 	}
-	cancel.Request.PreCopy, cancel.Request.Action = nil, "disable-reserve"
-	cancel.ReturnBinding, cancel.ReturnCommit, cancel.Digest = p.Binding, uuid.NewString(), strings.Repeat("c", 64)
-	if _, err := a.applyPeerHA(ctx, cancel); err == nil {
+	if _, err := a.applyPeerHA(ctx, decision); err == nil {
 		t.Fatal("delayed decision revived cancelled claim")
 	}
 	for _, action := range []string{"precopy-check", "precopy-reserve", "precopy-reserve", "precopy-check"} {
@@ -159,10 +193,48 @@ func TestHAReturnPeerReplay(t *testing.T) {
 		if action == "precopy-reserve" {
 			b.ReturnBinding = b.Request.PreCopy.Binding
 			a.cfg.HAPreCopyAdmission = "none" // Replays and the decision must still work.
+			old := b
+			old.Request.Action = "precopy-check"
+			old.SealBeforeBind = false
+			if _, err := a.applyPeerHA(ctx, old); err == nil || !strings.Contains(err.Error(), "incompatible") {
+				t.Fatal("legacy coordinator passed stop gate", err)
+			}
+			b.SealBeforeBind = true
 		}
 	}
-	b.Request.PreCopy, b.Digest, b.ReturnCommit = nil, strings.Repeat("b", 64), uuid.NewString()
-	for _, action := range []string{"disable-reserve", "down", "retire"} {
+	b.SealBeforeBind = false
+	b.Digest, b.ReturnCommit = strings.Repeat("b", 64), uuid.NewString()
+	b.Request.PreCopy.AbortID = b.ReturnCommit
+	// Lose the peer transaction after the runner sealed the return and the
+	// transaction updated ha_bindings. Only the identical release may proceed.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER lose_bind BEFORE UPDATE OF action ON ha_operations
+		WHEN OLD.action='reserve-disable' AND NEW.action='disable' BEGIN SELECT RAISE(ABORT, 'lost binding'); END`); err != nil {
+		t.Fatal(err)
+	}
+	b.Request.Action = "precopy-release"
+	if _, err := a.applyPeerHA(ctx, b); err == nil || !strings.Contains(err.Error(), "lost binding") || sealed.Load() != b.Request.OperationID {
+		t.Fatal("expected sealed release with failed binding", err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER lose_bind`); err != nil {
+		t.Fatal(err)
+	}
+	abort := b
+	abort.Request.Action, abort.ReturnBinding, abort.ReturnCommit, abort.Digest = "precopy-abort", "", "", ""
+	if _, err := a.applyPeerHA(ctx, abort); err == nil || !strings.Contains(err.Error(), "unconfirmed peer HA abort") {
+		t.Fatal("sealed return must reject abort", err)
+	}
+	if got, err := a.store.HAForName(ctx, vm.Name); err != nil || got != op {
+		t.Fatal("lost standby after failed binding", got, err)
+	}
+	for _, action := range []string{"precopy-release", "down", "retire"} {
+		if action != "precopy-release" {
+			b.Request.PreCopy = nil
+		}
 		b.Request.Action = action
 		if _, err := a.applyPeerHA(ctx, b); err != nil {
 			t.Fatal(action, err)

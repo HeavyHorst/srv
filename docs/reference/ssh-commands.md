@@ -530,9 +530,13 @@ place. **Abort explicitly** to release it. There is no automatic expiry.
 outstanding storage operations before teardown. If the round completed in
 the meantime, read `ha operation JOB` and use the newly confirmed round.
 
-After a disconnect, check `ha operation JOB` and the request ID. At
-`finalizing`, `verified` or `committing`, repeat the exact commit request
-with the original round, even if the fresh sync advanced the job. Once
+After a disconnect, check `ha operation JOB` and the request ID. If an abort
+was interrupted, replay that abort first, even if the source shows `verified`.
+For a lost commit reply at `finalizing`, `verified` or `committing`, repeat
+the exact commit request with the original round, even if the fresh sync
+advanced the job. If the disable runner reports `interrupted HA return; abort required`
+at `finalizing`, check the original HA owner and abort the unsealed copy
+at the current confirmed round. Keep both sides fenced if in doubt. Once
 the enable runner seals its final copy, it refuses teardown. For disable,
 the peer can already have accepted the decision while the source still
 shows `verified`. In that case `ha abort` refuses to cancel. Retry the same

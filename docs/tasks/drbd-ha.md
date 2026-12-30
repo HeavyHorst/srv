@@ -43,9 +43,48 @@ Zeit, Admin, annehmenden Host, VM, Ressourcen-ID, Generation, Boot-IDs, Auftrag,
 
 `enable` und `disable` erstellen kein lokales Backup. Vor der Umstellung eine unabhängige Sicherung prüfen. Nach Übernahme durch HA die alten Originale nie direkt starten. Der Rückweg führt über `disable` vom aktuellen Primary.
 
-Bei `enable`, `disable`, `recover` und `purge` liefert die identische Anfrage nur den vorhandenen Beleg. Scheitert das lokale Backup vor der Löschung bei `purge` eindeutig mit `failed`, die Ursache beheben und mit **neuer** ID beginnen. Vor einem Downgrade Bindungen geordnet lösen und offene Belege klären.
+Bei den obigen Offline-Aufträgen liefert die identische Anfrage für `enable`, `disable`, `recover` und `purge` nur den vorhandenen Beleg. Scheitert das lokale Backup vor der Löschung bei `purge` eindeutig mit `failed`, die Ursache beheben und mit **neuer** ID beginnen. Vor einem Downgrade Bindungen geordnet lösen und offene Belege klären.
 
 **Auch nach `purge` kann der frühere Besitzer gesperrt bleiben.** Vor jedem Versionsrückschritt auf beiden Hosts die lokale Inventur, zurückbehaltene Instanzen und unterhalb des konfigurierten Jailer-Basisverzeichnisses `.start-receipts/*/ha-start-fence-v1` als root prüfen. Bei unvollständiger Inventur, einer solchen Sperre oder verbliebenen Standby-Disks keinen älteren Dienst oder Runner installieren oder starten. Keine Belege löschen. Ein SQLite-Rollback mit aktuellem Runner simuliert keinen Binärwechsel. Versionen ohne nachgewiesene Unterstützung für die Startsperre bleiben ausgeschlossen.
+
+## Laufende VM auf HA umstellen oder zurückholen
+
+Die VM bleibt auf demselben Host. Nur die Disks wechseln. `ha commit` stoppt den Gast und bootet ihn neu. Für einen Wechsel von A nach B stattdessen den geplanten Switch verwenden.
+
+1. Auf dem aktuellen Besitzer die [Pre-Copy-Befehle](../reference/ssh-commands.md#move-a-running-vm-to-or-from-ha-with-pre-copy) ausführen. Vor Enable den Plan mit `--pre-copy` prüfen. Vor Disable die aktuelle Generation und eine funktionierende Freeze-Policy mit `--ha-v1` nachweisen. Die privaten Snapshots der Rückkopie ersetzen kein Backup.
+2. Auftrags-ID, Admin und für jede Aktion deren eigene UUID und angeforderte Runde extern notieren. Mit `ssh a -- --json ha operation "$job"` den Auftrag prüfen. Runde 0 reserviert nur. Mindestens einen `sync` bestätigen lassen. Bei automatischem Intervall vor jeder Aktion die Runde neu lesen. Backups bleiben während der Vorbereitung gesperrt. Ein Stop oder Zeitablauf hebt die Reservierung nicht auf.
+3. Vor dem Commit Wartungsfenster und Anwendungstest abstimmen. Das Budget ist eine Schätzung. Disable kann trotz kleiner Änderungen alle Disks mehrfach lesen. `commit` macht eine frische Runde. Bei `blocked` vor dem Stopp die Ursache klären, die neue Runde lesen und erst dann mit neuer Aktions-ID entscheiden. Nach dem Stopp hat die Prüfung der Daten Vorrang.
+4. Nach Enable Besitzer und Standby auf beiden Hosts sowie alle DRBD-Verbindungen prüfen. Nach Disable `retired` und die lokale Zuordnung aller Disks bestätigen. `ssh a inspect pg` und den externen Anwendungstest getrennt prüfen. Vor `purge` die lokale VM nach einer Schreibprobe stoppen, frisch sichern und isoliert wiederherstellen. Seit dem ersten lokalen Schreibzugriff sind die alten Replikate veraltet.
+
+### Antwortverlust oder Neustart bei Pre-Copy
+
+Auf dem annehmenden Host zuerst den Auftrag und die letzte Aktions-ID mit `ha operation ID` lesen. Mit den extern notierten Parametern, beiden Hostansichten und dem Gastzustand vergleichen. `recovery_required` allein sagt nicht, welche Kopie starten darf.
+
+| Beobachtung | Nächster Schritt |
+| --- | --- |
+| Laufende oder unterbrochene Vorbereitung ohne Entscheidung | Bei bestätigtem `sync` dessen Beleg verwenden. Eine angefangene, ungültige Kopie nicht fortsetzen. Zum Abbruch `ssh a ha abort "$job" --round "$round" --request-id "$abort_id"` mit der zuletzt bestätigten Runde verwenden. Bei inzwischen abgeschlossener Runde neu abfragen. Einen unterbrochenen Abbruch mit derselben ID wiederholen. Beide Datenhosts und nach Beginn der Einrichtung auch W müssen den Abbau bestätigen. |
+| Unterbrechung bei `stopping` oder `stopped` | Gastzustand und unveränderte Quelle prüfen. Bei eindeutig reversibler Vorbereitung wie oben abbrechen. Erst nach bestätigter Freigabe und erneuter Prüfung der Startberechtigung den ursprünglichen Gast starten. |
+| Abbruch gesendet, Antwort fehlt | Zuerst denselben Abbruch mit derselben ID und Runde klären, auch wenn die Quelle noch `verified` zeigt. Der Peer kann bereits abgebrochen haben. Kein Wechsel zwischen Abbruch und Commit auf Verdacht. |
+| `finalizing` nach verlorenem Commit | Zuerst den ursprünglichen Commit wie unten wiederholen. Meldet der Runner beim Disable ausdrücklich `interrupted HA return; abort required`, ist die Schlusskopie unbrauchbar. Bei eindeutig intaktem HA-Besitzer mit der aktuell bestätigten Runde abbrechen. Andernfalls gesperrt lassen. |
+| `verified` oder `committing` nach verlorenem Commit | Nur den ursprünglichen Commit wiederholen: `ssh a ha commit "$job" --round "$original_round" --request-id "$commit_id"`. Beispiel: Bei Aufruf mit Runde 2 und frischer Runde 3 weiterhin **2** senden. Auch bei `verified` kann der Peer die Rückgabe bereits verbindlich bestätigt haben. Einen verweigerten Abbruch nie umgehen. |
+| `completed`, aber Aktivierung unvollständig oder Startantwort fehlt | Bei ausstehender Aktivierung denselben Enable-Commit wiederholen. Die Wiederholung startet keinen Gast. Erst nach bestätigtem Abschluss und eindeutigem Besitz mit `inspect` prüfen, ob ein separater Start nötig ist. |
+| Fehlender Auftrag, widersprüchliche Belege oder unbestätigter Abbau | Beide Seiten gesperrt lassen. Runner-Journale, Datenbanken und Logs sichern. Bei verlorenem Auftrag die passende Datenbank vor einer Wiederholung wiederherstellen. Keine Geräte, Sperren oder Journale manuell entfernen. |
+
+Fällt der Besitzer während der Disable-Vorbereitung aus, gilt die [Notübernahme](#notübernahme-von-a-auf-b). Den alten Besitzer isoliert im Wartungsmodus zurückbringen. Die Vorprüfung allein löst die Reservierung nicht. Keine lokale Rückkopie als Ersatz für die Übernahme starten.
+
+### Aktualisieren oder neue Aufträge sperren
+
+Vor dem Versionswechsel neue Aufträge organisatorisch sperren, laufende Backups und Übergaben abschließen oder wie oben klären. Auf beiden Datenhosts `SRV_HA_PRECOPY_ADMISSION=none` setzen und die srv-Dienste einzeln neu starten. Das sperrt neue Pre-Copy-Aufträge, lässt bestehende HA-Sätze und Offline-Befehle verfügbar. Nach einem Dienstneustart laufen unterbrochene Intervallaufträge nicht automatisch weiter. Alle notierten IDs erneut prüfen.
+
+Topologie und Journale beibehalten. Zuerst Runner, dann Dienste aktualisieren. Bei gemischten Versionen keine Übergabe beginnen. Nach jedem Schritt Besitzer, Generation, Gastzugang, Quorum und Alarme prüfen. Erst bei gleichem Build und gesunden Replikaten auf beiden Hosts die gewünschte Richtung (`enable`, `disable` oder `both`) wieder zulassen. Bei Problemen auf `none` bleiben. Ein älterer Build ohne nachgewiesene [Startsperren](../reference/testing.md#ha-acceptance) ist kein Rückweg.
+
+### Beide Datenhosts verloren
+
+Beide alten Hosts gegen Wiederanlauf und Gastnetzzugriff sichern. W enthält keine Nutzdaten. Auf einem getrennten Recovery-Host Store-UUID und Schlüssel prüfen. Nach einem abgebrochenen S3-Upload kann `.lock` schon das Auflisten blockieren. Dann [die unterbrochene Operation klären](offsite-backups.md#recover-an-interrupted-operation): alle Clients und Timer für das Präfix stoppen und laufende Anfragen ausschließen. Nur eine nachweislich verwaiste S3-Sperre entfernen.
+
+Mit `backup list pg --store remote` die richtige Instanz und Generation auswählen. `backup verify ID --store remote --wait` und danach `backup restore-test ID --store remote --wait` ausführen. Für den Test im temporären Verzeichnis des Dienstes Platz für die größte Disk oder den größten Dump vorhalten. Sicherungszeitpunkt und die seitdem möglicherweise fehlenden Transaktionen festhalten.
+
+Unter neuem Namen [gestoppt wiederherstellen](offsite-backups.md#restore-to-a-new-vm). Alle Disks einschließlich abgehängter Volumes prüfen. Vor dem Boot Netz und Anwendungsidentitäten isolieren. Einen optionalen Dump separat prüfen. Erst nach Abgleich mit externen Transaktionsbelegen und Freigabe durch den Dienstverantwortlichen den Verkehr umstellen. Alte Replikate gesperrt lassen. Für die wiederhergestellte VM eine neue Bindung planen.
 
 ## Ausfall- und Abbruchmatrix
 

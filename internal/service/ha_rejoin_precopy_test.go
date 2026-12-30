@@ -2,11 +2,14 @@ package service
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	gssh "github.com/gliderlabs/ssh"
 	"github.com/google/uuid"
 	"srv/internal/config"
 	"srv/internal/model"
@@ -14,11 +17,15 @@ import (
 	"srv/internal/vmrunner"
 )
 
-func TestHARejoinDisplacedDisable(t *testing.T) {
+func pendingHADisable(t *testing.T, peer gssh.Handler) (*App, model.Instance, store.HAOperation, store.HAOperation, haBinding) {
+	t.Helper()
 	ctx := t.Context()
 	h := &config.HA{ManagementNodeID: "management"}
 	h.Data[0].Name, h.Data[1].Name = "a", "b"
-	a := App{haMaintenance: true, cfg: config.Config{Hostname: "a", HA: h}, store: newServiceTestStore(t)}
+	if peer != nil {
+		testHAPeer(t, &h.Data[1], peer)
+	}
+	a := &App{cfg: config.Config{Hostname: "a", HA: h}, store: newServiceTestStore(t)}
 	i := serviceTestInstance("db", model.StateStopped, time.Now().UTC())
 	i.ID = uuid.NewString()
 	if err := a.store.CreateInstance(ctx, i); err != nil {
@@ -60,6 +67,89 @@ func TestHARejoinDisplacedDisable(t *testing.T) {
 	if err := a.store.BeginHAPreCopy(ctx, job, op.ID, &i, nil); err != nil {
 		t.Fatal(err)
 	}
+	return a, i, op, job, b
+}
+
+func TestHADirtyFinalReturnAbort(t *testing.T) {
+	ctx := t.Context()
+	a, i, owner, job, b := pendingHADisable(t, func(s gssh.Session) {
+		var wire haBinding
+		if json.NewDecoder(s).Decode(&wire) != nil || wire.Request.Action != "precopy-abort" {
+			t.Error("unexpected peer request")
+			return
+		}
+		_ = json.NewEncoder(s).Encode(vmrunner.HAResult{Step: "aborted", Set: wire.Request.Set, PreCopy: wire.Request.PreCopy})
+	})
+	a.migrationDial = (&net.Dialer{}).DialContext
+	if err := a.store.SetHAPreCopyPhase(ctx, job, "running"); err != nil {
+		t.Fatal(err)
+	}
+	job.Phase = "running"
+	commit := uuid.NewString()
+	var err error
+	for range 2 {
+		id := uuid.NewString()
+		job, err = a.store.BeginHARound(ctx, job, id, job.Actor, job.Round)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(haRoundState{Set: b.Request.Set, Parent: id, Commit: commit, Result: &vmrunner.HADataResult{Digest: strings.Repeat("a", 64)}})
+		for _, step := range []string{"copying", "dirty", "prepared"} {
+			job, err = a.store.SaveHARound(ctx, job, id, step, string(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	job, err = a.store.BeginHACommit(ctx, job, commit, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.State, i.FirecrackerPID = model.StateStopped, 0
+	if err := a.store.UpdateInstance(ctx, i); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []string{"stopped", "finalizing"} {
+		job, err = a.store.SaveHACommit(ctx, job, commit, step, job.RoundData)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.store.InterruptHA(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/vm/ha-return-v1" {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "interrupted HA return; abort required"})
+			return
+		}
+		var q vmrunner.HARequest
+		if json.NewDecoder(r.Body).Decode(&q) != nil || q.Action != "precopy-abort" {
+			t.Error("unexpected runner request")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Step: "aborted", Set: q.Set, PreCopy: q.PreCopy})
+	})
+	run := func(action, round, id string) error {
+		_, err := a.cmdHAPreCopy(ctx, job.Actor, commandRequest{args: []string{"ha", action, job.ID, "--round", round, "--request-id", id}})
+		return err
+	}
+	if err := run("commit", "1", commit); err == nil || !strings.Contains(err.Error(), "abort required") {
+		t.Fatal(err)
+	}
+	if err := run("abort", "2", uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.store.HAForName(ctx, i.Name); err != nil || got != owner {
+		t.Fatal(got, err)
+	}
+}
+
+func TestHARejoinDisplacedDisable(t *testing.T) {
+	ctx := t.Context()
+	a, i, op, job, b := pendingHADisable(t, nil)
+	a.haMaintenance = true
 	if err := a.store.InterruptHA(ctx); err != nil {
 		t.Fatal(err)
 	}

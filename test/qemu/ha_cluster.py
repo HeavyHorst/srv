@@ -260,9 +260,20 @@ def run(base, guest, args, archive, *, bench=None):
                 nodes[host].until('DONE ' + command)
             require(digests[:2] == digests[2:], (name, digests))
 
-        def check_return(host, name, stale=None, *, probes=None):
+        def check_detached(host, name, expected):
+            volumes = query(host, 'volume list ' + name)
+            require(len(volumes) == 3 and {v['id']: (v['size_bytes'], v['attached']) for v in volumes} ==
+                    {'db': (16 << 20, True), 'archive': (32 << 20, False), 'scratch': (24 << 20, False)}, volumes)
+            cmd = 'ha-detached ' + name
+            nodes[host].advance(cmd)
+            actual = read_disk_hashes(nodes[host], cmd, expected)
+            require(actual == expected, (host, name, actual, expected))
+
+        def check_return(host, name, stale=None, *, probes=None, detached=None):
             status = query(host, 'ha status ' + name)
             require(status['phase'] == 'unbound', status)
+            if detached:
+                check_detached(host, name, detached)
             ssh(host, 'start ' + name)
             proof(host, name)
             if probes:
@@ -292,10 +303,12 @@ def run(base, guest, args, archive, *, bench=None):
                     compare_replicas(name)
                 else:
                     require(matches, (backup, actual, expected))
+                if detached:
+                    check_detached(host, 'livecopy', detached)
                 ssh(host, 'volume detach livecopy db')
                 ssh(host, 'volume delete livecopy db --confirm')
-                if precopy and host == 'a' and probes:
-                    for extra in ('archive', 'scratch'):
+                if detached:
+                    for extra in detached:
                         ssh(host, f'volume delete livecopy {extra} --confirm')
                 ssh(host, 'delete livecopy')
             inspect(host, name, 'stopped')
@@ -1051,17 +1064,20 @@ def run(base, guest, args, archive, *, bench=None):
                     matches[0]['series_id'] == identities['alpha'][0], matches)
             return result
 
-        def disks(host, command):
-            node = nodes[host]
-            node.advance('ha-disks ' + command)
+        def read_disk_hashes(node, cmd, keys):
             result = {}
-            for _ in range(3):
+            for _ in keys:
                 _, key, size, digest = node.until('HA-DISK ').split()
                 require(re.fullmatch('[0-9a-f]{64}', digest), digest)
                 result[key] = (int(size), digest)
-            node.until('DONE ha-disks ' + command)
-            require(set(result) == {'root', 'db', 'archive'}, result)
+            node.until('DONE ' + cmd)
+            require(set(result) == set(keys), result)
             return result
+
+        def disks(host, command):
+            cmd = 'ha-disks ' + command
+            nodes[host].advance(cmd)
+            return read_disk_hashes(nodes[host], cmd, ('root', 'db', 'archive'))
 
         def live_capture(host, peer, generation, cmd):
             node = nodes[host]
@@ -1414,6 +1430,7 @@ def run(base, guest, args, archive, *, bench=None):
             commit_id = uuid4() if enable else uuid5(NAMESPACE_OID, 'ha-abort:' + job)
             commit = f'ha commit {job} --round 1 --request-id {commit_id}'
             action(host, f"ha-commit-{cmd.split()[1]} {receipt['resource_id']}")
+            detached = None
             if enable:
                 # The runner sealed the final copy before SQLite lost its receipt.
                 action(host, 'ha-lose-progress -1')
@@ -1422,7 +1439,10 @@ def run(base, guest, args, archive, *, bench=None):
                 require('lost HA progress -1' in error, error)
                 nodes[host].advance('ha-final-readback')
                 sealed = json.loads(nodes[host].until('HA-FINAL ').split(' ', 1)[1])
-                nodes[host].until('DONE ha-final-readback')
+                # Keep the full post-cut hashes outside the guest before replay:
+                # stopped disable later overwrites these same source LVs.
+                detached = read_disk_hashes(nodes[host], 'ha-final-readback', ('archive', 'scratch'))
+                require(detached['archive'][0] == 32 << 20 and detached['scratch'][0] == 24 << 20, detached)
                 stats = {d['id']: d for d in sealed['Final']['Data']['disks']}
                 require(sealed['Parent'] == str(commit_id) and stats['db']['read_bytes'] == 16 << 20, sealed)
                 for disk, mib in (('archive', 32), ('scratch', 4)):
@@ -1508,7 +1528,7 @@ def run(base, guest, args, archive, *, bench=None):
             if enable:
                 # The ordinary stopped return must recover post-commit writes.
                 change(host, 'alpha', disable.removeprefix('ha '), generation)
-            check_return(host, 'alpha', probes=probes)
+            check_return(host, 'alpha', probes=probes, detached=detached)
             change(host, 'alpha', f'purge {resources["alpha"]} --generation {generation}', generation)
             resources.pop('alpha')
             placement({} if enable else {'beta': 'b'})

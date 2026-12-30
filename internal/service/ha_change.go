@@ -21,19 +21,20 @@ import (
 )
 
 type haBinding struct {
-	ReturnCommit  string                   `json:"return_commit,omitempty"`
-	ReturnBinding string                   `json:"return_binding,omitempty"`
-	Round         *vmrunner.HARoundRequest `json:"round_request,omitempty"`
-	Interval      time.Duration            `json:"sync_interval,omitempty"`
-	Budget        time.Duration            `json:"max_downtime,omitempty"`
-	LiveRejoin    *liveRejoin              `json:"live_rejoin,omitempty"`
-	Request       vmrunner.HARequest       `json:"request"`
-	Config        json.RawMessage          `json:"config,omitempty"`
-	Backup        string                   `json:"backup,omitempty"`
-	Digest        string                   `json:"digest,omitempty"`
-	Running       bool                     `json:"running,omitempty"`
-	Release       string                   `json:"release_boot,omitempty"`
-	Previous      string                   `json:"previous_operation,omitempty"`
+	SealBeforeBind bool                     `json:"seal_before_bind,omitempty"`
+	ReturnCommit   string                   `json:"return_commit,omitempty"`
+	ReturnBinding  string                   `json:"return_binding,omitempty"`
+	Round          *vmrunner.HARoundRequest `json:"round_request,omitempty"`
+	Interval       time.Duration            `json:"sync_interval,omitempty"`
+	Budget         time.Duration            `json:"max_downtime,omitempty"`
+	LiveRejoin     *liveRejoin              `json:"live_rejoin,omitempty"`
+	Request        vmrunner.HARequest       `json:"request"`
+	Config         json.RawMessage          `json:"config,omitempty"`
+	Backup         string                   `json:"backup,omitempty"`
+	Digest         string                   `json:"digest,omitempty"`
+	Running        bool                     `json:"running,omitempty"`
+	Release        string                   `json:"release_boot,omitempty"`
+	Previous       string                   `json:"previous_operation,omitempty"`
 }
 
 func haOperationResult(req commandRequest, op store.HAOperation) (commandResult, error) {

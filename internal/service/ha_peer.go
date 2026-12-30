@@ -185,7 +185,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	// A concurrent takeover may hold the VM lock while checking the witness.
 	// Serialize reservations and their continuations instead of treating that
 	// brief contention as an ambiguous remote write. Preflights never wait.
-	wait := b.teardownRound() || isHAReservation(q.Action) || q.Action == "disable-cancel" || q.Action == "acquire" || q.Action == "down" || q.Action == "retire" ||
+	wait := b.teardownRound() || isHAReservation(q.Action) || q.Action == "precopy-release" || q.Action == "disable-cancel" || q.Action == "acquire" || q.Action == "down" || q.Action == "retire" ||
 		q.Action == "recover-up" || q.Action == "recover-check" || q.Action == "recover-standby"
 	unlock := a.acquireInstance(q.Name, wait)
 	if unlock == nil {
@@ -193,10 +193,10 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	}
 	defer unlock()
 	actor := "node:" + source.NodeID
-	if q.PreCopy != nil {
+	if q.PreCopy != nil && q.Action != "precopy-release" {
 		return a.peerPreCopy(ctx, b, actor, identity.HAStandbyIdentity)
 	}
-	if b.ReturnBinding != "" {
+	if b.ReturnBinding != "" || q.Action == "precopy-release" {
 		return a.peerHAReturn(ctx, b, actor, runner)
 	}
 	if rejoin {

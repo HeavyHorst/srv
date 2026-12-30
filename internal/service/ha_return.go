@@ -25,17 +25,33 @@ func (a *App) haReturnClaim(q vmrunner.HARequest, actor, binding string) store.H
 func (a *App) peerHAReturn(ctx context.Context, b haBinding, actor string, runner *vmrunner.Client) (vmrunner.HAResult, error) {
 	var zero vmrunner.HAResult
 	q := b.Request
+	release := q.Action == "precopy-release"
 	if !haPreCopyID(b.ReturnCommit) || b.ReturnCommit == q.OperationID || len(b.ReturnBinding) != 64 || len(b.Digest) != 64 || !haPreCopyID(b.Previous) ||
-		q.Action != "disable-reserve" && q.Action != "down" && q.Action != "retire" {
+		!release && q.Action != "down" && q.Action != "retire" {
 		return zero, errors.New("invalid HA return decision")
 	}
+	if release {
+		p := q.PreCopy
+		if p == nil || p.Direction != "disable" || p.Previous != b.Previous || p.Binding != b.ReturnBinding || p.AbortID != b.ReturnCommit || q.ReturnProof != nil {
+			return zero, errors.New("invalid HA return reservation")
+		}
+		b.Request.PreCopy = nil
+		q.ReturnProof = &vmrunner.HAReturnProof{Commit: b.ReturnCommit, Digest: b.Digest}
+	}
+	b.Request.Action = "disable-reserve"
 	held := a.haReturnClaim(q, actor, b.ReturnBinding)
 	op, err := a.store.HAOperation(ctx, q.OperationID)
 	if err != nil {
 		return zero, err
 	}
-	reserved := vmrunner.HAResult{Set: q.Set, Step: "reserved", Previous: b.Previous}
-	if op == held && q.Action == "disable-reserve" {
+	seal := func() (vmrunner.HAResult, error) {
+		r, err := runner.ApplyHA(ctx, q)
+		if err != nil || !q.MatchesPreCopy(r) {
+			return zero, errors.Join(err, errors.New("unconfirmed peer HA release"))
+		}
+		return r, nil
+	}
+	if op == held && release {
 		check := b
 		check.Request.Action = "standby-preflight"
 		if _, err := a.peerTransition(ctx, check, actor); err != nil {
@@ -51,7 +67,13 @@ func (a *App) peerHAReturn(ctx context.Context, b haBinding, actor string, runne
 		if err != nil {
 			return zero, err
 		}
-		return reserved, a.store.BindHAReturn(ctx, held, standby, string(payload))
+		// The runner may have aborted before SQLite recorded the cancellation.
+		// Serialize release with that abort before displacing the standby.
+		r, err := seal()
+		if err != nil {
+			return zero, err
+		}
+		return r, a.store.BindHAReturn(ctx, held, standby, string(payload))
 	}
 	var local haBinding
 	if op.HAEnableRequest != held.HAEnableRequest || op.ResourceID != held.ResourceID || op.Generation != held.Generation || op.Action != "disable" || json.Unmarshal([]byte(op.Payload), &local) != nil {
@@ -63,7 +85,6 @@ func (a *App) peerHAReturn(ctx context.Context, b haBinding, actor string, runne
 	for i, disk := range expected.Request.Disks {
 		expected.Request.Disks[i].Block = vmrunner.BlockVolume{SizeBytes: disk.Block.SizeBytes}
 	}
-	b.Request.Action = "disable-reserve"
 	if !reflect.DeepEqual(b, expected) {
 		return zero, errors.New("HA return decision changed")
 	}
@@ -75,8 +96,8 @@ func (a *App) peerHAReturn(ctx context.Context, b haBinding, actor string, runne
 	} else if op.Phase != "completed" {
 		return zero, errors.New("incomplete HA retirement")
 	}
-	if q.Action == "disable-reserve" && op.Step == "standby" {
-		return reserved, nil
+	if release && op.Step == "standby" {
+		return seal()
 	}
 	from, to, phase := "standby", "down", "running"
 	if q.Action == "retire" {

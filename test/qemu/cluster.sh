@@ -364,6 +364,16 @@ origin_lv() {
         awk -v size="$1" '$1 ~ /^srv-/ && $2 == size && NF == 2 {print $1}')
     test -b "/dev/vg/$lv"
 }
+ha_detached_hash() (
+    if [ -b "$2" ]; then
+        size=$(blockdev --getsize64 "$2")
+    else
+        test -f "$2"
+        size=$(stat -c %s "$2")
+    fi
+    digest=$(sha256sum "$2")
+    echo "HA-DISK $1 $size ${digest%% *}"
+)
 if [ -f /restore-mode ]; then
     . /ha-disks.sh
     . /ha-exhaust.sh
@@ -701,9 +711,23 @@ EOF
                     for (i=1;i<=NF;i++) if ($i ~ /^minor:/) print substr($i,7)}' /run/ha-primary)
                 read -r src <"/run/ha-$disk-source"
                 cmp "$src" "/dev/drbd$minor"
+                ha_detached_hash "$disk" "$src"
             done
             rm /run/commit-once/baseline /run/commit-once/fallback /run/lvcreate /run/thin_delta
             ) ;;
+        ha-detached\ alpha|ha-detached\ livecopy)
+            for disk in archive scratch; do
+                # Stopped disable overwrites the original LVs. Never fall
+                # back to them when checking the independent Btrfs import.
+                if [ "$action" = 'ha-detached alpha' ]; then
+                    read -r src <"/run/ha-$disk-source"
+                    test -b "$src"
+                else
+                    src=/disk/data/instances/livecopy/volumes/$disk/data.img
+                    test -f "$src"
+                fi
+                ha_detached_hash "$disk" "$src"
+            done ;;
         ha-stream-commit)
             cat /run/commit-once/ack
             rm "/run/$tool" /run/commit-dir /run/commit-once/ack

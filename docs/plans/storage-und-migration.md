@@ -1545,6 +1545,26 @@ Nach dem Flush vergleicht `thin_delta` den letzten bestätigten Snapshot mit dem
 
 Je ein [Latenztest](../reference/testing.md) im verschachtelten Cluster. Beide Diskvergleiche waren bytegleich, alle 64 bestätigten Schreibvorgänge blieben erhalten. Von den 2,60 s der neuen Schlussrunde entfielen 760 ms auf die Quellvorbereitung, 362 ms auf die Blockarbeit und 631 ms auf die Freigabe der Vorgängergeneration. Die erste Kopie dauerte 339,11 s bei laufendem Gast. Die HTTP-Probe misst unabhängig von den Befehlslaufzeiten bis zur ersten erfolgreichen Antwort.
 
+### 6.3g: Softwareabnahme der HA-Übergabe
+
+**Nur Labor.** Bei der Rückkehr auf lokale Disks muss der Peer einen abgebrochenen Auftrag auch dann erkennen, wenn die Abbruchantwort verloren ging und SQLite noch die Reservierung enthält. Unter derselben VM-Sperre bestätigt zuerst der Runner die Freigabe für die Commit-ID und die Prüfsumme der Schlussrunde. Erst danach ersetzt der Dienst den Standby-Eintrag. Bei einer Wiederholung prüft der Runner den Beleg erneut. Vor dem Gaststopp müssen beide Dienste dieses Protokoll unterstützen. Offene Aufträge vor dem Upgrade mit der bisherigen Version abschließen.
+
+Nach dem Pre-Copy-Enable vergleicht der Clustertest die abgehängten Thin- und Thick-Volumes beim Offline-Disable und nach dem anschließenden Btrfs-Restore mit den Prüfsummen vom Umschaltzeitpunkt. Der separate Pre-Copy-Disable nach dem Hostwechsel prüft nur Root- und Datenbankdisk. Die HTTP-Messung trennt die größte Lücke während des gesamten Versuchs von der Unterbrechung beim Bootwechsel. Für ältere Messungen ohne Zeitstempel unmittelbar vor der Übergabe fehlt dieser Nachweis.
+
+Bei der [Softwareabnahme](../reference/testing.md#ha-acceptance) initialisierte der Runner 100 von 100 DRBD-Ressourcen und baute jede auf beiden Datenhosts und dem Witness wieder ab. Auch die separaten DRBD-Tests für Pre-Copy, Live-Rejoin und Snapshot-Ausfälle bestanden.
+
+Am 30.12.2026 bestanden alle 19 Clusterfälle und sechs Restore-Varianten mit DRBD 9.2.21, Linux 6.12.122 und Firecracker 1.19.0-dev in QEMU. Nach einem Orb-Neustart und einem Prozessabbruch zählten nur vollständig abgeschlossene Fälle desselben Code- und Teststands. Die vier Übergaben ergaben acht bytegleiche Diskvergleiche. Die größte HTTP-Lücke fiel jeweils mit dem Bootwechsel zusammen. Beim Einschalten sank sie von 16,46 s offline auf 6,29 s mit Pre-Copy. Beim Ausschalten dauerte sie mit Pre-Copy länger (8,67 s statt 6,58 s). Das sind Einzelmessungen.
+
+| Restore bis zur ersten erfolgreichen SQL-Prüfung | Offline | Live, manuell | Live, per Policy |
+| --- | ---: | ---: | ---: |
+| Verzeichnis | 15,755 s | 12,500 s | 12,445 s |
+| SSH | 11,374 s | 12,057 s | 11,964 s |
+| S3 | 9,120 s | 12,175 s | 11,975 s |
+
+Go 1.27.1: Tests, Race-Detektor, Vet und privilegierte Prüfungen bestanden. Die zehn Zustandsmodelle liefen mit je 500 Fällen (Seed 20261230). Beim ersten Mutationslauf überschritten acht Fälle das Zeitlimit. Mit `GOTMPDIR=/tmp` erkannte der vollständige zweite Lauf alle 63 Mutationen bei gleichem Zeitlimit.
+
+Die [physische Ausfallübung und der Einzelpilot](../tasks/drbd-ha.md#vom-labor-zum-einzelpilot) bleiben getrennte Entscheidungen. Die Softwaretests belegen weder die Abschaltung eines Hosts noch seine Neustartsperre. Automatische Übernahmen bleiben ausgeschlossen.
+
 ### Vorschlag nach der HA-Abnahme: Orb-Start aus dem Objektstore
 
 Der erste Versuch soll klären, ob ein Orb auf einem Host ohne lokales Basisimage schneller bereit ist, wenn srv nur die benötigten Blöcke lädt. Ein unveränderliches, per Digest gebundenes S3-Image versorgt einen gemeinsamen Lesecache. Jeder Orb schreibt ausschließlich in seinen eigenen lokalen Bereich. Als Vergleich dienen die heutige vollständige Hydrierung und ein lokaler Btrfs-Reflink. Bei Einzelstarts und parallelen Starts mit kaltem und warmem Cache zählen die Zeit bis zur ersten Gastantwort, S3-Anfragen, übertragene Bytes und lokaler Platz je Orb. Fehlende oder beschädigte Blöcke dürfen nie als Nullen erscheinen.

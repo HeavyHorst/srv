@@ -97,7 +97,7 @@ on failure. To repeat the inputs, use the same revision and seed:
 ```bash
 SRV_LIFECYCLE_SEED=20261211 go test -v -count=1 -timeout=55m \
   ./internal/{store,service,provision,offsite,vmrunner} \
-  -run '^Test((Lifecycle|Restore|Volume|Migration|BackupGC|HA|HABackup|HAPublication)StateMachine|ConcurrentCacheStopLifecycle)$'
+  -run '^Test((Lifecycle|Restore|Volume|Migration|BackupGC|HA|HABackup|HAPublication|HAPreCopy)StateMachine|ConcurrentCacheStopLifecycle)$'
 ```
 
 The seed controls generated inputs, not goroutine scheduling. The workflow
@@ -181,6 +181,15 @@ For timeouts correlate `HA-TIME`, serial logs and `diagnostics.log` before
 retrying. A successful restore proves the recorded backup cut, not the last
 write before failover. QEMU cannot certify [physical fencing or authorize a pilot](../tasks/drbd-ha.md#vom-labor-zum-einzelpilot).
 
+For the [pre-copy recovery drill](../tasks/drbd-ha.md#antwortverlust-oder-neustart-bei-pre-copy),
+match the original commit ID and requested round to the interrupted job in
+`reverse precopy.log`. Check both directions, the rejected abort after the
+decision and the unchanged guest PID after replay. In `handoffs/ha-bench.jsonl`,
+require all four runs and both disk comparisons per run. Record blocked
+requests separately from measured outages. Review ownership and measurement
+independently on the same revision. After changing the implementation, rerun
+the acceptance suite before using the results for a release decision.
+
 `drbd-vm --precopy` runs three fresh clusters: a complete copy and a copier
 SIGKILL after the first changed block of live round one or two. Require all
 three runner passes per cluster. Compare the final source digest with both
@@ -191,13 +200,15 @@ on A and again after switching to B. Expect `PASS ha-cluster reverse precopy`.
 traffic. Neither pilot publishes the targets or boots them.
 
 For a paired handoff measurement, run `python3 -Bu test/qemu/run.py ha-cluster
-"${nested[@]}" --ha-bench smoke --logs "$out/smoke"` with a new output directory.
+"${nested[@]}" --ha-bench smoke --logs "$out/bench-smoke"` with a new output directory.
 The smoke test exercises both directions and both methods once. `quick` runs
 all 32 combinations once (384 MiB and 8 GiB, four loads, both directions and
 both methods). Treat its timing fields as individual samples. `small` and
 `8192` each run 80 fresh clusters, alternating the order of offline and pre-copy
 over five repetitions. `all` runs both sizes. Recompute the results with
-`python3 -B test/qemu/ha_bench.py "$out/smoke/ha-bench.jsonl"`.
+`python3 -B test/qemu/ha_bench.py "$out/bench-smoke/ha-bench.jsonl"`.
+Both commands reject insufficient writer load. Only five complete, valid
+pairs produce medians. A single run reports the individual measurements.
 
 Use `--ha-bench latency` to isolate the 8 GiB pre-copy enable case with
 256 MiB of acknowledged writes. It runs once, with the same guest checks and
@@ -219,8 +230,15 @@ Both return methods use the same backup store. Pre-copy needs a live policy
 for its snapshot hook. The offline baseline uses a stopped-only policy so a
 scheduled live backup cannot freeze the writer during the measurement.
 
-The HTTP gap runs from the last successful sample on the old boot to the first
-on the new boot. It includes the measurement hook that takes Thin snapshots
+`max_http_gap_s` covers the largest gap between successful responses across
+the whole run, including preparation. Require a successful baseline before
+the operation, at most 1.5 seconds between probes (including failed probes)
+and at most 1.5 seconds between successes on the same boot. The old boot must
+respond within 1.5 seconds before `handoff_at` (commit or stop) and within
+1.5 seconds of a refusal. Older recordings without `handoff_at` cannot prove
+this coverage. Repeat those runs before using them for acceptance. `http_s` runs
+from the last successful sample on the old boot to the first on the new boot.
+It includes the measurement hook that takes Thin snapshots
 before launch. `total_s` ends at that first new HTTP response. `command_total_s`
 ends when the command returns, which can precede application readiness.
 The byte comparison runs after boot, outside that gap. Network

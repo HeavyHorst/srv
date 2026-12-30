@@ -327,7 +327,7 @@ func (a *App) abortHAPreCopy(ctx context.Context, op store.HAOperation, b haBind
 	}
 	if op.Action == "precopy-disable" {
 		// Validate locally without consuming the commit receipt, then cancel
-		// the peer claim before a delayed disable-reserve can bind it.
+		// the peer claim before a delayed release can bind it.
 		if err := a.store.CheckHAPreCopyAbort(ctx, op, id, op.Actor); err != nil {
 			return err
 		}
@@ -402,14 +402,6 @@ func (a *App) peerPreCopy(ctx context.Context, b haBinding, actor string, identi
 		}
 		held := a.haReturnClaim(q, actor, p.Binding)
 		switch q.Action {
-		case "precopy-release":
-			op, err := a.store.HAForName(ctx, q.Name)
-			var decision haBinding
-			if err != nil || op.HAEnableRequest != held.HAEnableRequest || op.Action != "disable" || op.Step != "standby" ||
-				json.Unmarshal([]byte(op.Payload), &decision) != nil || decision.ReturnBinding != p.Binding || decision.ReturnCommit != p.AbortID {
-				return res, errors.New("missing peer HA return decision")
-			}
-			q.ReturnProof = &vmrunner.HAReturnProof{Commit: decision.ReturnCommit, Digest: decision.Digest}
 		case "precopy-abort":
 			op, err := a.store.HAOperation(ctx, q.OperationID)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -419,7 +411,7 @@ func (a *App) peerPreCopy(ctx context.Context, b haBinding, actor string, identi
 				return res, errors.New("peer committed HA return")
 			}
 			// The runner can be ahead of a restored peer database. Check and
-			// close its job under the same instance lock as disable-reserve.
+			// close its job under the same instance lock as precopy-release.
 			res, err = runner.ApplyHA(ctx, q)
 			if err != nil || !q.MatchesPreCopy(res) {
 				return res, errors.Join(err, errors.New("unconfirmed peer HA abort"))
@@ -448,6 +440,9 @@ func (a *App) peerPreCopy(ctx context.Context, b haBinding, actor string, identi
 			} else {
 				old, err := a.store.HAOperation(ctx, q.OperationID)
 				if b.ReturnBinding != "" {
+					if !b.SealBeforeBind {
+						return res, errors.New("incompatible HA return protocol")
+					}
 					if err != nil || old != held || b.ReturnBinding != p.Binding {
 						return res, errors.New("missing peer HA return reservation")
 					}

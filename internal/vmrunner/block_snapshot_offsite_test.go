@@ -314,7 +314,7 @@ func TestOffsiteReferences(t *testing.T) {
 	for tool, script := range map[string]string{
 		"lvm": `echo vg:0`,
 		"lvs": `case "$*" in
-*metadata_lv_uuid*) echo "a:p:m:pool:twi-aotz--:1:$USAGE:65536";;
+*metadata_lv_uuid*) echo "a:p:m:pool:twi-aotz--:1:$USAGE:65536:536870912:4194304";;
 *origin_uuid*) echo "a:c:b:srv-source:srv.$TOKEN:pool:Vri---tz-k::p:2:4096";;
 *) exit 1;; esac`,
 	} {

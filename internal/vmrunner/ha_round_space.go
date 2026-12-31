@@ -77,15 +77,22 @@ func admitPoolSpace(ctx context.Context, dir, target string, size int64) error {
 		return err
 	}
 	owner, _ := ctx.Value(haSnapshotOwner{}).(string)
-	if holds.available(math.MaxInt64, target, owner, true) == math.MaxInt64 {
+	promised := math.MaxInt64 - holds.available(math.MaxInt64, target, owner, true)
+	if promised == 0 {
+		observeAllocation(ctx, dir, target, size, 0).compare(target, true)
 		return nil
 	}
-	free, unit, err := poolCapacity(ctx, dir, target)
+	c, err := checkPoolSpace(ctx, dir, target, nil)
 	if err != nil {
 		return err
 	}
-	if size <= 0 || (size-1)/unit+1 > holds.available(free, target, owner, true)/unit {
-		return fmt.Errorf("insufficient capacity after HA reservations on %s", target)
+	c.hold(promised)
+	c.observeWrites(ctx)
+	allowed := size > 0 && (size-1)/c.Unit+1 <= c.Free/c.Unit
+	c.account(&c.Budget, &c.Budget.Demand, size, c.Unit)
+	c.Budget.compare(target, allowed)
+	if !allowed {
+		return fmt.Errorf("insufficient capacity after HA reservations on %s: %s", target, c.Budget)
 	}
 	return nil
 }
@@ -273,22 +280,24 @@ func (registry blockRegistry) settleReplica(ctx context.Context, set HASet, lvs 
 // Rebuild the budget under the registry lock before each round. Planning
 // charges replicas explicitly; snapshot creation must retain the owner's
 // outstanding thin replica promise instead.
-func haPoolBudget(ctx context.Context, dir string, available func(int64, string) int64) func(string, int64, bool) (int64, error) {
-	remaining := make(map[string]struct{ free, unit int64 })
-	return func(target string, size int64, snapshot bool) (int64, error) {
+func haPoolBudget(ctx context.Context, dir string, available func(int64, string) int64) (charge func(string, int64, bool) (int64, error), finish func() error) {
+	remaining := make(map[string]poolCheck)
+	var failed, reason string
+	charge = func(target string, size int64, snapshot bool) (int64, error) {
 		cap, ok := remaining[target]
 		if !ok {
 			if err := checkHAPoolFence(dir, target); err != nil {
 				return 0, err
 			}
-			free, unit, err := poolCapacity(ctx, dir, target)
+			var err error
+			cap, err = checkPoolSpace(ctx, dir, target, nil)
 			if err != nil {
 				return 0, err
 			}
-			cap.unit = unit
-			cap.free = available(free, target)
+			cap.hold(math.MaxInt64 - available(math.MaxInt64, target))
+			cap.observeWrites(ctx)
 		}
-		n, err := haReplicaSize(size, cap.unit)
+		n, err := haReplicaSize(size, cap.Unit)
 		if err != nil {
 			return 0, err
 		}
@@ -301,12 +310,22 @@ func haPoolBudget(ctx context.Context, dir string, available func(int64, string)
 				copies, kind = 3, "thin data or metadata"
 			}
 		}
-		if n > cap.free/copies {
-			return 0, fmt.Errorf("insufficient combined HA %s capacity on %s", kind, target)
-		}
-		cap.free -= copies * n
+		allowed := cap.charge(n, copies)
 		remaining[target] = cap
+		if !allowed && failed == "" {
+			failed, reason = target, kind
+		}
+		if failed != "" {
+			// Keep computing the deficit, but don't accumulate a receipt.
+			return 0, nil
+		}
 		return copies * n, nil
+	}
+	return charge, func() error {
+		if failed != "" {
+			return fmt.Errorf("insufficient combined HA %s capacity on %s: %s", reason, failed, remaining[failed].Budget)
+		}
+		return nil
 	}
 }
 
@@ -328,7 +347,7 @@ func (holds haPoolHolds) plan(ctx context.Context, dir string, p blockPolicy, cl
 		return h, err
 	}
 	owner := haSpaceKey(q.Set)
-	charge := haPoolBudget(ctx, dir, func(free int64, target string) int64 {
+	charge, finish := haPoolBudget(ctx, dir, func(free int64, target string) int64 {
 		return holds.available(free, target, owner, true)
 	})
 	for _, size := range other {
@@ -359,5 +378,5 @@ func (holds haPoolHolds) plan(ctx context.Context, dir string, p blockPolicy, cl
 			h.Sources[c.Target] += n
 		}
 	}
-	return h, nil
+	return h, finish()
 }

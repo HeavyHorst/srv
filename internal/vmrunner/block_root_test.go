@@ -99,26 +99,26 @@ func TestRootLVCapacity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("GROUP", "4194304:1")
+	t.Setenv("GROUP", "4194304:1:64:a")
 	c := blockClaim{Target: "vg"}
 	if c.rootCapacity(t.Context(), 4<<20) != nil || c.rootCapacity(t.Context(), 8<<20) == nil || c.rootCapacity(t.Context(), 512) == nil {
 		t.Fatal("incorrect extent accounting")
 	}
 	c.Target = "vg/pool"
-	t.Setenv("GROUP", "4194304:0")
+	t.Setenv("GROUP", "4194304:0:64:a")
 	for report, ok := range map[string]bool{
-		"16777216:50.00:1048576:25.00:65536": true, "16777216:90.00:1048576:25.00:65536": false,
-		"16777216:50.00:1048576:99.90:65536": false, "16777216:50.00:1048576::65536": false,
+		"50.00:25.00": true, "90.00:25.00": false,
+		"50.00:99.90": false, "50.00:": false,
 	} {
-		t.Setenv("POOL", report+":pool:twi-a-tz--")
+		t.Setenv("POOL", "a:p:m:pool:twi-a-tz--:"+report+":65536:16777216:1048576")
 		if err := c.rootCapacity(t.Context(), 4<<20); (err == nil) != ok {
 			t.Fatalf("%s: %v", report, err)
 		}
 	}
-	for _, suffix := range []string{"", ":other:twi-a-tz--", ":pool:twi-a-t---"} {
-		t.Setenv("POOL", "16777216:50.00:1048576:25.00:65536"+suffix)
+	for _, pool := range []string{"", ":other:twi-a-tz--", ":pool:twi-a-t---"} {
+		t.Setenv("POOL", "a:p:m"+pool+":50.00:25.00:65536:16777216:1048576")
 		if c.rootCapacity(t.Context(), 4<<20) == nil {
-			t.Fatalf("accepted invalid thin pool report %q", suffix)
+			t.Fatalf("accepted invalid thin pool report %q", pool)
 		}
 	}
 }

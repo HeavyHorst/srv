@@ -29,5 +29,6 @@ func TestHAMaintenanceMux(t *testing.T) {
 	for _, path := range []string{haApplyEndpoint, haInventoryEndpoint, "/vm/start-result"} {
 		check(path, http.StatusBadRequest) // empty body reached the decoder
 	}
+	check(poolReportPath, http.StatusOK)
 	check("/vm/drain", http.StatusNoContent)
 }

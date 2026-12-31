@@ -142,32 +142,11 @@ func (c blockClaim) backupPool(ctx context.Context) (thinPool, error) {
 }
 
 func (c blockClaim) readBackupPool(ctx context.Context) (thinPool, error) {
-	var pool thinPool
-	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "vg_uuid,lv_uuid,metadata_lv_uuid,lv_name,lv_attr,data_percent,metadata_percent,chunk_size", c.Target)
+	p, err := readThin(ctx, c.Target)
 	if err != nil {
-		return pool, err
+		return thinPool{}, err
 	}
-	f := strings.Split(report, ":")
-	if len(f) != 8 || strings.Contains(report, "\n") || f[0] == "" || f[1] == "" || f[2] == "" || c.checkThinZeroing(f[3]+":"+f[4], 't') != nil || f[4][4] != 'a' {
-		return pool, errors.New("invalid thin backup pool")
-	}
-	pool.chunk, err = strconv.ParseInt(f[7], 10, 64)
-	if err != nil || pool.chunk < 65536 || pool.chunk%65536 != 0 || pool.chunk > 1<<30 {
-		return pool, errors.New("invalid thin chunk size")
-	}
-	pool.uuid = "LVM-" + strings.ReplaceAll(f[0]+f[1], "-", "")
-	pool.metadataUUID = "LVM-" + strings.ReplaceAll(f[0]+f[2], "-", "")
-	pool.mapper = strings.ReplaceAll(strings.ReplaceAll(c.Target, "-", "--"), "/", "-")
-	// Conservative initial watermark for either data or metadata.
-	pool.pressure = f[4][1] != 'w' || f[4][8] != '-'
-	for _, field := range f[5:7] {
-		used, err := strconv.ParseFloat(field, 64)
-		if err != nil || !(used >= 0 && used <= 100) {
-			return pool, errors.New("invalid thin usage")
-		}
-		pool.pressure = pool.pressure || used >= 90
-	}
-	return pool, nil
+	return p.backup(c.Target)
 }
 
 func (c blockClaim) backupIdentity(ctx context.Context, pool thinPool, generation string, active bool) (backupRef, error) {

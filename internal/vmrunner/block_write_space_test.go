@@ -15,7 +15,7 @@ import (
 func TestGrowAdmissionBeforeLVOpen(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
-	for name, report := range map[string]string{"lvm": "1048576:99", "lvs": "104857600:0:67108864:0:65536:pool:twi-aotz--"} {
+	for name, report := range map[string]string{"lvm": "1048576:99:512:a", "lvs": "a:p:m:pool:twi-aotz--:0:0:65536:104857600:67108864"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+report+"\n"), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -58,6 +58,55 @@ func TestGrowAdmissionBeforeLVOpen(t *testing.T) {
 	}
 }
 
+func thinWriteTestDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	for name, report := range map[string]string{"lvm": "1048576:0:512:a", "lvs": "a:p:m:pool:twi-aotz--:0:0:65536:104857600:67108864"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+report+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestThinWritePublication(t *testing.T) {
+	dir := thinWriteTestDir(t)
+	// Observe publication even if the writer wins the scheduling race. A
+	// direct create would let an inventory reader take LOCK_SH first.
+	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if _, err := unix.InotifyAddWatch(fd, dir, unix.IN_MOVED_TO); err != nil {
+		t.Fatal(err)
+	}
+	c := blockClaim{Target: "vg/pool", Block: BlockVolume{SizeBytes: 1 << 20}}
+	var w thinWrite
+	defer w.close()
+	done := make(chan error, 1)
+	go func() { done <- w.begin(t.Context(), dir, c) }()
+	for len(done) == 0 {
+		sizes, err := thinWrites(dir, c.Target, false)
+		if err != nil || len(sizes) > 1 || len(sizes) == 1 && sizes[0] != c.Block.SizeBytes {
+			t.Error("invalid concurrent observation", sizes, err)
+			break
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var event [unix.SizeofInotifyEvent + unix.NAME_MAX + 1]byte
+	n, err := unix.Read(fd, event[:])
+	if err != nil || !strings.HasPrefix(unix.ByteSliceToString(event[unix.SizeofInotifyEvent:n]), "thin-write-"+receiptKey(c.Target)+"-") {
+		t.Fatal("reservation was not atomically renamed into place", err)
+	}
+	if sizes, err := thinWrites(dir, c.Target, false); err != nil || len(sizes) != 1 || sizes[0] != c.Block.SizeBytes {
+		t.Fatal("observer missed active write", sizes, err)
+	}
+}
+
 func TestThinWriteRoundAdmission(t *testing.T) {
 	s := newColdFixture(t).s
 	s.config.HA = testDRBD(t, 0).h
@@ -65,15 +114,9 @@ func TestThinWriteRoundAdmission(t *testing.T) {
 	if err := os.MkdirAll(s.haRoot(), 0700); err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	t.Setenv("PATH", dir)
 	// 99 whole units free. The peer requires 38 MiB and the already
 	// allocated data target needs 62 after rounding, not 61.
-	for name, report := range map[string]string{"lvm": "1048576:0", "lvs": "104857600:0:67108864:0:65536:pool:twi-aotz--"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+report+"\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
+	dir := thinWriteTestDir(t)
 	const target = "vg/pool"
 	b := BlockVolume{Storage: "data", Token: uuid.NewString(), SizeBytes: 61<<20 + 512}
 	q := BlockRequest{Action: "target", Name: "other", ID: "db", OperationID: uuid.NewString(), Block: b, Storage: b.Storage, SizeBytes: b.SizeBytes}

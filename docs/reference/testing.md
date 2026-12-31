@@ -158,6 +158,11 @@ check() {
   shift
   python3 -Bu test/qemu/run.py "$@" --logs "$out/$name" 2>&1 | tee "$out/$name.log"
 }
+# Disposable LVM PV, no DRBD or nested guest required. Compare the pool
+# report with dmsetup and time 30 reports each at 1, 10 and 100 thin LVs.
+# Then check a sparse 1 TiB pool and a separate pool above 90% metadata
+# usage. The scratch filesystem must allow sparse files larger than 1 TiB.
+check capacity capacity "${base[@]}"
 check drbd drbd "${base[@]}"
 check runner drbd-runner "${base[@]}"
 check stress drbd-runner --init-stress 100 "${base[@]}"

@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"srv/internal/model"
@@ -62,83 +61,36 @@ func (q BlockRequest) validBlockRequest() bool {
 	return false
 }
 
-func vgCapacity(ctx context.Context, vg string) (int64, int64, error) {
-	group, err := blockCommand(ctx, "lvm", "vgs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "vg_extent_size,vg_free_count", vg)
-	if err != nil {
-		return 0, 0, err
-	}
-	a, b, _ := strings.Cut(group, ":")
-	extent, e1 := strconv.ParseInt(strings.TrimSpace(a), 10, 64)
-	free, e2 := strconv.ParseInt(strings.TrimSpace(b), 10, 64)
-	if e1 != nil || e2 != nil || extent <= 0 || free < 0 {
-		return 0, 0, errors.New("invalid VG capacity")
-	}
-	return extent, free, nil
-}
-
 // Do not let LVM silently round an image up: the journal, stream and LV must
 // all agree about the exact number of bytes. For thin LVs check the pool's
 // physical data and metadata space, not the VG space outside the pool.
 func (c blockClaim) rootCapacity(ctx context.Context, need int64) error {
-	vg, _, thin := strings.Cut(c.Target, "/")
-	extent, free, err := vgCapacity(ctx, vg)
+	s, err := samplePool(ctx, c.Target, nil)
 	if err != nil {
 		return err
 	}
-	if need <= 0 || need%extent != 0 {
-		return fmt.Errorf("root size not aligned to %d-byte extents", extent)
+	if need <= 0 || need%s.VG.Extent != 0 {
+		return fmt.Errorf("root size not aligned to %d-byte extents", s.VG.Extent)
 	}
-	if !thin {
-		if need/extent > free {
-			return errors.New("insufficient free VG extents for root LV")
+	// Unlike DRBD, a root must align to extents but can end inside a chunk.
+	available, unit := s.Free, s.Unit
+	if s.Thin != nil {
+		available, err = s.Thin.available()
+		if err != nil {
+			return err
 		}
-		return nil
+		unit = s.Thin.Chunk
 	}
-	available, _, err := c.thinCapacity(ctx)
-	if err != nil {
-		return err
-	}
+	var b PoolBudget
+	s.account(&b, &b.Demand, need, unit)
+	b.compare(c.Target, need <= available)
 	if need > available {
-		return errors.New("invalid or insufficient thin pool data or metadata capacity")
+		if s.Thin == nil {
+			return fmt.Errorf("insufficient free VG extents for root LV: %s", b)
+		}
+		return fmt.Errorf("invalid or insufficient thin pool data or metadata capacity: %s", b)
 	}
 	return nil
-}
-
-func (c blockClaim) thinCapacity(ctx context.Context) (int64, int64, error) {
-	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", "lv_size,data_percent,lv_metadata_size,metadata_percent,chunk_size,lv_name,lv_attr", c.Target)
-	if err != nil {
-		return 0, 0, err
-	}
-	fields := strings.SplitN(report, ":", 6)
-	if len(fields) != 6 {
-		return 0, 0, errors.New("invalid thin capacity report")
-	}
-	if err := c.checkThinZeroing(fields[5], 't'); err != nil {
-		return 0, 0, err
-	}
-	_, attr, _ := strings.Cut(fields[5], ":")
-	if attr[1] != 'w' || attr[4] != 'a' || attr[8] != '-' {
-		return 0, 0, errors.New("thin pool must be writable, active and healthy")
-	}
-	chunk, err := strconv.ParseInt(strings.TrimSpace(fields[4]), 10, 64)
-	if err != nil || chunk < 64<<10 || chunk%(64<<10) != 0 || chunk > 1<<30 {
-		return 0, 0, errors.New("invalid thin chunk size")
-	}
-	var chunks int64
-	// Budget 64 bytes of metadata per mapped chunk and leave headroom for
-	// percentage rounding. This is a preflight, not a reservation.
-	for i, unit := range []int64{chunk, 64} {
-		size, err := strconv.ParseInt(strings.TrimSpace(fields[2*i]), 10, 64)
-		used, parseErr := strconv.ParseFloat(strings.TrimSpace(fields[2*i+1]), 64)
-		if err != nil || parseErr != nil || size <= 0 || !(used >= 0 && used <= 100) {
-			return 0, 0, errors.New("invalid thin pool data or metadata capacity")
-		}
-		available := int64(float64(size/unit) * max(0, 99.99-used) / 100)
-		if i == 0 || available < chunks {
-			chunks = available
-		}
-	}
-	return chunks * chunk, chunk, nil
 }
 
 func (c blockClaim) pinRoot(ctx context.Context) (*os.File, error) {

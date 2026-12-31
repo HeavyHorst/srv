@@ -296,7 +296,7 @@ var errHAReserve = errors.New("insufficient HA snapshot reserve")
 
 func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCaptureDisk) error {
 	c := disks[0].origin
-	free, unit, err := poolCapacity(ctx, blockDir, c.Target)
+	space, err := checkPoolSpace(ctx, blockDir, c.Target, nil)
 	if err != nil {
 		return err
 	}
@@ -304,23 +304,31 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 	if err != nil {
 		return err
 	}
-	free = holds.available(free, c.Target, "", false) // Replica journals are charged below.
+	// Charge replica journals below, not a second time from the ledger.
+	for _, h := range holds {
+		space.hold(h.Sources[c.Target])
+	}
+	unit := space.Unit
 	// Leave at least 10% of current headroom and 16 MiB for operation
 	// and teardown. Subtract one allocation at a time to avoid overflow.
 	streaming := disks[0].receipt.SnapshotUUID != ""
 	if !streaming {
-		disks[0].reserve = max(disks[0].reserve, free/10, 16<<20)
+		disks[0].reserve = max(disks[0].reserve, space.Free/10, 16<<20)
 	}
-	free -= disks[0].reserve
-	if free < 0 || disks[0].reserve < 16<<20 {
-		return errors.New("lost HA operating reserve")
+	space.account(&space.Budget, &space.Budget.Reserve, disks[0].reserve, 1)
+	space.Free -= disks[0].reserve
+	space.Budget.compare(c.Target, space.Free >= 0)
+	if space.Free < 0 || disks[0].reserve < 16<<20 {
+		return fmt.Errorf("lost HA operating reserve: %s", space.Budget)
 	}
-	charge := func(n int64) error {
-		if n <= 0 || n > free {
-			return fmt.Errorf("%w in %s: need %d bytes, %d available", errHAReserve, c.Target, n, free)
+	allowed := true
+	charge := func(n int64, category *int64) {
+		space.account(&space.Budget, category, n, 1)
+		if n <= 0 || n > space.Free {
+			allowed = false
+			return
 		}
-		free -= n
-		return nil
+		space.Free -= n
 	}
 	parent := disks[0].parent
 	if parent != nil && parent.gone.Load() {
@@ -330,7 +338,7 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 	if err != nil {
 		return err
 	}
-	vg, pool, thin := strings.Cut(c.Target, "/")
+	_, pool, thin := strings.Cut(c.Target, "/")
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return err
@@ -350,32 +358,24 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 		if other.Topology != set.Topology || len(other.Sizes) == 0 {
 			return errors.New("unknown HA storage promise")
 		}
-		for i, size := range other.Sizes {
-			need, err := haReplicaSize(size, unit)
-			if err != nil {
-				return err
-			}
-			// Only an exact allocation receipt discharges a promise. The
-			// VG already excludes those extents; thin writes count below.
-			if i < len(r.LVs) {
-				name := fmt.Sprintf("srv-ha-%s-%d", other.ResourceID, i)
-				lv, allocated := volumes[name], r.LVs[i]
-				if allocated.Path == "/dev/"+vg+"/"+name && allocated.UUID == lv.id && allocated.Size == need && lv.size == need && lv.pool == pool {
-					continue
-				}
-			}
-			if err := charge(need); err != nil {
-				return err
-			}
+		need, err := r.outstandingReplica(space.poolSample, volumes)
+		if err != nil {
+			return err
+		}
+		if need > 0 {
+			charge(need, &space.Budget.Promised)
 		}
 	}
 	if thin {
-		// haCapacity bounds both data and metadata (64 bytes/chunk).
+		// The pool sample bounds both data and metadata (64 bytes/chunk).
 		// Reserve all virtual writes, including foreign volumes, DRBD
 		// resync and pre-freeze growth of the origins themselves. Charge
 		// the protected set separately below for a full rewrite after cut.
+		// Recheck after the LV inventory and journal walk. Neither can
+		// substitute for a fresh pressure and identity observation.
+		initial, _ := space.Thin.backup(c.Target)
 		p, err := c.readBackupPool(ctx)
-		if err != nil || p.pressure || disks[0].pool.uuid != "" && p != disks[0].pool {
+		if err != nil || p.pressure || p != initial || disks[0].pool.uuid != "" && p != disks[0].pool {
 			return errors.Join(err, errors.New("unsafe HA thin pool pressure"))
 		}
 		if !streaming {
@@ -396,13 +396,9 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 			if lv.attr[0] != 'V' {
 				return errors.New("unexpected HA thin volume")
 			}
-			if err := charge(lv.size); err != nil {
-				return err
-			}
+			charge(lv.size, &space.Budget.Demand)
 			if rem := lv.size % p.chunk; rem != 0 {
-				if err := charge(p.chunk - rem); err != nil {
-					return err
-				}
+				charge(p.chunk-rem, &space.Budget.Demand)
 			}
 		}
 	}
@@ -428,16 +424,18 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 		if err != nil {
 			return err
 		}
-		if err := charge(need); err != nil {
-			return err
-		}
+		charge(need, &space.Budget.Demand)
 		if !thin {
 			disks[i].cow = need
 		}
 	}
+	space.Budget.compare(c.Target, allowed)
+	if !allowed {
+		return fmt.Errorf("%w in %s: %s", errHAReserve, c.Target, space.Budget)
+	}
 	// Remaining physical headroom after all promised writes, including
 	// the operating margin we require to stay free.
-	disks[0].remaining = free + disks[0].reserve
+	disks[0].remaining = space.Free + disks[0].reserve
 	return nil
 }
 

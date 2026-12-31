@@ -27,12 +27,11 @@ func captureLVMFixture(t *testing.T, pool string) (*haBackupIntent, []haCaptureD
 	t.Setenv("PATH", dir)
 	t.Setenv("LOG", filepath.Join(dir, "log"))
 	for name, script := range map[string]string{
-		"lvm": `echo "4194304:$EXTENTS"`,
+		"lvm": `echo "4194304:$EXTENTS:256:` + captureVG + `"`,
 		"lvs": `case "$*" in
             *vg_uuid,lv_count*) echo "$INVENTORY" ;;
             *lv_descendants*) echo "$STATUS" ;;
-            *lv_metadata_size*) echo "536870912:$DATA:4194304:$META:65536:thin:twi-aotz--" ;;
-            *metadata_lv_uuid*) echo "vg:lv:meta:thin:twi-aotz--:$DATA:$META:65536" ;;
+            *metadata_lv_uuid*) echo "` + captureVG + `:lv:meta:thin:twi-aotz--:$DATA:$META:65536:536870912:4194304" ;;
             *) exit 4 ;; esac`,
 		"lvcreate": `echo "$*" >> "$LOG"; case "$*" in *srv-ha-${FAIL_DISK:-1}) exit 5;; esac`,
 		"lvremove": `echo "remove $*" >> "$LOG"`,

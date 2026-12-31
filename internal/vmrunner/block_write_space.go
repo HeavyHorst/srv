@@ -38,11 +38,18 @@ func (w *thinWrite) begin(ctx context.Context, dir string, c blockClaim) error {
 	if _, err := thinWrites(dir, c.Target, true); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, fmt.Sprintf("thin-write-%s-%d-", receiptKey(c.Target), c.Block.SizeBytes))
+	// Readers don't take the registry lock. Keep the name out of their
+	// scan until LOCK_EX prevents them from acquiring LOCK_SH.
+	f, err := os.CreateTemp(dir, fmt.Sprintf(".thin-write-%s-%d-", receiptKey(c.Target), c.Block.SizeBytes))
 	if err != nil {
 		return err
 	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
+		path := filepath.Join(dir, strings.TrimPrefix(filepath.Base(f.Name()), "."))
+		err = unix.Renameat2(unix.AT_FDCWD, f.Name(), unix.AT_FDCWD, path, unix.RENAME_NOREPLACE)
+	}
+	if err != nil {
+		os.Remove(f.Name())
 		f.Close()
 		return err
 	}
@@ -98,23 +105,7 @@ func thinWrites(dir, target string, reap bool) ([]int64, error) {
 	return sizes, nil
 }
 
-// Snapshot writers BEFORE sampling free space. A writer that closes between
-// the two is conservatively charged twice, never missed by both checks.
 func poolCapacity(ctx context.Context, dir, target string) (int64, int64, error) {
-	if !strings.Contains(target, "/") {
-		return haCapacity(ctx, target)
-	}
-	sizes, err := thinWrites(dir, target, false)
-	if err != nil {
-		return 0, 0, err
-	}
-	free, unit, err := haCapacity(ctx, target)
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, size := range sizes {
-		units := (size-1)/unit + 1
-		free -= min(units, free/unit) * unit
-	}
-	return free, unit, nil
+	c, err := checkPoolSpace(ctx, dir, target, nil)
+	return c.Free, c.Unit, err
 }

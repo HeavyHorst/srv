@@ -27,27 +27,37 @@ func (p blockPolicy) scheduler(l transfer.Limits) (*transfer.Scheduler, error) {
 			return nil, fmt.Errorf("pool_options.%s: %w", name, err)
 		}
 	}
-	aliases := map[string]poolOptions{}
+	if err := p.validateAliases(); err != nil {
+		return nil, err
+	}
 	poolGroups := map[string]string{}
+	for name, opt := range p.Options {
+		if opt.Group != "" {
+			poolGroups[name] = opt.Group
+		}
+	}
+	return transfer.New(l, p.Groups, poolGroups)
+}
+
+func (p blockPolicy) validateAliases() error {
+	aliases := map[string]poolOptions{}
 	for name, target := range p.Pools {
 		opt := p.Options[name]
 		if opt.Group == "" {
 			opt.Group = "default"
-		} else {
-			poolGroups[name] = opt.Group
 		}
 		prior, ok := aliases[target]
 		if ok && prior.Group != opt.Group {
-			return nil, fmt.Errorf("conflicting io_groups for %s", target)
+			return fmt.Errorf("conflicting io_groups for %s", target)
 		}
 		if opt.Incremental == nil {
 			opt.Incremental = prior.Incremental
 		} else if prior.Incremental != nil && *prior.Incremental != *opt.Incremental {
-			return nil, fmt.Errorf("conflicting incremental_backup for %s", target)
+			return fmt.Errorf("conflicting incremental_backup for %s", target)
 		}
 		aliases[target] = opt
 	}
-	return transfer.New(l, p.Groups, poolGroups)
+	return nil
 }
 
 func (s *Server) configureTransfers() error {

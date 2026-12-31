@@ -88,8 +88,8 @@ func TestHARoundSpace(t *testing.T) {
 		source               int64
 	}{
 		{"thick", "vg", "", 17},
-		{"thin-data", "vg/pool", "104857600:0:67108864:0:65536:pool:twi-aotz--", 51},
-		{"thin-metadata", "vg/pool", "1073741824:0:102400:0:65536:pool:twi-aotz--", 51},
+		{"thin-data", "vg/pool", "a:p:m:pool:twi-aotz--:0:0:65536:104857600:67108864", 51},
+		{"thin-metadata", "vg/pool", "a:p:m:pool:twi-aotz--:0:0:65536:1073741824:102400", 51},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newColdFixture(t).s
@@ -103,7 +103,7 @@ func TestHARoundSpace(t *testing.T) {
 			}
 			dir := t.TempDir()
 			t.Setenv("PATH", dir)
-			for name, report := range map[string]string{"lvm": "1048576:70", "lvs": tc.report} {
+			for name, report := range map[string]string{"lvm": "1048576:70:2048:a", "lvs": tc.report} {
 				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+report+"\n"), 0700); err != nil {
 					t.Fatal(err)
 				}

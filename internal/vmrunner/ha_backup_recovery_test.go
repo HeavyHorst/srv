@@ -105,7 +105,6 @@ case "$*" in
 esac
 case "$*" in
     *pool_lv_uuid,thin_id,lv_size*) echo "${STATUS%:67108864:}:lv:${THIN_ID:-7}:67108864"; exit;;
-    *metadata_lv_uuid*) echo "` + captureVG + `:lv:meta:thin:twi-aotz--:$DATA:$META:65536"; exit;;
     info*uuid\ vg-thin-tpool) echo "$POOL_UUID-tpool"; exit;;
     info*uuid\ vg-thin_tmeta) echo "${POOL_UUID%lv}meta"; exit;;
     status*vg-thin-tpool) echo "0 1 thin-pool 1 10/100 10/100 ${HOLD:--} rw"; exit;;

@@ -79,7 +79,7 @@ func TestBackupPoolWatcher(t *testing.T) {
 	t.Setenv("PATH", dir)
 	for tool, script := range map[string]string{
 		"lvs": `echo "$*" >> "$LOG"
-echo "a:p:m:pool:twi-aotz--:$USAGE:65536"`,
+echo "a:p:m:pool:twi-aotz--:$USAGE:65536:536870912:4194304"`,
 		"lvm": `echo vg:0`, // No LV left; the watcher must still clear the slot durably.
 	} {
 		if err := os.WriteFile(dir+"/"+tool, []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
@@ -201,7 +201,7 @@ status*) echo status >> "$LOG"; echo "0 1024 thin-pool 5 1/10 9/10 42 rw";;
 *) echo "$*" >> "$LOG"; exit 1;; esac`,
 		"lvm": `echo vg:1`,
 		"lvs": `case "$*" in
-*metadata_lv_uuid*) echo "a:p:m:pool:twi-aotz--:90:1:65536";;
+*metadata_lv_uuid*) echo "a:p:m:pool:twi-aotz--:90:1:65536:536870912:4194304";;
 *vg_name,lv_name*) echo "vg:srv-$TOKEN:a:c";;
 *origin_uuid*) echo "a:c:b:srv-source:srv.$TOKEN:pool:Vri---tz-k::p:2:4096";;
 *lv_kernel_major*) echo "-1:-1:srv.$TOKEN";;

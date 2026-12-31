@@ -234,9 +234,15 @@ def measure(a, b, source, sizes, cycles, label, rows, samples, load, copies, kin
                 # Ignore index reads by the subsequent independent restore.
                 capture = next(t for t, text in result if text == 'CAPTURE '+mode)
                 events = [text.split() for t, text in result if capture < t < commit]
-                gets = [int(x[2]) for x in events if x and x[0] == 'INDEX-GET']
+                # All captures check publication. Follow-up deltas also preflight
+                # and reload each parent index before applying changed ranges.
+                incremental = i and mode == 'delta'
+                indexes = [x for x in events if x and x[0] == 'INDEX-GET']
+                expected = ['rootfs', 'volume-db', 'volume-archive'] * (3 if incremental else 1)
+                require(sorted(x[1] for x in indexes) == sorted(expected), (case, mode, indexes))
+                gets = [int(x[2]) for x in indexes]
                 compares = [int(x[2]) for x in events if x and x[0] == 'COMPARE-US']
-                require(len(compares) == (3 if i and mode == 'delta' else 0), compares)
+                require(len(compares) == (3 if incremental else 0), compares)
                 io = next(text for t, text in result if t > commit and text.startswith('META-IO '))
                 sample[mode+'_io'] = dict(index_gets=len(gets), index_bytes=sum(gets),
                                           compare_us=sum(compares), meta_rw_bytes=list(map(int, io.split()[1:])))

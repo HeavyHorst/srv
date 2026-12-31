@@ -214,7 +214,7 @@ func TestBackupConfirm(t *testing.T) {
 	t.Setenv("TOKEN", ref.Token)
 	for name, script := range map[string]string{
 		"lvs": `case "$*" in
-*metadata_lv_uuid*) echo "a:p:m:pool:twi-aotz--:1:$USAGE:65536";;
+*metadata_lv_uuid*) echo "a:p:m:pool:twi-aotz--:1:$USAGE:65536:536870912:4194304";;
 *origin_uuid*pool_lv_uuid,thin_id,lv_size*) echo "a:c:b:srv-source:srv.$TOKEN:pool:Vri---tz-k::p:$ID:4096";;
 *) exit 1;; esac`,
 		"lvm": `exit 1`,

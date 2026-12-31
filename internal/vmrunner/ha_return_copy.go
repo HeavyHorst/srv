@@ -97,7 +97,7 @@ func (s *Server) returnCapacity(ctx context.Context, q HARequest, candidates boo
 		if err != nil {
 			return err
 		}
-		charge := haPoolBudget(ctx, blockDir, func(free int64, target string) int64 { return holds.available(free, target, "", true) })
+		charge, finish := haPoolBudget(ctx, blockDir, func(free int64, target string) int64 { return holds.available(free, target, "", true) })
 		for _, d := range q.Disks {
 			if d.Block.Token == "" {
 				continue
@@ -112,7 +112,7 @@ func (s *Server) returnCapacity(ctx context.Context, q HARequest, candidates boo
 				}
 			}
 		}
-		return nil
+		return finish()
 	})
 }
 

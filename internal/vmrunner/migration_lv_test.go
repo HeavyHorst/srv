@@ -20,7 +20,7 @@ func TestMigrationLVReserves(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
 	for name, script := range map[string]string{
-		"lvm": `test "$1" = vgs && echo "$VG_REPORT"`,
+		"lvm": `test "$1" = vgs && echo "$VG_REPORT:262144:a"`,
 		"dmsetup": `case "$*" in
 info*tmeta) echo LVM-am;;
 info*tpool) echo LVM-ap-tpool;;
@@ -28,7 +28,7 @@ status*) echo "0 512 thin-pool 1 1/10 1/10 $HELD rw";;
 esac`,
 		"lvs": `case "$*" in
 *origin_uuid*pool_lv_uuid,thin_id,lv_size*) echo "a:c:b:srv-$ORIGIN:srv.$SNAP:pool:Vri---tz-k::$REPORT";;
-*) echo "a:p:m:pool:twi-aotz--:$USAGE:65536";;
+*) echo "a:p:m:pool:twi-aotz--:$USAGE:65536:536870912:4194304";;
 esac`,
 	} {
 		if err := os.WriteFile(dir+"/"+name, []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
@@ -181,7 +181,7 @@ func TestMigrationLVRetainWithoutBackupTracking(t *testing.T) {
 	t.Setenv("INACTIVE", dir+"/inactive")
 	for name, script := range map[string]string{
 		"lvs": `case "$*" in
-*metadata_percent*) echo a:p:m:pool:twi-aotz--:10:20:65536;;
+*metadata_percent*) echo a:p:m:pool:twi-aotz--:10:20:65536:536870912:4194304;;
 *origin_uuid*) attr=Vri-a-tz-k; test ! -e "$INACTIVE" || attr=Vri---tz-k
 echo "a:c:b:srv-source:srv.$TOKEN:pool:$attr::p:7:4096";;
 *) exit 1;;

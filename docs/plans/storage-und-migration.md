@@ -1569,12 +1569,12 @@ Die [physische Ausfallübung und der Einzelpilot](../tasks/drbd-ha.md#vom-labor-
 
 **Zuerst große HA-Backups absichern und den Platzbedarf auf beiden Hosts sichtbar machen.** Ein voller Thin-Pool kann mehrere VMs gleichzeitig treffen. Ein fehlgeschlagenes Backup lässt sich auch mit zwei synchronen Replikaten nicht ersetzen: DRBD repliziert versehentliche Löschungen mit.
 
-Die Phasennummern in der Tabelle bezeichnen Arbeitspakete, die gleich nummerierten Abschnitte weiter oben beschreiben die Architektur. P0 sperrt den ersten betreuten Einsatz, bis der Nachweis für die konkrete VM vorliegt. P1 folgt im Ausbau, P2 braucht eine eigene Entscheidung. Alle Arbeitspakete sind offen.
+Die Phasennummern in der Tabelle bezeichnen Arbeitspakete, die gleich nummerierten Abschnitte weiter oben beschreiben die Architektur. P0 sperrt den ersten betreuten Einsatz, bis der Nachweis für die konkrete VM vorliegt. P1 folgt im Ausbau, P2 braucht eine eigene Entscheidung. 6.4 hat die Laborabnahme bestanden. Als Nächstes folgt 6.6, vor den Volume-Änderungen aus 6.5.
 
 | Priorität | Phase | Was vor dem nächsten Schritt nachzuweisen ist |
 | --- | --- | --- |
 | P0 | [6.4: HA-Backups](#613-phase-64-ha-backups-mit-begrenztem-lesefenster) | Sicherung und unabhängiger Restore passen auf beiden möglichen Besitzern ins Betriebsfenster. |
-| P0 | 6.6: Kapazität und Alarme | Beide Hosts haben nachweislich Reserve. Der Betrieb erkennt Platzmangel und blockierte Gast-I/O rechtzeitig. Parallel zu 6.4 beginnen. |
+| P0 | [6.6: Poolreserven und Alarme](#614-phase-66-poolreserven-und-alarme) | Beide Hosts haben nachweislich Reserve. Der Betrieb erkennt Platzmangel und blockierte Gast-I/O rechtzeitig. |
 | P0 | 6.8: Hardware und Einzelpilot | Physische Abschaltung, Neustartsperre, Rejoin und Wiederherstellung auf der Zielhardware belegen. Erst danach über eine einzelne Pilot-VM entscheiden. |
 | P1 | 6.5: Volumes ändern | Zuerst vergrößern, dann hinzufügen, abgleichen, abtrennen und entfernen. Poolwechsel zuletzt. Kapazitätsprüfung aus 6.6 verwenden. |
 | P1 | 6.7: Konfiguration ändern | Backup-Policy und Hooks auf beiden Hosts gemeinsam umstellen. Danach weitere Einstellungen einzeln zulassen. |
@@ -1754,6 +1754,105 @@ Die Läufe mit 100 GiB und 1 TiB stehen bis zur Hardwareabnahme aus. Sie verwend
 | Fristen und Betrieb | Mit kontrollierter Uhr knapp unter, auf und über der Frist testen. Reale Drosselung, blockierten Store, Resync und beide Wechselrichtungen prüfen. Unverändertes Freeze-Fenster und unveränderte Pre-Copy-Rückgabe belegen. Warnungen für Vollscan-Grund, letzte bestätigte Sicherung, Reserve und offenen Abbau in die bestehende HA-Überwachung einordnen. |
 
 Go-, Race-, Zustandsmodell- und Mutationstests um die neuen Übergänge erweitern. Zwei unabhängige Reviews prüfen einerseits Besitz, Referenzabbau und Recovery, andererseits Datenvollständigkeit, Fristen und Restore. Die Laborergebnisse und die großen Hardwareläufe getrennt ausweisen. Für den betreuten Einsatz gelten weiterhin die [Abnahmekriterien aus 6.8](../tasks/drbd-ha.md#vom-labor-zum-einzelpilot).
+
+### 6.14. Phase 6.6: Poolreserven und Alarme
+
+**6.6.1 und 6.6.2 laufen beobachtend.** Vor einem geplanten HA-Auftrag muss jeder Datenhost für sich beantworten: Welcher Pool begrenzt den Auftrag, wie viel Platz fehlt und was bleibt für laufende Gäste und die Rückkehr in einen sicheren Zustand? 200 GiB freie Thin-Daten auf A helfen nicht, wenn B keine Metadaten mehr anlegen kann. Der disklose Witness braucht keine LVM-Abfrage.
+
+Die Reihenfolge ist bewusst: erst messen, dann die Rechnung mit den heutigen Entscheidungen vergleichen, zuletzt neue Sperren aktivieren. 6.5 verwendet dieselbe Prüfung für spätere Volume-Änderungen. 6.6 verändert weder Disks noch Startrechte, Fencing oder DRBD-Quorum. Die [Hardwareabnahme](../tasks/drbd-ha.md#vom-labor-zum-einzelpilot) bleibt separat.
+
+#### 6.6.1: Einen Poolbericht pro Host erheben
+
+Der interne Runner-Aufruf `POST /vm/pool-report-v1` liest die konfigurierten LVM-Ziele ohne Registry-Sperre. Er verwendet dieselben Messungen wie die Platzprüfungen und der Backup-Pfad. Der Bericht kann während einer Änderung mehrere Zeitpunkte abbilden und gilt nie als Reservierung. Ein Bericht enthält Messzeit, Ziel, Identität, Zustand und folgende Größen:
+
+| Ressource | Messung | Wofür sie reicht |
+| --- | --- | --- |
+| VG | VG-UUID, Extent-Größe, gesamte und freie Extents | Thick-LVs, klassische Snapshot-Bereiche und tatsächlich mögliche Erweiterungen. Freie VG-Extents sind noch kein freier Platz im Thin-Pool. |
+| Thin-Daten | Pool-LV-UUID, Chunk-Größe, Größe, Belegung und freie ganze Chunks | Neue Mappings und Kopien beim Überschreiben geteilter Blöcke. |
+| Thin-Metadaten | Eigene Größe, Belegung und freier Rest | Separates Budget für Mappings. Die heutigen 64 Byte je Chunk sind eine Schätzung. Messwerte und Schätzung getrennt ausgeben. |
+| Betriebszustand | Aktiv, schreibbar, gesund, Zeroing, Messfehler und Alter | Ein ungesunder Pool meldet den Grund auch dann, wenn noch Platz frei ist. |
+
+Aliase aus [volumes.json](../tasks/volumes.md) vor der Rechnung auf dasselbe Ziel auflösen. Pro Host eine VG nur einmal zählen, auch wenn sie Thick und mehrere Thin-Pools enthält. UUID-Wechsel unter gleichem Namen macht alte Beobachtungen ungültig. Identität vor einem Eingriff erneut mit dem Claim bzw. Beleg abgleichen. Widersprüchliche Aliase, unvollständige Berichte, ungültige Prozentwerte und Überlauf ergeben `unknown`, nie einen positiven Platznachweis.
+
+Zuerst die heutige Rundungsreserve von 0,01 Prozentpunkten erhalten. Im Labor `lvs` mit den Blockzählern des aktiven Thin-Pools aus `dmsetup status` vergleichen, besonders bei großen Pools und fast vollen Metadaten. Bei genauerer Messung nur umstellen, wenn Identität, Einheiten und Fehlerfälle nachgewiesen sind. Keine Blockscans, kein `thin_dump` und keine reservierte Metadatenkopie für die Überwachung.
+
+Im [KVM-Test](../reference/testing.md) hielten wir die Registry während aller 90 Berichte exklusiv gesperrt. Zwei Aliase für denselben Thin-Pool und ein Thick-Ziel in derselben VG brauchten pro Bericht drei Aufrufe: `vgs`, Poolwerte und LV-Inventar. Die Zeiten messen den Runner ohne Transport.
+
+| Thin-LVs à 16 MiB | p50 | p95 |
+| ---: | ---: | ---: |
+| 1 | 163,58 ms | 187,99 ms |
+| 10 | 144,06 ms | 180,20 ms |
+| 100 | 167,84 ms | 212,25 ms |
+
+Auf dem 1-GiB-Pool meldete der Runner gegenüber `dmsetup status` 128 bis 192 KiB weniger freie Daten und 256 bis 640 Byte weniger freie Metadaten. Bei 100 LVs fehlten für das vollständige Überschreiben 1.030.094.848 Byte. Die Projektion zählt auch fremde Thin-LVs und vorsichtshalber alle Schnitte. Sie beschreibt den ungünstigsten Fall, keine bereits erfolgte Belegung.
+
+Zwei separate Grenzfälle: Auf einem dünn belegten 1-TiB-Pool mit 1-MiB-Chunks lag die Datenreserve durch die Prozent-Rundung 209 MiB unter dem freien Platz laut Kernel. Auf einem 32-GiB-Pool mit 35,94 % Datenbelegung und 91,02 % Metadatenbelegung meldete der Runner 376.192 statt 376.832 freie Metadatenbytes. Für 16 GiB zusätzliche Writes reichten die Daten, aber nach der Schätzung fehlten 16.401.024 Byte Metadaten. Der Sparse-Test misst keine Schreibgeschwindigkeit auf Zielhardware.
+
+#### 6.6.2: Aus freiem Platz ein Auftragsbudget berechnen
+
+Der Runner berechnet je Ressource **frei laut Inventar − offene Zusagen − zusätzlicher Bedarf bis zum höchsten gleichzeitigen Verbrauch − Betriebsreserve**. Erst nach der Rechnung auf zulässige Zuteilungseinheiten abrunden. Bedarf je Disk vorher aufrunden, bei HA wie bisher auf das gemeinsame Vielfache von Extent und Chunk. Fehlbetrag und begrenzende Ressource ausgeben, auch wenn mehrere Grenzen verletzt sind. Kein Addieren von Bytes aus verschiedenen Pools oder Hosts.
+
+Beispiel für den Datenanteil: Von 100 GiB frei bleiben nach 32 GiB offenen Zusagen, 48 GiB zusätzlicher Schreiblast und 10 GiB Betriebsreserve noch 10 GiB. Bei 64-KiB-Chunks entsprechen die 48 GiB allein 786.432 neuen Mappings, also geschätzt 48 MiB Metadaten. Mit 40 MiB freien Metadaten scheitert der Auftrag bereits vor deren Reserve. Die Prozentgrenze kann ihn unabhängig davon sperren.
+
+| Vorgang | Gleichzeitig zu deckender Bedarf |
+| --- | --- |
+| Lokale Erstellung, Import, Restore, Wachstum | Neue Extents bzw. mögliche Schreibmenge, parallele Schreiber und noch vorhandene alte Kopien. Root-Größe und Ausrichtung weiter strikt prüfen. |
+| Backup und Migration | Schreibbare Originale, gehaltene Referenz, neuer Schnitt und mögliche Änderungen bis zum Abbau. Bei Thick den tatsächlich angeforderten COW-Bereich und dessen Füllstand prüfen. Lokale Snapshot-Größe nicht auf HA übertragen. |
+| HA-Aufnahme und Pre-Copy | Originale, gerundete Replikate einschließlich DRBD-Zuschlag auf beiden Seiten, Quellschnitte und parallele Runden. Auch abgehängte Disks berücksichtigen. |
+| Rejoin und Resync | Vollständiges Beschreiben des Ziel-Backings erlauben können, auch bei zuvor leerem Thin-LV. Dieselbe Schreibmöglichkeit nicht erneut als separaten Resync addieren. |
+| Rückgabe | Bis zur bestätigten Übergabe Replikate, lokale Rückschreibziele und Kandidaten berücksichtigen. Für Dateien weiterhin `haDiskDemand` nach Dateisystem verwenden. Erst nach bestätigtem Abbau Platz gutschreiben. |
+
+`ha-space-v1.json`, HA-Journale, Claims und aktive `thinWrites` bleiben die Quellen. Eine Replikazusage entweder aus dem Journal oder aus dem Hold berechnen. Nur ein passender Beleg mit UUID, Ziel und Größe ersetzt die Zusage durch eine tatsächliche Zuteilung. Bei Thick sind zugeteilte Extents bereits abgezogen. Ein angelegtes Thin-LV garantiert dagegen keinen Platz für spätere Writes. Wegen geteilter Blöcke niemals einfach `virtuell − belegt` als maximalen Zuwachs annehmen. Den konservativen Ansatz aus `checkHACapacity` einschließlich fremder LVs beibehalten. Nur nachweislich unveränderliche, gebundene Schnitte ausnehmen. Bei unklarer Überschneidung lieber zu viel berechnen und den Grund anzeigen.
+
+Die bisherige Prüfung entscheidet. Der Runner protokolliert Abweichungen als `LVM capacity shadow mismatch` und fehlende zusätzliche Messwerte als `LVM capacity shadow unavailable`. So bleibt eine lokale Überbuchung auch ohne HA-Zusagen möglich. Die Vergleichsrechnung kann strenger ausfallen, weil sie auch bereits angelegte Thin-LVs vollständig einrechnet. Für die lokale Platzierung ohne LV-Belege zählen alle offenen Replikazusagen. Der Hostbericht gleicht dagegen Belege und Inventar ab. Bei Thick liest er das Inventar vor den freien Extents, damit eine neue Zuteilung nicht aus beiden Rechnungen verschwindet. Der Bericht ist auch im Rejoin-Wartungsmodus verfügbar.
+
+#### 6.6.3: Betriebsgrenzen und Alarme erproben
+
+Vorschlag für das Labor, noch keine Produktionswerte. Für Thin-Daten und Metadaten gilt jeweils die strengste zutreffende Stufe. Für Thick zählen freie VG-Extents und die Auslastung aktiver Snapshots. Eine vollständig zugewiesene VG allein macht einen gesunden Thin-Pool nicht unbrauchbar.
+
+| Auslöser | Reaktion |
+| --- | --- |
+| Ab 70 % belegt oder Reserve voraussichtlich in weniger als 24 Stunden erreicht | Warnen und Wachstum prüfen. |
+| Ab 85 % oder weniger als zwei Stunden bis zur Reserve | Bereitschaft alarmieren, größte offene Zusagen und Backup-Fenster prüfen. |
+| Ab 90 %, auch nach prognostizierter zusätzlicher Belegung, oder Mindestreserve unterschritten | Neue platzintensive Arbeit am betroffenen Ziel ablehnen. Bei akutem Druck sofort alarmieren. |
+| Zustand unbekannt, Pool schreibgeschützt, Zeroing fehlt oder LVM meldet Fehler | Neue Zuteilung verweigern. Messausfall und tatsächliche Erschöpfung getrennt melden. |
+
+Absolute Mindestwerte für VG, Daten und Metadaten getrennt pro Ziel unter `pool_options` planen. Für den Pilot anhand maximaler gemessener Zunahme während Erkennung, Alarmzustellung und Eingriffszeit plus Abbaubedarf festlegen. Auf ganze Einheiten aufrunden. Bei der HA-Aufnahme für Backups weiterhin mindestens 16 MiB und 10 % des beim Eintritt freien Budgets schützen. Für denselben Zweck den höheren Grenzwert nehmen, verschiedene gleichzeitig nötige Reserven addieren. Keine stillschweigende Absenkung durch eine lokale Einstellung.
+
+Im bestehenden [Monitoring](../tasks/prometheus.md) `srv_ha_pool_free_bytes` und `srv_ha_backup_min_reserve_bytes` mit ihrer bisherigen Bedeutung erhalten. Für lokale und HA-Pools gemeinsam Größe, physisch frei, zugesagt, Reserve, zuteilbar und letzte erfolgreiche Messung ausgeben. Als Labels genügen ein stabiler konfigurierter Poolname und die Ressource (`vg`, `data`, `metadata`), der Host kommt vom Scrape-Ziel. Keine UUIDs, Auftragsschlüssel oder Fehlertexte als Labels. Admin-`status` zeigt zusätzlich Aliase, Messalter und Ablehnungsgrund. Keine zusätzliche Abhängigkeit von srv-front oder Prometheus für die Zulassung.
+
+Als Startwert alle 30 Sekunden beobachten, nach zwei ausgefallenen Intervallen veraltete Werte kennzeichnen. Scrapes lösen keine LVM-Kommandos aus. Prometheus wertet die Abnahme des freien Platzes über 15 Minuten und zwei Stunden aus. Nur bei ausreichenden Messpunkten und fallender Tendenz prognostizieren. Bei Erweiterung, Identitätswechsel oder Messlücke das betroffene Fenster verwerfen. Fehlende Serien, fehlende Grenzwerte und ausgefallene Ziele separat prüfen. Entwarnung nach fünf Minuten stabil unter der jeweiligen Schwelle mit drei Prozentpunkten Abstand. Alarmverzögerungen gelten nie für die direkte Platzprüfung.
+
+#### 6.6.4: Neue Arbeit unter der bestehenden Sperre zulassen
+
+1. Im Runner die gemeinsame Rechnung in `admitPoolSpace`, Root- und Snapshot-Prüfungen, `checkLVReserves`, HA-Platzierung, `checkHACapacity` und `returnCapacity` verwenden. Fachliche Prüfungen für Besitz, Identität, Fristen und Snapshot-Gesundheit bleiben am Aufrufort. Nur die Platzrechnung zusammenführen.
+2. Unter der bestehenden Sperrreihenfolge aktive Schreiber **vor** dem freien Platz erfassen, frisch prüfen und die Zusage vor Freigabe der Sperre veröffentlichen. Keine Registry-Sperre über Kopie, Peer-RPC oder Gast-Freeze halten. Zwei gleichzeitig einzeln passende Aufträge dürfen zusammen die Reserve nicht verbrauchen. Andere Pools bleiben arbeitsfähig.
+3. Für geplante HA-Änderungen mit Bedarf auf beiden Hosts erst beide lokalen Zusagen an dieselbe Ressource, Generation und Anfrage binden. Bei Ablehnung auf B die eigene Zusage auf A kontrolliert zurücknehmen. Bei Antwortverlust den bestehenden Auftrag nachlesen, keine zweite Reservierung anlegen. Ungeklärte Zusagen über Neustarts behalten. Bei rein lokalem Schnitt nur dort COW berechnen, die Replikationsreserve des Peers separat prüfen.
+4. Vor Freeze, Übergabe und weiterer Zuteilung erneut prüfen. Während der Kopie die bestehenden Druckwächter verwenden. Bei Reserveverlust keine neue Runde beginnen, den Gast über den vorhandenen Freigabepfad lösen und nur eigene bestätigte Ressourcen abbauen. Der Wechsel von Delta auf Vollscan darf wie bisher nur vor Freeze und nach erfolgreicher neuer Prüfung erfolgen.
+
+Vorschlag: Bestehende lokale Thin-Pools dürfen ihre bisherige Überbuchung behalten, müssen sie aber anzeigen. HA und kritische Gäste nur auf Pools mit gedeckter Vollbelegung zulassen. Das kostet Dichte, verhindert aber, dass ein anderer Gast die Reserve für den Resync verplant. Gemeinsam genutzte Pools nur zulassen, wenn alle Schreibmöglichkeiten gedeckt sind. Keine automatischen Umzüge bestehender Gäste.
+
+#### 6.6.5: Platzdruck und Wiederanlauf beherrschen
+
+Eine Sperre betrifft neue Belegung. Status, Stoppen, Thaw, bestätigter Abbau und Recovery bleiben erreichbar. Benötigt die Recovery zusätzlichen Platz, muss sie eine frühere Zusage nachweisen oder neu prüfen. Bei einem ausgefallenen Peer keine neue beidseitige Zusage aus alten Messwerten ableiten. Die manuelle Notübernahme bleibt an ihre bisherigen Nachweise gebunden und darf keine Antwort des abgeschalteten Hosts voraussetzen. Laufende DRBD-Replikation weder stoppen noch als frei gewordenen Platz verbuchen.
+
+Beim Neustart flüchtige Schreibzusagen wie bisher über die tatsächlich gehaltenen Dateisperren erkennen. Persistente Aufträge anhand ihrer Journale abgleichen. Nach Absturz zwischen Zuteilung und Quittung erst Identität prüfen. Fehlende Antwort, hohes Alter oder gleicher LV-Name reichen nie zum Löschen. Bei widersprüchlichen Belegen neue Arbeit am betroffenen Ziel sperren und die nötige Betreiberprüfung anzeigen.
+
+Für den Betrieb eine Anleitung in `docs/tasks/volumes.md` und `docs/tasks/drbd-ha.md` ergänzen: betroffenen Host und Ressource ermitteln, weitere Jobs zurückstellen, unabhängige Gast-Schreibprobe und DRBD-Status prüfen, sichere Freigabe oder Erweiterung durch den Betreiber, neu messen und Auftrag fortsetzen. Keine automatische Gastabschaltung oder Löschung von Backups. Externes LVM-Autoextend darf Zeit gewinnen, kann aber mit Thick um Extents konkurrieren. srv führt kein `lvextend` aus und berücksichtigt eine Erweiterung erst nach bestätigter Messung.
+
+#### 6.6.6: Abnahme und Einführung
+
+| Prüfung | Erfolgskriterium |
+| --- | --- |
+| Go, Race, Zustandsmodelle und Mutationen | Jeweils knapp unter, auf und über jeder Grenze. Rundung, Überlauf, Aliaswechsel, fremde LVs, gleichzeitige lokale und HA-Aufträge, verlorene Antworten und zweimalige Recovery. Fehlende oder doppelt verrechnete Zusagen gezielt erkennen. |
+| QEMU `lifecycle` und `cluster` | Auf Wegwerfgeräten VG, Thin-Daten und Metadaten einzeln verknappen. A ausreichend/B knapp und umgekehrt, laufender lokaler Gast als Konkurrent, zweiter unabhängiger Pool als Kontrolle. Ablehnung vor Freeze bzw. sauberer Abbruch danach. Keine fremden Löschungen oder verwaisten Sperren. |
+| DRBD und Firecracker | Während Backup, Pre-Copy, Rückgabe und Resync Platzdruck erzeugen. Gastantwort und bestätigte Writes extern prüfen. Blockierte I/O trotz laufendem Prozess erkennen. Nach Entlastung beide Richtungen wiederholen, Disks einschließlich abgehängter Volumes vergleichen und isoliert bis SQL wiederherstellen. |
+| Alarmkette | `promtool` für Grenzwerte, schnelle Zunahme, Datenlücken, Erweiterung und Entwarnung. Autoextend aus, erfolgreich und ohne freie Extents testen. Zeit vom Grenzübertritt bis zur Zustellung und Entwarnung am Testempfänger messen. |
+| Kosten | Gleiche Schreiblast mit und ohne Beobachtung. LVM-Aufrufe, Sperrwartezeit, p95/p99 von `fsync`, Freeze-Dauer und maximalen realen Verbrauch gegen die Prognose stellen. Jede Unterschätzung vor Freigabe klären. |
+
+Zunächst Runner und lesende Anzeige auf beiden Hosts aktualisieren, danach Regeln und Empfänger testen. Neue Prüfungen erst nach dem Vergleich aus 6.6.2 aktivieren. Alte Runner dürfen fehlende Felder nicht als freie Kapazität auslegen. Für neue beidseitige Zusagen vorab die Fähigkeit beider Runner prüfen. Bei Problemen neue Aufträge anhalten, laufende Aufträge mit kompatibler Version abschließen und Zusagen abgleichen. Kein Downgrade mit offenen Aufträgen und keine Rückkehr zu einer schwächeren Platzprüfung.
+
+Zwei unabhängige Reviews prüfen (1) Rechnung, Sperrreihenfolge und Wiederanlauf sowie (2) Messfehler, Alarmzustellung und Lastnachweise. Ergebnisse und Aufrufe in der [Testübersicht](../reference/testing.md) festhalten. 6.6 ist im Labor bestanden, wenn alle Fälle reproduzierbar sind und die bisherigen 6.4-Tests weiter bestehen. 100 GiB und 1 TiB, die tatsächliche Reaktionszeit des Betriebs und die physische Abschaltprobe gehören zur Freigabe auf Zielhardware in 6.8.
 
 ### Vorschlag nach der HA-Abnahme: Orb-Start aus dem Objektstore
 

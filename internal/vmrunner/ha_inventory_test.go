@@ -253,29 +253,29 @@ func TestHAInventoryPool(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("GROUP", "4194304:3")
-	t.Setenv("POOL", "16777216:10.00:1048576:99.50:65536:pool:twi-a-tz--")
+	t.Setenv("GROUP", "4194304:3:64:a")
+	t.Setenv("POOL", "a:p:m:pool:twi-a-tz--:10.00:99.50:65536:16777216:1048576")
 	for target, want := range map[string]int64{"vg": 12 << 20, "vg/pool": 4 << 20} {
-		got, unit, err := haCapacity(t.Context(), target)
+		got, unit, err := poolCapacity(t.Context(), dir, target)
 		if err != nil || got != want || unit != 4<<20 {
 			t.Fatal(target, got, unit, err)
 		}
 	}
-	const report = "33554432:0:1048576:0:196608:pool:"
-	t.Setenv("POOL", report+"twi-aotz--")
-	if got, unit, err := haCapacity(t.Context(), "vg/pool"); err != nil || got != 24<<20 || unit != 12<<20 {
+	const report = ":0:0:196608:33554432:1048576"
+	t.Setenv("POOL", "a:p:m:pool:twi-aotz--"+report)
+	if got, unit, err := poolCapacity(t.Context(), dir, "vg/pool"); err != nil || got != 24<<20 || unit != 12<<20 {
 		t.Fatal(got, unit, err)
 	}
-	t.Setenv("GROUP", "9223372036854775807:2")
+	t.Setenv("GROUP", "9223372036854775807:2:64:a")
 	for _, target := range []string{"vg", "vg/pool"} {
-		if _, _, err := haCapacity(t.Context(), target); err == nil {
+		if _, _, err := poolCapacity(t.Context(), dir, target); err == nil {
 			t.Fatal("accepted overflow", target)
 		}
 	}
-	t.Setenv("GROUP", "4194304:3")
+	t.Setenv("GROUP", "4194304:3:64:a")
 	for _, attr := range []string{"tri-a-tz--", "twi---tz--", "twi-s-tz--", "twi-a-tzD-", "twi-a-tzM-", "twi-a-tzF-"} {
-		t.Setenv("POOL", report+attr)
-		if _, _, err := haCapacity(t.Context(), "vg/pool"); err == nil {
+		t.Setenv("POOL", "a:p:m:pool:"+attr+report)
+		if _, _, err := poolCapacity(t.Context(), dir, "vg/pool"); err == nil {
 			t.Fatal("accepted unusable pool", attr)
 		}
 	}

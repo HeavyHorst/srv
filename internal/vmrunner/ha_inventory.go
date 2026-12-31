@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/netip"
 	"os"
@@ -33,6 +32,8 @@ type HAInventory struct {
 	AllocationUnit int64                `json:"allocation_unit"`
 	Resources      []HAResource         `json:"resources"`
 	Receipts       map[string]HAReceipt `json:"receipts,omitempty"`
+	// Only the local placement check has a fresh physical observation.
+	space poolCheck
 }
 
 // HAReceipt is a local monitoring observation, not authorization to start a VM.
@@ -263,34 +264,6 @@ func (s *Server) observeHAReferences(ctx context.Context, pool string, ids []str
 		}
 		return nil
 	})
-}
-
-func haCapacity(ctx context.Context, target string) (int64, int64, error) {
-	vg, _, thin := strings.Cut(target, "/")
-	extent, free, err := vgCapacity(ctx, vg)
-	if err != nil {
-		return 0, 0, err
-	}
-	if thin {
-		available, chunk, err := (blockClaim{Target: target}).thinCapacity(ctx)
-		if err != nil {
-			return 0, 0, err
-		}
-		// Each allocation must cover whole extents and whole thin chunks.
-		gcd, rem := extent, chunk
-		for rem != 0 {
-			gcd, rem = rem, gcd%rem
-		}
-		if extent/gcd > math.MaxInt64/chunk {
-			return 0, 0, errors.New("invalid thin allocation unit")
-		}
-		unit := extent / gcd * chunk
-		return available / unit * unit, unit, nil
-	}
-	if free > math.MaxInt64/extent {
-		return 0, 0, errors.New("invalid VG capacity")
-	}
-	return free * extent, extent, nil
 }
 
 func loadedHAVersion() (string, error) {

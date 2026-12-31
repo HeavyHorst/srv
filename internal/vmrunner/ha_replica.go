@@ -67,12 +67,17 @@ func (r blockRegistry) reserveCapacity(ctx context.Context, pool string, inv *HA
 		if err := checkHAPoolFence(r.dir, target); err != nil {
 			return err
 		}
-		inv.FreeBytes, inv.AllocationUnit, err = poolCapacity(ctx, r.dir, target)
+		inv.space, err = checkPoolSpace(ctx, r.dir, target, nil)
 		if err != nil {
 			return err
 		}
+		inv.FreeBytes, inv.AllocationUnit = inv.space.Free, inv.space.Unit
+		inv.space.observeWrites(ctx)
 		holds, err := readPoolHolds(r.dir)
 		inv.subtractHolds(holds, target, false)
+		for _, h := range holds {
+			inv.space.hold(h.Sources[target])
+		}
 		return err
 	})
 }
@@ -140,17 +145,35 @@ func haPlacementFor(h *config.HA, node int, set HASet, others []HASet, inv HAInv
 		inv.UsedMinors = append(inv.UsedMinors, p.Minors...)
 	}
 	if node != 2 {
+		allowed := true
 		for _, pending := range slices.Concat(others, []HASet{set}) {
 			for _, size := range pending.Sizes {
 				need, err := haReplicaSize(size, inv.AllocationUnit)
 				if err != nil {
 					return HAPlacement{}, err
 				}
-				if need > inv.FreeBytes {
-					return HAPlacement{}, errors.New("insufficient HA replica capacity")
+				if inv.space.Unit != 0 {
+					category := &inv.space.Budget.Promised
+					if pending.ResourceID == set.ResourceID {
+						category = &inv.space.Budget.Demand
+					}
+					inv.space.account(&inv.space.Budget, category, need, inv.space.Unit)
 				}
-				inv.FreeBytes -= need
+				if need > inv.FreeBytes {
+					allowed = false
+				} else {
+					inv.FreeBytes -= need
+				}
 			}
+		}
+		if inv.space.Unit != 0 {
+			inv.space.Budget.compare(inv.space.Target, allowed)
+			if !allowed {
+				return HAPlacement{}, fmt.Errorf("insufficient HA replica capacity: %s", inv.space.Budget)
+			}
+		}
+		if !allowed {
+			return HAPlacement{}, errors.New("insufficient HA replica capacity")
 		}
 	}
 	ports := haFreeIDs(inv.UsedPorts, h.PortMin, h.PortMax, 1)
@@ -203,7 +226,7 @@ func (r blockRegistry) allocateReplicaWithIntent(ctx context.Context, pool strin
 		if err := checkHAPoolFence(r.dir, c.Target); err != nil {
 			return err
 		}
-		free, unit, err := poolCapacity(ctx, r.dir, c.Target)
+		space, err := checkPoolSpace(ctx, r.dir, c.Target, nil)
 		if err != nil {
 			return err
 		}
@@ -215,14 +238,15 @@ func (r blockRegistry) allocateReplicaWithIntent(ctx context.Context, pool strin
 		if holds[owner].Pool != c.Target {
 			return errors.New("missing or changed HA pool reservation")
 		}
-		free = max(0, free-holds[owner].Sources[c.Target])
-		free = holds.available(free, c.Target, owner, true)
-		c.Block.SizeBytes, err = haReplicaSize(set.Sizes[index], unit)
+		space.hold(holds[owner].Sources[c.Target])
+		space.observeWrites(ctx)
+		space.hold(math.MaxInt64 - holds.available(math.MaxInt64, c.Target, owner, true))
+		c.Block.SizeBytes, err = haReplicaSize(set.Sizes[index], space.Unit)
 		if err != nil {
 			return err
 		}
-		if c.Block.SizeBytes > free {
-			return errors.New("insufficient HA replica capacity")
+		if !space.charge(c.Block.SizeBytes, 1) {
+			return fmt.Errorf("insufficient HA replica capacity: %s", space.Budget)
 		}
 		args := []string{"-y", "-n", filepath.Base(c.lv()), "--addtag", "srv." + c.Block.Token, "--addtag", "srv.request." + set.RequestID}
 		amount := fmt.Sprintf("%dB", c.Block.SizeBytes)

@@ -192,14 +192,14 @@ func (holds haPoolHolds) sourceAvailable(free int64, target, owner string) int64
 }
 
 // Account for all disks sharing a physical target before creating any LV.
-// haCapacity includes thin metadata and rounds to allocation boundaries.
+// The budget includes thin metadata and rounds to allocation boundaries.
 func (r *haRoundSources) pinLVs(ctx context.Context, p blockPolicy, claims blockClaims, q HARequest, proof *haRoundProof, old haRoundProof) error {
 	holds, err := readPoolHolds(filepath.Dir(backupRegistry))
 	if err != nil {
 		return err
 	}
 	owner, _ := ctx.Value(haSnapshotOwner{}).(string)
-	charge := haPoolBudget(ctx, filepath.Dir(backupRegistry), func(free int64, target string) int64 {
+	charge, finish := haPoolBudget(ctx, filepath.Dir(backupRegistry), func(free int64, target string) int64 {
 		return holds.sourceAvailable(free, target, owner)
 	})
 	cow := make(map[string]int64)
@@ -215,6 +215,9 @@ func (r *haRoundSources) pinLVs(ctx context.Context, p blockPolicy, claims block
 		if !strings.Contains(c.Target, "/") {
 			cow[c.Block.Token] = need
 		}
+	}
+	if err := finish(); err != nil {
+		return err
 	}
 	var base int64
 	j := 0

@@ -93,6 +93,8 @@ elif [ "${mode#runner-}" != "$mode" ]; then
     /bin/sh /drbd-runner.sh "${mode#runner-}"
 elif [ "${mode#drbd-}" != "$mode" ]; then
     /bin/sh /drbd-guest.sh "${mode#drbd-}"
+elif [ "$mode" = capacity ]; then
+    /bin/sh /capacity.sh
 elif [ "$mode" = net ]; then
     for module in @NET_MODULES@; do /sbin/modprobe "$module"; done
     /guest net
@@ -205,14 +207,17 @@ def initramfs(args, base, mode):
     mode_front = mode == 'front'
     binaries = {'modprobe': tool('modprobe')}
     ha_runner = args.mode in ('drbd-runner', 'drbd-vm')
-    if args.mode in ('lifecycle', 'cluster') or ha_runner:
+    if args.mode in ('lifecycle', 'cluster', 'capacity') or ha_runner:
         binaries.update({name: tool(name) for name in ('lvm', 'dmsetup')})
-        if ha_runner:
+        if ha_runner or mode == 'capacity':
             binaries['thin_check'] = tool('thin_check')
         if args.snapshot_load == 'delta':
             binaries.update({name: tool(name) for name in ('thin_delta', 'blkdiscard', 'cmp')})
         for name in ('vgcreate', 'lvs', 'lvcreate', 'lvextend', 'lvremove', 'lvchange'):
             (root / 'sbin' / name).symlink_to('lvm')
+    if mode == 'capacity':
+        (root / 'sbin/vgs').symlink_to('lvm')
+        copy(REPO / 'test/qemu/capacity.sh', root / 'capacity.sh')
     if mode == 'lifecycle':
         from lifecycle import prepare
         prepare(args, base, root)
@@ -321,7 +326,9 @@ def initramfs(args, base, mode):
                 drivers += ('9p', '9pnet_virtio')
     if args.mode in ('lifecycle', 'cluster'):
         drivers += ('dm_thin_pool', 'dm_snapshot')
-    if ha_runner:
+    if mode == 'capacity':
+        drivers += ('virtio_pci', 'virtio_blk')
+    if ha_runner or mode == 'capacity':
         drivers += ('dm_mod', 'dm_thin_pool')
     if args.live_snapshot or args.precopy:
         drivers += ('dm_snapshot',)
@@ -351,8 +358,9 @@ def initramfs(args, base, mode):
         command('go', 'build', '-tags', 'srv_qemu_ha', '-o', root / 'ha-inventory', './test/qemu', cwd=REPO, env=env)
     if ha_runner:
         command('go', 'build', '-tags', 'srv_qemu_ha_runner', '-o', root / 'ha-runner', './test/qemu', cwd=REPO, env=env)
-    if args.snapshot_load == 'delta':
-        command('go', 'test', '-tags', 'srv_qemu_ha_capture', '-c', '-o', root / 'vmrunner.test', './internal/vmrunner', cwd=REPO, env=env)
+    if args.snapshot_load == 'delta' or mode == 'capacity':
+        test_tags = ['-tags', 'srv_qemu_ha_capture'] if args.snapshot_load == 'delta' else []
+        command('go', 'test', *test_tags, '-c', '-o', root / 'vmrunner.test', './internal/vmrunner', cwd=REPO, env=env)
         libraries(root / 'vmrunner.test', root)
     if mode_btrfs or args.mode in ('orb-cold', 'cluster', 'backup'):
         command('go', 'build', '-o', root / 'cold-store', './cmd/srv-cold-store', cwd=REPO, env=env)
@@ -557,7 +565,7 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     if cut:
         cmdline += f' srv.cut={cut} srv.boot={boot}'
     nested = mode.startswith(('backup-', 'life-', 'cluster-')) or args.mode == 'drbd-vm'
-    init_test = cut == 'stress' or str(cut).startswith('pilot-')
+    init_test = mode == 'capacity' or cut == 'stress' or str(cut).startswith('pilot-')
     accel = ['-accel', 'kvm', '-cpu', 'host'] if nested or init_test else ['-accel', 'tcg']
     memory = '768M' if args.mode in ('btrfs', 'all') or init_test and mode != 'runner-witness' else '384M'
     cmd = ['qemu-system-x86_64', *accel, '-m', '1536M' if mode == 'front' or nested else memory, '-smp', '2',
@@ -572,7 +580,7 @@ def guest(args, archive, log, mode, *, disk=None, remote=None, nbd=None, cut=Non
     if remote:
         cmd += ['-drive', f'if=virtio,format=raw,file={remote}']
     for path in extra_disks:
-        sparse = ',discard=unmap,detect-zeroes=unmap' if args.migration_large == '102400' else ''
+        sparse = ',discard=unmap,detect-zeroes=unmap' if mode == 'capacity' or args.migration_large == '102400' else ''
         if cut in ('live', 'live-return'):
             sparse = ',discard=unmap'
         if write_limits and path in write_limits:
@@ -1214,7 +1222,7 @@ def drbd(args, archive, base, case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'drbd', 'drbd-runner', 'drbd-vm', 'backup', 'lifecycle', 'orb-cold', 'cluster', 'ha-cluster', 'all'))
+    parser.add_argument('mode', choices=('net', 'durability', 'btrfs', 'front', 'capacity', 'drbd', 'drbd-runner', 'drbd-vm', 'backup', 'lifecycle', 'orb-cold', 'cluster', 'ha-cluster', 'all'))
     parser.add_argument('--upgrade-kernel', type=Path, help='lifecycle: second PCI-capable Firecracker vmlinux')
     parser.add_argument('--firecracker', type=Path, help='patched Firecracker binary (lifecycle and backup need a matching jailer alongside it)')
     parser.add_argument('--guest-kernel', type=Path, help='Firecracker vmlinux with ext4 and virtio-mmio (backup) or virtio-pci (lifecycle)')
@@ -1294,7 +1302,7 @@ def main():
 
     # Keep sparse raw images off the orb's small /tmp tmpfs. Keep paths short
     # for the cluster's Unix network sockets and clean up on exit as usual.
-    scratch = '/var/tmp' if args.mode in ('drbd', 'drbd-runner', 'drbd-vm', 'ha-cluster', 'lifecycle') or args.migration_large == '102400' else '/tmp'
+    scratch = '/var/tmp' if args.mode in ('capacity', 'drbd', 'drbd-runner', 'drbd-vm', 'ha-cluster', 'lifecycle') or args.migration_large == '102400' else '/tmp'
     # Share cluster's host image, nested guest and private network setup.
     args.ha_cluster = args.mode == 'ha-cluster'
     if args.ha_bench:
@@ -1394,6 +1402,16 @@ def main():
                     console.until('SRV-PASS front')
             if args.mode != 'front':
                 archive = initramfs(args, base, args.mode)
+            if args.mode == 'capacity':
+                disk = base / 'capacity-pv'
+                log = base / 'capacity.log'
+                with disk.open('xb') as f:
+                    f.truncate(1060 << 30)
+                with guest(args, archive, log, 'capacity', extra_disks=(disk,)) as console:
+                    for _ in range(5):
+                        console.until('--- PASS: TestPoolCapacityLab (', timeout=900)
+                    console.until('SRV-PASS capacity')
+                print(log.read_text(errors='replace'))
             if args.mode in ('net', 'all'):
                 with guest(args, archive, base / 'net.log', 'net') as console:
                     console.until('SRV-PASS net')

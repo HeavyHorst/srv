@@ -441,8 +441,8 @@ func TestHARoundCopyLVCapacity(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
 	for name, report := range map[string]string{
-		"lvm": "1048576:30",
-		"lvs": "1073741824:0:98304:0:65536:pool:twi-aotz--",
+		"lvm": "1048576:30:2048:a",
+		"lvs": "a:p:m:pool:twi-aotz--:0:0:65536:1073741824:98304",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+report+"\n"), 0700); err != nil {
 			t.Fatal(err)

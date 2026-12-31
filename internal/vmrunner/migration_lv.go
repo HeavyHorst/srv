@@ -3,7 +3,9 @@ package vmrunner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"strconv"
@@ -77,15 +79,26 @@ func (p MigrationPlan) checkLVClaims(ctx context.Context, name, instanceID, pare
 			if current.Root != "-" {
 				return errors.New("thin pool metadata reservation already held")
 			}
+			holds, err := readPoolHolds(blockDir)
+			if err == nil {
+				observeAllocation(ctx, blockDir, c.Target, c.Block.SizeBytes, math.MaxInt64-holds.available(math.MaxInt64, c.Target, "", true)).compare(c.Target, true)
+			} else {
+				PoolBudget{}.compare(c.Target, true)
+			}
 			continue
 		}
 		// Each thick snapshot is removed before the next disk is copied.
-		extent, free, err := vgCapacity(ctx, c.Target)
+		s, err := samplePool(ctx, c.Target, nil)
 		if err != nil {
 			return err
 		}
-		if 1+(c.snapshotSectors()*512-1)/extent > free {
-			return errors.New("insufficient free VG extents for migration snapshot")
+		need := c.snapshotSectors() * 512
+		var b PoolBudget
+		s.account(&b, &b.Demand, need, s.Unit)
+		allowed := 1+(need-1)/s.Unit <= s.VG.FreeExtents
+		b.compare(c.Target, allowed)
+		if !allowed {
+			return fmt.Errorf("insufficient free VG extents for migration snapshot: %s", b)
 		}
 	}
 	return nil

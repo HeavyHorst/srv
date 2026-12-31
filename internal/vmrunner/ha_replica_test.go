@@ -88,8 +88,8 @@ func TestHAReplicaCreateFailureNeverAdoptsOrRemoves(t *testing.T) {
 	t.Setenv("PATH", dir)
 	t.Setenv("LOG", filepath.Join(dir, "calls"))
 	for tool, script := range map[string]string{
-		"lvm":      "echo 4194304:1024",
-		"lvs":      "echo 4294967296:0:67108864:0:65536:thin:twi-aotz--",
+		"lvm":      "echo 4194304:1024:4096:a",
+		"lvs":      "echo a:p:m:thin:twi-aotz--:0:0:65536:4294967296:67108864",
 		"lvcreate": `echo "$*" >> "$LOG"; echo 'already exists' >&2; exit 5`,
 		"lvremove": `echo remove >> "$LOG"; exit 5`,
 	} {

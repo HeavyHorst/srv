@@ -456,6 +456,7 @@ func NewServerWithHandlers(logger *slog.Logger, cfg ServerConfig, start StartFun
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(haInventoryEndpoint, s.handleHAInventory)
+	mux.HandleFunc("POST "+poolReportPath, s.handlePoolReport)
 	mux.HandleFunc(haApplyEndpoint, s.handleHAApply)
 	mux.HandleFunc("POST "+haBackupRecoveryEndpoint, s.handleHABackupRecovery)
 	mux.HandleFunc("/vm/start-result", s.handleStartResult)

@@ -43,6 +43,55 @@ func liveDisk(_ Info, save SaveDisk) (json.RawMessage, error) {
 	})
 }
 
+func TestLiveDeltaCut(t *testing.T) {
+	s := liveStore(t)
+	ctx := t.Context()
+	base := time.Now().UTC().Add(-167 * time.Hour).Truncate(time.Second)
+	cut := base
+	opts := CreateOptions{SeriesID: uuid.NewString(), Slot: 1, PolicyHash: "daily", Incremental: true,
+		Live: &LivePublication{CapturedAt: func() time.Time { return cut }, BeforePublish: func(context.Context, Info) error { return nil }}}
+	first, err := s.CreateHASeries(ctx, "vm", s.storeID, opts, func(info Info, _ SaveDisk, w *DeltaWriter) (json.RawMessage, error) {
+		if w == nil || w.Generation != info.ID || len(w.Parents) != 0 {
+			t.Fatal("unexpected initial writer", w)
+		}
+		if err := w.Begin("rootfs", 512, false); err != nil {
+			return nil, err
+		}
+		return json.RawMessage(deltaMeta), w.Write("rootfs", 0, 512, bytes.NewReader(make([]byte, 512)))
+	})
+	if err != nil || !first.CreatedAt.Equal(base) {
+		t.Fatal(first, err)
+	}
+	if replay, err := s.CreateHASeries(ctx, "vm", s.storeID, opts, nil); err != nil || replay != first {
+		t.Fatal("slot replay", replay, err)
+	}
+	opts.Slot++
+	inherit := func(_ Info, _ SaveDisk, w *DeltaWriter) (json.RawMessage, error) {
+		hash, full := w.ParentIndex("rootfs", 512)
+		if hash == "" || full != base.Unix() || w.Parents["rootfs"] != first.ID {
+			t.Fatal("missing parent or wrong cut", hash, full)
+		}
+		if hash, _ := w.ParentIndex("rootfs", 1024); hash != "" {
+			t.Fatal("offered changed geometry")
+		}
+		return json.RawMessage(deltaMeta), w.Begin("rootfs", 512, true)
+	}
+	// Simulate crossing the age limit between preflight and Begin.
+	cut = base.Add(168 * time.Hour)
+	if _, err := s.CreateHASeries(ctx, "vm", s.storeID, opts, inherit); err == nil || !strings.Contains(err.Error(), "delta parent") {
+		t.Fatal("expired parent accepted at Begin", err)
+	}
+	cut = time.Now().UTC()
+	child, err := s.CreateHASeries(ctx, "vm", s.storeID, opts, inherit)
+	if err != nil || child.SourceBytes != 0 || !child.CreatedAt.Equal(cut) {
+		t.Fatal(child, err)
+	}
+	m, err := s.read(ctx, child.ID)
+	if err != nil || m.Disks["rootfs"].FullReadAt != base.Unix() {
+		t.Fatal("delta reset the full-read time", m, err)
+	}
+}
+
 func TestLivePublicationOptions(t *testing.T) {
 	s := liveStore(t)
 	gate := func(context.Context, Info) error { return nil }

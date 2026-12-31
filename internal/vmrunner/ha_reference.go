@@ -121,16 +121,23 @@ func (ref *haReference) check(ctx context.Context, disks []haCaptureDisk, claims
 		return errors.Join(err, errors.New("HA reference pool changed"))
 	}
 	if removalPath != "" {
-		if err := pool.recoverReservation(ctx, blockDir); err != nil {
+		if err := pool.checkHAMetadata(ctx, disks[0].registry); err != nil {
 			return err
-		}
-		hold, err := pool.reservation(ctx)
-		if err != nil || hold.Root != "-" {
-			return errors.Join(err, errors.New("HA reference metadata still held"))
 		}
 	}
 	disks[0].pool = pool
 	return ref.Backup.inspectSnapshots(ctx, disks, claims, ref, removalPath)
+}
+
+func (pool thinPool) checkHAMetadata(ctx context.Context, registry string) error {
+	if err := pool.recoverReservation(ctx, registry); err != nil {
+		return err
+	}
+	hold, err := pool.reservation(ctx)
+	if err != nil || hold.Root != "-" {
+		return errors.Join(err, errors.New("HA reference metadata still held"))
+	}
+	return nil
 }
 
 func (s *Server) checkHAReference(ctx context.Context, dir string, r haRecord) error {
@@ -139,7 +146,7 @@ func (s *Server) checkHAReference(ctx context.Context, dir string, r haRecord) e
 		return err
 	}
 	return s.haRecoveryRegistry.withLock(ctx, unix.LOCK_SH, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
-		disks, err := ref.Backup.bindReplicas(p, claims, s.config.HA.Data[r.Request.Set.Source].Pool, r.LVs)
+		disks, err := ref.Backup.bindReplicas(s.haRecoveryRegistry.dir, p, claims, s.config.HA.Data[r.Request.Set.Source].Pool, r.LVs)
 		if err != nil {
 			return err
 		}
@@ -166,7 +173,7 @@ func (s *Server) dropHAReference(ctx context.Context, dir string, pressureOnly b
 		return errors.New("active HA capture blocks reference removal")
 	}
 	return s.haRecoveryRegistry.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
-		disks, err := ref.Backup.bindReplicas(p, claims, s.config.HA.Data[r.Request.Set.Source].Pool, r.LVs)
+		disks, err := ref.Backup.bindReplicas(s.haRecoveryRegistry.dir, p, claims, s.config.HA.Data[r.Request.Set.Source].Pool, r.LVs)
 		if err != nil {
 			return err
 		}
@@ -180,14 +187,19 @@ func (s *Server) dropHAReference(ctx context.Context, dir string, pressureOnly b
 				return err
 			}
 		}
-		if err := ref.check(ctx, disks, claims, path); err != nil {
-			return err
-		}
-		if err := os.Remove(path); err != nil {
-			return err
-		}
-		return syncDirectory(dir)
+		return ref.drop(ctx, dir, disks, claims)
 	})
+}
+
+func (ref *haReference) drop(ctx context.Context, dir string, disks []haCaptureDisk, claims blockClaims) error {
+	path := filepath.Join(dir, haReferenceFile)
+	if err := ref.check(ctx, disks, claims, path); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
 }
 
 // Only the current boot's owner participates in automatic reclamation.
@@ -273,6 +285,7 @@ func (s *Server) confirmHAReference(ctx context.Context, q haReferenceConfirmati
 		return err // Thick, disabled tracking or an already discarded slot.
 	}
 	b := q.Backup
+	b.Delta, b.RetainReference = nil, false
 	if b.Binding.Name != r.Request.Name || b.Binding.InstanceID != r.Request.InstanceID || b.Binding.Generation != r.Request.Generation || matchBackupDisks(r.Request, b.Binding) != nil {
 		return errors.New("HA confirmation binding changed")
 	}

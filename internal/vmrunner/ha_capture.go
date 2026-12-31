@@ -17,6 +17,7 @@ import (
 )
 
 const haCaptureEndpoint = "/vm/ha-capture-v1"
+const haCaptureV2Endpoint = "/vm/ha-capture-v2"
 const haCutWindow = 12 * time.Second
 
 // Private returns and legacy streams keep their fixed timeout.
@@ -80,6 +81,12 @@ type haCaptureRequest struct {
 	Stream bool
 }
 
+// Keep the comparison request out of both the v1 decoder and the journal.
+type haCaptureRequestV2 struct {
+	haCaptureRequest
+	Delta *HADeltaRequest
+}
+
 // Newline-framed control records bracket the exact-length binary payload.
 type haCut struct {
 	Step      string
@@ -104,7 +111,15 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 		return time.Time{}, errors.New("invalid HA stream window")
 	}
 	request := haCaptureRequest{b, uuid.NewString(), consume != nil}
-	first, err := json.Marshal(request)
+	endpoint := haCaptureEndpoint
+	var wire any = request
+	if b.Delta != nil {
+		if consume == nil || !b.Delta.valid(b) {
+			return time.Time{}, errors.New("invalid HA delta request")
+		}
+		endpoint, wire = haCaptureV2Endpoint, haCaptureRequestV2{request, b.Delta}
+	}
+	first, err := json.Marshal(wire)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -119,7 +134,7 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 	// transport and the producer even if cancellation races a pending write.
 	stop := context.AfterFunc(ctx, func() { reader.CloseWithError(ctx.Err()) })
 	defer stop()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+haCaptureEndpoint, io.MultiReader(bytes.NewReader(first), reader))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+endpoint, io.MultiReader(bytes.NewReader(first), reader))
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -245,14 +260,23 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 		if receive(&start) != nil || start != result || ctx.Err() != nil {
 			return time.Time{}, errors.New("HA stream not authorized")
 		}
-		payload := &io.LimitedReader{R: body}
-		for _, size := range b.Binding.Set.Sizes { // overflow checked by haCopyLayout
-			payload.N += size
+		var complete bool
+		if b.Delta != nil {
+			frames := &haFrameReader{body: body, backup: b, at: start.Captured}
+			err = consume(start.Captured, readUntil, frames)
+			complete = frames.complete
+		} else {
+			payload := &io.LimitedReader{R: body}
+			for _, size := range b.Binding.Set.Sizes { // overflow checked by haCopyLayout
+				payload.N += size
+			}
+			err = consume(start.Captured, readUntil, payload)
+			complete = payload.N == 0
 		}
-		if err := consume(start.Captured, readUntil, payload); err != nil {
+		if err != nil {
 			return time.Time{}, err
 		}
-		if payload.N != 0 || !timer.Stop() || !time.Now().Before(readUntil) {
+		if !complete || !timer.Stop() || !time.Now().Before(readUntil) {
 			return time.Time{}, errors.New("incomplete or late HA stream")
 		}
 		timer.Reset(time.Minute) // separate bounded teardown window
@@ -289,11 +313,19 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 	}
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	d.DisallowUnknownFields()
-	var b haCaptureRequest
-	if d.Decode(&b) != nil || !b.valid() || b.ManifestID == "" || !canonicalColdUUID(b.Nonce) {
+	var req haCaptureRequestV2
+	b := &req.haCaptureRequest
+	var wire any = b
+	v2 := r.URL.Path == haCaptureV2Endpoint
+	if v2 {
+		wire = &req
+	}
+	if d.Decode(wire) != nil || !b.valid() || b.ManifestID == "" || !canonicalColdUUID(b.Nonce) ||
+		v2 && (!b.Stream || !req.Delta.valid(b.HALiveBackup)) {
 		respondError(w, 400, errors.New("invalid HA capture binding"))
 		return
 	}
+	b.Delta = req.Delta // liveBackup needs the offer before reserving the parent.
 	// A v1 request without a window describes no destination. Keep its
 	// original deadline; never assume it writes to a local directory.
 	if requested := b.Window; requested != nil {
@@ -364,7 +396,7 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 	}
 	var err error
 	if b.Binding.PreCopy != nil {
-		err = s.captureHAReturn(ctx, b, func(ctx context.Context, intent *haBackupIntent, copySet func(context.Context, []pinnedSnapshot) error) error {
+		err = s.captureHAReturn(ctx, *b, func(ctx context.Context, intent *haBackupIntent, copySet func(context.Context, []pinnedSnapshot) error) error {
 			local = copySet
 			return capture(ctx, intent)
 		})
@@ -373,6 +405,9 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if cut.Step == "" {
+			if transfer.QEMUHAProbe {
+				fmt.Printf("HA-REJECTED %s %v\n", b.ManifestID, err)
+			}
 			respondError(w, 409, err)
 		} else {
 			s.log.Error("HA capture aborted", "name", b.Binding.Name, "job", b.JobID, "err", err)

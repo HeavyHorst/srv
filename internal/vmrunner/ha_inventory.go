@@ -247,7 +247,7 @@ func (s *Server) observeHAReferences(ctx context.Context, pool string, ids []str
 			ref, err := s.readHAReference(dir, r)
 			if err == nil && ref != nil && !ref.Removing {
 				var disks []haCaptureDisk
-				disks, err = ref.Backup.bindReplicas(p, claims, pool, r.LVs)
+				disks, err = ref.Backup.bindReplicas(s.haRecoveryRegistry.dir, p, claims, pool, r.LVs)
 				if err == nil {
 					err = ref.Backup.inspectSnapshotReport(ctx, disks, claims, ref, "", volumes, maps)
 				}

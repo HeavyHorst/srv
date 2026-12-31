@@ -472,14 +472,14 @@ func TestDeltaPresenceBatches(t *testing.T) {
 func TestChunkDedupWindow(t *testing.T) {
 	p := &presenceProbe{}
 	s := Store{objects: p}
-	seen := make(map[desync.ChunkID]bool)
-	n, err := s.uploadChunks(t.Context(), seen, func(_ context.Context, add func(*desync.Chunk) error) error {
+	w := s.newDeltaWriter(t.Context(), &manifest{}, nil)
+	n, err := w.uploadChunks(func(_ context.Context, add func(*desync.Chunk) error) error {
 		for i := range dedupWindow + 2 {
 			if err := add(desync.NewChunk(fmt.Append(nil, i%(dedupWindow+1)))); err != nil {
 				return err
 			}
-			if len(seen) > dedupWindow {
-				t.Fatalf("dedup window grew to %d", len(seen))
+			if len(w.seen) > dedupWindow {
+				t.Fatalf("dedup window grew to %d", len(w.seen))
 			}
 		}
 		return add(desync.NewChunk([]byte("0")))

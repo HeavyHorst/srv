@@ -544,8 +544,18 @@ needs neither root nor KVM. QEMU has no external NIC.
   Check `HA-WINDOW` for the same manifests: the first scans on A and B
   must report `measured_bps=0`. After restart, A must report the sum of its
   first scan's `HA-READ` logical bytes divided by `HA-PUBLISHED` elapsed time
-  in seconds, allowing for microsecond truncation. All three small scans
-  should report `minutes=30`. `TestHAReadWindow` covers larger inputs and
+  in seconds, allowing for microsecond truncation. The first five slots should
+  report `minutes=30`. Crash the runner between the two Thin slots and check
+  that Firecracker keeps the same PID. The second slot must report `mode=delta`
+  with zero archive bytes and changed root and database blocks. For each disk,
+  `HA-READ` compares bytes returned by snapshot `ReadAt` calls with payload
+  bytes written to the stream, excluding framing. `HA-CHUNKS` counts successful
+  chunk PUT bytes directly. The delta must upload new chunks for root and
+  database and none for the archive. Sum each counter across the three disks.
+  Both totals must match `HA-PUBLISHED` and the manifest's
+  `source_bytes` and `uploaded_bytes`, including the slot after retention.
+  The delta keeps the base's full-read times and the next scan uses the original rate.
+  `TestHAReadWindow` covers larger inputs and
   the exact two-hour boundary. `TestHACaptureStreamWindow` advances a test
   clock past 30 minutes and checks the journal and stream deadline together.
   The runner times the confirmed freeze and cleanup separately. Read, release
@@ -554,6 +564,21 @@ needs neither root nor KVM. QEMU has no external NIC.
   between polls. Shorter dips can escape sampling. Both the directory case
   and reverse pre-copy must report `PASS ha-thin-reference` after checking
   the snapshot pair across a runner restart and rejecting a foreign snapshot.
+
+  For directory, SSH and S3, the first `thin_delta` invocation makes the guest
+  overwrite and sync both markers after thaw, before the first payload read.
+  Verify that the running guest retains those writes. Advance the policy clock until the Thin base
+  expires but the delta remains. Stop the data hosts, run vacuum on the
+  isolated restore host and compare all three restored disks with the delta
+  cut. Check the pre-cut markers on root and database against the restored
+  files, excluding writes acknowledged after thaw. Require `PASS ha-delta-restore`
+  and `PASS ha-live-restore` after separate SQL boots.
+  `TestHAReferenceRecovery/comparison` checks that recovery releases a proven
+  metadata hold once before deleting any LV and never attempts to release
+  unknown holds. On reserve loss during or after `thin_delta`, the runner must
+  wait for the reader to exit, release each hold and remove its receipt before
+  recovery runs. If the release fails, two recovery passes must leave the
+  attempt count at one. The confirmed parent must survive.
 
   For the lab runs replace `smoke` with `5` or `80` (GiB of seeded data).
   Allow 448 GiB free in `/var/tmp` and enough physical space on the host.
@@ -623,8 +648,8 @@ needs neither root nor KVM. QEMU has no external NIC.
   The directory test compares each index hash with the decrypted manifest,
   replays the owner request and checks that stale capture and rejoin requests
   leave the reference intact. The isolated importer runs `restore-test` on the
-  first four slots, restores the fifth, compares all three disks with the
-  source snapshots and boots the VM to check SQLite.
+  retained slots, restores the Thin delta and the fifth slot, compares all
+  three disks of each with its source snapshots and boots both to check SQLite.
   The default run advances the guest clocks by 31 days.
   The scheduler must reuse each published slot, expire the old backups and
   run the next restore test. The importer starts with an empty disk and a new

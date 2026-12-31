@@ -339,7 +339,7 @@ func verifyHAReplicas(ctx context.Context, pool string, set HASet, lvs []haLV, r
 			args = append(args, c.lv())
 		}
 		if ref != nil {
-			disks, err := ref.Backup.bindReplicas(p, claims, pool, lvs)
+			disks, err := ref.Backup.bindReplicas(blockDir, p, claims, pool, lvs)
 			if err != nil {
 				return err
 			}

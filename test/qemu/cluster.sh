@@ -216,7 +216,9 @@ EOF
         # reverse pilot's live capture and its full rewrite reserve.
         if [ -f /ha-precopy ]; then pool_size=896M; fi
         if [ -f /ha-bench.sh ]; then pool_size=$(( $(blockdev --getsize64 /dev/vdb) / 1048576 - 512 ))M; fi
-        if [ -f /restore-mode ] && [ "$1" = b ]; then pool_size=768M; fi
+        # Charge the 180 MiB replica set, its previous Thin cut, a full
+        # rewrite with replica margins and the operating reserve together.
+        if [ -f /restore-mode ] && [ "$1" = b ]; then pool_size=896M; fi
         if [ -f /benchmark-large ]; then pool_size=10G; fi
         lvcreate --type thin-pool -L "$pool_size" -n pool vg
         # First use splits vg-pool into the pool alias and -tpool mapper.
@@ -445,6 +447,24 @@ fi
 while read -r action; do
     case "$action" in
         bench-*) sh /ha-bench.sh $action ;;
+        ha-arm-delta\ *)
+            # The first comparison runs after thaw and before any payload read.
+            test ! -e /run/thin_delta && test ! -e /run/delta-ack || exit 1
+            echo "/disk/data/jailer/.ha-v1/${action#* }/backup-v1.json" >/run/delta-intent
+            cat >/run/thin_delta <<'EOF'
+#!/bin/sh
+set -eu
+rm /run/thin_delta
+read -r intent </run/delta-intent
+grep -q '"Phase":"streaming"' "$intent"
+timeout 10 nc "$(cat /run/ha-guest)" 7008 </dev/null >/run/delta-ack
+grep -q '"Phase":"streaming"' "$intent"
+exec /sbin/thin_delta "$@"
+EOF
+            chmod 700 /run/thin_delta ;;
+        ha-stream-delta)
+            cat /run/delta-ack
+            rm /run/delta-ack /run/delta-intent ;;
         ha-hash-cut)
             if [ "$1" = b ]; then
                 # Thin cuts survive publication; there is no lvremove to intercept.
@@ -1282,15 +1302,22 @@ EOF
             lvcreate -y -V 768M -T vg/pool -n pressure
             timeout 15 sh -ec 'while [ -e "$1" ]; do sleep .05; done' sh "$intent"
             lvremove -fy vg/pressure ;;
-        ha-ref-restart\ *|ha-ref-foreign\ *|ha-ref-tag\ *|ha-ref-undo\ *)
+        ha-ref-restart\ *|ha-ref-crash\ *|ha-ref-foreign\ *|ha-ref-tag\ *|ha-ref-undo\ *)
             ref=/disk/data/jailer/.ha-v1/${action#* }/backup-reference-v1.json
             read -r snap uuid </run/checked-refs
             case "$action" in
-                ha-ref-restart\ *)
+                ha-ref-restart\ *|ha-ref-crash\ *)
                     cp "$ref" /run/ref-saved
                     backup_inventory >/run/ref-before
-                    kill "$runner"
-                    wait "$runner" || :
+                    if [ "${action%% *}" = ha-ref-crash ]; then
+                        # SIGTERM drains running VMs. Crash only the runner so
+                        # the confirmed reference still names the live owner.
+                        kill -9 "$runner"
+                        wait "$runner" || test "$?" = 137
+                    else
+                        kill "$runner"
+                        wait "$runner" || :
+                    fi
                     rm -f /run/runner.sock
                     start_runner
                     cmp "$ref" /run/ref-saved

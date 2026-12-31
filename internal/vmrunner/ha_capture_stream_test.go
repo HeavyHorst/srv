@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -95,12 +96,15 @@ func TestHACaptureWindowAdmission(t *testing.T) {
 			}
 			s.transfers = scheduler
 			c := receiptHTTPClient(t, s.Handler())
-			_, err = c.CaptureHA(t.Context(), b, func(context.Context) (func() error, error) {
-				t.Fatal("unexpected freeze")
-				return nil, nil
-			}, func(time.Time, time.Time, io.Reader) error { return errors.New("unexpected consumer") })
-			if !errors.Is(err, ErrBlockRejected) || !strings.Contains(err.Error(), tc.want) {
-				t.Fatal(err)
+			for _, delta := range []*HADeltaRequest{nil, {}} {
+				b.Delta = delta
+				_, err = c.CaptureHA(t.Context(), b, func(context.Context) (func() error, error) {
+					t.Fatal("unexpected freeze")
+					return nil, nil
+				}, func(time.Time, time.Time, io.Reader) error { return errors.New("unexpected consumer") })
+				if !errors.Is(err, ErrBlockRejected) || !strings.Contains(err.Error(), tc.want) {
+					t.Fatal(delta, err)
+				}
 			}
 		})
 	}
@@ -221,13 +225,23 @@ func TestHACapturePrivateCleanup(t *testing.T) {
 }
 
 func TestHACaptureStream(t *testing.T) {
+	t.Run("v1", func(t *testing.T) { testHACaptureStream(t, false) })
+	t.Run("v2", func(t *testing.T) { testHACaptureStream(t, true) })
+}
+
+func testHACaptureStream(t *testing.T, v2 bool) {
 	q := haCopyFixture()
 	q.Set.ResourceID, q.Generation = uuid.NewString(), 1
 	q.Set.Sizes[0], q.Disks[0].Block.SizeBytes = 512, 512
 	b := HALiveBackup{Binding: q, Owner: HALiveOwner{RequestID: uuid.NewString(), BootID: uuid.NewString(), PID: 77, Ticks: 91},
 		JobID: uuid.NewString(), SeriesID: uuid.NewString(), StoreID: uuid.NewString(), ManifestID: uuid.NewString()}
 	root, data := strings.Repeat("\n", 512), strings.Repeat("\x00", 1024)
-	for _, mode := range []string{"ok", "extended", "extended-late", "short", "wrong-start", "wrong-job", "wrong-nonce", "missing-release", "extra", "unread", "consumer-failure", "final-check"} {
+	endpoint := haCaptureEndpoint
+	if v2 {
+		endpoint = haCaptureV2Endpoint
+		b.Delta = &HADeltaRequest{}
+	}
+	for _, mode := range []string{"ok", "extended", "extended-late", "short", "wrong-start", "wrong-job", "wrong-nonce", "missing-release", "extra", "trailing", "unread", "consumer-failure", "final-check"} {
 		t.Run(mode, func(t *testing.T) {
 			b := b
 			duration := HAStreamTimeout
@@ -255,8 +269,10 @@ func TestHACaptureStream(t *testing.T) {
 			c := receiptHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rc := http.NewResponseController(w)
 				d, e := json.NewDecoder(r.Body), json.NewEncoder(w)
-				var req haCaptureRequest
-				if rc.EnableFullDuplex() != nil || d.Decode(&req) != nil || !req.Stream || !canonicalColdUUID(req.Nonce) {
+				var req haCaptureRequestV2
+				d.DisallowUnknownFields()
+				if rc.EnableFullDuplex() != nil || d.Decode(&req) != nil || !req.Stream || !canonicalColdUUID(req.Nonce) ||
+					r.URL.Path != endpoint || !reflect.DeepEqual(req.Delta, b.Delta) || req.HALiveBackup.Delta != nil {
 					t.Error("missing stream request")
 					return
 				}
@@ -287,12 +303,19 @@ func TestHACaptureStream(t *testing.T) {
 					cut.JobID = uuid.NewString()
 				}
 				checks := 0
-				err := writeHAStream(r.Context(), w, cut, pins, q.Set.Sizes, "fast", func(context.Context) error {
+				check := func(context.Context) error {
 					checks++
 					if checks > 1 && mode == "final-check" {
 						return errors.New("lost ownership")
 					}
 					return nil
+				}
+				var plans []haDiskPlan
+				if v2 {
+					plans = []haDiskPlan{{"full", []backupRange{{0, 512}}}, {"base", []backupRange{{0, 1024}}}}
+				}
+				err := monitorHACapture(r.Context(), w, check, func(ctx context.Context) error {
+					return sendHADisks(ctx, w, cut, pins, "fast", b, plans)
 				})
 				if err != nil || mode == "missing-release" {
 					return
@@ -307,6 +330,9 @@ func TestHACaptureStream(t *testing.T) {
 					io.WriteString(w, " ")
 				}
 				e.Encode(cut)
+				if mode == "trailing" {
+					io.WriteString(w, " ")
+				}
 			}))
 			thawed, consumed := false, false
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -321,9 +347,26 @@ func TestHACaptureStream(t *testing.T) {
 				if mode == "unread" {
 					return nil
 				}
-				got, err := io.ReadAll(r)
-				if mode != "short" && (string(got) != root+data || err != nil) {
-					t.Fatal("wrong payload", len(got), err)
+				var got strings.Builder
+				var err error
+				if v2 {
+					err = ReadHADisks(r, b, at, func(i int, diskMode string) error {
+						if diskMode != []string{"full", "base"}[i] {
+							t.Fatal("wrong disk mode", i, diskMode)
+						}
+						return nil
+					}, func(i int, offset, length int64, src io.Reader) error {
+						if offset != 0 || length != q.Set.Sizes[i] {
+							t.Fatal("wrong disk range", i, offset, length)
+						}
+						_, err := io.Copy(&got, src)
+						return err
+					})
+				} else {
+					_, err = io.Copy(&got, r)
+				}
+				if mode != "short" && (got.String() != root+data || err != nil) {
+					t.Fatal("wrong payload", got.Len(), err)
 				}
 				if mode == "consumer-failure" {
 					return errors.New("store failed")
@@ -378,6 +421,13 @@ func (w *progressingHAWriter) Write(p []byte) (int, error) {
 	case <-w.interrupt:
 		return 0, os.ErrDeadlineExceeded
 	}
+}
+
+func writeHAStream(ctx context.Context, w http.ResponseWriter, cut haCut, pins []pinnedSnapshot, sizes []int64, pool string, check func(context.Context) error) error {
+	return monitorHACapture(ctx, w, check, func(ctx context.Context) error {
+		b := HALiveBackup{Binding: HARequest{Set: HASet{Sizes: sizes}}}
+		return sendHADisks(ctx, w, cut, pins, pool, b, nil)
+	})
 }
 
 func TestHACaptureStreamWindow(t *testing.T) {

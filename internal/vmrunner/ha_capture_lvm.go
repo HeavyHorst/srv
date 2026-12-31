@@ -86,7 +86,7 @@ func (r blockRegistry) runHACapture(ctx context.Context, root string, b *haBacku
 
 // Capture and recovery must bind the same replica paths and device identities.
 // Only recovery can encounter a snapshot whose UUID is already journalled.
-func (b *haBackupIntent) bindReplicas(p blockPolicy, claims blockClaims, pool string, lvs []haLV) ([]haCaptureDisk, error) {
+func (b *haBackupIntent) bindReplicas(registry string, p blockPolicy, claims blockClaims, pool string, lvs []haLV) ([]haCaptureDisk, error) {
 	set := b.Binding.Set
 	if len(lvs) == 0 || len(lvs) != len(b.Origins) || len(lvs) != len(set.Sizes) {
 		return nil, errors.New("incomplete HA backup replica set")
@@ -109,7 +109,7 @@ func (b *haBackupIntent) bindReplicas(p blockPolicy, claims blockClaims, pool st
 		if err := claims.available(c); err != nil {
 			return nil, err
 		}
-		disks[i] = haCaptureDisk{origin: c, receipt: o}
+		disks[i] = haCaptureDisk{origin: c, receipt: o, registry: registry}
 	}
 	return disks, nil
 }
@@ -132,15 +132,32 @@ func (r blockRegistry) withHACapacity(ctx context.Context, haRoot string, intent
 	}
 	ctx = storage.WithInheritedLock(ctx, root)
 	return r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
-		disks, err := intent.bindReplicas(p, claims, d.h.Data[d.node].Pool, d.lvs)
+		disks, err := intent.bindReplicas(r.dir, p, claims, d.h.Data[d.node].Pool, d.lvs)
 		if err != nil {
 			return err
 		}
-		if err := checkHACapacity(ctx, haRoot, d.set, disks); err != nil {
+		intent.keepReference = intent.keepReference && p.trackBackup(disks[0].origin.Target)
+		if intent.ReferenceJob != "" && intent.keepReference {
+			disks[0].parent = &haParentCut{ref: d.reference}
+		}
+		err = checkHACapacity(ctx, haRoot, d.set, disks)
+		// A retained parent must not prevent a full scan which would fit
+		// without it. Only retry admission before freeze, never on an
+		// inventory, pressure or identity error.
+		if intent.ReferenceJob != "" && (errors.Is(err, errHAReserve) || err == nil && !intent.keepReference) {
+			if err := checkHAPoolFence(r.dir, disks[0].origin.Target); err != nil {
+				return err
+			}
+			if err := d.reference.drop(ctx, d.dir, d.reference.replicaDisks(disks), claims); err != nil {
+				return err
+			}
+			intent.ReferenceJob, disks[0].parent = "", nil
+			err = checkHACapacity(ctx, haRoot, d.set, disks)
+		}
+		if err != nil {
 			return err
 		}
 		intent.ReserveBytes = disks[0].remaining
-		intent.keepReference = intent.keepReference && p.trackBackup(disks[0].origin.Target)
 		journal := filepath.Join(d.dir, "backup-v1.json")
 		started := false
 		pin := func(ctx context.Context) ([]pinnedSnapshot, error) {
@@ -152,9 +169,15 @@ func (r blockRegistry) withHACapacity(ctx context.Context, haRoot string, intent
 				return nil, err
 			}
 			intent.ReserveBytes = min(intent.ReserveBytes, disks[0].remaining)
-			for _, disk := range disks {
-				if _, err := haReplicaUUID(ctx, disk.origin, d.set.RequestID); err != nil {
+			if parent := disks[0].parent; parent != nil {
+				if err := parent.ref.check(ctx, parent.ref.replicaDisks(disks), claims, ""); err != nil {
 					return nil, err
+				}
+			} else {
+				for _, disk := range disks {
+					if _, err := haReplicaUUID(ctx, disk.origin, d.set.RequestID); err != nil {
+						return nil, err
+					}
 				}
 			}
 			intent.disks = disks
@@ -183,6 +206,12 @@ func (r blockRegistry) finishHAStream(ctx context.Context, b *haBackupIntent) er
 		if e := fence.verify(r.dir); e != nil {
 			return errors.Join(err, e)
 		}
+		if parent := b.disks[0].parent; parent != nil && !parent.gone.Load() {
+			if e := errors.Join(err, b.abortHADelta(ctx, b.guard.dir, b.disks, claims, parent.ref)); e != nil {
+				return e
+			}
+			return fence.clear(r.dir, b)
+		}
 		if err == nil && b.keepReference {
 			if err := b.retainHAReference(ctx, claims); err != nil {
 				return err
@@ -204,12 +233,14 @@ func (r blockRegistry) finishHAStream(ctx context.Context, b *haBackupIntent) er
 }
 
 type haCaptureDisk struct {
+	registry string
 	origin   blockClaim
 	receipt  *haBackupOrigin
 	cow      int64
 	inactive bool // recovery only: activation-skipped thin snapshot, no mapper
 	// The first disk retains the common pool binding and pre-cut reserve.
 	pool      thinPool
+	parent    *haParentCut
 	reserve   int64
 	remaining int64
 }
@@ -261,6 +292,8 @@ func haVGInventory(ctx context.Context, vg, expected string) (map[string]haCaptu
 	return volumes, nil
 }
 
+var errHAReserve = errors.New("insufficient HA snapshot reserve")
+
 func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCaptureDisk) error {
 	c := disks[0].origin
 	free, unit, err := poolCapacity(ctx, blockDir, c.Target)
@@ -284,10 +317,14 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 	}
 	charge := func(n int64) error {
 		if n <= 0 || n > free {
-			return fmt.Errorf("insufficient HA snapshot reserve in %s: need %d bytes, %d available", c.Target, n, free)
+			return fmt.Errorf("%w in %s: need %d bytes, %d available", errHAReserve, c.Target, n, free)
 		}
 		free -= n
 		return nil
+	}
+	parent := disks[0].parent
+	if parent != nil && parent.gone.Load() {
+		parent = nil
 	}
 	volumes, err := disks[0].inventory(ctx)
 	if err != nil {
@@ -341,7 +378,9 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 		if err != nil || p.pressure || disks[0].pool.uuid != "" && p != disks[0].pool {
 			return errors.Join(err, errors.New("unsafe HA thin pool pressure"))
 		}
-		disks[0].pool = p
+		if !streaming {
+			disks[0].pool = p
+		}
 		// After the cut only the pinned read-only copies cannot grow.
 		// Keep charging every writable LV, including the live origins.
 		pinned := make(map[string]string)
@@ -375,7 +414,7 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 		}
 		if streaming {
 			tags := strings.Split(lv.tags, ",")
-			if o.SnapshotUUID == "" || lv.origin != "" || lv.descendants != o.Snapshot || lv.attr[1] != 'w' || lv.attr[4] != 'a' || lv.attr[8] != '-' ||
+			if o.SnapshotUUID == "" || lv.origin != "" || !parent.matchesInventory(i, o, lv, volumes) || lv.attr[1] != 'w' || lv.attr[4] != 'a' || lv.attr[8] != '-' ||
 				thin && (lv.attr[0] != 'V' || lv.attr[6:8] != "tz") || !thin && lv.attr[0] != 'o' ||
 				!slices.Contains(tags, "srv."+disk.origin.Block.Token) || !slices.Contains(tags, "srv.request."+set.RequestID) {
 				return errors.New("HA stream origin ownership or health changed")
@@ -415,6 +454,12 @@ func (b *haBackupIntent) pinHALVs(ctx context.Context, disks []haCaptureDisk, cl
 		}
 		pins = append(pins, pinnedSnapshot{finish: func() error {
 			cleanup := context.WithoutCancel(ctx)
+			if parent := disks[0].parent; parent != nil {
+				if i == 0 {
+					return b.abortHADelta(cleanup, filepath.Dir(path), disks, claims, parent.ref)
+				}
+				return nil
+			}
 			err := disk.remove(cleanup, claims)
 			// closeHASnapshots runs in reverse. Verify the entire original
 			// set after the last removal, even on partial creation or teardown.

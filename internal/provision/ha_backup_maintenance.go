@@ -31,7 +31,7 @@ func (p *Provisioner) CheckHABackupMaintenance(ctx context.Context, expected mod
 	if !ok {
 		return errors.New("runner lacks HA live backup support")
 	}
-	if _, err := r.ProbeHALive(ctx, probe); err != nil {
+	if _, _, err := r.ProbeHALive(ctx, probe); err != nil {
 		return errors.New("runner cannot confirm synchronized live HA owner")
 	}
 	return nil

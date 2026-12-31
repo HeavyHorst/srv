@@ -56,14 +56,14 @@ echo "0 1024 thin-pool 5 1/10 1/10 $root rw";;
 if [ "$4" = reserve_metadata_snap ]; then echo 42; else echo -; fi > "$LOG.root";; esac`,
 		"thin_delta": `echo "$*" >> "$LOG"; echo "$REPORT"
 if [ "$FAIL" = delta ]; then exit 1; fi
-if [ "$FAIL" = waiter ]; then kill -9 "$PPID"; fi`,
+if [ "$FAIL" = killed ]; then kill -9 "$$"; fi`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	p := thinPool{uuid: "pool", metadataUUID: "meta", mapper: "vg-pool", chunk: 65536}
-	for _, fail := range []string{"", "reserve_metadata_snap", "delta", "waiter", "release_metadata_snap"} {
+	for _, fail := range []string{"", "reserve_metadata_snap", "delta", "killed", "release_metadata_snap"} {
 		t.Setenv("FAIL", fail)
 		_, ok, err := p.delta(t.Context(), dir, backupRef{ThinID: 1}, backupRef{ThinID: 2, Size: 5 * 65536}, &backupProbe{})
 		if ok != (fail == "") || (err != nil) != (fail == "release_metadata_snap") {

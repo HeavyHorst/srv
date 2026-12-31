@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"maps"
 	"math/bits"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -234,6 +236,10 @@ func TestHAReferenceRecovery(t *testing.T) {
 		t.Fatal("capture not released")
 	}
 	must(s.checkHAReference(ctx, dir, r))
+	t.Run("comparison", func(t *testing.T) {
+		defer func() { must(atomicColdJSON(path, ref, 0600)) }()
+		testHAReferencePair(t, s, r, d, dir, ref)
+	})
 	t.Run("stale capture", func(t *testing.T) {
 		before := recoveryEvidence(t, path, journal)
 		stale := b.HALiveBackup
@@ -359,6 +365,304 @@ func TestHAReferenceRecovery(t *testing.T) {
 	checkRecoveryRemovals(t, 0)
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("completed removal still pending", err)
+	}
+}
+
+func testHAReferencePair(t *testing.T, s *Server, r haRecord, d haDRBD, dir string, ref haReference) {
+	t.Helper()
+	must := recoveryCheck(t)
+	ctx := t.Context()
+	ref.IndexHashes = []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}
+	b := haBackupIntent{HALiveBackup: ref.Backup.HALiveBackup, Phase: "streaming", ReferenceJob: ref.Backup.JobID, Expires: time.Now().UTC(), keepReference: true}
+	b.JobID, b.ManifestID = uuid.NewString(), uuid.NewString()
+	b.Delta = &HADeltaRequest{Parent: ref.Backup.ManifestID, IndexHashes: ref.IndexHashes, FullReadAt: []int64{1, 1}}
+	if !b.matchesParent(&ref) {
+		t.Fatal("confirmed parent rejected")
+	}
+	for _, change := range []func(*HALiveBackup){
+		func(q *HALiveBackup) { q.StoreID = uuid.NewString() },
+		func(q *HALiveBackup) { q.SeriesID = uuid.NewString() },
+		func(q *HALiveBackup) { q.Owner.Ticks++ },
+		func(q *HALiveBackup) { q.Binding.Generation++ },
+		func(q *HALiveBackup) { q.Delta.Parent = uuid.NewString() },
+		func(q *HALiveBackup) { q.Delta.IndexHashes = []string{ref.IndexHashes[1], ref.IndexHashes[0]} },
+	} {
+		q, delta := b.HALiveBackup, *b.Delta
+		q.Delta = &delta
+		change(&q)
+		if q.matchesParent(&ref) {
+			t.Fatal("accepted mismatched parent")
+		}
+	}
+	d.dir, b.guard = dir, &d
+	path := filepath.Join(dir, haReferenceFile)
+	f := haPoolReservation{"vg/thin", filepath.Join(dir, "backup-v1.json"), b.JobID}
+	fence := haPoolFence(s.haRecoveryRegistry.dir, f.Target)
+	// Inventory bits 0/1 are old LVs, 2/3 are new LVs. Recompute the
+	// surviving set from the exact UUIDs in every removal command.
+	script := "#!/bin/sh\nmask=$PRESENT\nif [ -f \"$LOG\" ]; then while read -r line; do case \"$line\" in\n"
+	for i, o := range ref.Backup.Origins {
+		b.addOrigin(i, o.VG, o.UUID)
+		b.Origins[i].SnapshotUUID = "Next" + o.SnapshotUUID[4:]
+		for bit, snap := range map[int]haBackupOrigin{i: o, i + 2: b.Origins[i]} {
+			script += fmt.Sprintf("*'lv_uuid=%s '*) mask=$((mask & ~%d));;\n", snap.SnapshotUUID, 1<<bit)
+		}
+	}
+	script += `esac; done < "$LOG"; fi
+case "$*" in
+*vg_uuid,lv_count*) eval "echo \"\$PAIR$mask\""; exit;;
+info*name,uuid,attr) eval "echo \"\$MAPS$((mask >> 2))\""; exit;;
+message*reserve_metadata_snap) echo reserve >> "$LOG.metadata"; echo 74 > "$LOG.root"; exit;;
+message*release_metadata_snap)
+    echo release >> "$LOG.metadata"
+    if [ "$CASE" = crash ]; then
+        echo release >> "$LOG"
+    else
+        read pid < "$LOG.pid" || exit 1
+        if kill -0 "$pid" 2>/dev/null || [ "$CASE" = release ]; then exit 1; fi
+    fi
+    echo - > "$LOG.root"; exit;;
+status*vg-thin-tpool) if [ -f "$LOG.root" ]; then read HOLD < "$LOG.root"; fi;;
+*lv_metadata_size*) if [ -f "$LOG.pressure" ]; then DATA=60; fi;;
+esac
+`
+	must(os.WriteFile(filepath.Join(os.Getenv("PATH"), "thin_delta"), []byte(`#!/bin/sh
+echo $$ > "$LOG.pid"
+case "$CASE" in
+    blocked) : > "$LOG.pressure"; exec /bin/sleep 8;;
+    pressure) : > "$LOG.pressure";;
+    unsupported) echo unknown; exit;;
+esac
+echo '<superblock uuid="" time="0" transaction="2" data_block_size="128" nr_data_blocks="1024">'
+echo "<diff left=\"$3\" right=\"$5\">"
+if [ "$5" = 8 ]; then echo '<left_only begin="1" length="1"/>'; fi
+echo '</diff>'
+echo '</superblock>'
+`), 0700))
+	swap := strings.NewReplacer(ref.Backup.JobID, b.JobID, "Snap0", "Next0",
+		strings.ReplaceAll(ref.Backup.JobID, "-", "--"), strings.ReplaceAll(b.JobID, "-", "--"))
+	for mask := range 16 {
+		rows := strings.Split(os.Getenv("INV0"), "\n")
+		for i, o := range ref.Backup.Origins {
+			var names []string
+			row := strings.Split(os.Getenv("INV3"), "\n")[2+i]
+			if mask&(1<<i) != 0 {
+				names = append(names, o.Snapshot)
+				rows = append(rows, strings.ReplaceAll(row, "Vri-a-tz--", inactiveHAThin))
+			}
+			if mask&(4<<i) != 0 {
+				names = append(names, b.Origins[i].Snapshot)
+				rows = append(rows, swap.Replace(row))
+			}
+			rows[i] += strings.Join(names, ",")
+		}
+		for i := range rows {
+			fields := strings.Split(rows[i], ":")
+			fields[1] = strconv.Itoa(len(rows))
+			rows[i] = strings.Join(fields, ":")
+		}
+		t.Setenv("PAIR"+strconv.Itoa(mask), strings.Join(rows, "\n"))
+	}
+	for i := range 4 {
+		key := "MAPS" + strconv.Itoa(i)
+		t.Setenv(key, swap.Replace(os.Getenv(key)))
+	}
+	for i, o := range b.Origins {
+		status := swap.Replace(strings.ReplaceAll(os.Getenv("STATUS"+strconv.Itoa(i)), inactiveHAThin, "Vri-a-tz--"))
+		script += fmt.Sprintf("case \"$*\" in *pool_lv_uuid,thin_id,lv_size*vg/%s) echo '%s:lv:%d:67108864'; exit;; *vg/%s) echo '%s'; exit;; esac\n", o.Snapshot, strings.TrimSuffix(status, ":67108864:"), 8+i, o.Snapshot, status)
+	}
+	for _, tool := range []string{"lvs", "dmsetup"} {
+		file := filepath.Join(os.Getenv("PATH"), tool)
+		original, err := os.ReadFile(file)
+		must(err)
+		t.Cleanup(func() { must(os.WriteFile(file, original, 0700)) })
+		must(os.WriteFile(file, []byte(script+string(original)), 0700))
+	}
+	// The 512 MiB pool at 20% usage can cover the origins and a full
+	// rewrite, but not another 128 MiB of retained snapshots as well.
+	t.Run("reserve fallback before freeze", func(t *testing.T) {
+		must := recoveryCheck(t)
+		t.Setenv("LOG", filepath.Join(t.TempDir(), "log"))
+		t.Setenv("PRESENT", "3")
+		must(atomicColdJSON(path, ref, 0600))
+		defer os.Remove(f.Journal)
+		cut := b
+		cut.Phase, cut.Expires, cut.Origins = "reserved", time.Time{}, slices.Clone(b.Origins)
+		for i := range cut.Origins {
+			cut.Origins[i].SnapshotUUID = ""
+		}
+		guard := d
+		guard.live, guard.reference, cut.guard = true, &ref, &guard
+		must(atomicColdJSON(f.Journal, cut, 0600))
+		admitted := false
+		must(s.haRecoveryRegistry.withHACapacity(ctx, s.haRoot(), &cut, func(context.Context, func(context.Context) ([]pinnedSnapshot, error)) error {
+			admitted = cut.ReferenceJob == "" && cut.keepReference
+			return nil
+		}))
+		if !admitted {
+			t.Fatal("did not admit a fresh full baseline")
+		}
+		checkRecoveryRemovals(t, 3)
+	})
+	for _, tc := range []struct {
+		name     string
+		mask     int
+		removing bool
+		want     int
+	}{
+		{"both", 15, false, 2}, {"partial cut", 7, false, 1}, {"partial parent", 13, true, 3},
+		{"both partial", 5, true, 2}, {"parent gone", 12, true, 2}, {"cut gone", 3, false, 0},
+		{"missing parent", 13, false, -1}, {"held metadata", 15, false, -1}, {"foreign", 15, false, -1},
+		{"owned metadata", 15, false, 2}, {"ambiguous metadata", 15, false, -1},
+		{"prepare", 15, false, 2}, {"delta", 15, false, 2}, {"unsupported", 15, false, 2},
+		{"blocked", 15, false, 2}, {"pressure", 15, false, 2}, {"release", 15, false, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			must := recoveryCheck(t)
+			defer os.Remove(fence)
+			defer os.Remove(f.Journal)
+			t.Setenv("LOG", filepath.Join(t.TempDir(), "log"))
+			t.Setenv("PRESENT", strconv.Itoa(tc.mask))
+			ref.Removing = tc.removing
+			must(atomicColdJSON(path, ref, 0600))
+			must(atomicColdJSON(fence, f, 0600))
+			must(atomicColdJSON(f.Journal, b, 0600))
+			pool := thinPool{uuid: os.Getenv("POOL_UUID"), mapper: "vg-thin", metadataUUID: strings.TrimSuffix(os.Getenv("POOL_UUID"), "lv") + "meta"}
+			reservation := pool.reservationPath(s.haRecoveryRegistry.dir)
+			switch tc.name {
+			case "owned metadata", "ambiguous metadata":
+				t.Setenv("CASE", "crash")
+				t.Setenv("HOLD", "74")
+				owned, err := pool.reservation(ctx)
+				must(err)
+				if tc.name == "ambiguous metadata" {
+					owned.Root = "-"
+				}
+				must(atomicColdJSON(reservation, owned, 0600))
+				defer os.Remove(reservation)
+			case "held metadata":
+				t.Setenv("HOLD", "74")
+			case "foreign":
+				t.Setenv("PAIR15", strings.Replace(os.Getenv("PAIR15"), ",srv-backup-", ",foreign,srv-backup-", 1))
+			case "prepare", "delta", "unsupported", "blocked", "pressure", "release":
+				t.Setenv("CASE", tc.name)
+				if tc.name != "prepare" {
+					now := time.Now().Unix()
+					b.Delta.FullReadAt = []int64{now, now}
+				}
+				var err error
+				b.disks, err = b.bindReplicas(s.haRecoveryRegistry.dir, blockPolicy{Pools: map[string]string{"fast": f.Target}}, blockClaims{}, "fast", r.LVs)
+				must(err)
+				parent, err := s.readHAReference(dir, r)
+				must(err)
+				b.disks[0].parent, b.disks[0].reserve = &haParentCut{ref: parent}, 16<<20
+				b.disks[0].pool, err = b.disks[0].origin.readBackupPool(ctx)
+				must(err)
+				must(checkHACapacity(ctx, s.haRoot(), d.set, b.disks))
+				before := b.disks[0].remaining
+				if tc.name == "blocked" || tc.name == "pressure" || tc.name == "release" {
+					start := time.Now()
+					err := monitorHACapture(ctx, httptest.NewRecorder(), func(ctx context.Context) error {
+						return checkHACapacity(ctx, s.haRoot(), d.set, b.disks)
+					}, func(ctx context.Context) error {
+						_, err := s.prepareHADelta(ctx, &b, time.Now())
+						return err
+					})
+					if tc.name == "release" {
+						if err == nil || !strings.Contains(err.Error(), "cannot confirm metadata snapshot release") {
+							t.Fatal(err)
+						}
+					} else if !errors.Is(err, errHAReserve) || time.Since(start) >= 7*time.Second {
+						t.Fatalf("reserve loss did not stop comparison after %s: %v", time.Since(start), err)
+					} else {
+						// A blocked reader stops on the first disk. Pressure can
+						// surface after both comparisons. Check before recovery.
+						ops, err := os.ReadFile(os.Getenv("LOG") + ".metadata")
+						must(err)
+						hold, err := pool.reservation(ctx)
+						must(err)
+						_, err = os.Stat(reservation)
+						const pair = "reserve\nrelease\n"
+						paired := string(ops) == pair || tc.name == "pressure" && string(ops) == pair+pair
+						if !paired || hold.Root != "-" || !os.IsNotExist(err) {
+							t.Fatalf("metadata not released before recovery: %q, root %s, receipt: %v", ops, hold.Root, err)
+						}
+					}
+					checkRecoveryRemovals(t, 0)
+					break
+				}
+				stop, monitor := make(chan struct{}), make(chan error, 1)
+				go func() {
+					for {
+						select {
+						case <-stop:
+							monitor <- nil
+							return
+						default:
+							if err := checkHACapacity(ctx, s.haRoot(), d.set, b.disks); err != nil {
+								monitor <- err
+								return
+							}
+						}
+					}
+				}()
+				plans, err := s.prepareHADelta(ctx, &b, time.Now())
+				close(stop)
+				must(errors.Join(err, <-monitor))
+				if len(plans) != 2 || !b.disks[0].parent.gone.Load() {
+					t.Fatal("parent not released", plans)
+				}
+				if tc.name == "delta" {
+					if plans[0].mode != "delta" || !slices.Equal(plans[0].ranges, []backupRange{{0, 4 << 20}}) || plans[1].mode != "delta" || len(plans[1].ranges) != 0 {
+						t.Fatal("incorrect discard or empty delta", plans)
+					}
+				} else if plans[0].mode != "base" || plans[1].mode != "base" {
+					t.Fatal("expected full scan", plans)
+				}
+				must(checkHACapacity(ctx, s.haRoot(), d.set, b.disks))
+				if b.disks[0].remaining-before != 128<<20 {
+					t.Fatal("parent LVs not charged during comparison")
+				}
+				checkRecoveryRemovals(t, 3)
+				must(s.recoverHABackups(ctx))
+				return
+			}
+			for range 2 {
+				err := s.recoverHABackups(ctx)
+				if (err != nil) != (tc.want < 0) {
+					t.Fatal("unexpected recovery result", err)
+				}
+			}
+			log, _ := os.ReadFile(os.Getenv("LOG"))
+			if tc.name == "release" {
+				ops, err := os.ReadFile(os.Getenv("LOG") + ".metadata")
+				must(err)
+				if string(ops) != "reserve\nrelease\n" {
+					t.Fatalf("recovery retried an unconfirmed release: %q", ops)
+				}
+			}
+			if tc.name == "held metadata" || tc.name == "ambiguous metadata" {
+				if _, err := os.Stat(os.Getenv("LOG") + ".metadata"); !os.IsNotExist(err) {
+					t.Fatal("attempted to change unowned metadata", err)
+				}
+			}
+			if os.Getenv("CASE") == "crash" {
+				_, err := os.Stat(reservation)
+				if tc.want > 0 {
+					if !os.IsNotExist(err) || !strings.HasPrefix(string(log), "release\n") || strings.Count(string(log), "release\n") != 1 {
+						t.Fatal("expected one release before removal", err, string(log))
+					}
+				} else if err != nil || len(log) != 0 {
+					t.Fatal("ambiguous reservation changed", err, string(log))
+				}
+			}
+			if strings.Count(string(log), "remove ") != max(tc.want, 0) || !tc.removing && strings.Contains(string(log), "lv_uuid=Snap") {
+				t.Fatal("wrong removals", string(log))
+			}
+			if _, err := os.Stat(path); os.IsNotExist(err) != tc.removing {
+				t.Fatal("unexpected parent state", err)
+			}
+		})
 	}
 }
 

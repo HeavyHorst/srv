@@ -103,7 +103,7 @@ func TestHAWindowNegotiation(t *testing.T) {
 	q.Set.ResourceID, q.Generation = uuid.NewString(), 1
 	b := HALiveBackup{Binding: q, Owner: HALiveOwner{RequestID: uuid.NewString(), BootID: uuid.NewString(), PID: 77, Ticks: 91},
 		JobID: uuid.NewString(), SeriesID: uuid.NewString(), StoreID: uuid.NewString()}
-	for _, version := range []string{"legacy", "1", "unknown", "lost"} {
+	for _, version := range []string{"legacy", "1", "2", "duplicate", "unknown", "lost"} {
 		t.Run(version, func(t *testing.T) {
 			c := receiptHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				data, err := io.ReadAll(r.Body)
@@ -113,16 +113,34 @@ func TestHAWindowNegotiation(t *testing.T) {
 				if version == "lost" {
 					return
 				}
-				if version != "legacy" {
+				if version == "2" || version == "duplicate" {
+					w.Header().Set("Srv-HA-Read-Window", "1")
+					w.Header().Set("Srv-HA-Capture", "2")
+					if version == "duplicate" {
+						w.Header().Add("Srv-HA-Capture", "2")
+					}
+				} else if version != "legacy" {
 					w.Header().Set("Srv-HA-Read-Window", version)
 				}
 				io.WriteString(w, b.JobID)
 			}))
-			ok, err := c.ProbeHALive(t.Context(), b)
-			if ok != (version == "1") || (err != nil) != (version == "unknown" || version == "lost") {
-				t.Fatal(ok, err)
+			window, delta, err := c.ProbeHALive(t.Context(), b)
+			if window != (version == "1" || version == "2") || delta != (version == "2") || (err != nil) != (version == "unknown" || version == "lost" || version == "duplicate") {
+				t.Fatal(window, delta, err)
 			}
 		})
+	}
+}
+
+func TestHADeltaParentAgeAtCut(t *testing.T) {
+	at := time.Unix(1800000000, 0).UTC()
+	q := HADeltaRequest{Parent: uuid.NewString(), FullReadAt: []int64{at.Unix(), at.Add(-168 * time.Hour).Unix()}}
+	if q.fresh(at) || q.fresh(at.Add(time.Second)) {
+		t.Fatal("expired disk allowed inheritance")
+	}
+	q.FullReadAt[1]++
+	if !q.fresh(at) || q.fresh(at.Add(-time.Second)) {
+		t.Fatal("incorrect age bound or future full read")
 	}
 }
 

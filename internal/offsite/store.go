@@ -473,7 +473,7 @@ func (s *Store) Create(ctx context.Context, name string, capture func(SaveDisk) 
 
 func (s *Store) CreateSeries(ctx context.Context, name string, opts CreateOptions, capture func(SaveDisk, *DeltaWriter) (json.RawMessage, error)) (Info, error) {
 	if opts.Live != nil {
-		return Info{}, errors.New("live publication requires CreateFullSeries")
+		return Info{}, errors.New("live publication requires CreateHASeries")
 	}
 	return s.createSeries(ctx, name, opts, func(_ Info, save SaveDisk, delta *DeltaWriter) (json.RawMessage, error) {
 		return capture(save, delta)
@@ -483,6 +483,15 @@ func (s *Store) CreateSeries(ctx context.Context, name string, opts CreateOption
 // CreateFullSeries binds an external capture to the actual store and the
 // newly allocated manifest. Slot replays never enter capture.
 func (s *Store) CreateFullSeries(ctx context.Context, name, storeID string, opts CreateOptions, capture func(Info, SaveDisk) (json.RawMessage, error)) (Info, error) {
+	opts.Incremental = false
+	return s.CreateHASeries(ctx, name, storeID, opts, func(info Info, save SaveDisk, _ *DeltaWriter) (json.RawMessage, error) {
+		return capture(info, save)
+	})
+}
+
+// CreateHASeries preflights the latest generation under the slot lock. HA
+// uses the block tracking switch, never the file image mode.
+func (s *Store) CreateHASeries(ctx context.Context, name, storeID string, opts CreateOptions, capture func(Info, SaveDisk, *DeltaWriter) (json.RawMessage, error)) (Info, error) {
 	if storeID != s.storeID {
 		return Info{}, errors.New("backup store identity mismatch")
 	}
@@ -502,10 +511,8 @@ func (s *Store) CreateFullSeries(ctx context.Context, name, storeID string, opts
 		}
 		opts.Live = &live
 	}
-	opts.Incremental, opts.ImageMode = false, "full"
-	return s.createSeries(ctx, name, opts, func(info Info, save SaveDisk, _ *DeltaWriter) (json.RawMessage, error) {
-		return capture(info, save)
-	})
+	opts.ImageMode = "full"
+	return s.createSeries(ctx, name, opts, capture)
 }
 
 func (s *Store) createSeries(ctx context.Context, name string, opts CreateOptions, capture func(Info, SaveDisk, *DeltaWriter) (json.RawMessage, error)) (Info, error) {
@@ -579,6 +586,9 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 		}
 		writer := s.newDeltaWriter(ctx, &m, latest)
 		writer.imageMode = opts.ImageMode
+		if opts.Live != nil {
+			writer.capturedAt = opts.Live.CapturedAt
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -588,12 +598,8 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 			delta = writer
 		}
 		save := func(id string, size int64, stream Stream) error {
-			before := m.UploadedBytes
 			if err := writer.save(id, size, stream); err != nil {
 				return fmt.Errorf("save %s: %w", id, err)
-			}
-			if transfer.QEMUHAProbe && opts.Live != nil {
-				fmt.Printf("HA-CHUNKS %s %s uploaded=%d\n", m.ID, id, m.UploadedBytes-before)
 			}
 			return nil
 		}
@@ -614,7 +620,7 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 		}
 		if opts.Live != nil {
 			m.CreatedAt = opts.Live.CapturedAt().UTC()
-			if m.CreatedAt.Unix() <= 0 || m.CreatedAt.After(time.Now()) {
+			if m.CreatedAt.Unix() <= 0 || m.CreatedAt.After(time.Now()) || !writer.cut.IsZero() && !writer.cut.Equal(m.CreatedAt) {
 				return errors.New("invalid live capture time")
 			}
 		}

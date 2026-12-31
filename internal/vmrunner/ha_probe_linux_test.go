@@ -3,6 +3,7 @@ package vmrunner
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -49,10 +50,10 @@ wait
 				t.Fatal(err)
 			}
 			ctx := storage.WithInheritedLock(t.Context(), lock)
-			w := stalledHAWriter{httptest.NewRecorder(), make(chan struct{})}
+			var w http.ResponseWriter = stalledHAWriter{httptest.NewRecorder(), make(chan struct{})}
 			pins := []pinnedSnapshot{{file: haTestPin{strings.NewReader("bytes")}}}
 			if tc.phase == "final" {
-				pins = nil // Flush successfully without stalling the payload write.
+				w = haFrameRecorder{httptest.NewRecorder()} // Deliver the payload before the final probe.
 			}
 			calls := 0
 			var started time.Time

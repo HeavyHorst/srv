@@ -48,8 +48,9 @@ type HALiveBackup struct {
 	Owner                                            HALiveOwner
 	JobID, SeriesID, StoreID, PolicyHash, ManifestID string
 	Slot                                             int64
-	Window                                           *HAReadWindow `json:",omitempty"`
-	RetainReference                                  bool          `json:"-"` // Client-only request header, not part of the v1 binding.
+	Window                                           *HAReadWindow   `json:",omitempty"`
+	RetainReference                                  bool            `json:"-"` // Client-only request header, not part of the v1 binding.
+	Delta                                            *HADeltaRequest `json:"-"`
 }
 
 func (b HALiveBackup) valid() bool {
@@ -79,6 +80,7 @@ type haBackupIntent struct {
 	Started       time.Time `json:",omitzero"`
 	ReserveBytes  int64     `json:",omitempty"`
 	Cleared       bool      `json:",omitempty"`
+	ReferenceJob  string    `json:",omitempty"` // Previous receipt permitted alongside this cut.
 	guard         *haDRBD
 	keepReference bool
 	disks         []haCaptureDisk  // verified in-memory handles; never recovered for reading
@@ -143,6 +145,7 @@ func (s *Server) decodeBackup(dir string, data []byte, old *haBackupIntent) erro
 
 func (s *Server) validateBackup(dir string, old *haBackupIntent) error {
 	if !old.valid() || old.ReserveBytes < 0 ||
+		old.ReferenceJob != "" && (!canonicalColdUUID(old.ReferenceJob) || old.ReferenceJob == old.JobID || old.Binding.PreCopy != nil) ||
 		(old.Phase == "reserved") != old.Expires.IsZero() || old.Cleared && old.Phase != "cleanup_pending" ||
 		old.ManifestID == "" || old.Binding.Set.ResourceID != filepath.Base(dir) || len(old.Origins) != len(old.Binding.Disks) {
 		return errors.New("unknown HA backup state; manual recovery required")
@@ -206,37 +209,41 @@ func (s *Server) backupBlocked(dir string, obs *HAReceipt) bool {
 	return !errors.Is(busy, unix.EWOULDBLOCK) || !time.Now().Before(intent.Expires)
 }
 
-// ProbeHALive negotiates the read window without reserving a snapshot. Only
-// an exact v1 echo without the capability header identifies an older runner.
-func (c *Client) ProbeHALive(ctx context.Context, b HALiveBackup) (bool, error) {
-	if !b.valid() || b.ManifestID != "" || b.Window != nil {
-		return false, errors.New("invalid HA live backup probe")
+// ProbeHALive negotiates the read window and framed ranges before capture.
+// Never retry a capture on another endpoint once the guest may be frozen.
+func (c *Client) ProbeHALive(ctx context.Context, b HALiveBackup) (window, framed bool, err error) {
+	if !b.valid() || b.ManifestID != "" || b.Window != nil || b.Delta != nil {
+		return false, false, errors.New("invalid HA live backup probe")
 	}
 	ctx, stop := context.WithTimeout(ctx, time.Minute)
 	defer stop()
 	resp, err := c.postBlock(ctx, haLiveBackupEndpoint, b)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer resp.Body.Close()
 	if err := checkBackupEcho(resp.Body, b.JobID); err != nil {
-		return false, err
+		return false, false, err
 	}
 	versions := resp.Header.Values("Srv-HA-Read-Window")
-	if len(versions) == 0 {
-		return false, nil
+	frames := resp.Header.Values("Srv-HA-Capture")
+	if len(versions) == 0 && len(frames) == 0 {
+		return false, false, nil
 	}
 	if len(versions) != 1 || versions[0] != "1" {
-		return false, errors.New("unsupported HA read window")
+		return false, false, errors.New("unsupported HA read window")
 	}
-	return true, nil
+	if len(frames) > 1 || len(frames) == 1 && frames[0] != "2" {
+		return false, false, errors.New("unsupported HA capture protocol")
+	}
+	return true, len(frames) == 1, nil
 }
 
 // LiveBackup holds the reservation only for the lifetime of use. The reply
 // is not a token for a subsequent operation, nor permission to publish.
 func (c *Client) LiveBackup(ctx context.Context, b HALiveBackup, use func(context.Context) error) error {
 	if use == nil {
-		_, err := c.ProbeHALive(ctx, b)
+		_, _, err := c.ProbeHALive(ctx, b)
 		return err
 	}
 	if !b.valid() || b.ManifestID == "" || b.Window != nil {
@@ -292,6 +299,7 @@ func (s *Server) handleLiveBackup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Srv-HA-Read-Window", "1")
+		w.Header().Set("Srv-HA-Capture", "2")
 		_, _ = io.WriteString(w, b.JobID)
 	}
 }
@@ -342,8 +350,11 @@ func (s *Server) liveBackup(ctx context.Context, b HALiveBackup, use func(contex
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Only the verified live owner may replace the previous full scan.
-	if err := s.dropHAReference(ctx, dir, false); err != nil {
+	// Only a confirmed parent on this owner may survive until comparison.
+	ref := intent.guard.reference
+	if intent.matchesParent(ref) && intent.Delta.fresh(time.Now()) {
+		intent.ReferenceJob = ref.Backup.JobID
+	} else if err := s.dropHAReference(ctx, dir, false); err != nil {
 		return err
 	}
 	if err := atomicColdJSON(filepath.Join(dir, "backup-v1.json"), intent, 0600); err != nil {

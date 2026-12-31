@@ -31,6 +31,9 @@ check_result() {
   elif [[ $suite == ha-cluster ]]; then
     grep -Fxq "PASS ha-cluster $2" "$1"
   else
+    if [[ $marker == ha-live-policy ]]; then
+      grep -q "^PASS ha-delta-restore $SRV_HA_RESTORE " "$1" || return 1
+    fi
     grep -q "^PASS ha-live-restore $SRV_HA_RESTORE " "$1" &&
       grep -q "^PASS $marker $SRV_HA_RESTORE " "$1"
   fi

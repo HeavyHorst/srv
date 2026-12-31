@@ -115,7 +115,9 @@ exec ssh -T -o BatchMode=yes mysql01-freeze /usr/local/bin/srv-backup-freeze --h
 
 Run `ssh srv backup create mysql01 --store remote --freeze --wait` on the healthy Primary. List attached disks in guest order. srv includes detached volumes in the backup without asking the guest to freeze them. Both replicas must be current and the witness connected. Use the same srv and runner build and the HA-aware guest helper. A legacy hook cannot authorize this operation.
 
-The guest resumes writes before the upload. Allow enough pool space for a complete rewrite. Deduplication saves uploads, but srv still reads every guest disk. The backup timestamp marks the disk cut, when the read deadline starts. If publication is unconfirmed, keep the reported ID and follow the [HA recovery procedure](drbd-ha.md#ausfall-und-abbruchmatrix) before retrying.
+The guest resumes writes before comparison and upload. Allow enough pool space for a complete rewrite. The backup timestamp marks the disk cut, when the read deadline starts. If publication is unconfirmed, keep the reported ID and follow the [HA recovery procedure](drbd-ha.md#ausfall-und-abbruchmatrix) before retrying.
+
+On Thin, the first live backup reads every guest disk. On the same running VM, srv can compare the next cut with the confirmed local snapshots using `thin_delta`. It reads changed 4 MiB blocks, including blocks affected by discards. Each backup has its own complete index. A new owner, a guest restart, a missing matching reference or a full read at least seven days old requires another full scan. Only full scans train the read deadline. Thick and stopped HA guests always use full scans.
 
 On Thin, the Primary can keep one inactive, read-only snapshot per disk across all stores. It consumes pool space as the guest overwrites data. Set `"incremental": false` on the store to skip retention on the next live capture. Thick keeps no reference. The runner can discard references under pool pressure or before a switch. Restores never need them. Do not activate, retag or delete these LVs manually: an unexpected descendant or identity change blocks HA operations.
 
@@ -154,7 +156,7 @@ Wait for the command to succeed before importing the dump. A failed check can le
 
 ## Choose how to back up Btrfs images
 
-For non-HA guests with a configured `store_id`, srv defaults to incremental reads for Btrfs and Thin. Without it, srv reads all disks in full. HA guests still use full reads. Upgrade the runner, backend and recovery tools on every participating host first. Test a restore before changing retention.
+For non-HA guests with a configured `store_id`, srv defaults to incremental reads for Btrfs and Thin. Without it, srv reads all disks in full. For HA, see [live backups on a DRBD Primary](#live-backups-on-a-drbd-primary). Upgrade the runner, backend and recovery tools on every participating host first. Test a restore before changing retention.
 
 | `image_mode` | What srv reads | What the store keeps |
 | --- | --- | --- |

@@ -340,7 +340,7 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 		opts.JobID = uuid.NewString()
 	}
 	b := vmrunner.HALiveBackup{Binding: h.q, Owner: *h.owner, JobID: opts.JobID, SeriesID: opts.SeriesID, StoreID: storeID, PolicyHash: opts.PolicyHash, Slot: opts.Slot}
-	supported, err := r.ProbeHALive(ctx, b)
+	supported, framed, err := r.ProbeHALive(ctx, b)
 	if err != nil {
 		return offsite.Info{}, OffsiteBlocked{errors.New("runner cannot confirm synchronized live HA owner")}
 	}
@@ -363,6 +363,7 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 		return nil
 	}
 	var captured, confirmed time.Time
+	fullScan := true
 	var indexes map[string]string
 	var publishing *os.File
 	journal := p.haPublishReceipt(storeID, opts.SeriesID)
@@ -396,37 +397,56 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 				return err
 			}
 			probe := b
-			probe.ManifestID, probe.Window = "", nil
-			_, err := r.ProbeHALive(ctx, probe)
+			probe.ManifestID, probe.Window, probe.Delta = "", nil, nil
+			_, _, err := r.ProbeHALive(ctx, probe)
 			return err
 		},
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	info, err := s.CreateFullSeries(ctx, h.inst.Name, storeID, opts, func(info offsite.Info, save offsite.SaveDisk) (json.RawMessage, error) {
+	b.RetainReference = opts.Incremental
+	for _, size := range b.Binding.Set.Sizes {
+		b.RetainReference = b.RetainReference && offsite.FitsIndex(size, true)
+	}
+	opts.Incremental = framed && b.RetainReference
+	info, err := s.CreateHASeries(ctx, h.inst.Name, storeID, opts, func(info offsite.Info, save offsite.SaveDisk, delta *offsite.DeltaWriter) (json.RawMessage, error) {
 		if err := checkOwner(ctx); err != nil {
 			return nil, err
 		}
 		b.ManifestID = info.ID
-		b.RetainReference = opts.Incremental
-		for _, size := range b.Binding.Set.Sizes {
-			b.RetainReference = b.RetainReference && offsite.FitsIndex(size, true)
+		if delta != nil {
+			b.Delta = h.deltaRequest(delta)
 		}
-		var streamed time.Time
 		at, err := CaptureHALive(ctx, r, b, h.inst.GuestMAC, freeze, func(at, until time.Time, src io.Reader) error {
 			// A stalled store may be blocked inside Put, not reading the runner.
 			timer := time.AfterFunc(time.Until(until), cancel)
 			defer timer.Stop()
-			streamed = at
-			return h.saveDisks(ctx, src, save)
+			captured = at
+			if b.Delta == nil {
+				return h.saveDisks(ctx, src, save)
+			}
+			var full bool
+			return vmrunner.ReadHADisks(src, b, at, func(i int, mode string) error {
+				full = mode == "full"
+				if full {
+					return nil
+				}
+				fullScan = fullScan && mode != "delta"
+				return delta.Begin(offsiteKey(h.inst, h.q.Disks[i].ID), h.q.Set.Sizes[i], mode == "delta")
+			}, func(i int, offset, length int64, data io.Reader) error {
+				if full {
+					// ReadHADisks requires exactly one whole-disk range.
+					return h.saveDisk(i, data, save)
+				}
+				return delta.Write(offsiteKey(h.inst, h.q.Disks[i].ID), offset, length, data)
+			})
 		})
 		if err != nil {
 			return nil, err
 		}
-		if at.IsZero() || !at.Equal(streamed) {
+		if at.IsZero() || !at.Equal(captured) {
 			return nil, errors.New("missing HA stream completion")
 		}
-		captured = at
 		return h.metadata(at)
 	})
 	if publishing != nil {
@@ -440,11 +460,11 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 	// A replay, failed upload or ambiguous publication must never train the
 	// forecast. Count logical guest bytes, excluding dumps and dedup savings.
 	if err == nil && !captured.IsZero() {
-		var total int64
-		for _, n := range h.q.Set.Sizes {
-			total += n
-		}
-		if elapsed := confirmed.Sub(captured); elapsed >= time.Second {
+		if elapsed := confirmed.Sub(captured); fullScan && elapsed >= time.Second {
+			var total int64
+			for _, n := range h.q.Set.Sizes {
+				total += n
+			}
 			sample := haReadSample{At: confirmed, BPS: int64(float64(total) / elapsed.Seconds())}
 			if e := publishVolumeJSON(samplePath, samplePath, ".ha-read-", sample); e != nil && p.log != nil {
 				p.log.Warn("cannot save HA full scan measurement", "err", e)
@@ -461,6 +481,7 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 			}
 			confirmCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 			defer stop()
+			b.Delta = nil
 			if e := c.ConfirmHAReference(confirmCtx, b, hashes); e != nil && p.log != nil {
 				p.log.Warn("cannot confirm HA backup reference", "manifest", info.ID, "err", e)
 			}
@@ -517,13 +538,32 @@ func (h *haCapture) metadata(at time.Time) (json.RawMessage, error) {
 	return metadata, ValidateOffsite(metadata)
 }
 
-func (h *haCapture) saveDisks(ctx context.Context, src io.Reader, save offsite.SaveDisk) error {
+func (h *haCapture) deltaRequest(w *offsite.DeltaWriter) *vmrunner.HADeltaRequest {
+	var req vmrunner.HADeltaRequest
 	for i, disk := range h.q.Disks {
-		size := h.q.Set.Sizes[i]
-		if err := save(offsiteKey(h.inst, disk.ID), size, func(_ context.Context, w io.Writer) error {
-			_, err := io.CopyN(w, src, size)
-			return err
-		}); err != nil {
+		key := offsiteKey(h.inst, disk.ID)
+		hash, at := w.ParentIndex(key, h.q.Set.Sizes[i])
+		if hash == "" || i > 0 && req.Parent != w.Parents[key] {
+			return &vmrunner.HADeltaRequest{}
+		}
+		req.Parent = w.Parents[key]
+		req.IndexHashes = append(req.IndexHashes, hash)
+		req.FullReadAt = append(req.FullReadAt, at)
+	}
+	return &req
+}
+
+func (h *haCapture) saveDisk(i int, src io.Reader, save offsite.SaveDisk) error {
+	size := h.q.Set.Sizes[i]
+	return save(offsiteKey(h.inst, h.q.Disks[i].ID), size, func(_ context.Context, w io.Writer) error {
+		_, err := io.CopyN(w, src, size)
+		return err
+	})
+}
+
+func (h *haCapture) saveDisks(ctx context.Context, src io.Reader, save offsite.SaveDisk) error {
+	for i := range h.q.Disks {
+		if err := h.saveDisk(i, src, save); err != nil {
 			return err
 		}
 	}

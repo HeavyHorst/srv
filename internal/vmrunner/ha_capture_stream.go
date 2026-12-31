@@ -2,6 +2,7 @@ package vmrunner
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,18 @@ import (
 	"golang.org/x/sys/unix"
 	"srv/internal/transfer"
 )
+
+// QEMU measures snapshot reads independently of successful payload writes.
+type haReadProbe struct {
+	io.ReaderAt
+	read int64
+}
+
+func (p *haReadProbe) ReadAt(buf []byte, off int64) (int, error) {
+	n, err := p.ReaderAt.ReadAt(buf, off)
+	p.read += int64(n)
+	return n, err
+}
 
 func (b *haBackupIntent) startHAStream(ctx context.Context, journal string, cut haCut) (context.Context, context.CancelFunc, error) {
 	b.Phase, b.Expires = "streaming", cut.ReadUntil
@@ -103,7 +116,13 @@ func (s *Server) streamHACapture(ctx context.Context, w http.ResponseWriter, b *
 		}
 		return monitorHACapture(ctx, w, check, func(ctx context.Context) error { return local(ctx, pins) })
 	}
-	return writeHAStream(ctx, w, cut, pins, d.set.Sizes, d.h.Data[d.node].Pool, check)
+	return monitorHACapture(ctx, w, check, func(ctx context.Context) error {
+		plans, err := s.prepareHADelta(ctx, b, cut.Captured)
+		if err != nil {
+			return err
+		}
+		return sendHADisks(ctx, w, cut, pins, d.h.Data[d.node].Pool, b.HALiveBackup, plans)
+	})
 }
 
 // A canceled context alone cannot wake a blocked net/http Write. Expire
@@ -166,24 +185,77 @@ func monitorHACapture(ctx context.Context, w http.ResponseWriter, check func(con
 	return rc.SetWriteDeadline(time.Now().Add(time.Minute))
 }
 
-func writeHAStream(ctx context.Context, w http.ResponseWriter, cut haCut, pins []pinnedSnapshot, sizes []int64, pool string, check func(context.Context) error) error {
+func sendHADisks(ctx context.Context, w http.ResponseWriter, cut haCut, pins []pinnedSnapshot, pool string, b HALiveBackup, plans []haDiskPlan) error {
+	sizes := b.Binding.Set.Sizes
+	framed := b.Delta != nil
+	if len(sizes) != len(pins) || framed && (len(plans) != len(pins) || len(b.Binding.Disks) != len(pins)) {
+		return errors.New("incomplete HA disk plans")
+	}
 	rc := http.NewResponseController(w)
-	return monitorHACapture(ctx, w, check, func(ctx context.Context) error {
-		if err := json.NewEncoder(w).Encode(cut); err != nil {
+	write := func(data []byte) error {
+		// Check after setting the stall deadline so a concurrent monitor
+		// interrupt can never be overwritten before Write, even for frames.
+		if err := rc.SetWriteDeadline(time.Now().Add(time.Minute)); err != nil {
 			return err
 		}
-		if err := rc.Flush(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		buf := make([]byte, 256<<10)
-		for i, p := range pins {
-			file, ok := p.file.(io.ReaderAt)
-			if !ok {
-				return errors.New("HA snapshot cannot be read at offset zero")
+		n, err := w.Write(data)
+		if n != len(data) {
+			return errors.Join(err, io.ErrShortWrite)
+		}
+		return err
+	}
+	start, err := json.Marshal(cut)
+	if err != nil {
+		return err
+	}
+	if err := write(append(start, '\n')); err != nil {
+		return err
+	}
+	if err := rc.Flush(); err != nil {
+		return err
+	}
+	buf := make([]byte, 256<<10)
+	for i, p := range pins {
+		file, ok := p.file.(io.ReaderAt)
+		if !ok {
+			return errors.New("HA snapshot cannot be read at offset")
+		}
+		var probe haReadProbe
+		if transfer.QEMUHAProbe {
+			probe.ReaderAt = file
+			file = &probe
+		}
+		size := sizes[i]
+		plan := haDiskPlan{mode: "full", ranges: []backupRange{{0, size}}}
+		if framed {
+			plan = plans[i]
+			header, err := haDiskHeader(b, i, plan.mode, cut.Captured)
+			if err != nil {
+				return err
 			}
-			src := transfer.Reader(ctx, io.NewSectionReader(file, 0, sizes[i]), transfer.Read, pool)
-			var read, sent int64
-			for left := sizes[i]; left > 0; {
+			if plan.mode != "delta" && len(plan.ranges) != 1 {
+				return errors.New("invalid HA full disk plan")
+			}
+			if err := write(header); err != nil {
+				return err
+			}
+		}
+		var next, sent int64
+		for _, r := range plan.ranges {
+			if framed {
+				if !validHARange(r, size, next, plan.mode) {
+					return errors.New("invalid HA stream range")
+				}
+				next = r.Offset + r.Length
+				if err := write(haRangeFrame(r)); err != nil {
+					return err
+				}
+			}
+			src := transfer.Reader(ctx, io.NewSectionReader(file, r.Offset, r.Length), transfer.Read, pool)
+			for left := r.Length; left > 0; {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -191,28 +263,28 @@ func writeHAStream(ctx context.Context, w http.ResponseWriter, cut haCut, pins [
 				if err != nil {
 					return err
 				}
-				// Check cancellation *after* setting the stall deadline so a
-				// concurrent interrupt can never be overwritten before Write.
-				if err := rc.SetWriteDeadline(time.Now().Add(time.Minute)); err != nil {
+				if err := write(buf[:n]); err != nil {
 					return err
 				}
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				written, err := w.Write(buf[:n])
-				if err != nil || written != n {
-					return errors.Join(err, io.ErrShortWrite)
-				}
-				if transfer.QEMUHAProbe {
-					read += int64(n)
-					sent += int64(written)
-				}
+				sent += int64(n)
 				left -= int64(n)
 			}
-			if transfer.QEMUHAProbe {
-				fmt.Printf("HA-READ %s %d logical=%d read=%d sent=%d since_cut_us=%d\n", cut.Manifest, i, sizes[i], read, sent, time.Since(cut.Captured).Microseconds())
+		}
+		if framed {
+			if err := write(haRangeFrame(backupRange{size, 0})); err != nil {
+				return err
 			}
 		}
-		return rc.Flush()
-	})
+		if transfer.QEMUHAProbe {
+			fmt.Printf("HA-READ %s %d logical=%d read=%d sent=%d since_cut_us=%d mode=%s\n", cut.Manifest, i, size, probe.read, sent, time.Since(cut.Captured).Microseconds(), plan.mode)
+		}
+	}
+	return rc.Flush()
+}
+
+func haRangeFrame(r backupRange) []byte {
+	var frame [16]byte
+	binary.BigEndian.PutUint64(frame[:8], uint64(r.Offset))
+	binary.BigEndian.PutUint64(frame[8:], uint64(r.Length))
+	return frame[:]
 }

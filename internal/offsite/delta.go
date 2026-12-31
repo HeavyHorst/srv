@@ -9,12 +9,14 @@ import (
 	"hash"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/folbricht/desync"
 	"golang.org/x/sync/errgroup"
 
 	"srv/internal/diskhash"
+	"srv/internal/transfer"
 )
 
 // DeltaWriter belongs to one capture. Parents are candidates, not proof that
@@ -24,13 +26,16 @@ type DeltaWriter struct {
 	Generation string
 	Parents    map[string]string
 
-	ctx       context.Context
-	s         *Store
-	m, parent *manifest
-	invalid   map[string]string
-	seen      map[desync.ChunkID]bool
-	remaining int
-	imageMode string
+	ctx        context.Context
+	s          *Store
+	m, parent  *manifest
+	invalid    map[string]string
+	seen       map[desync.ChunkID]bool
+	remaining  int
+	imageMode  string
+	capturedAt func() time.Time
+	cut        time.Time
+	chunkPuts  atomic.Int64 // QEMU: successful PUT bytes, independent of manifest accounting
 
 	id          string
 	d           disk
@@ -57,8 +62,7 @@ func (s *Store) newDeltaWriter(ctx context.Context, m, parent *manifest) *DeltaW
 		if d.BlockDigest == "" {
 			continue
 		}
-		age := m.CreatedAt.Sub(time.Unix(d.FullReadAt, 0))
-		if age < 0 || age >= 168*time.Hour {
+		if !freshParent(m.CreatedAt, d.FullReadAt) {
 			w.invalid[id] = "expired parent"
 			continue
 		}
@@ -69,6 +73,20 @@ func (s *Store) newDeltaWriter(ctx context.Context, m, parent *manifest) *DeltaW
 		w.Parents[id] = parent.ID
 	}
 	return w
+}
+
+func freshParent(at time.Time, full int64) bool {
+	age := at.Sub(time.Unix(full, 0))
+	return age >= 0 && age < 168*time.Hour
+}
+
+// ParentIndex returns only preflighted candidates of the requested geometry.
+func (w *DeltaWriter) ParentIndex(id string, size int64) (hash string, fullReadAt int64) {
+	if w.parent == nil || w.Parents[id] != w.parent.ID || w.parent.Disks[id].Size != size {
+		return "", 0
+	}
+	d := w.parent.Disks[id]
+	return d.IndexHash, d.FullReadAt
 }
 
 func (w *DeltaWriter) start(id string) error {
@@ -88,6 +106,9 @@ func (w *DeltaWriter) record(id string, d disk) {
 	w.remaining -= diskEntryBytes + len(d.Parts)*partEntryBytes
 	w.m.Disks[id] = d
 	w.m.SizeBytes += d.Size
+	if transfer.QEMUHAProbe && w.capturedAt != nil {
+		fmt.Printf("HA-CHUNKS %s %s uploaded=%d\n", w.m.ID, id, w.chunkPuts.Swap(0))
+	}
 }
 
 func (w *DeltaWriter) fallback(id, reason string) {
@@ -139,8 +160,22 @@ func (w *DeltaWriter) Begin(id string, size int64, incremental bool) error {
 	if !FitsIndex(size, true) {
 		return errors.New("disk exceeds delta index limit")
 	}
+	at := w.m.CreatedAt
+	if w.capturedAt != nil {
+		if w.cut.IsZero() {
+			w.cut = w.capturedAt()
+			if w.cut.Unix() <= 0 {
+				return errors.New("missing live capture time")
+			}
+		}
+		at = w.cut
+	}
 	var idx diskIndex
 	ok := w.parent != nil && w.Parents[id] == w.parent.ID && w.parent.Disks[id].BlockDigest != "" && w.invalid[id] == ""
+	if ok && !freshParent(at, w.parent.Disks[id].FullReadAt) {
+		w.invalid[id] = "expired parent"
+		ok = false
+	}
 	if incremental {
 		if !ok || w.parent.Disks[id].Size != size {
 			return errors.New("missing or mismatched delta parent")
@@ -164,7 +199,7 @@ func (w *DeltaWriter) Begin(id string, size int64, incremental bool) error {
 			reason = "no parent"
 		}
 		w.fallback(id, reason)
-		w.d = disk{Size: size, FullReadAt: w.m.CreatedAt.Unix()}
+		w.d = disk{Size: size, FullReadAt: at.Unix()}
 		idx = diskIndex{newIndex(), make([]byte, blockBytes(size))}
 		idx.Chunks = make([]desync.IndexChunk, (size-1)/chunkSize+1)
 	}
@@ -193,7 +228,7 @@ func (w *DeltaWriter) write(offset, end int64, data io.Reader, stream Stream) er
 	var wait func() error
 	h := sha256.New()
 	off := offset
-	uploaded, err := w.s.uploadChunks(w.ctx, w.seen, func(work context.Context, add func(*desync.Chunk) error) error {
+	uploaded, err := w.uploadChunks(func(work context.Context, add func(*desync.Chunk) error) error {
 		if stream != nil {
 			var pipe *io.PipeReader
 			pipe, wait = startStream(work, stream)

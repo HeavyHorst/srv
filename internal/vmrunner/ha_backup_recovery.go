@@ -183,7 +183,7 @@ func (s *Server) reconcileBackup(ctx context.Context, dir string, stopped *start
 	}
 	return registry.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		pool := s.config.HA.Data[q.Set.Source].Pool
-		disks, err := b.bindReplicas(p, claims, pool, r.LVs)
+		disks, err := b.bindReplicas(registry.dir, p, claims, pool, r.LVs)
 		if err != nil {
 			return err
 		}
@@ -199,7 +199,11 @@ func (s *Server) reconcileBackup(ctx context.Context, dir string, stopped *start
 		if err != nil {
 			return err
 		}
-		if ref != nil {
+		if ref != nil && ref.Backup.JobID == b.ReferenceJob {
+			if err := b.abortHADelta(ctx, dir, disks, claims, ref); err != nil {
+				return err
+			}
+		} else if ref != nil {
 			// The runner may die between publishing the candidate and
 			// clearing the fence. Never resume or promote that stream.
 			if b.Phase != "cleanup_pending" || !reflect.DeepEqual(ref.Backup.HALiveBackup, b.HALiveBackup) || !slices.Equal(ref.Backup.Origins, b.Origins) {
@@ -284,8 +288,37 @@ func (b *haBackupIntent) inspectSnapshots(ctx context.Context, disks []haCapture
 }
 
 func (b *haBackupIntent) inspectSnapshotReport(ctx context.Context, disks []haCaptureDisk, claims blockClaims, ref *haReference, removalPath string, volumes map[string]haCaptureLV, maps string) error {
-	vg, pool, thin := strings.Cut(disks[0].origin.Target, "/")
 	var pending []haCaptureDisk
+	if err := b.checkSnapshotReport(ctx, disks, claims, ref, volumes, maps, false, &pending); err != nil {
+		return err
+	}
+	if ref != nil {
+		if removalPath == "" {
+			return nil
+		}
+		ref.Removing = true
+		if err := atomicColdJSON(removalPath, ref, 0600); err != nil {
+			return err
+		}
+	}
+	if err := removeHASnapshots(ctx, pending, claims); err != nil {
+		return err
+	}
+	return verifyHAOrigins(ctx, disks)
+}
+
+// Only remove a preflighted set. The caller verifies the surviving inventory.
+func removeHASnapshots(ctx context.Context, pending []haCaptureDisk, claims blockClaims) error {
+	for _, d := range slices.Backward(pending) {
+		if err := d.remove(ctx, claims); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *haBackupIntent) checkSnapshotReport(ctx context.Context, disks []haCaptureDisk, claims blockClaims, ref *haReference, volumes map[string]haCaptureLV, maps string, pinned bool, pending *[]haCaptureDisk) error {
+	vg, pool, thin := strings.Cut(disks[0].origin.Target, "/")
 	for i, d := range disks {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -304,8 +337,8 @@ func (b *haBackupIntent) inspectSnapshotReport(ctx context.Context, disks []haCa
 			}
 		}
 		if snap.id == "" {
-			if ref != nil && !ref.Removing {
-				return errors.New("missing HA reference")
+			if pinned || ref != nil && !ref.Removing {
+				return errors.New("missing HA snapshot or reference")
 			}
 			if err := d.verifyOrigin(ctx, volumes, maps); err != nil {
 				return err
@@ -313,7 +346,8 @@ func (b *haBackupIntent) inspectSnapshotReport(ctx context.Context, disks []haCa
 			continue
 		}
 		snapTags := strings.Split(snap.tags, ",")
-		if b.Cleared || snap.id != o.SnapshotUUID || lv.descendants != o.Snapshot || snap.origin != o.UUID || snap.pool != pool || snap.descendants != "" || snap.attr[5] != '-' ||
+		if b.Cleared || snap.id != o.SnapshotUUID || lv.descendants != o.Snapshot || snap.origin != o.UUID || snap.pool != pool || snap.descendants != "" || !pinned && snap.attr[5] != '-' ||
+			pinned && (snap.attr[4] != 'a' || snap.attr[5] != 'o' && snap.attr[5] != '-') ||
 			len(snapTags) != 2 || !slices.Contains(snapTags, o.Tag) || !slices.Contains(snapTags, "srv."+d.origin.SnapshotToken) ||
 			thin && (snap.size != lv.size || lv.attr[0] != 'V' || lv.attr[6:8] != "tz") || !thin && lv.attr[0] != 'o' {
 			return errors.New("unsafe or unidentified HA backup snapshot")
@@ -334,7 +368,7 @@ func (b *haBackupIntent) inspectSnapshotReport(ctx context.Context, disks []haCa
 		d.inactive = thin && snap.attr == inactiveHAThin
 		c := d.origin.snapshotLV()
 		switch {
-		case ref != nil && removalPath == "" && snap.poolUUID != "":
+		case ref != nil && snap.poolUUID != "":
 			// The monitoring report contains all mappings for this host.
 			id := ref.Disks[i]
 			if snap.poolUUID != id.PoolUUID || lv.poolUUID != id.PoolUUID || snap.thinID != strconv.FormatInt(id.ThinID, 10) {
@@ -367,23 +401,9 @@ func (b *haBackupIntent) inspectSnapshotReport(ctx context.Context, disks []haCa
 		if err := verifyBackupMapper(maps, c, want, !thin, "-cow"); err != nil {
 			return err
 		}
-		pending = append(pending, d)
+		*pending = append(*pending, d)
 	}
-	if ref != nil {
-		if removalPath == "" {
-			return nil
-		}
-		ref.Removing = true
-		if err := atomicColdJSON(removalPath, ref, 0600); err != nil {
-			return err
-		}
-	}
-	for _, d := range slices.Backward(pending) {
-		if err := d.remove(ctx, claims); err != nil {
-			return err
-		}
-	}
-	return verifyHAOrigins(ctx, disks)
+	return nil
 }
 
 func (c blockClaim) mapperName() string {

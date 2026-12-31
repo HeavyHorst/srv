@@ -30,8 +30,13 @@ func offsiteRanges(ranges []backupRange, size int64) []backupRange {
 	slices.SortFunc(ranges, func(a, b backupRange) int { return cmp.Compare(a.Offset, b.Offset) })
 	out := ranges[:0]
 	for _, r := range ranges {
+		// HA backing devices include DRBD metadata beyond the guest disk.
+		// Clip before rounding so metadata alone never triggers a guest read.
+		if r.Offset >= size {
+			break // sorted by offset
+		}
 		start := r.Offset / block * block
-		end := r.Offset + max(r.Length, -r.Length)
+		end := r.Offset + min(max(r.Length, -r.Length), size-r.Offset)
 		if rem := end % block; rem != 0 {
 			end += min(block-rem, size-end)
 		}
@@ -161,8 +166,12 @@ func (p thinPool) delta(ctx context.Context, dir string, left, right backupRef, 
 }
 
 func (p thinPool) runDelta(ctx context.Context, left, right backupRef) ([]backupRange, bool, error) {
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `thin_delta --metadata-snap --thin1 "$2" --thin2 "$3" "$1"; exit $?`, "srv-thin-delta", "/dev/mapper/"+p.mapper+"_tmeta", strconv.FormatInt(left.ThinID, 10), strconv.FormatInt(right.ThinID, 10))
-	cmd.Cancel = nil
+	// Wait for the metadata reader itself, including on monitor cancellation.
+	// A shell waiter could exit while the reader still uses the held root.
+	cmd := exec.CommandContext(ctx, "thin_delta", "--metadata-snap", "--thin1", strconv.FormatInt(left.ThinID, 10), "--thin2", strconv.FormatInt(right.ThinID, 10), "/dev/mapper/"+p.mapper+"_tmeta")
+	if errors.Is(cmd.Err, exec.ErrNotFound) {
+		return nil, false, ctx.Err()
+	}
 	storage.InheritLocks(ctx, cmd)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
@@ -175,7 +184,7 @@ func (p thinPool) runDelta(ctx context.Context, left, right backupRef) ([]backup
 	// Drain ignored/oversized output before releasing the reservation.
 	_, _ = io.Copy(io.Discard, out)
 	if err := cmd.Wait(); err != nil {
-		return nil, false, nil
+		return nil, false, ctx.Err()
 	}
 	return ranges, ok, ctx.Err()
 }

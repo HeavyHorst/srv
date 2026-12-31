@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"srv/internal/diskhash"
+	"srv/internal/transfer"
 )
 
 const chunkSize = 1 << 20
@@ -36,7 +37,8 @@ func newIndex() desync.Index {
 
 // Share deduplication, bounded upload concurrency and SSH batching between
 // whole-image streams and changed ranges. Always join before unlocking.
-func (s *Store) uploadChunks(ctx context.Context, seen map[desync.ChunkID]bool, produce func(context.Context, func(*desync.Chunk) error) error) (int64, error) {
+func (w *DeltaWriter) uploadChunks(produce func(context.Context, func(*desync.Chunk) error) error) (int64, error) {
+	s, ctx, seen := w.s, w.ctx, w.seen
 	g, work := errgroup.WithContext(ctx)
 	g.SetLimit(4)
 	var uploaded atomic.Int64
@@ -57,6 +59,9 @@ func (s *Store) uploadChunks(ctx context.Context, seen map[desync.ChunkID]bool, 
 			}
 			if err := s.Put(work, k, data); err != nil {
 				return err
+			}
+			if transfer.QEMUHAProbe {
+				w.chunkPuts.Add(int64(len(data)))
 			}
 			uploaded.Add(int64(len(data)))
 			return nil

@@ -1,8 +1,10 @@
 package provision
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +51,7 @@ func (r *haStreamRunner) BackupHA(_ context.Context, q vmrunner.HARequest, consu
 
 type liveBackupRunner struct {
 	*bootReportRunner
+	framed   bool
 	requests []vmrunner.HALiveBackup
 	capture  func(func(time.Time, time.Time, io.Reader) error) error
 	confirm  func(context.Context, vmrunner.HALiveBackup, []string) error
@@ -68,9 +71,95 @@ func (r *liveBackupRunner) CaptureHA(_ context.Context, b vmrunner.HALiveBackup,
 	return cut, err
 }
 
-func (r *liveBackupRunner) ProbeHALive(ctx context.Context, b vmrunner.HALiveBackup) (bool, error) {
+func (r *liveBackupRunner) ProbeHALive(_ context.Context, b vmrunner.HALiveBackup) (bool, bool, error) {
+	if b.Delta != nil || b.ManifestID != "" || b.Window != nil {
+		return false, false, errors.New("capture fields on probe")
+	}
 	r.requests = append(r.requests, b)
-	return true, nil
+	return true, r.framed, nil
+}
+
+func testLiveDelta(t *testing.T, p *Provisioner, h *haCapture, freeze []string, runner *bootReportRunner) {
+	ctx := t.Context()
+	r := &liveBackupRunner{bootReportRunner: runner, framed: true}
+	previous := p.vmRunner
+	p.vmRunner = r
+	defer func() { p.vmRunner = previous }()
+	cfg := offsite.Config{Directory: t.TempDir()}
+	s, err := offsite.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.StoreID, err = s.Initialize(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = offsite.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hashes []string
+	var confirmed string
+	r.confirm = func(_ context.Context, b vmrunner.HALiveBackup, indexes []string) error {
+		if b.Delta != nil || !b.RetainReference || hashes != nil {
+			t.Fatal("unexpected reference confirmation", b)
+		}
+		confirmed, hashes = b.ManifestID, indexes
+		return nil
+	}
+	base := time.Now().UTC().Add(-5 * time.Second)
+	cut := base.Add(-time.Second)
+	mode := byte(1) // full
+	want := &vmrunner.HADeltaRequest{}
+	r.capture = func(consume func(time.Time, time.Time, io.Reader) error) error {
+		b := r.requests[len(r.requests)-1]
+		if !b.RetainReference || !reflect.DeepEqual(b.Delta, want) {
+			t.Fatal("wrong delta request", b.Delta, want)
+		}
+		var stream bytes.Buffer
+		for i, disk := range h.q.Disks {
+			size := h.q.Set.Sizes[i]
+			stream.WriteByte(mode)
+			binary.Write(&stream, binary.BigEndian, size)
+			stream.WriteString(disk.ID + "\x00" + want.Parent)
+			if mode != 3 || i == 0 {
+				length := size
+				if mode == 3 {
+					length = 4 << 20
+				}
+				binary.Write(&stream, binary.BigEndian, [2]int64{size - length, length})
+				stream.Write(bytes.Repeat([]byte{mode}, int(length)))
+			}
+			binary.Write(&stream, binary.BigEndian, [2]int64{size, 0})
+		}
+		return consume(cut, cut.Add(30*time.Minute), &stream)
+	}
+	opts := offsite.CreateOptions{Incremental: true}
+	// A full-mode fallback has a classic index, not a usable delta parent.
+	full, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts)
+	if err != nil || full.SourceBytes != 28<<20 || len(hashes) != 3 {
+		t.Fatal(full, hashes, err)
+	}
+	mode, cut, hashes = 2, base, nil // base
+	first, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts)
+	if err != nil || first.SourceBytes != 28<<20 || len(hashes) != 3 {
+		t.Fatal(first, hashes, err)
+	}
+	path := p.haReadSamplePath(cfg.StoreID, p.cfg.HA.Data[h.q.Set.Source].Pool, false)
+	sample := measuredHARead(path)
+	mode, cut = 3, base.Add(2*time.Second) // delta
+	want = &vmrunner.HADeltaRequest{Parent: first.ID, IndexHashes: hashes, FullReadAt: []int64{base.Unix(), base.Unix(), base.Unix()}}
+	hashes = nil
+	child, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts)
+	if err != nil || child.SourceBytes != 4<<20 || sample == 0 || measuredHARead(path) != sample {
+		t.Fatal(child, sample, err)
+	}
+	if confirmed != child.ID || len(hashes) != 3 || hashes[0] == want.IndexHashes[0] || !slices.Equal(hashes[1:], want.IndexHashes[1:]) {
+		t.Fatal("delta reference not confirmed with the new indexes", confirmed, hashes)
+	}
+	if err := s.Verify(ctx, child.ID, ValidateOffsite); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootReportRunner, name string) {
@@ -112,6 +201,7 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 	if err != nil || h == nil || h.owner == nil {
 		t.Fatal(err)
 	}
+	t.Run("delta", func(t *testing.T) { testLiveDelta(t, p, h, freeze, runner) })
 	stop := errors.New("stop before freeze")
 	r.capture = func(func(time.Time, time.Time, io.Reader) error) error {
 		if _, err := os.Stat(marker); err != nil {

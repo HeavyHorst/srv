@@ -17,7 +17,7 @@ import (
 )
 
 type liveHARunner interface {
-	ProbeHALive(context.Context, vmrunner.HALiveBackup) (bool, error)
+	ProbeHALive(context.Context, vmrunner.HALiveBackup) (window, framed bool, err error)
 	CaptureHA(context.Context, vmrunner.HALiveBackup, func(context.Context) (func() error, error), func(time.Time, time.Time, io.Reader) error) (time.Time, error)
 }
 

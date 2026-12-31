@@ -92,7 +92,7 @@ func TestQEMUHAThinDelta(t *testing.T) {
 		ranges, ok, err := pool.delta(ctx, "/run", refs[0], refs[1], &backupProbe{})
 		must(err)
 		if label == "padding" {
-			if !ok || len(ranges) != 1 || ranges[0].Offset != 32<<20 || len(pilotGuestRanges(ranges, sizes[2])) != 0 {
+			if !ok || len(ranges) != 1 || ranges[0].Offset != 32<<20 || len(offsiteRanges(ranges, sizes[2])) != 0 {
 				t.Fatal("expected only non-guest changes", ranges)
 			}
 			fmt.Println("PADDING", ranges)
@@ -103,7 +103,7 @@ func TestQEMUHAThinDelta(t *testing.T) {
 		}
 		// Only a prefix of that chunk belongs to the guest. A conservative
 		// re-read is necessary even though cmp proved the prefix unchanged.
-		guest := pilotGuestRanges(ranges, sizes[2])
+		guest := offsiteRanges(ranges, sizes[2])
 		if len(guest) != 1 || guest[0].Offset+guest[0].Length != sizes[2] {
 			t.Fatal(guest)
 		}
@@ -282,29 +282,20 @@ func pilotRanges(ctx context.Context, pool thinPool, i int, size int64) ([]backu
 	if i == 2 {
 		fmt.Println("ARCHIVE-RANGES", ranges)
 	}
-	return pilotGuestRanges(ranges, size), nil
+	return offsiteRanges(ranges, size), nil
 }
 
-func pilotGuestRanges(ranges []backupRange, size int64) []backupRange {
-	// thin_delta describes the backing LV, including DRBD internal metadata.
-	guest := ranges[:0]
-	for _, r := range ranges {
-		if r.Offset < size {
-			r.Length = min(max(r.Length, -r.Length), size-r.Offset)
-			guest = append(guest, r)
-		}
-	}
-	return offsiteRanges(guest, size)
-}
-
-func TestPilotGuestRanges(t *testing.T) {
+func TestHAGuestRanges(t *testing.T) {
 	const size = 8<<20 + 4096
-	if got := pilotGuestRanges([]backupRange{{size, 65536}}, size); len(got) != 0 {
+	if got := offsiteRanges([]backupRange{{size, 65536}}, size); len(got) != 0 {
 		t.Fatal(got)
 	}
 	for _, length := range []int64{65536, -65536} {
-		if got := pilotGuestRanges([]backupRange{{8 << 20, length}}, size); len(got) != 1 || got[0] != (backupRange{8 << 20, 4096}) {
+		if got := offsiteRanges([]backupRange{{8 << 20, length}}, size); len(got) != 1 || got[0] != (backupRange{8 << 20, 4096}) {
 			t.Fatal(got)
 		}
+	}
+	if got := offsiteRanges([]backupRange{{0, -65536}, {1 << 20, 65536}, {size, 65536}}, size); len(got) != 1 || got[0] != (backupRange{0, 4 << 20}) {
+		t.Fatal(got)
 	}
 }

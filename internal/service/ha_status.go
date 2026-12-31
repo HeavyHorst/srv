@@ -19,10 +19,11 @@ func (a *App) haBindingStatus(ctx context.Context, req commandRequest, op store.
 	now := time.Now()
 	health := a.localHealth(op, inv, now)
 	paths, err := provision.HAPublicationJournals(a.cfg.StateDir())
-	if err != nil {
+	publishing := provision.HAPublicationInstances(paths)
+	if err != nil || publishing == nil {
 		health.BackupIssues = append(health.BackupIssues, "backup_journal_unavailable")
 	}
-	a.backupHealth(op, &model.Instance{State: state}, &health, now, provision.HAPublicationInstances(paths)[op.InstanceID])
+	a.backupHealth(op, &model.Instance{State: state}, &health, now, publishing[op.InstanceID])
 	a.haMonitor.observe(op, inv, &health, now)
 	var progress *liveRejoinProgress
 	if phase == "completed" {
@@ -92,6 +93,9 @@ func (a *App) haBindingStatus(ctx context.Context, req commandRequest, op store.
 	}
 	if health.Reserve != nil {
 		fmt.Fprintf(&out, ", backup_min_reserve_bytes: %d", *health.Reserve)
+	}
+	if health.BackupAge != nil {
+		fmt.Fprintf(&out, ", backup_age_seconds: %d", *health.BackupAge)
 	}
 	if health.TestedAge != nil {
 		fmt.Fprintf(&out, ", tested_backup_age_seconds: %d", *health.TestedAge)

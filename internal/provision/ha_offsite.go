@@ -230,18 +230,23 @@ func (p *Provisioner) RecoverHAPublications(ctx context.Context, storesPath stri
 
 // Journals are immutable once linked. Status can identify even a manual
 // publication while its writer holds the lock or the store is unavailable.
+// A nil result means we cannot exclude a pending publication on this host.
 func HAPublicationInstances(paths []string) map[string]bool {
 	ids := make(map[string]bool)
 	for _, path := range paths {
 		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
+		}
+		if err != nil {
+			return nil
 		}
 		pub, err := readHAJournal(f)
 		f.Close()
-		if err == nil && pub.Manifest.InstanceID != "" {
-			ids[pub.Manifest.InstanceID] = true
+		if err != nil || pub.Manifest.InstanceID == "" {
+			return nil
 		}
+		ids[pub.Manifest.InstanceID] = true
 	}
 	return ids
 }
@@ -416,6 +421,14 @@ func (p *Provisioner) createHAOffsite(ctx context.Context, h *haCapture, freeze 
 	b.RetainReference = opts.Incremental
 	for _, size := range b.Binding.Set.Sizes {
 		b.RetainReference = b.RetainReference && offsite.FitsIndex(size, true)
+	}
+	switch {
+	case !opts.Incremental:
+		opts.Live.FullScanReason = "incremental disabled"
+	case !b.RetainReference:
+		opts.Live.FullScanReason = "delta index limit exceeded"
+	case !framed:
+		opts.Live.FullScanReason = "legacy runner"
 	}
 	opts.Incremental = framed && b.RetainReference
 	info, err := s.CreateHASeries(ctx, h.inst.Name, storeID, opts, func(info offsite.Info, save offsite.SaveDisk, delta *offsite.DeltaWriter) (json.RawMessage, error) {

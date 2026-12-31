@@ -303,13 +303,13 @@ func testLiveBackupAfterTakeover(t *testing.T, p *Provisioner, runner *bootRepor
 		return errors.New("reference unavailable")
 	}
 	full, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts)
-	if err != nil || confirmations != 0 || r.requests[len(r.requests)-2].RetainReference {
+	if err != nil || full.Fallback != "ha: incremental disabled" || confirmations != 0 || r.requests[len(r.requests)-2].RetainReference {
 		t.Fatal("reference requested despite store opt-out", err, confirmations)
 	}
 	cut = cut.Add(time.Second)
 	opts.Incremental, opts.JobID = true, uuid.NewString()
 	saved, err := p.createHAOffsite(ctx, h, freeze, s, cfg.StoreID, opts)
-	if err != nil || saved.SourceBytes != (28<<20)+5 || confirmations != 1 {
+	if err != nil || saved.Fallback != "ha: legacy runner" || saved.SourceBytes != (28<<20)+5 || confirmations != 1 {
 		t.Fatal(saved, err, confirmations)
 	}
 	pool := p.cfg.HA.Data[h.q.Set.Source].Pool

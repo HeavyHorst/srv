@@ -6,6 +6,8 @@ Im Beispiel besitzt A (`a`) die VM `pg`, B (`b`) ist Standby. Für andere VMs k�
 
 ## Rollen und Belege
 
+Auf beiden Datenhosts die LVM-Geräteliste oder den Scanfilter prüfen. LVM soll alle Host-PVs erreichen, aber keine DRBD-Gastdisks nach PV-Signaturen durchsuchen. Selbst ein kurzzeitiges Öffnen durch `lvs` kann den Referenzabbau blockieren. Bei `block device is in use` den genannten Prozess und die Gerätezuordnung prüfen. Die Sperre nicht umgehen. Nach einem abgebrochenen Abbau kann die nächste Sicherung einen Vollscan benötigen.
+
 - Der srv-Admin verbindet sich direkt mit dem jeweiligen Datenhost. Er führt alle folgenden HA-Aufträge aus. Für Takeover und Rejoin ist der Direktzugriff Pflicht. VM-Besitzer dürfen mit `ha status NAME` die eigene lokale Bindung lesen. W ist kein Bedienplatz.
 - Der Betreiber des unabhängigen Managementknotens prüft das physische Asset, bedient die Abschaltsperre und führt `srv-fence` aus. Der Host- und Netzbetrieb richtet die Isolation ein. Die Dienstverantwortlichen bestätigen Abschaltumfang, Startliste und Anwendungstest.
 - Die [SSH-Referenz](../reference/ssh-commands.md#drbd-inventory-and-planning) enthält die genaue Syntax. [Alarme](prometheus.md) lösen eine Prüfung aus. Weder Monitoring noch `srv-front` oder ein Backup erteilen ein Startrecht.

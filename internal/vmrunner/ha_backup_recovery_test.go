@@ -191,6 +191,25 @@ func recoveryCheck(t *testing.T) func(error) {
 	}
 }
 
+func recoveryReference(t testing.TB, b *haBackupIntent, d haDRBD) haReference {
+	t.Helper()
+	ref := haReference{}
+	pool := "LVM-" + b.Origins[0].VG + "lv"
+	t.Setenv("POOL_UUID", pool)
+	setRecoveryLVs(t, 3)
+	t.Setenv("MAPS", os.Getenv("MAPS0"))
+	t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INV3"), "Vri-a-tz--", inactiveHAThin))
+	for i := range b.Origins {
+		o := &b.Origins[i]
+		o.SnapshotUUID = recoveryIDs[i]
+		key := "STATUS" + strconv.Itoa(i)
+		t.Setenv(key, strings.ReplaceAll(os.Getenv(key), "Vri-a-tz--", inactiveHAThin))
+		ref.Disks = append(ref.Disks, backupRef{b.ManifestID, strings.TrimPrefix(o.Snapshot, "srv-"), "dm/uuid:LVM-" + o.VG + strings.ReplaceAll(o.SnapshotUUID, "-", ""), pool, d.lvs[i].Size, 7})
+	}
+	ref.Backup = *b
+	return ref
+}
+
 func TestHAReferenceRecovery(t *testing.T) {
 	b, d, q := backupRecoveryFixture(t)
 	s := NewServer(nil, ServerConfig{JailerBaseDir: d.dir, HA: d.h, HAHost: "owner"})
@@ -209,20 +228,7 @@ func TestHAReferenceRecovery(t *testing.T) {
 	}}
 	s.haRecoveryRegistry = registry
 	b.Phase, b.Expires = "cleanup_pending", time.Now().UTC()
-	ref := haReference{}
-	pool := "LVM-" + b.Origins[0].VG + "lv"
-	t.Setenv("POOL_UUID", pool)
-	setRecoveryLVs(t, 3)
-	t.Setenv("MAPS", os.Getenv("MAPS0"))
-	t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INV3"), "Vri-a-tz--", inactiveHAThin))
-	for i := range b.Origins {
-		o := &b.Origins[i]
-		o.SnapshotUUID = recoveryIDs[i]
-		key := "STATUS" + strconv.Itoa(i)
-		t.Setenv(key, strings.ReplaceAll(os.Getenv(key), "Vri-a-tz--", inactiveHAThin))
-		ref.Disks = append(ref.Disks, backupRef{b.ManifestID, strings.TrimPrefix(o.Snapshot, "srv-"), "dm/uuid:LVM-" + o.VG + strings.ReplaceAll(o.SnapshotUUID, "-", ""), pool, d.lvs[i].Size, 7})
-	}
-	ref.Backup = *b
+	ref := recoveryReference(t, b, d)
 	path := filepath.Join(dir, haReferenceFile)
 	must(atomicColdJSON(path, ref, 0600))
 	journal := filepath.Join(dir, "backup-v1.json")
@@ -320,11 +326,66 @@ func TestHAReferenceRecovery(t *testing.T) {
 		}
 		must(os.RemoveAll(otherDir))
 	})
-	other := b.HALiveBackup
-	other.StoreID = uuid.NewString()
-	if client.ConfirmHAReference(ctx, other, []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}) == nil {
-		t.Fatal("accepted another store")
-	}
+	t.Run("confirmation", func(t *testing.T) {
+		must := recoveryCheck(t)
+		defer func() { must(atomicColdJSON(path, ref, 0600)) }()
+		hashes := []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}
+		reject := func(backup HALiveBackup, indexes []string) {
+			t.Helper()
+			before := recoveryEvidence(t, path, journal)
+			err := client.ConfirmHAReference(ctx, backup, indexes)
+			if err == nil || !strings.Contains(err.Error(), "HA confirmation does not match candidate") {
+				t.Fatal("confirmation bypassed candidate binding", err)
+			}
+			if !maps.Equal(before, recoveryEvidence(t, path, journal)) {
+				t.Fatal("rejected confirmation changed reference")
+			}
+		}
+		for _, field := range []string{"store", "job", "manifest"} {
+			other := b.HALiveBackup
+			switch field {
+			case "store":
+				other.StoreID = uuid.NewString()
+			case "job":
+				other.JobID = uuid.NewString()
+			case "manifest":
+				other.ManifestID = uuid.NewString()
+			}
+			reject(other, hashes)
+		}
+		// The persisted state after a successful confirmation whose reply
+		// was lost. Reopening the runner must not rebind the disks or owner.
+		next := b.HALiveBackup
+		next.JobID, next.ManifestID = uuid.NewString(), uuid.NewString()
+		next.Delta = &HADeltaRequest{Parent: b.ManifestID, IndexHashes: hashes, FullReadAt: []int64{b.Started.Unix(), b.Started.Unix()}}
+		if next.matchesParent(&ref) {
+			t.Fatal("unconfirmed candidate eligible as parent")
+		}
+		ownership := recoveryEvidence(t, filepath.Join(dir, "record.json"), s.haFencePath(q.Name))
+		// Positive RPCs require a real DRBD owner. Seed its durable result
+		// here, without treating a failed ownership check as confirmation.
+		confirmed := ref
+		confirmed.IndexHashes = hashes
+		must(atomicColdJSON(path, confirmed, 0600))
+		reject(b.HALiveBackup, []string{hashes[1], hashes[0]})
+		for range 2 {
+			restarted := NewServer(nil, s.config)
+			restarted.haRecoveryRegistry = registry
+			must(restarted.recoverHABackups(ctx))
+			got, err := restarted.readHAReference(dir, r)
+			must(err)
+			if got == nil || !slices.Equal(got.IndexHashes, hashes) || !next.matchesParent(got) {
+				t.Fatal("recovery lost confirmed parent or disk order")
+			}
+			guest, err := restarted.activeReceipt(q.Name)
+			must(err)
+			if !owner.matches(guest, q, boot) || !maps.Equal(ownership, recoveryEvidence(t, filepath.Join(dir, "record.json"), restarted.haFencePath(q.Name))) {
+				t.Fatal("recovery changed HA ownership")
+			}
+			must(restarted.checkHAReference(ctx, dir, r))
+			checkRecoveryRemovals(t, 0)
+		}
+	})
 	if got, err := s.readHAReference(dir, r); err != nil || got == nil || got.IndexHashes != nil {
 		t.Fatal("lost or promoted candidate", err)
 	}
@@ -379,7 +440,16 @@ func testHAReferencePair(t *testing.T, s *Server, r haRecord, d haDRBD, dir stri
 	if !b.matchesParent(&ref) {
 		t.Fatal("confirmed parent rejected")
 	}
+	t.Run("removing", func(t *testing.T) {
+		pending := ref
+		pending.Removing = true
+		if b.matchesParent(&pending) {
+			t.Fatal("accepted parent pending removal")
+		}
+	})
 	for _, change := range []func(*HALiveBackup){
+		func(q *HALiveBackup) { q.JobID = ref.Backup.JobID },
+		func(q *HALiveBackup) { q.ManifestID = ref.Backup.ManifestID },
 		func(q *HALiveBackup) { q.StoreID = uuid.NewString() },
 		func(q *HALiveBackup) { q.SeriesID = uuid.NewString() },
 		func(q *HALiveBackup) { q.Owner.Ticks++ },
@@ -513,6 +583,7 @@ echo '</superblock>'
 		{"both", 15, false, 2}, {"partial cut", 7, false, 1}, {"partial parent", 13, true, 3},
 		{"both partial", 5, true, 2}, {"parent gone", 12, true, 2}, {"cut gone", 3, false, 0},
 		{"missing parent", 13, false, -1}, {"held metadata", 15, false, -1}, {"foreign", 15, false, -1},
+		{"wrong old UUID", 15, true, -1}, {"wrong new UUID", 15, true, -1},
 		{"owned metadata", 15, false, 2}, {"ambiguous metadata", 15, false, -1},
 		{"prepare", 15, false, 2}, {"delta", 15, false, 2}, {"unsupported", 15, false, 2},
 		{"blocked", 15, false, 2}, {"pressure", 15, false, 2}, {"release", 15, false, -1},
@@ -544,6 +615,12 @@ echo '</superblock>'
 				t.Setenv("HOLD", "74")
 			case "foreign":
 				t.Setenv("PAIR15", strings.Replace(os.Getenv("PAIR15"), ",srv-backup-", ",foreign,srv-backup-", 1))
+			case "wrong old UUID", "wrong new UUID":
+				id := ref.Backup.Origins[0].SnapshotUUID
+				if tc.name == "wrong new UUID" {
+					id = b.Origins[0].SnapshotUUID
+				}
+				t.Setenv("PAIR15", strings.Replace(os.Getenv("PAIR15"), id, "Else"+id[4:], 1))
 			case "prepare", "delta", "unsupported", "blocked", "pressure", "release":
 				t.Setenv("CASE", tc.name)
 				if tc.name != "prepare" {
@@ -624,7 +701,16 @@ echo '</superblock>'
 					t.Fatal("parent LVs not charged during comparison")
 				}
 				checkRecoveryRemovals(t, 3)
-				must(s.recoverHABackups(ctx))
+				for range 2 {
+					must(s.recoverHABackups(ctx))
+				}
+				log, err := os.ReadFile(os.Getenv("LOG"))
+				must(err)
+				for _, o := range append(slices.Clone(b.Origins), ref.Backup.Origins...) {
+					if strings.Count(string(log), "lv_uuid="+o.SnapshotUUID+" ") != 1 {
+						t.Fatal("expected exactly one removal per snapshot after parent unlink", string(log))
+					}
+				}
 				return
 			}
 			for range 2 {
@@ -659,7 +745,7 @@ echo '</superblock>'
 			if strings.Count(string(log), "remove ") != max(tc.want, 0) || !tc.removing && strings.Contains(string(log), "lv_uuid=Snap") {
 				t.Fatal("wrong removals", string(log))
 			}
-			if _, err := os.Stat(path); os.IsNotExist(err) != tc.removing {
+			if _, err := os.Stat(path); os.IsNotExist(err) != (tc.removing && tc.want >= 0) {
 				t.Fatal("unexpected parent state", err)
 			}
 		})

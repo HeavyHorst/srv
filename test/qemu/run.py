@@ -352,7 +352,7 @@ def initramfs(args, base, mode):
     if ha_runner:
         command('go', 'build', '-tags', 'srv_qemu_ha_runner', '-o', root / 'ha-runner', './test/qemu', cwd=REPO, env=env)
     if args.snapshot_load == 'delta':
-        command('go', 'test', '-c', '-o', root / 'vmrunner.test', './internal/vmrunner', cwd=REPO, env=env)
+        command('go', 'test', '-tags', 'srv_qemu_ha_capture', '-c', '-o', root / 'vmrunner.test', './internal/vmrunner', cwd=REPO, env=env)
         libraries(root / 'vmrunner.test', root)
     if mode_btrfs or args.mode in ('orb-cold', 'cluster', 'backup'):
         command('go', 'build', '-o', root / 'cold-store', './cmd/srv-cold-store', cwd=REPO, env=env)
@@ -1234,6 +1234,8 @@ def main():
     parser.add_argument('--snapshot-large', action='store_true', help='use fresh sparse 100 GiB volumes for the snapshot pilot')
     parser.add_argument('--snapshot-load', choices=('smoke', 'delta', '5', '80'),
                         help='Primary offsite benchmark: small CI case or GiB written on 100 GiB disks')
+    parser.add_argument('--delta-gib', type=int, choices=(8, 100, 1024),
+                        help='with --snapshot-load delta: compare Thin and Thick on a detached archive')
     parser.add_argument('--snapshot-endurance', action='store_true',
                         help='with --snapshot-load 5 or 80: five live restores and a stopped control per case')
     parser.add_argument('--snapshot-faults', choices=('primary', 'secondary'), help='instead of timing, interrupt snapshots on this replica')
@@ -1246,13 +1248,17 @@ def main():
     parser.add_argument('--block-verify', choices=('full', 'shadow', 'incremental', 'alternate'),
                         help='migration benchmark: verification mode (default full); alternate runs full then incremental per case and repeat')
     args = parser.parse_args()
+    if args.delta_gib and args.snapshot_load != 'delta':
+        parser.error('--delta-gib requires --snapshot-load delta')
     if args.snapshot_endurance and args.snapshot_load not in ('5', '80'):
         parser.error('--snapshot-endurance requires --snapshot-load 5 or 80')
     if args.snapshot_load:
         if args.snapshot_large or args.snapshot_faults or args.live_snapshot is not None:
             parser.error('--snapshot-load runs separately from the snapshot pilot')
         args.snapshot_large = args.snapshot_load in ('5', '80')
-        args.live_snapshot = 100 if args.snapshot_large else 5 if args.snapshot_load == 'delta' else 2
+        args.live_snapshot = 100 if args.snapshot_large else 2
+        if args.snapshot_load == 'delta':
+            args.live_snapshot = 7 if args.delta_gib else 5
     if args.snapshot_faults:
         if args.snapshot_large or args.live_snapshot is not None:
             parser.error('--snapshot-faults runs separately from the timing matrix')
@@ -1306,6 +1312,8 @@ def main():
         if args.snapshot_load:
             # Two 112 GiB PVs, 208 GiB for store and restore, 16 GiB headroom.
             required = 448 if args.snapshot_large else 5
+            if args.delta_gib:
+                required = 8 * args.delta_gib + 16
             fs = os.statvfs(base)
             free = fs.f_bavail * fs.f_frsize >> 30
             if free < required:

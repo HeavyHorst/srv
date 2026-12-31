@@ -8,11 +8,15 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"srv/internal/config"
 	"srv/internal/model"
@@ -202,6 +206,94 @@ func TestHAMetricsDoNotOccupyVMWorkers(t *testing.T) {
 	m, err := a.collectMetrics(t.Context())
 	if err != nil || len(m["vm_memory_current_bytes"]) != 8 || !slices.Equal(m["ha_inventory_up"], []string{" 0"}) {
 		t.Fatal(err, m)
+	}
+}
+
+func TestHABackupMonitorMetrics(t *testing.T) {
+	ctx := t.Context()
+	a := App{cfg: loadServiceTestConfig(t, nil), store: newServiceTestStore(t), log: slog.Default()}
+	a.cfg.Hostname = "a"
+	a.cfg.HA = &config.HA{Data: [2]config.HANode{{Name: "a", Pool: "fast"}, {Name: "b"}}}
+	if err := os.MkdirAll(a.cfg.StateDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	vm := serviceTestInstance("db", model.StateStopped, time.Now())
+	vm.ID = uuid.NewString()
+	if err := a.store.CreateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	op, _, err := a.store.BeginHAEnable(ctx, store.HAEnableRequest{ID: uuid.NewString(), Actor: "ops", InstanceID: vm.ID, Name: vm.Name, Source: "a", Target: "b", Topology: a.cfg.HA.Digest()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []string{"reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned"} {
+		phase := "running"
+		if step == "owned" {
+			phase = "completed"
+		}
+		op, err = a.store.AdvanceHA(ctx, op, step, phase, `{}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls atomic.Int32
+	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/vm/ha-inventory-v1" {
+			t.Error(r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", AllocationUnit: 4096, FreeBytes: 8192, UsedMinors: []int{}, UsedPorts: []int{}, Resources: []vmrunner.HAResource{},
+			Receipts: map[string]vmrunner.HAReceipt{op.ResourceID: {BackupPhase: "cleanup_pending", BackupReserveBytes: 4096}}})
+	})
+	now := time.Now()
+	issues := haFullScanIssues("rootfs: expired parent; volume-private: expired parent; secret: index limit exceeded; using parts; disk: unknown secret")
+	a.haMonitor.backups = map[string]haBackup{op.ID: {checked: now, next: now.Add(time.Hour), testDue: now.Add(time.Hour), last: now.Add(-time.Hour), fullScans: issues}}
+	m := a.haMetrics(ctx, []model.Instance{vm})
+	if calls.Load() != 1 || !slices.Equal(m["ha_backup_min_reserve_bytes"], []string{" 4096"}) || len(m["ha_backup_max_age_seconds"]) != 1 || len(m["ha_tested_backup_max_age_seconds"]) != 0 {
+		t.Fatal(calls.Load(), m)
+	}
+	for _, reason := range []string{"backup_cleanup_pending", "backup_full_scan_expired_parent", "backup_full_scan_index_limit", "backup_full_scan_other"} {
+		if !slices.Contains(m["ha_resources"], `{reason="`+reason+`"} 1`) {
+			t.Fatal(reason, m)
+		}
+	}
+	if body := fmt.Sprint(m); strings.Contains(body, "secret") || strings.Contains(body, "private") {
+		t.Fatal(body)
+	}
+	if err := os.WriteFile(filepath.Join(a.cfg.StateDir(), "ha-publish-broken.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m = a.haMetrics(ctx, []model.Instance{vm})
+	if len(m["ha_backup_max_age_seconds"]) != 0 || strings.Contains(fmt.Sprint(m), "backup_full_scan_") || !slices.Contains(m["ha_resources"], `{reason="backup_journal_unavailable"} 1`) {
+		t.Fatal(m)
+	}
+}
+
+func TestHABackupMonitorConfirmation(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	a := App{cfg: config.Config{Hostname: "owner"}}
+	op := store.HAOperation{HAEnableRequest: store.HAEnableRequest{ID: "a", Source: "owner"}, Phase: "completed", Step: "owned"}
+	b := haBackup{checked: now, last: now.Add(-time.Hour), next: now.Add(time.Hour), testDue: now.Add(time.Hour), testedBackup: now.Add(-24 * time.Hour)}
+	read := func(at time.Time, publishing bool) haHealth {
+		a.haMonitor.backups = map[string]haBackup{"a": b}
+		var h haHealth
+		a.backupHealth(op, &model.Instance{}, &h, at, publishing)
+		return h
+	}
+	b.fullScans = haFullScanIssues("")
+	if h := read(now.Add(6*time.Minute), false); h.BackupAge == nil || *h.BackupAge != 3960 || h.TestedAge == nil || *h.TestedAge != 86760 || len(h.BackupIssues) != 0 {
+		t.Fatal(h)
+	}
+	b.fullScans = haFullScanIssues("rootfs: no parent")
+	if h := read(now, true); h.BackupAge != nil || !slices.Equal(h.BackupIssues, []string{"backup_publication_pending"}) {
+		t.Fatal(h)
+	}
+	if h := read(now.Add(6*time.Minute+1), false); h.BackupAge != nil || !slices.Equal(h.BackupIssues, []string{"backup_unknown"}) {
+		t.Fatal(h)
+	}
+	b.last = now.Add(time.Second)
+	if h := read(now, false); h.BackupAge != nil || !slices.Equal(h.BackupIssues, []string{"backup_unknown"}) {
+		t.Fatal(h)
 	}
 }
 

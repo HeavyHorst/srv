@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 
 	"srv/internal/model"
@@ -16,8 +17,40 @@ import (
 // consult the shared store before reporting coverage. Never cache credentials.
 type haBackup struct {
 	checked, next, testDue, testedBackup time.Time
+	last                                 time.Time
+	fullScans                            []string
 	problem                              string
 	live                                 bool
+}
+
+// DeltaWriter records per-disk fallback text, not a metric label. Count each
+// reason once per binding, even for mixed full/delta captures. No fallback
+// field (including legacy manifests) says nothing about the capture mode.
+func haFullScanIssues(fallback string) []string {
+	var issues []string
+	for entry := range strings.SplitSeq(fallback, "; ") {
+		_, reason, ok := strings.Cut(entry, ": ")
+		if !ok { // An index-limit message continues after the semicolon.
+			continue
+		}
+		var code string
+		switch reason {
+		case "no parent", "expired parent", "unusable parent index", "geometry changed", "local delta unavailable", "incremental disabled", "legacy runner":
+			code = strings.ReplaceAll(reason, " ", "_")
+		case "index limit exceeded", "delta index limit exceeded":
+			code = "index_limit"
+		default:
+			code = "other"
+		}
+		issue := "backup_full_scan_" + code
+		if !slices.Contains(issues, issue) {
+			issues = append(issues, issue)
+		}
+	}
+	if fallback != "" && len(issues) == 0 {
+		return []string{"backup_full_scan_other"}
+	}
+	return issues
 }
 
 func (a *App) watchHABackups(ctx context.Context, path string) {
@@ -90,6 +123,7 @@ func (a *App) readHABackups(ctx context.Context, path string) map[string]haBacku
 			r := rows[q.index]
 			if r.Problem == "" && !r.Next.IsZero() {
 				result[ops[q.index].ID] = haBackup{checked: time.Now(), next: r.Next, testDue: r.Test.Add(time.Duration(q.p.TestDays) * 24 * time.Hour),
+					last: r.Last, fullScans: haFullScanIssues(r.fallback),
 					testedBackup: r.TestedBackup, live: haLivePolicyError(q.p) == nil}
 			}
 		}
@@ -126,6 +160,9 @@ func (m *haMonitor) backupIssues(op store.HAOperation, inst *model.Instance, cou
 }
 
 func (a *App) backupHealth(op store.HAOperation, inst *model.Instance, h *haHealth, now time.Time, publishing bool) {
+	if h.Cleanup {
+		h.BackupIssues = append(h.BackupIssues, "backup_cleanup_pending")
+	}
 	if publishing {
 		h.BackupPhase = "publishing"
 		h.BackupIssues = append(h.BackupIssues, "backup_publication_pending")
@@ -135,6 +172,15 @@ func (a *App) backupHealth(op store.HAOperation, inst *model.Instance, h *haHeal
 	}
 	issues := make(map[string]int)
 	b := a.haMonitor.backupIssues(op, inst, issues, now)
+	// A visible manifest may still be awaiting publication confirmation.
+	if !publishing && !b.last.IsZero() && !slices.Contains(h.BackupIssues, "backup_journal_unavailable") {
+		if b.last.After(b.checked) {
+			issues["backup_unknown"]++
+		} else {
+			h.BackupAge = new(int64(now.Sub(b.last).Seconds()))
+			h.BackupIssues = append(h.BackupIssues, b.fullScans...)
+		}
+	}
 	for reason := range issues {
 		h.BackupIssues = append(h.BackupIssues, reason)
 	}

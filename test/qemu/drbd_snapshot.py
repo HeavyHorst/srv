@@ -126,7 +126,7 @@ def recover_store(a, rows, seq, token):
           'purge_s', round((purged-verified)/1e9, 3), 'unlink_s', round((end-ready)/1e9, 3), flush=True)
 
 
-def bench(a, b, source, sizes, cycles, label, interval, load, endurance):
+def bench(a, b, source, sizes, cycles, label, interval, load, endurance, kind):
     from concurrent.futures import ThreadPoolExecutor
     require(call(a, 'boot').splitlines()[-1] == 'SNAP-READY 0 empty', label)
     if load:
@@ -147,7 +147,7 @@ def bench(a, b, source, sizes, cycles, label, interval, load, endurance):
             baseline = len(rows)
             require(baseline >= 2, 'missing external ACKs')
             copies = 1 if load and load not in ('smoke', 'delta') and not endurance else min(5, cycles)
-            measure(a, b, source, sizes, cycles, label, rows, samples, load, copies if sizes else 0)
+            measure(a, b, source, sizes, cycles, label, rows, samples, load, copies if sizes else 0, kind)
             if load:
                 print(label, 'series', usage(a, before), flush=True)
             call(a, 'stop')
@@ -187,7 +187,7 @@ def bench(a, b, source, sizes, cycles, label, interval, load, endurance):
     return restored, stopped
 
 
-def measure(a, b, source, sizes, cycles, label, rows, samples, load, copies):
+def measure(a, b, source, sizes, cycles, label, rows, samples, load, copies, kind):
     def latest():
         row = rows[-1][1]
         return int(row[1]), row[2]
@@ -198,12 +198,16 @@ def measure(a, b, source, sizes, cycles, label, rows, samples, load, copies):
             require(time.monotonic() < deadline, ('no ACK after', boundary))
             time.sleep(.001)
 
+    thin_delta = load == 'delta' and kind == 'thin'
+    cases = ('base', 'empty', 'write', 'discard') + (('tail',) if cycles == 5 else ('bulk', 'scatter', 'overwrite'))
     for i in range(cycles):
         if load == 'delta':
-            case = ('base', 'empty', 'write', 'discard', 'tail')[i]
+            case = cases[i]
+            print('START', label, case, flush=True)
             if i >= 2:
-                call(a, 'delta-'+case)
-            call(a, 'delta-start')
+                list(store_call(a, 'delta-'+case, 180))
+            if thin_delta:
+                call(a, 'delta-start')
         require(healthy(call(a, 'status')) and healthy(call(b, 'status')), 'unsynchronized')
         start = time.monotonic_ns()
         seq, token = freeze(a, str(i), latest)
@@ -216,21 +220,34 @@ def measure(a, b, source, sizes, cycles, label, rows, samples, load, copies):
         sample = dict(seq=seq, freeze=(start, end))
         follow(end)
         if load == 'delta':
-            result = list(store_call(a, 'delta-save '+case, 60))
+            # Allow a slow scan at 8 MiB/s, with a floor for small CI disks.
+            result = list(store_call(a, 'delta-save '+case, max(60, int(sizes.split()[-1])//16384)))
+            sample['case'] = case
             markers = [(t, line) for t, line in result if line.startswith('PILOT ')]
-            require([line.split()[1:3] for _, line in markers] == [[case, m] for m in ('full', 'delta')], result[-10:])
+            modes = ['full', 'delta'] if thin_delta else ['full']
+            require([line.split()[1:3] for _, line in markers] == [[case, m] for m in modes], result[-10:])
             starts = [t for t, line in result if line == 'FIRST-READ']
             commits = [t for t, line in result if line == 'COMMITTED']
-            require(len(starts) == len(commits) == 2, result[-10:])
+            require(len(starts) == len(commits) == len(modes), result[-10:])
             for begin, commit, (_, line) in zip(starts, commits, markers):
                 mode = line.split()[2]
+                # Ignore index reads by the subsequent independent restore.
+                capture = next(t for t, text in result if text == 'CAPTURE '+mode)
+                events = [text.split() for t, text in result if capture < t < commit]
+                gets = [int(x[2]) for x in events if x and x[0] == 'INDEX-GET']
+                compares = [int(x[2]) for x in events if x and x[0] == 'COMPARE-US']
+                require(len(compares) == (3 if i and mode == 'delta' else 0), compares)
+                io = next(text for t, text in result if t > commit and text.startswith('META-IO '))
+                sample[mode+'_io'] = dict(index_gets=len(gets), index_bytes=sum(gets),
+                                          compare_us=sum(compares), meta_rw_bytes=list(map(int, io.split()[1:])))
                 duration = int(re.search(r'read_us=(\d+)', line)[1])*1000
                 last = min(begin+duration, commit-int(re.search(r'after_data_us=(\d+)', line)[1])*1000)
-                sample[mode] = begin, last, commit
-                acks = [ts for ts, _ in rows[seq:] if begin < ts < last]
+                sample[mode] = capture, last, commit
+                acks = [ts for ts, _ in rows[seq:] if capture < ts < commit]
                 require(acks, ('no concurrent writes', line))
-                gaps = [(t-u)/1e6 for (u, _), (t, _) in zip(rows, rows[1:]) if begin < t and u < last]
-                print(line, 'last_ms', round((last-cut)/1e6, 2), 'commit_ms', round((commit-cut)/1e6, 2),
+                gaps = [(t-u)/1e6 for (u, _), (t, _) in zip(rows, rows[1:]) if capture < t and u < commit]
+                print(line, 'last_ms', round((last-capture)/1e6, 2), 'commit_ms', round((commit-capture)/1e6, 2),
+                      'held_ms', round((commit-cut)/1e6, 2),
                       'acks', len(acks), 'ack_ms', dist(gaps), flush=True)
         elif i < copies:
             if load:
@@ -249,11 +266,11 @@ def measure(a, b, source, sizes, cycles, label, rows, samples, load, copies):
         health = call(source, 'health')
         require('Invalid' not in health and len(re.findall(r'^vg-s[012]: ', health, re.M)) == 3, health)
         drop = time.monotonic_ns()
-        if load == 'delta' and i:
+        if thin_delta and i:
             call(a, 'delta-drop')
-        call(source, 'delta-rotate' if load == 'delta' and i+1 < cycles else 'drop')
+        call(source, 'delta-rotate' if thin_delta and i+1 < cycles else 'drop')
         sample['drop'] = drop, time.monotonic_ns()
-        if load == 'delta':
+        if thin_delta:
             print(call(a, 'delta-end'), flush=True)
         if load:
             sample['hold_ms'] = round((sample['drop'][1]-end)/1e6, 2)
@@ -509,9 +526,12 @@ def run_snapshots(base, guest, args, archive):
         print('DELTA BINARY', hashlib.sha256((base/'initroot/vmrunner.test').read_bytes()).hexdigest(), flush=True)
     print('SNAPSHOT SOURCE', digest.hexdigest(), flush=True)
     if args.snapshot_load == 'delta':
-        with ExitStack() as stack:
-            result = run_case(base, guest, args, archive, 'thin', 'delta', 'primary', 0, stack)
-            require(result == (5, False), result)
+        for kind in (('thin', 'thick') if args.delta_gib else ('thin',)):
+            with ExitStack() as stack:
+                label = f'{kind}-{args.delta_gib}G' if args.delta_gib else 'delta'
+                interval = {8: 20, 100: 100, 1024: 250}.get(args.delta_gib, 0)
+                result = run_case(base, guest, args, archive, kind, label, 'primary', interval, stack)
+                require(result == (args.live_snapshot, False), result)
         return
     cases = [(n, interval, role) for n in (1, 2) for interval in (100, 0)
              for role in (('primary', 'secondary') if n == 1 else ('secondary', 'primary'))]
@@ -544,12 +564,14 @@ def run_case(base, guest, args, archive, kind, label, role, interval, stack):
             if not returning:
                 with path.open('wb') as f:
                     large = 112 if args.snapshot_load else 102 if kind == 'thick' else 1
-                    f.truncate((large if args.snapshot_large else 1) << 30)
+                    gib = args.delta_gib + 4 if args.delta_gib else large if args.snapshot_large else 1
+                    f.truncate(gib << 30)
             disks.append(path)
             if node == 'a' and args.snapshot_load:
                 store = base / 'store'
                 with store.open('wb') as f:
-                    f.truncate((208 if args.snapshot_large else 1) << 30)
+                    gib = 4 * args.delta_gib + 4 if args.delta_gib else 208 if args.snapshot_large else 1
+                    f.truncate(gib << 30)
                 subprocess.run(['mkfs.ext4', '-q', '-F', '-m', '0', store], check=True)
                 disks.append(store)
         suffix = '-return' if returning else ''
@@ -566,16 +588,17 @@ def run_case(base, guest, args, archive, kind, label, role, interval, stack):
     for host in (a, b):
         call(host, 'connect')
     wait(a, lambda s: s.count('replication:Established') == 6)
-    call(a, 'blank' if args.snapshot_large else 'bootstrap')
+    blank = args.snapshot_large or args.delta_gib
+    call(a, 'blank' if blank else 'bootstrap')
     wait(a, healthy)
-    if args.snapshot_large:
+    if blank:
         call(a, 'primary')
     sizes = ' '.join(call(a, 'images').splitlines()[-3:])
     if args.snapshot_faults:
         faults(a, b, w, launch, kind, role, sizes)
         return
     result = bench(a, b, a if role == 'primary' else b, None if args.snapshot_large and not args.snapshot_load else sizes,
-                   args.live_snapshot, label, interval, args.snapshot_load, args.snapshot_endurance)
+                   args.live_snapshot, label, interval, args.snapshot_load, args.snapshot_endurance, kind)
     for host in (a, b, w):
         host.advance('finish')
     return result

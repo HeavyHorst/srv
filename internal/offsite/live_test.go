@@ -79,9 +79,15 @@ func TestLiveDeltaCut(t *testing.T) {
 		return json.RawMessage(deltaMeta), w.Begin("rootfs", 512, true)
 	}
 	// Simulate crossing the age limit between preflight and Begin.
-	cut = base.Add(168 * time.Hour)
-	if _, err := s.CreateHASeries(ctx, "vm", s.storeID, opts, inherit); err == nil || !strings.Contains(err.Error(), "delta parent") {
-		t.Fatal("expired parent accepted at Begin", err)
+	cut = base.Add(168*time.Hour - time.Nanosecond)
+	if !freshParent(cut, base.Unix()) {
+		t.Fatal("parent expired before seven days")
+	}
+	for _, offset := range []time.Duration{0, time.Nanosecond} {
+		cut = base.Add(168*time.Hour + offset)
+		if _, err := s.CreateHASeries(ctx, "vm", s.storeID, opts, inherit); err == nil || !strings.Contains(err.Error(), "delta parent") {
+			t.Fatal("expired parent accepted at Begin", err)
+		}
 	}
 	cut = time.Now().UTC()
 	child, err := s.CreateHASeries(ctx, "vm", s.storeID, opts, inherit)

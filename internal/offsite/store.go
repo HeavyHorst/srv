@@ -84,8 +84,9 @@ type CreateOptions struct {
 // LivePublication requires CapturedAt, BeforePublish and a pinned store.
 // All callbacks run under the store lock. Slot replays skip them.
 type LivePublication struct {
-	BeforeDump func() error
-	CapturedAt func() time.Time
+	BeforeDump     func() error
+	CapturedAt     func() time.Time
+	FullScanReason string // set when the whole capture must bypass delta negotiation
 	// Record persists the digest of the final (possibly encrypted) envelope
 	// before the last owner and policy checks.
 	Record        func(Info, string) error
@@ -587,6 +588,9 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 		writer.imageMode = opts.ImageMode
 		if opts.Live != nil {
 			writer.capturedAt = opts.Live.CapturedAt
+			if opts.Live.FullScanReason != "" {
+				writer.fallback("ha", opts.Live.FullScanReason)
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err

@@ -198,6 +198,9 @@ func (s *Store) index(ctx context.Context, m manifest, key string) (diskIndex, e
 	if err != nil {
 		return diskIndex{}, err
 	}
+	if transfer.QEMUHAProbe {
+		fmt.Println("INDEX-GET", key, len(b))
+	}
 	if int64(len(b)) != limit {
 		return diskIndex{}, errors.New("incorrect backup index length")
 	}

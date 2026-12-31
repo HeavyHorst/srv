@@ -64,8 +64,14 @@ func TestQEMUHAThinDelta(t *testing.T) {
 	ids := []string{"rootfs", "volume-db", "volume-archive"}
 	var sizes [3]int64
 	var snaps [3]*os.File
-	pool, err := (blockClaim{Target: "vg/pool"}).readBackupPool(ctx)
-	must(err)
+	var pool thinPool
+	modes := []string{"full"}
+	if os.Getenv("KIND") != "thick" {
+		var err error
+		pool, err = (blockClaim{Target: "vg/pool"}).readBackupPool(ctx)
+		must(err)
+		modes = append(modes, "delta")
+	}
 	for i := range ids {
 		dev := strconv.Itoa(i)
 		sectors, err := os.ReadFile("/sys/block/drbd" + dev + "/size")
@@ -76,6 +82,15 @@ func TestQEMUHAThinDelta(t *testing.T) {
 		snaps[i], err = os.Open("/dev/vg/s" + dev)
 		must(err)
 		defer snaps[i].Close()
+	}
+	// srv exposes only the requested guest range, excluding DRBD padding.
+	if data, err := os.ReadFile("/delta-gib"); err == nil {
+		gib, err := strconv.ParseInt(string(data), 10, 64)
+		must(err)
+		if gib<<30 > sizes[2] || sizes[2]-gib<<30 >= 64<<20 {
+			t.Fatal("unexpected archive geometry", sizes)
+		}
+		sizes[2] = gib << 30
 	}
 	if label == "metadata" || label == "padding" {
 		var refs [2]backupRef
@@ -127,7 +142,20 @@ func TestQEMUHAThinDelta(t *testing.T) {
 			}
 		}
 	}
-	for _, mode := range []string{"full", "delta"} {
+	metaIO := func() (int64, int64) {
+		if os.Getenv("META_STAT") == "" {
+			return 0, 0
+		}
+		stat, err := os.ReadFile(os.Getenv("META_STAT"))
+		must(err)
+		fields := strings.Fields(string(stat))
+		read, err := strconv.ParseInt(fields[2], 10, 64)
+		must(err)
+		written, err := strconv.ParseInt(fields[6], 10, 64)
+		must(err)
+		return read * 512, written * 512
+	}
+	for _, mode := range modes {
 		cfg := offsite.Config{Directory: "/bench/" + mode}
 		s, err := offsite.Open(cfg)
 		must(err)
@@ -149,6 +177,8 @@ func TestQEMUHAThinDelta(t *testing.T) {
 		prev := chunkBytes()
 		var sources [3]pilotReader
 		var read, stream, added [3]int64
+		fmt.Println("CAPTURE", mode)
+		mr, mw := metaIO()
 		start := time.Now()
 		var first, last time.Time
 		info, err := s.CreateSeries(ctx, "bench", offsite.CreateOptions{SeriesID: series, Incremental: mode == "delta"}, func(save offsite.SaveDisk, writer *offsite.DeltaWriter) (json.RawMessage, error) {
@@ -182,7 +212,9 @@ func TestQEMUHAThinDelta(t *testing.T) {
 				ranges := []backupRange{{Offset: 0, Length: size}}
 				if incremental {
 					var err error
+					before := time.Now()
 					ranges, err = pilotRanges(ctx, pool, i, size)
+					fmt.Println("COMPARE-US", id, time.Since(before).Microseconds())
 					if err != nil {
 						return nil, err
 					}
@@ -204,6 +236,8 @@ func TestQEMUHAThinDelta(t *testing.T) {
 		must(err)
 		end := time.Now()
 		fmt.Println("COMMITTED")
+		r, w := metaIO()
+		fmt.Println("META-IO", r-mr, w-mw)
 		added[2] = chunkBytes() - prev
 		for i, source := range sources {
 			read[i] = source.read
@@ -218,22 +252,40 @@ func TestQEMUHAThinDelta(t *testing.T) {
 		if stream != read || info.SourceBytes != read[0]+read[1]+read[2] {
 			t.Fatal("stream byte mismatch")
 		}
-		if mode == "full" {
-			uploaded = added
-			continue
+		for _, id := range ids {
+			st, err := os.Stat(filepath.Join(cfg.Directory, "indexes", info.ID, id+".caibx"))
+			must(err)
+			fmt.Println("INDEX-PUT", id, st.Size())
 		}
-		if added != uploaded {
+		if mode == "full" {
+			if read != sizes {
+				t.Fatal("incomplete full read", read)
+			}
+			uploaded = added
+		} else if added != uploaded {
 			t.Fatal("different new chunk payloads")
 		}
 		// Crossing into a new activity-log extent at 4 MiB also changes
 		// the 64 KiB chunk shared with DRBD's internal metadata.
 		tail := sizes[2] % (4 << 20)
-		want := map[string]int64{"base": sizes[2], "empty": 0, "write": 4<<20 + tail, "discard": 4 << 20, "tail": tail}
-		if expected, ok := want[label]; !ok || expected != read[2] {
+		want := map[string]int64{"base": sizes[2], "empty": 0, "write": 4<<20 + tail, "discard": 4 << 20, "tail": tail,
+			"bulk": 256 << 20, "scatter": 32 << 20, "overwrite": sizes[2]}
+		if expected, ok := want[label]; !ok || mode == "delta" && expected != read[2] {
 			t.Fatalf("unexpected archive read: %d, want %d", read[2], expected)
 		}
 		must(s.Restore(ctx, info.ID, func(_ json.RawMessage, extract func(string, int64, io.Writer) error) error {
 			for i, id := range ids {
+				if i == 2 || mode != modes[len(modes)-1] {
+					// Compare the detached image without staging another multi-GiB file.
+					cmp := &pilotCompare{snapshot: snaps[i], buf: make([]byte, 1<<20)}
+					if err := extract(id, sizes[i], cmp); err != nil {
+						return err
+					}
+					if cmp.offset != sizes[i] {
+						return fmt.Errorf("short restore of %s", id)
+					}
+					continue
+				}
 				file := fmt.Sprintf("/bench/copy%d", i)
 				f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 				if err != nil {
@@ -250,6 +302,28 @@ func TestQEMUHAThinDelta(t *testing.T) {
 			return nil
 		}))
 	}
+}
+
+type pilotCompare struct {
+	snapshot *os.File
+	buf      []byte
+	offset   int64
+}
+
+func (c *pilotCompare) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		buf := c.buf[:min(len(p), len(c.buf))]
+		if _, err := c.snapshot.ReadAt(buf, c.offset); err != nil {
+			return n - len(p), err
+		}
+		if !bytes.Equal(buf, p[:len(buf)]) {
+			return n - len(p), fmt.Errorf("%s restore mismatch at %d", c.snapshot.Name(), c.offset)
+		}
+		c.offset += int64(len(buf))
+		p = p[len(buf):]
+	}
+	return n, nil
 }
 
 func pilotRanges(ctx context.Context, pool thinPool, i int, size int64) ([]backupRange, error) {

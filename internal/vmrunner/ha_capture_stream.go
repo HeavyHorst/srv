@@ -21,7 +21,7 @@ import (
 // QEMU measures snapshot reads independently of successful payload writes.
 type haReadProbe struct {
 	io.ReaderAt
-	read int64
+	read, charged int64
 }
 
 func (p *haReadProbe) ReadAt(buf []byte, off int64) (int, error) {
@@ -224,9 +224,11 @@ func sendHADisks(ctx context.Context, w http.ResponseWriter, cut haCut, pins []p
 			return errors.New("HA snapshot cannot be read at offset")
 		}
 		var probe haReadProbe
+		readCtx := ctx
 		if transfer.QEMUHAProbe {
 			probe.ReaderAt = file
 			file = &probe
+			readCtx = transfer.ProbeReadCharges(ctx, &probe.charged)
 		}
 		size := sizes[i]
 		plan := haDiskPlan{mode: "full", ranges: []backupRange{{0, size}}}
@@ -254,7 +256,7 @@ func sendHADisks(ctx context.Context, w http.ResponseWriter, cut haCut, pins []p
 					return err
 				}
 			}
-			src := transfer.Reader(ctx, io.NewSectionReader(file, r.Offset, r.Length), transfer.Read, pool)
+			src := transfer.Reader(readCtx, io.NewSectionReader(file, r.Offset, r.Length), transfer.Read, pool)
 			for left := r.Length; left > 0; {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -276,7 +278,7 @@ func sendHADisks(ctx context.Context, w http.ResponseWriter, cut haCut, pins []p
 			}
 		}
 		if transfer.QEMUHAProbe {
-			fmt.Printf("HA-READ %s %d logical=%d read=%d sent=%d since_cut_us=%d mode=%s\n", cut.Manifest, i, size, probe.read, sent, time.Since(cut.Captured).Microseconds(), plan.mode)
+			fmt.Printf("HA-READ %s %d logical=%d read=%d sent=%d charged=%d since_cut_us=%d mode=%s\n", cut.Manifest, i, size, probe.read, sent, probe.charged, time.Since(cut.Captured).Microseconds(), plan.mode)
 		}
 	}
 	return rc.Flush()

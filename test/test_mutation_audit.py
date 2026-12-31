@@ -2,10 +2,17 @@ import json
 import subprocess
 import unittest
 
-from mutation_audit import check_result
+from mutation_audit import MUTANTS, ROOT, check_result
 
 
 class MutationAuditTest(unittest.TestCase):
+    def test_mutation_anchors_exist(self):
+        for mutant in MUTANTS:
+            with self.subTest(name=mutant["name"]):
+                source = (ROOT / mutant["file"]).read_text()
+                self.assertIn(mutant["old"], source)
+                self.assertNotEqual(mutant["old"], mutant["new"])
+
     def check(self, events, baseline=False, code=None, stderr=""):
         output = "\n".join(json.dumps({"Package": "srv/p", "Action": action, "Test": name,
                                       "Output": message}) for action, name, message in events)

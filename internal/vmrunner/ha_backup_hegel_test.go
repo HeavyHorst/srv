@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 // but even an empty inventory cannot prove a guest thaw.
 func TestHABackupStateMachine(t *testing.T) {
 	base, d, q := backupRecoveryFixture(t)
-	limit, opts := lifecycle.Profile(t, 40, 3, 6)
+	limit, opts := lifecycle.Profile(t, 64, 3, 6)
 	hegel.Test(t, func(t *hegel.T) {
 		must := func(err error) {
 			if err != nil {
@@ -53,6 +54,9 @@ func TestHABackupStateMachine(t *testing.T) {
 		steps := []string{"empty", "reserved", "fenced", "capturing", "partial", "complete", "streaming", "cleanup_pending", "cleared", "unfenced", "removed"}
 		cut := hegel.Draw(t, hegel.Integers(0, len(steps)-1))
 		t.Event("ha-backup-cut/" + steps[cut])
+		retain := cut >= slices.Index(steps, "cleanup_pending") && hegel.Draw(t, hegel.Booleans())
+		refPath := filepath.Join(dir, haReferenceFile)
+		var ref *haReference
 		for _, step := range steps[:cut+1] {
 			switch step {
 			case "empty":
@@ -71,6 +75,15 @@ func TestHABackupStateMachine(t *testing.T) {
 			case "cleanup_pending", "cleared":
 				b.Cleared = step == "cleared"
 				must(b.markCleanup(path))
+				if retain && !b.Cleared {
+					// Setenv on hegel.T lasts until the outer Go test ends.
+					for _, key := range []string{"STATUS0", "STATUS1", "POOL_UUID"} {
+						defer t.Setenv(key, os.Getenv(key))
+					}
+					candidate := recoveryReference(t, &b, d)
+					ref = &candidate
+					must(atomicColdJSON(refPath, ref, 0600))
+				}
 				continue
 			case "unfenced":
 				must(os.Remove(fence))
@@ -92,7 +105,22 @@ func TestHABackupStateMachine(t *testing.T) {
 		}
 		// lvcreate may have completed before its UUID reached the journal.
 		unjournaled := steps[cut] == "capturing" && present == 1 || steps[cut] == "partial" && present == 3
-		setRecoveryLVs(t, present)
+		var saved []byte
+		hashes := []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}
+		if retain {
+			present = 3
+			if steps[cut] == "removed" && hegel.Draw(t, hegel.Booleans()) {
+				t.Event("ha-reference/confirmed")
+				ref.IndexHashes = hashes
+				must(atomicColdJSON(refPath, ref, 0600))
+			} else {
+				t.Event("ha-reference/candidate")
+			}
+			saved, err = os.ReadFile(refPath)
+			must(err)
+		} else {
+			setRecoveryLVs(t, present)
+		}
 		lock, err := lockHADir(ctx, dir)
 		must(err)
 		defer lock.Close()
@@ -108,7 +136,7 @@ func TestHABackupStateMachine(t *testing.T) {
 		}
 		blocked := stale || unjournaled || !reboot && b.Phase == "capturing" && pending
 		remaining := 0
-		if blocked {
+		if blocked || retain {
 			remaining = present
 		}
 		t.Event("ha-backup-lvs/" + strconv.Itoa(present) + "->" + strconv.Itoa(remaining))
@@ -130,6 +158,25 @@ func TestHABackupStateMachine(t *testing.T) {
 				t.Fatal("recovered live guest without thaw")
 			}
 			checkRecoveryRemovals(t, present&^remaining)
+			mapped := remaining
+			if retain {
+				mapped = 0 // inactive reference LVs
+				data, err := os.ReadFile(refPath)
+				must(err)
+				if !slices.Equal(saved, data) {
+					t.Fatal("recovery changed reference receipt")
+				}
+				if !stale {
+					got, err := s.readHAReference(dir, r)
+					must(err)
+					next := b.HALiveBackup
+					next.JobID, next.ManifestID = uuid.NewString(), uuid.NewString()
+					next.Delta = &HADeltaRequest{Parent: b.ManifestID, IndexHashes: hashes}
+					if next.matchesParent(got) != (ref.IndexHashes != nil) {
+						t.Fatal("wrong parent eligibility after recovery")
+					}
+				}
+			}
 			disk := haCaptureDisk{origin: blockClaim{Target: target}, receipt: &b.Origins[0]}
 			volumes, inventoryErr := disk.inventory(ctx)
 			must(inventoryErr)
@@ -144,7 +191,7 @@ func TestHABackupStateMachine(t *testing.T) {
 			}
 			report, mapErr := haMapperReport(ctx)
 			must(mapErr)
-			if report != os.Getenv("MAPS"+strconv.Itoa(remaining)) {
+			if report != os.Getenv("MAPS"+strconv.Itoa(mapped)) {
 				t.Fatal("wrong HA recovery mapper set", report)
 			}
 			if !blocked {

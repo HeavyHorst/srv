@@ -24,14 +24,18 @@ run() {
 check_result() {
   case "$2" in
     'reverse precopy') grep -q '^PASS ha-thin-reference a ' "$1" || return 1 ;;
-    ha-live-policy-directory) grep -q '^PASS ha-thin-reference b ' "$1" || return 1 ;;
+    ha-live-policy-directory)
+      grep -q '^PASS ha-thin-reference b ' "$1" &&
+        grep -q '^PASS ha-rollback-restore directory ' "$1" || return 1 ;;
   esac
   if [[ $2 == handoffs ]]; then
     grep -Fxq 'PASS ha-bench smoke 4' "$1"
   elif [[ $suite == ha-cluster ]]; then
     grep -Fxq "PASS ha-cluster $2" "$1"
   else
+    grep -q "^PASS ha-manual-delta-restore $SRV_HA_RESTORE " "$1" || return 1
     if [[ $marker == ha-live-policy ]]; then
+      [[ $(grep -c "^PASS ha-parent-gc $SRV_HA_RESTORE " "$1") == 2 ]] || return 1
       grep -q "^PASS ha-delta-restore $SRV_HA_RESTORE " "$1" || return 1
     fi
     grep -q "^PASS ha-live-restore $SRV_HA_RESTORE " "$1" &&

@@ -134,13 +134,68 @@ func TestHAWindowNegotiation(t *testing.T) {
 
 func TestHADeltaParentAgeAtCut(t *testing.T) {
 	at := time.Unix(1800000000, 0).UTC()
-	q := HADeltaRequest{Parent: uuid.NewString(), FullReadAt: []int64{at.Unix(), at.Add(-168 * time.Hour).Unix()}}
-	if q.fresh(at) || q.fresh(at.Add(time.Second)) {
-		t.Fatal("expired disk allowed inheritance")
+	q := HADeltaRequest{Parent: uuid.NewString(), FullReadAt: []int64{at.Unix(), at.Add(-time.Hour).Unix()}}
+	for _, offset := range []time.Duration{-time.Nanosecond, 0, time.Nanosecond} {
+		if q.fresh(at.Add(offset)) != (offset >= 0) {
+			t.Fatal("incorrect future full-read boundary", offset)
+		}
+		if q.fresh(at.Add(167*time.Hour+offset)) != (offset < 0) {
+			t.Fatal("incorrect oldest disk expiry", offset)
+		}
 	}
-	q.FullReadAt[1]++
-	if !q.fresh(at) || q.fresh(at.Add(-time.Second)) {
-		t.Fatal("incorrect age bound or future full read")
+}
+
+func TestHACaptureDeadlines(t *testing.T) {
+	for _, offset := range []time.Duration{-time.Nanosecond, 0, time.Nanosecond} {
+		t.Run(offset.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				lock, err := lockHADir(t.Context(), dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lock.Close()
+				var s Server
+				b := haBackupIntent{guard: &haDRBD{dir: dir}, Started: time.Now().UTC()}
+				limit := b.Started.Add(12 * time.Second)
+				time.Sleep(haCutWindow + offset)
+				lost := errors.New("lost freeze reply")
+				err = captureSet(t.Context(), &b, nil, &haCut{}, func(step, reply string) error {
+					if step != "freeze" || offset >= 0 {
+						t.Fatal("freeze authorized at or after deadline")
+					}
+					return lost
+				}, limit, nil)
+				if err == nil || errors.Is(err, lost) != (offset < 0) {
+					t.Fatal("wrong freeze cutoff", err)
+				}
+				journal := filepath.Join(dir, "backup-v1.json")
+				check := func(phase string) {
+					t.Helper()
+					var obs HAReceipt
+					if s.backupBlocked(dir, &obs) != (offset >= 0) || obs.BackupPhase != phase {
+						t.Fatal("wrong locked journal cutoff", phase)
+					}
+				}
+				check("capturing")
+				stream, stop, err := b.startHAStream(t.Context(), journal, haCut{Captured: time.Now().UTC()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer stop()
+				time.Sleep(30*time.Minute + offset)
+				synctest.Wait()
+				if errors.Is(stream.Err(), context.DeadlineExceeded) != (offset >= 0) || offset < 0 && stream.Err() != nil {
+					t.Fatal("wrong stream cutoff", stream.Err())
+				}
+				check("streaming")
+				if err := b.markCleanup(journal); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Minute + offset)
+				check("cleanup_pending")
+			})
+		})
 	}
 }
 

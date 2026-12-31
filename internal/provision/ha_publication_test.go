@@ -1,6 +1,7 @@
 package provision
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 	"srv/internal/model"
 	"srv/internal/offsite"
 )
@@ -41,6 +43,61 @@ func haPublicationStore(t testing.TB, cfg offsite.Config) (*offsite.Store, offsi
 		t.Fatal(err)
 	}
 	return s, cfg, stores
+}
+
+func TestHAPublicationSlotContention(t *testing.T) {
+	ctx := t.Context()
+	first, cfg, _ := haPublicationStore(t, offsite.Config{})
+	second, err := offsite.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := offsite.CreateOptions{SeriesID: uuid.NewString(), Slot: 42, PolicyHash: "daily", Incremental: true}
+	meta := json.RawMessage(fmt.Sprintf(`{"instance":{"id":%q,"name":"vm","rootfs_size_bytes":512}}`, opts.SeriesID))
+	captures := 0
+	capture := func(_ offsite.Info, _ offsite.SaveDisk, w *offsite.DeltaWriter) (json.RawMessage, error) {
+		captures++
+		if captures != 1 {
+			t.Fatal("competing slot started another capture")
+		}
+		if err := w.Begin("rootfs", 512, false); err != nil {
+			return nil, err
+		}
+		return meta, w.Write("rootfs", 0, 512, bytes.NewReader(make([]byte, 512)))
+	}
+	contend := func(policy string) (offsite.Info, error) {
+		other := opts
+		other.PolicyHash = policy
+		other.Live = &offsite.LivePublication{CapturedAt: time.Now, BeforePublish: func(context.Context, offsite.Info) error {
+			return errors.New("competing slot reached publication")
+		}}
+		return second.CreateHASeries(ctx, "vm", cfg.StoreID, other, capture)
+	}
+	var pending offsite.Info
+	cut := time.Now().UTC()
+	opts.Live = &offsite.LivePublication{CapturedAt: func() time.Time { return cut }, BeforePublish: func(_ context.Context, i offsite.Info) error {
+		// The first writer cannot reach PUT until both contenders return.
+		pending = i
+		for _, policy := range []string{opts.PolicyHash, "changed"} {
+			if got, err := contend(policy); !errors.Is(err, unix.EWOULDBLOCK) || got.ID != "" {
+				t.Fatal("contender did not observe store lock", policy, got, err)
+			}
+		}
+		return nil
+	}}
+	want, err := first.CreateHASeries(ctx, "vm", cfg.StoreID, opts, capture)
+	if err != nil || want.ID == "" || want != pending {
+		t.Fatal("first publication", want, pending, err)
+	}
+	if got, err := contend(opts.PolicyHash); err != nil || got != want {
+		t.Fatal("same policy did not replay winner", got, err)
+	}
+	if got, err := contend("changed"); !errors.Is(err, offsite.ErrSlotConflict) || got.ID != "" {
+		t.Fatal("different policy did not conflict", got, err)
+	}
+	if all, err := second.List(ctx, ""); err != nil || len(all) != 1 || all[0] != want || captures != 1 {
+		t.Fatal("unexpected slot history", all, captures, err)
+	}
 }
 
 func TestRecoverHAPublications(t *testing.T) {

@@ -1613,7 +1613,7 @@ Protocol C mit lokalen LVs unter identischer Datenbanklast vergleichen. Auf beid
 
 ### 6.13. Phase 6.4: HA-Backups mit begrenztem Lesefenster
 
-**6.4.1 bis 6.4.5 umgesetzt, 6.4.6 geplant.** Thin liest bei einer passenden lokalen Referenz nur geänderte Prüfblöcke. Nach einem Besitzerwechsel und auf Thick muss ein Vollscan ins Lesefenster passen. Jede veröffentlichte Generation bleibt ohne Quellhost, lokale Snapshots oder ältere Manifeste wiederherstellbar.
+**6.4.1 bis 6.4.6 im Labor umgesetzt. Die Hardwareabnahme steht aus.** Thin liest bei einer passenden lokalen Referenz nur geänderte Prüfblöcke. Nach einem Besitzerwechsel und auf Thick muss ein Vollscan ins Lesefenster passen. Jede veröffentlichte Generation bleibt ohne Quellhost, lokale Snapshots oder ältere Manifeste wiederherstellbar.
 
 Die Änderung betrifft manuelle und geplante Live-Offsite-Backups auf dem gesunden Primary. Der bestehende `--ha-v1`-Hook, die SSH-Befehle, Verzeichnis, SSH und S3 bleiben erhalten. Gestoppte HA-VMs verwenden weiterhin den vollständigen DRBD-Lesepfad. Die private Rückkopie von `ha disable`, normale VM-Backups und die DRBD-Topologie ändern sich nicht. Weder ein Backup noch eine Referenz erteilt ein Startrecht.
 
@@ -1723,7 +1723,27 @@ Der Dienst hält die VM-Sperre vor der Store-Sperre. Keine erneute VM-Sperre im 
 
 #### 6.4.6: Messreihe und Freigabekriterien
 
-Die vorhandenen `ha-restore`- und `ha-cluster`-Fälle erweitern. Nicht jede Last mit jedem Ausfall kombinieren. Pro Messpaar denselben unveränderlichen Ausgangsstand und dieselbe Schreibfolge für Vollscan und Delta verwenden. Fehlversuche mitprotokollieren.
+Der [Labortest](../reference/testing.md) trennt die Lastmessung von den Ausfalltests in `ha-restore` und `ha-cluster`. Zwei lokale Stores lesen denselben unveränderlichen Thin-Schnitt. Der Kontrolllauf liest zuerst alle Disks und prüft den Restore. Erst danach startet die inkrementelle Sicherung. Die Zeiten stammen aus dem jeweiligen `PILOT`-Lauf für alle drei Disks, ohne Restore. Sie vergleichen keine kalten Caches und messen keine Gastunterbrechung.
+
+| Änderung am 8-GiB-Archiv | Archiv gelesen (Thin, inkrementeller Store) | Neue Archiv-Chunks in Byte | Vollscan / inkrementeller Store in s |
+| --- | ---: | ---: | ---: |
+| Erstaufnahme | 8 GiB | 132 | 50,87 / 32,40 |
+| Keine | 0 | 0 | 49,77 / 0,99 |
+| 4 MiB ausgerichtet | 4 MiB | 4.194.452 | 87,65 / 0,85 |
+| 1 MiB Discard | 4 MiB | 0 | 57,63 / 0,94 |
+| 256 MiB | 256 MiB | 268.444.928 | 50,06 / 3,60 |
+| 8 × 4 KiB verteilt | 32 MiB | 34.048 | 46,88 / 1,07 |
+| Komplett überschrieben | 8 GiB | 8.590.237.696 | 136,25 / 103,11 |
+
+Die laufende VM verursachte bei jedem Folgelauf zusätzlich 24 MiB Root- und 12 MiB DB-Lesezugriffe. Beide Stores legten pro Schnitt gleich viele neue Chunk-Bytes ab. Das Delta spart hier Quell-I/O. Der vollständige Kontrolllauf las drei Indizes (335.672 Byte), der Delta-Folgelauf neun (1.208.232 Byte). Beide schrieben jeweils drei Indizes (335.672 bzw. 402.744 Byte). Die drei Mapping-Vergleiche dauerten zusammen 446 bis 686 ms. Bei unverändertem Archiv zählte das Thin-Metadatengerät während des Deltas 143.360 gelesene und 110.592 geschriebene Byte einschließlich Gastaktivität. Die sieben Thin-Schnitte ergaben 42 bytegenaue Diskvergleiche und sieben Restore-Boots. Das Freeze-Fenster lag im Median bei 758 ms, das Maximum bei 1.131 ms.
+
+Thick las siebenmal das ganze Archiv. Die Vollscans dauerten 47,69 bis 99,29 s, das Freeze-Fenster im Median 521 ms und maximal 724 ms. Weitere 21 Diskvergleiche und sieben Restore-Boots bestanden. Über die gesamte Lastreihe lagen zwischen zwei bestätigten Transaktionen zeitweise bis zu 4,13 s auf Thin und 6,46 s auf Thick. Die Freeze-Dauer allein beschreibt die Gastlatenz unter Last also nicht vollständig.
+
+Im Firecracker-Cluster entfernte die Aufbewahrungsregel zwei geplante Vorgänger. Je Vorgänger fehlten nach der Bereinigung alle drei privaten Indizes und sechs exklusive Chunks. Der isolierte Restore bis zur SQL-Prüfung dauerte für den manuellen und den geplanten Delta-Nachfolger im Verzeichnis 12,33 und 12,06 s, über SSH 12,56 und 11,92 s, über S3 11,87 und 12,08 s. Rein manuelle Sicherungen bleiben vor automatischem Ablauf geschützt.
+
+Im ersten Verzeichnislauf öffnete `lvs` während des Referenzabbaus ein DRBD-Gerät. Der Runner brach ab, der nächste Versuch las die vollständige Basis. Mit auf das Host-PV begrenztem LVM-Scan gelangen die Deltas. Der Lesebegrenzer auf B belastete beim ersten Vollscan genau 120 MiB bei 8 MiB/s. Die letzte Disk endete 15,66 s nach dem Schnitt. Das manuelle Delta las 24 MiB, davon null Archivbytes. Die zehn bestätigten Freeze-Fenster im Verzeichnislauf lagen zwischen 1,11 und 1,62 s.
+
+Die Läufe mit 100 GiB und 1 TiB stehen bis zur Hardwareabnahme aus. Sie verwenden ein größeres RAW-Journal und längere Schreibintervalle. Für den Vergleich zählen die folgenden Kriterien:
 
 | Nachweis | Fälle und Erfolgskriterium |
 | --- | --- |

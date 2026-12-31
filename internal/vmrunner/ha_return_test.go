@@ -58,6 +58,23 @@ func TestHAReturnDeadline(t *testing.T) {
 	}
 }
 
+func TestHAReturnDeadlineBoundary(t *testing.T) {
+	// At 1 MiB/s the two full passes fit just below 900 MiB. A delta
+	// needs an additional index scan even when no writes are necessary.
+	b := transfer.Budget{Rates: map[string][4]int64{"": {1 << 20}}}
+	for _, tc := range []struct {
+		delta bool
+		limit int64
+	}{{false, 900 << 20}, {true, 600 << 20}} {
+		for _, offset := range []int64{-512, 0, 512} {
+			err := checkHAReturnDeadline(b, "fast", []int64{1 << 20, tc.limit - (1 << 20) + offset}, tc.delta)
+			if (err == nil) != (offset < 0) {
+				t.Fatalf("wrong return deadline: delta=%t offset=%d", tc.delta, offset)
+			}
+		}
+	}
+}
+
 func TestHAReturnDeadlineBeforeCapture(t *testing.T) {
 	s, q := preCopyFixture(t, 0, "disable")
 	q.Action = "precopy-reserve"

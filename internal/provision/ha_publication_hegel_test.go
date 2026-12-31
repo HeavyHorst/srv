@@ -3,6 +3,7 @@ package provision
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,7 +62,14 @@ func TestHAPublicationStateMachine(t *testing.T) {
 		confirmations := 0
 		opts.Live = &offsite.LivePublication{
 			CapturedAt: func() time.Time { return at },
-			Confirmed:  func(time.Time, map[string]string) { confirmations++ },
+			Confirmed: func(_ time.Time, hashes map[string]string) {
+				confirmations++
+				index, err := os.ReadFile(filepath.Join(cfg.Directory, "indexes", recorded.ID, "rootfs.caibx"))
+				must(err)
+				if len(hashes) != 1 || hashes["rootfs"] != fmt.Sprintf("%x", sha256.Sum256(index)) {
+					t.Fatal("confirmation does not match published disk index")
+				}
+			},
 			Record: func(i offsite.Info, digest string) error {
 				if cut == "before-record" {
 					return interrupted
@@ -125,7 +133,7 @@ func TestHAPublicationStateMachine(t *testing.T) {
 			}
 			must(writer.Close())
 		}
-		if cut == "before-unlink" && hegel.Draw(t, hegel.Booleans()) {
+		if cut == "before-unlink" {
 			// Still valid JSON with identical metadata, but not the bytes sent.
 			key := filepath.Join(cfg.Directory, "manifests", recorded.ID+".json")
 			original, err := os.ReadFile(key)
@@ -137,6 +145,20 @@ func TestHAPublicationStateMachine(t *testing.T) {
 				}
 			}
 			must(os.WriteFile(key, original, 0600))
+			// An intact child index can still point at a lost parent chunk.
+			chunks, err := filepath.Glob(filepath.Join(cfg.Directory, "chunks", "*", "*"))
+			must(err)
+			if len(chunks) != 1 {
+				t.Fatal("expected one shared chunk", chunks)
+			}
+			t.Event("ha-publication-missing-chunk")
+			must(os.Rename(chunks[0], chunks[0]+".lost"))
+			for range 2 {
+				if p.RecoverHAPublications(ctx, stores) == nil || !pending() {
+					t.Fatal("resolved HA publication with missing chunk")
+				}
+			}
+			must(os.Rename(chunks[0]+".lost", chunks[0]))
 		}
 		for range hegel.Draw(t, hegel.Integers(2, limit)) {
 			must(p.RecoverHAPublications(ctx, stores))

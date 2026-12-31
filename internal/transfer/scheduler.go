@@ -29,6 +29,15 @@ type lease struct {
 	priority Priority
 	until    time.Time
 }
+
+type readProbeKey struct{}
+
+// ProbeReadCharges counts actual host bucket debits for one serial HA stream.
+// Read the counter only after successful grants have returned.
+func ProbeReadCharges(ctx context.Context, charged *int64) context.Context {
+	return context.WithValue(ctx, readProbeKey{}, charged)
+}
+
 type pending struct {
 	Request
 	since  time.Time
@@ -212,7 +221,12 @@ func (s *Scheduler) dispatch() {
 			return false
 		}
 		if host != nil {
-			host.AllowN(now, p.Bytes)
+			debited := host.AllowN(now, p.Bytes)
+			if QEMUHAProbe && debited && p.Direction == Read {
+				if charged, ok := p.ctx.Value(readProbeKey{}).(*int64); ok {
+					*charged += int64(p.Bytes)
+				}
+			}
 		}
 		if p.group != nil {
 			p.group.AllowN(now, p.Bytes)

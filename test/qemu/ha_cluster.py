@@ -1150,10 +1150,22 @@ def run(base, guest, args, archive, *, bench=None):
 
         disable = 'ha disable alpha --pool local --generation 1'
 
+        def precopy_request(host, cmd):
+            # A scheduled backup can acquire the VM lock just after start.
+            # Retry only this pre-admission refusal, with the same request ID.
+            deadline = time.monotonic() + 45
+            while True:
+                try:
+                    return query(host, cmd)
+                except RuntimeError as exc:
+                    if exc.args != (('Process exited with status 1', 'instance_busy\n'),) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(1)
+
         def reserve_precopy(cmd, *, options='', host='a', generation=1):
             job = str(uuid4())
             prepare = f'{cmd} --pre-copy{options} --request-id {job}'
-            receipt = query(host, prepare)
+            receipt = precopy_request(host, prepare)
             require(receipt['operation_id'] == job and receipt['phase'] == 'running' and
                     receipt['action'] == 'precopy-' + cmd.split()[1] and receipt['generation'] == generation and
                     receipt['instance_id'] == identities['alpha'][0] and
@@ -1381,15 +1393,7 @@ def run(base, guest, args, archive, *, bench=None):
             abort = f'ha abort {job} --round {current} --request-id {uuid4()}'
             aborted = query('a', abort)
             require(aborted['operation_id'] == job and aborted['phase'] == 'aborted', aborted)
-            # A busy VM rejects the replay before consulting the receipt.
-            try:
-                replay = query('a', abort)
-            except RuntimeError as exc:
-                if exc.args != (('Process exited with status 1', 'instance_busy\n'),):
-                    raise
-                time.sleep(1)
-                replay = query('a', abort)
-            require(replay == aborted, aborted)
+            require(precopy_request('a', abort) == aborted, aborted)
             if enable:
                 require(query('a', 'ha status alpha')['phase'] == 'unbound', aborted)
                 report = query('a', 'ha status')
@@ -1715,6 +1719,28 @@ def run(base, guest, args, archive, *, bench=None):
                         int(thin_id) == ref['Disks'][i]['ThinID'] > 0 and
                         sorted(tags.split(',')) == sorted([tag, f'srv.backup-{job}-{i}']), (origin, lvs))
 
+        def manual_delta(parent, markers, pid):
+            before = manifests('b')
+            require(next(iter(before), None) == parent, before)  # newest is the only offered parent
+            probes = stream_marker('b', 'before', markers)
+            action('b', 'ha-hash-cut')
+            action('b', 'ha-arm-delta ' + resources['alpha'])
+            saved = backup_id(ssh('b', probe))
+            changed = stream_marker('b', 'delta', probes)
+            require(stream_marker('b', 'after') == changed, 'guest lost writes during manual delta')
+            check_live_cut('b', saved, 2, pid)
+            require(inspect('b', 'alpha', 'ready')['firecracker_pid'] == pid, pid)
+            rows = manifests('b')
+            require(saved not in before and rows.keys() == before.keys() | {saved}, rows)
+            row = rows[saved]
+            require(not row.get('slot') and not row.get('policy_hash') and
+                    row['series_id'] == identities['alpha'][0] and 0 < row['source_bytes'] <= 96 << 20, row)
+            if live_policy:
+                check_live_trace('b', saved, True)
+            cut = disks('b', 'cut')
+            require(cut['archive'] == original['archive'], cut)
+            return saved, cut, probes
+
         def live_backup(host, generation):
             vm = inspect(host, 'alpha', 'ready')
             action(host, 'ha-live-before ' + vm['guest_ip'].split('/')[0])
@@ -1786,6 +1812,10 @@ def run(base, guest, args, archive, *, bench=None):
                 ssh(host, 'delete livecopy')
                 clean(saved)
             require(stream_marker(host, 'after') == changed, 'original lost post-thaw writes')
+            if transport:
+                delta = manual_delta(saved, changed, vm['firecracker_pid'])
+                require(all(delta[1][key] != cut[key] for key in ('root', 'db')), delta)
+                rows = manifests(host)
             if transport == 'ssh':
                 # Both commands must finish while the relay is still withholding
                 # the first chunk, not because its 30s watchdog closed the pipe.
@@ -1811,6 +1841,8 @@ def run(base, guest, args, archive, *, bench=None):
                 owned(host, 'alpha', generation)
                 require(manifests(host) == rows, 'stop published a partial backup')
             action(host, 'disk-only-store ' + store_id)
+            if transport:
+                return saved, cut, probes, delta
             return saved, cut, probes
 
         def bind_live_policy(host):
@@ -1828,6 +1860,8 @@ def run(base, guest, args, archive, *, bench=None):
             if not replace:
                 ssh(host, 'start alpha')
                 proof(host, 'alpha')
+                if live_policy and host == 'b' and hooks == 1:
+                    stream_marker(host, 'before')  # seed unique chunks on both writable Thin disks
             pid = inspect(host, 'alpha', 'ready')['firecracker_pid']
             if advance:
                 restart(host, slot, *hosts)
@@ -1846,6 +1880,9 @@ def run(base, guest, args, archive, *, bench=None):
                 trace = [line for line in lines if line.startswith('HA-') and f' {result} ' in line]
                 for event in ('HA-THAW', 'HA-WINDOW', 'HA-CLEANUP', 'HA-RELEASED', 'HA-PUBLISHED'):
                     require(sum(line.startswith(event+' ') for line in trace) == 1, (event, trace))
+                thaw = next(line for line in trace if line.startswith('HA-THAW '))
+                frozen = re.fullmatch(rf'HA-THAW {result} frozen_us=(\d+)', thaw)
+                require(frozen and 0 < int(frozen[1]) < 12_000_000, thaw)  # runner haCutWindow
                 # The returning owner reuses its own confirmed full scan after
                 # restart. Neither a replay nor the switch trains the other host.
                 window = next(line for line in trace if line.startswith('HA-WINDOW '))
@@ -1865,10 +1902,13 @@ def run(base, guest, args, archive, *, bench=None):
                 mode = 'delta' if replace else 'base' if host == 'b' and not full else 'full'
                 transferred = {}
                 for line in reads:
-                    disk = re.search(r' (\d+) logical=(\d+) read=(\d+) sent=\3 ', line)
+                    disk = re.search(r' (\d+) logical=(\d+) read=(\d+) sent=\3 charged=(\d+) ', line)
                     require(disk and line.endswith(' mode=' + mode), line)
-                    i, size, count = map(int, disk.groups())
+                    i, size, count, charged = map(int, disk.groups())
                     require(i not in transferred and size == (80, 24, 16)[i] << 20 and count <= size, line)
+                    if host == 'b':
+                        # At 8 MiB/s the 25 ms quota cannot fit two 128 KiB reads.
+                        require(charged == count, line)
                     transferred[i] = count
                 uploaded = {}
                 for line in chunks:
@@ -1889,6 +1929,11 @@ def run(base, guest, args, archive, *, bench=None):
                         sum(uploaded.values()) == stored == row['uploaded_bytes'], (trace, row))
                 if not replace:
                     require(micros >= 1000000, published)
+                    if host == 'b':
+                        # At 8 MiB/s even a 1 MiB burst needs >14 s to read 120 MiB.
+                        # Check the last read, not publication or restore latency.
+                        last = int(re.search(r'since_cut_us=(\d+)', reads[-1])[1])
+                        require(last >= 14_000_000 and last <= micros, trace)
                     previous_scan[host] = sent, micros
                 print(*trace, sep='\n', flush=True)
 
@@ -1961,6 +2006,26 @@ def run(base, guest, args, archive, *, bench=None):
                 action('restore', 'disk-only-store ' + store_id)
                 after_restart('restore', 'list')
 
+            def objects(host):
+                node = nodes[host]
+                node.advance('ha-objects')
+                keys = set()
+                while (line := node.until('HA-OBJECT ')) != 'HA-OBJECT end':
+                    keys.add(line.removeprefix('HA-OBJECT '))
+                node.until('DONE ha-objects')
+                require(any(key.startswith('chunks/') for key in keys), 'missing physical chunks')
+                return keys
+
+            def vacuum(retained):
+                # Initialized stores protect all manifests, even slotless manual
+                # ones. Policy maintenance has already swept expired parents.
+                cmd = 'backup vacuum --store shared --keep-days 7 --wait'
+                report = query('restore', cmd)['report']
+                require(not report['dry_run'] and not report['expired'], report)
+                require(set(manifests('restore')) == retained, retained)
+                dry = query('restore', cmd + ' --dry-run')['report']
+                require(dry == dict(dry_run=True, expired=[], chunks=0, indexes=0), dry)
+
             def restore_live(live_id, live_disks, live_acks, live_probes=None, *, name='livecopy'):
                 ssh('restore', f'backup restore-test {live_id} --store shared --wait')
                 ledgers[name] = live_acks
@@ -1978,7 +2043,7 @@ def run(base, guest, args, archive, *, bench=None):
                 ssh('restore', f'start {name}')
                 proof('restore', name)
                 require(macs['alpha'] != macs[name], macs)
-                kind = {'deltacopy': 'delta', 'fullcopy': 'rollback'}.get(name, 'live')
+                kind = {'deltacopy': 'delta', 'fullcopy': 'rollback', 'manualcopy': 'manual-delta'}.get(name, 'live')
                 print(f'PASS ha-{kind}-restore {transport} restore-to-sql={time.monotonic()-started:.3f}s', flush=True)
 
             # Rotate root placement. Swap the attached and detached data pools.
@@ -2019,15 +2084,25 @@ def run(base, guest, args, archive, *, bench=None):
                 action('b', 'ha-policy-hooks 0')
                 if transport == 'directory':
                     thin_reference('b')
+                initial = objects('b')
                 thin_base = live_slot('b', slot + 3600, advance=True)
+                parent_objects = {thin_base: objects('b') - initial}
                 pid = inspect('b', 'alpha', 'ready')['firecracker_pid']
                 action('b', 'ha-ref-crash ' + resource)
                 require(inspect('b', 'alpha', 'ready')['firecracker_pid'] == pid, pid)
-                delta_probes = stream_marker('b', 'before')
+                # Only scheduled parents can expire. Exercise both a manual
+                # successor and a scheduled one with their own such parent.
+                manual, manual_cut, manual_probes = manual_delta(thin_base, stream_marker('b', 'after'), pid)
+                action('b', 'ha-policy-hooks 2')
+                initial = objects('b')
+                slot += 3600
+                policy_parent = live_slot('b', slot + 3600, hooks=3, advance=True, replace=True)
+                parent_objects[policy_parent] = objects('b') - initial
+                delta_probes = stream_marker('b', 'before', stream_marker('b', 'after'))
                 delta_acks = ledgers['alpha'].copy()
                 action('b', 'ha-hash-cut')
                 action('b', 'ha-arm-delta ' + resource)
-                replacement = live_slot('b', slot + 7200, hooks=2, advance=True, replace=True)
+                replacement = live_slot('b', slot + 7200, hooks=4, advance=True, replace=True)
                 require(inspect('b', 'alpha', 'ready')['firecracker_pid'] == pid, pid)
                 changed = stream_marker('b', 'delta', delta_probes)
                 require(stream_marker('b', 'after') == changed, 'guest lost writes during delta')
@@ -2049,7 +2124,7 @@ def run(base, guest, args, archive, *, bench=None):
                         action('b', 'ha-full-read')
                         restart('b')
                         require(scheduled('b', slot + 7200) == replacement and reference() == ref, ref)
-                        action('b', 'ha-policy-hooks 2')
+                        action('b', 'ha-policy-hooks 4')
                         action('b', 'ha-hash-full')
                         slot += 3600
                         restart('b', slot + 7200, *hosts)
@@ -2077,20 +2152,21 @@ def run(base, guest, args, archive, *, bench=None):
                         require(scheduled('b', slot + 7200) == pending and reference() == ref, ref)
                         require(manifests('b')[pending]['source_bytes'] < 120 << 20, pending)
                         extra.add(pending)
-                    action('b', 'ha-policy-hooks 3')
+                    action('b', 'ha-policy-hooks 5')
                     require(inspect('b', 'alpha', 'ready')['firecracker_pid'] == pid, pid)
                     slot += 3600
                     restart('b', slot + 7200, *hosts)
                     fresh = scheduled('b', slot + 7200)
                     check_live_trace('b', fresh, False)
                     require(manifests('b')[fresh]['source_bytes'] == 120 << 20, fresh)
-                    action('b', 'ha-policy-hooks 4')
+                    action('b', 'ha-policy-hooks 6')
                     check_live_cut('b', fresh, 2, pid)
                     extra.add(fresh)
                 ssh('b', 'stop alpha')
                 action('b', 'ha-ref-restart ' + resource)
                 if transport == 'directory':
-                    require(full_reads[replacement] == full_reads[thin_base], full_reads)
+                    require(full_reads[replacement] == full_reads[policy_parent] ==
+                            full_reads[manual] == full_reads[thin_base], full_reads)
                     acquire = reference_bindings[fresh]
                     reference_request(nodes['b'], 'apply', acquire, 200)
                     invalid = dict(acquire, action='rejoin-isolate', operation_id=str(uuid4()),
@@ -2116,7 +2192,7 @@ def run(base, guest, args, archive, *, bench=None):
                 # loss. Takeover must not depend on reaching B for cleanup.
                 change('a', 'alpha', 'switch alpha --to b --generation 3', 4)
                 slot += 7200
-                second = live_slot('b', slot + 3600, hooks=3 + len(extra), advance=True)
+                second = live_slot('b', slot + 3600, hooks=5 + len(extra), advance=True)
                 ssh('b', 'stop alpha')
                 lose_owner('b', 'a', 'alpha', 4)
                 restart('a')
@@ -2130,8 +2206,8 @@ def run(base, guest, args, archive, *, bench=None):
                 restart('a', slot + 7200, 'a', 'witness')
                 wait_log('a', 'msg="scheduled backup deferred" instance=alpha reason="runner cannot confirm synchronized live HA owner')
                 action('a', 'ha-policy-hooks 1')
-                covered = {first, thin_base, replacement, second} | extra
-                require(len(covered) == 4 + len(extra) and set(manifests('a')) == covered, covered)
+                covered = {first, thin_base, manual, policy_parent, replacement, second} | extra
+                require(len(covered) == 6 + len(extra) and set(manifests('a')) == covered, covered)
                 ssh('a', 'stop alpha')
 
                 # Boot B in maintenance with both DRBD paths blocked. Only
@@ -2168,20 +2244,20 @@ def run(base, guest, args, archive, *, bench=None):
                 cut = disks('a', 'cut')
                 require(cut['archive'] == original['archive'], (cut, original))
                 rows = manifests('a')
-                require(set(rows) == covered | {third} and len(rows) == 5 + len(extra), rows)
-                require(len({r['policy_hash'] for r in rows.values()}) == 1, rows)
+                require(set(rows) == covered | {third} and len(rows) == 7 + len(extra), rows)
+                require(len({r['policy_hash'] for key, r in rows.items() if key != manual}) == 1, rows)
                 require(0 < rows[replacement]['source_bytes'] <= 96 << 20, rows[replacement])
                 for saved in (first, thin_base, second, third):
                     require(rows[saved]['source_bytes'] == 120 << 20, rows[saved])
                 # Only policy maintenance can expire managed manifests. Test
-                # both expiring cuts before placing the 30-day cutoff halfway
-                # between the Thin parent and its delta.
-                for saved in (first, thin_base):
+                # all expiring cuts before placing the 30-day cutoff halfway
+                # between the last scheduled parent and its delta.
+                for saved in (first, thin_base, policy_parent):
                     ssh('a', f'backup restore-test {saved} --store shared --wait')
                 ssh('a', f'backup restore {replacement} recovered --storage btrfs --store shared --wait')
                 actual = disks('a', 'recovered')
                 require(actual == delta_cut, (actual, delta_cut))
-                last = rows[thin_base]['slot'] + 30 * 86400
+                last = rows[policy_parent]['slot'] + 30 * 86400
                 pid = inspect('a', 'alpha', 'ready')['firecracker_pid']
                 restart('a', last + 1800, *hosts)
                 latest = scheduled('a', last, drill_due=True)
@@ -2189,17 +2265,24 @@ def run(base, guest, args, archive, *, bench=None):
                 check_live_trace('a', latest, False)
                 action('a', 'ha-policy-hooks 3')
                 check_live_cut('a', latest, 5, pid)
-                retained = {replacement, second, third, latest} | extra
+                retained = {manual, replacement, second, third, latest} | extra
                 require(set(manifests('a')) == retained, retained)
                 action('a', 'stop-scheduler')
                 isolated_import(last + 1800)
-                ssh('restore', 'backup vacuum --store shared --keep-days 7 --wait')
-                require(set(manifests('restore')) == retained, retained)
+                vacuum(retained)
+                remaining = objects('restore')
+                for parent, created in parent_objects.items():
+                    indexes = {key for key in created if key.startswith(f'indexes/{parent}/')}
+                    removed = {key for key in created - remaining if key.startswith('chunks/')}
+                    require(len(indexes) == 3 and not indexes & remaining and removed, (indexes, removed))
+                    print('PASS ha-parent-gc', transport, parent, 'exclusive-chunks', len(removed), flush=True)
                 for saved in (second, latest, *extra):
                     ssh('restore', f'backup restore-test {saved} --store shared --wait')
                 if transport == 'directory':
                     restore_live(full, full_cut, delta_acks.copy(), changed, name='fullcopy')
                     ssh('restore', 'stop fullcopy')
+                restore_live(manual, manual_cut, delta_acks.copy(), manual_probes, name='manualcopy')
+                ssh('restore', 'stop manualcopy')
                 restore_live(replacement, delta_cut, delta_acks, delta_probes, name='deltacopy')
                 ssh('restore', 'stop deltacopy')
                 restore_live(third, cut, ledgers['alpha'].copy())
@@ -2264,7 +2347,7 @@ def run(base, guest, args, archive, *, bench=None):
             require(not any(r['name'] == 'alpha' for r in query('a', 'backup schedule --dry-run')['instances']), first)
             error = ssh('a', 'backup create alpha --store shared --wait', fail=True)
             require('does not grant local ownership' in error, error)
-            live_id, live_disks, live_probes = write('b')
+            live_id, live_disks, live_probes, (manual, manual_cut, manual_probes) = write('b')
             live_acks = ledgers['alpha'].copy()
             if transport == 'directory':
                 # Preserve the real thin PV across a kernel loss. vgchange
@@ -2281,7 +2364,7 @@ def run(base, guest, args, archive, *, bench=None):
                 change('b', 'alpha', 'recover alpha --generation 2', 2)
                 owned('b', 'alpha', 2)
                 rows = query('b', 'backup list alpha --store shared')['backups']
-                require({r['id'] for r in rows} == {first, early, live_id}, rows)
+                require({r['id'] for r in rows} == {first, early, live_id, manual}, rows)
                 ssh('b', 'start alpha')
                 proof('b', 'alpha')
                 ssh('b', 'stop alpha')
@@ -2326,9 +2409,11 @@ def run(base, guest, args, archive, *, bench=None):
                 wait_log('store', 'S3-WRITER-DISCONNECTED')
 
             isolated_import(last, recover_s3=transport == 's3')
+            retained = {early, live_id, manual, saved}
+            if transport != 'directory':
+                retained.add(newest)
+            vacuum(retained)
             if transport == 's3':
-                rows = query('restore', 'backup list alpha --store shared')['backups']
-                require({row['id'] for row in rows} == {early, live_id, saved, newest}, rows)
                 ssh('restore', f'backup restore-test {newest} --store shared --wait')
             ssh('restore', f'backup restore-test {saved} --store shared --wait')
             restore_cmd = (f'backup restore {saved} recovered --storage {dest} --volume-storage db=thick '
@@ -2359,6 +2444,8 @@ def run(base, guest, args, archive, *, bench=None):
             ssh('restore', 'stop recovered')
             # The live cut predates the last failover. Boot it independently
             # and check SQL against its own ACKs, not the later scheduled set.
+            restore_live(manual, manual_cut, live_acks.copy(), manual_probes, name='manualcopy')
+            ssh('restore', 'stop manualcopy')
             restore_live(live_id, live_disks, live_acks, live_probes)
             return
 

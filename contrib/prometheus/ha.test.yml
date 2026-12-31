@@ -70,6 +70,12 @@ tests:
         values: '1 stale'
       - series: 'srv_ha_resources{job="srv-ha",instance="b",reason="backup_unknown"}'
         values: '1 stale'
+      - series: 'srv_ha_resources{job="srv-ha",instance="b",reason="backup_cleanup_pending"}'
+        values: '1 stale'
+      - series: 'srv_ha_resources{job="srv-ha",instance="b",reason="backup_full_scan_unusable_parent_index"}'
+        values: '1 stale'
+      - series: 'srv_ha_resources{job="srv-ha",instance="b",reason="backup_full_scan_no_parent"}'
+        values: '1 1'
       - series: 'srv_ha_pool_free_bytes{job="srv-ha",instance="a"}'
         values: '99 100'
       - series: 'srv_ha_pool_reserve_bytes{job="srv-ha",instance="a"}'
@@ -78,6 +84,10 @@ tests:
         values: '49 50'
       - series: 'srv_ha_backup_reserve_bytes{job="srv-ha",instance="b"}'
         values: '50 50'
+      - series: 'srv_ha_backup_max_age_seconds{job="srv-ha",instance="b"}'
+        values: '101 100 99'
+      - series: 'srv_ha_backup_age_limit_seconds{job="srv-ha",instance="b"}'
+        values: '100 100 100'
       - series: 'srv_ha_resources{job="srv-ha",instance="a",reason="data_missing"}'
         values: '1 0'
       - series: 'srv_ha_resources{job="srv-ha",instance="b",reason="io_suspended"}'
@@ -93,13 +103,18 @@ tests:
         eval_time: 0s
         exp_samples:
           - {labels: '{alertname="SrvHARecoveryRequired"}', value: 1}
-          - {labels: '{alertname="SrvHABackupAttention"}', value: 1}
+          - {labels: '{alertname="SrvHABackupAttention"}', value: 2}
+          - {labels: '{alertname="SrvHABackupFallback"}', value: 1}
           - {labels: '{alertname="SrvHAPoolReserve"}', value: 1}
           - {labels: '{alertname="SrvHABackupReserve"}', value: 1}
+          - {labels: '{alertname="SrvHABackupAge"}', value: 1}
           - {labels: '{alertname="SrvHARedundancyLost"}', value: 1}
           - {labels: '{alertname="SrvHAUnsafe"}', value: 1}
           - {labels: '{alertname="SrvHAObservationMissing"}', value: 1}
           - {labels: '{alertname="SrvHANoProgress"}', value: 1}
       - expr: 'ALERTS{alertstate="firing"}'
         eval_time: 30s
+        exp_samples: []
+      - expr: 'ALERTS{alertname="SrvHABackupAge"}'
+        eval_time: 60s
         exp_samples: []

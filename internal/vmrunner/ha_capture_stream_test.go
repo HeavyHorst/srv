@@ -384,6 +384,9 @@ func testHACaptureStream(t *testing.T, v2 bool) {
 				return err
 			})
 			wantOK := mode == "ok" || mode == "extended"
+			if !wantOK && err == nil {
+				t.Fatal("accepted HA stream:", mode)
+			}
 			if (err == nil) != wantOK || at.IsZero() != (err != nil) || err == nil && at != captured || consumed != (mode != "wrong-start" && mode != "extended-late") || ctx.Err() != nil {
 				t.Fatal(at, err, consumed, ctx.Err())
 			}

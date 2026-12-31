@@ -46,6 +46,7 @@ type haHealth struct {
 	BackupSeconds *int64         `json:"backup_seconds,omitempty"`
 	Reserve       *int64         `json:"backup_min_reserve_bytes,omitempty"`
 	Cleanup       bool           `json:"backup_cleanup_pending,omitempty"`
+	BackupAge     *int64         `json:"backup_age_seconds,omitempty"`
 	TestedAge     *int64         `json:"tested_backup_age_seconds,omitempty"`
 }
 
@@ -102,7 +103,8 @@ func (a *App) localHealth(op store.HAOperation, inv haObservation, now time.Time
 	if proof.BackupBlocked {
 		h.flag("backup_recovery")
 	}
-	h.BackupPhase, h.Cleanup = proof.BackupPhase, proof.BackupCleanup
+	h.BackupPhase = proof.BackupPhase
+	h.Cleanup = proof.BackupCleanup || proof.BackupPhase == "cleanup_pending"
 	if !proof.BackupStarted.IsZero() && !proof.BackupStarted.After(now) {
 		h.BackupSeconds = new(int64(now.Sub(proof.BackupStarted).Seconds()))
 	}
@@ -285,7 +287,8 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 	if paths, err := provision.HAPublicationJournals(a.cfg.StateDir()); err == nil {
 		publishing = provision.HAPublicationInstances(paths)
 		out.add("ha_publications_pending", "", len(paths))
-	} else {
+	}
+	if publishing == nil {
 		out.add("ha_resources", `reason="backup_journal_unavailable"`, 1)
 	}
 	inv := a.monitorInventory(ctx)
@@ -305,7 +308,7 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 	roles := make(map[string]int)
 	counts := make(map[string]int)
 	var stalled, waiting int64 = -1, -1
-	var longest, oldest, reserve int64 = -1, -1, -1
+	var longest, oldest, oldestTested, reserve int64 = -1, -1, -1, -1
 	phases := make(map[string]int)
 	for _, op := range ops {
 		if op.Step == "retired" && op.Phase == "completed" {
@@ -313,21 +316,26 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 		}
 		active[op.ResourceID] = true
 		h := a.localHealth(op, inv, now)
+		if publishing == nil {
+			h.BackupIssues = append(h.BackupIssues, "backup_journal_unavailable")
+		}
 		a.backupHealth(op, byID[op.InstanceID], &h, now, publishing[op.InstanceID])
 		for _, reason := range h.BackupIssues {
-			counts[reason]++
+			if reason != "backup_journal_unavailable" { // Already reported once per host.
+				counts[reason]++
+			}
+		}
+		if h.BackupAge != nil {
+			oldest = max(oldest, *h.BackupAge)
 		}
 		if h.TestedAge != nil {
-			oldest = max(oldest, *h.TestedAge)
+			oldestTested = max(oldestTested, *h.TestedAge)
 		}
 		if h.BackupSeconds != nil {
 			longest = max(longest, *h.BackupSeconds)
 		}
 		if h.Reserve != nil && (reserve < 0 || *h.Reserve < reserve) {
 			reserve = *h.Reserve
-		}
-		if h.Cleanup {
-			counts["backup_cleanup_pending"]++
 		}
 		switch h.BackupPhase {
 		case "reserved", "capturing", "streaming", "cleanup_pending", "publishing":
@@ -395,7 +403,10 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 		out.add("ha_backup_max_duration_seconds", "", longest)
 	}
 	if oldest >= 0 {
-		out.add("ha_tested_backup_max_age_seconds", "", oldest)
+		out.add("ha_backup_max_age_seconds", "", oldest)
+	}
+	if oldestTested >= 0 {
+		out.add("ha_tested_backup_max_age_seconds", "", oldestTested)
 	}
 	if reserve >= 0 {
 		out.add("ha_backup_min_reserve_bytes", "", reserve)

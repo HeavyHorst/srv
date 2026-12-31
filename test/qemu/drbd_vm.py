@@ -38,12 +38,14 @@ def prepare(args, base, root, libraries):
             (root / 'large').touch()
         if args.snapshot_load == 'delta':
             (root / 'load-mib').write_text('8')
+            if args.delta_gib:
+                (root / 'delta-gib').write_text(str(args.delta_gib))
         elif args.snapshot_load:
             subprocess.run(['go', 'build', '-o', root / 'snap-store', Path(__file__).with_name('drbd_snap_store.go')],
                            env={**os.environ, 'CGO_ENABLED': '0'}, check=True)
             (root / 'load-mib').write_text(str(8 if args.snapshot_load == 'smoke' else int(args.snapshot_load)*1024))
     subprocess.run(['mkfs.ext4', '-q', '-F', '-d', inner, root / 'runner.img', '16M'], check=True)
-    large_load = args.snapshot_load and args.snapshot_large
+    large_load = args.snapshot_load and (args.snapshot_large or args.delta_gib in (100, 1024))
     subprocess.run(['mkfs.ext4', '-q', '-F', '-d', inner, root / 'root.img', '256M' if large_load else '64M'], check=True)
     subprocess.run(['mkfs.ext4', '-q', '-F', root / 'data.img', '32M'], check=True)
     for node in ('a', 'b'):

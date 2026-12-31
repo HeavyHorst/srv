@@ -529,14 +529,18 @@ needs neither root nor KVM. QEMU has no external NIC.
   and kernel readahead. Uploads count new compressed chunks, excluding indexes
   and manifests. `read_us` spans the first through last snapshot read.
   `after_data_us` ends when the store returns. The driver estimates `last_ms`
-  from the serial markers and these durations. `commit_ms` measures time
-  since the cut. Both include the preceding full scan for delta, so use this
-  pair to compare bytes, not cold-cache throughput. Per-mode `ack_ms` covers
-  external transaction gaps overlapping the read window. The overall series
+  from the serial markers and these durations. `last_ms` and `commit_ms` start
+  at each mode's `CAPTURE`. Only `held_ms` starts at the cut and includes
+  the preceding full scan and restore for delta. Compare bytes, not cold-cache
+  throughput. Per-mode `ack_ms` covers external transaction gaps overlapping
+  the capture, including index reads and mapping comparisons. The overall series
   also includes verification, test writes and restore boots.
   Each delta restore must match the three guest-visible ranges byte for byte
-  and boot with the external sequence and token. This does not enable
-  incremental HA backups in srv.
+  and boot with the external sequence and token.
+
+  The 8 GiB lab run is required for HA delta release acceptance, separately from CI. Use `check delta8 drbd-vm --snapshot-load delta --delta-gib 8 "${nested[@]}"` with the setup above. Reserve at least 80 GiB in the scratch filesystem. The size applies to the detached archive, not the root or database. Thin and Thick each run seven cuts: baseline, unchanged, aligned 4 MiB, discard, 256 MiB, scattered writes and full overwrite. Thick runs only the full scan. `INDEX-GET` and `INDEX-PUT` report index bytes, `COMPARE-US` measures mapping comparisons and `META-IO` counts thin metadata reads and writes in bytes, including concurrent guest activity. Keep the serial logs for failed runs too.
+
+  `--delta-gib 100` and `--delta-gib 1024` are separate hardware trials. The scratch space check (eight times the archive size plus 16 GiB) is a minimum, not a guarantee of sufficient memory or runtime. Do not extrapolate throughput from nested QEMU.
 
   The directory live-policy case builds srv and its runner with
   `srv_qemu_ha_capture`. Match `HA-THAW`, `HA-READ`, `HA-CHUNKS`, `HA-CLEANUP`,
@@ -544,12 +548,14 @@ needs neither root nor KVM. QEMU has no external NIC.
   Check `HA-WINDOW` for the same manifests: the first scans on A and B
   must report `measured_bps=0`. After restart, A must report the sum of its
   first scan's `HA-READ` logical bytes divided by `HA-PUBLISHED` elapsed time
-  in seconds, allowing for microsecond truncation. The first five slots should
-  report `minutes=30`. Crash the runner between the two Thin slots and check
-  that Firecracker keeps the same PID. The second slot must report `mode=delta`
+  in seconds, allowing for microsecond truncation. These small disks should
+  report `minutes=30`. Crash the runner after the first Thin slot and check
+  that Firecracker keeps the same PID. The manual successor must report `mode=delta`
   with zero archive bytes and changed root and database blocks. For each disk,
   `HA-READ` compares bytes returned by snapshot `ReadAt` calls with payload
-  bytes written to the stream, excluding framing. `HA-CHUNKS` counts successful
+  bytes written to the stream, excluding framing. On B, `charged` must match
+  the reads at 8 MiB/s and the last full read must take at least 14 seconds
+  from the cut. `HA-CHUNKS` counts successful
   chunk PUT bytes directly. The delta must upload new chunks for root and
   database and none for the archive. Sum each counter across the three disks.
   Both totals must match `HA-PUBLISHED` and the manifest's
@@ -647,9 +653,11 @@ needs neither root nor KVM. QEMU has no external NIC.
   the reference set and verifies removal on switch and isolated rejoin.
   The directory test compares each index hash with the decrypted manifest,
   replays the owner request and checks that stale capture and rejoin requests
-  leave the reference intact. The isolated importer runs `restore-test` on the
-  retained slots, restores the Thin delta and the fifth slot, compares all
-  three disks of each with its source snapshots and boots both to check SQLite.
+  leave the reference intact. The isolated importer checks that policy expiry
+  and vacuum remove both scheduled parents' private indexes and unreferenced
+  chunks. It restores the manual and scheduled Thin successors and the later
+  full backup, compares all three disks with their source snapshots and boots
+  each VM to check SQLite. A manual parent has no policy and remains protected.
   The default run advances the guest clocks by 31 days.
   The scheduler must reuse each published slot, expire the old backups and
   run the next restore test. The importer starts with an empty disk and a new

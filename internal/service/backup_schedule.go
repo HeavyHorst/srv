@@ -500,6 +500,7 @@ type scheduleRow struct {
 	Next         time.Time       `json:"next_backup,omitzero"`
 	Problem      string          `json:"problem,omitempty"`
 	Preview      *offsite.Report `json:"preview,omitempty"`
+	fallback     string
 }
 
 func (a *App) showBackupSchedule(ctx context.Context, path string, dry bool, format outputFormat) (commandResult, error) {
@@ -599,6 +600,7 @@ func scheduleStatus(ctx context.Context, batch []statusRequest, dry bool, rows [
 			continue
 		}
 		row.Last, row.Test, row.TestedBackup = r.Latest.CreatedAt, r.LastTest, r.TestedBackup
+		row.fallback = r.Latest.Fallback
 		slot := q.p.Slot(now)
 		covered, conflict := r.SlotCovered(slot, q.p.Hash)
 		if conflict != nil {

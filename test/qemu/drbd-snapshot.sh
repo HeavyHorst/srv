@@ -25,9 +25,16 @@ backup { backup=0 archive=0 }' >/etc/lvm/lvm.conf
     else
         vgcreate vg /dev/vda
         pool=768M
+        if [ -e /delta-gib ]; then pool=$(($(cat /delta-gib)+2))G; fi
         if [ -e /load-mib ] && [ -e /large ]; then pool=106G; fi
         if [ "$kind" = thin ]; then lvcreate --type thin-pool -L "$pool" -c 64K -n pool vg; fi
         set -- 128M 64M 32M
+        if [ -e /delta-gib ]; then
+            gib=$(cat /delta-gib)
+            set -- 128M 64M $((gib*1024+64))M
+            # Room for the larger guest image and 512 MiB ACK journal.
+            if [ "$gib" -gt 8 ]; then set -- 320M 640M "$3"; fi
+        fi
         if [ -e /large ]; then set -- 16G 64G 20G; fi
         if [ -e /load-mib ] && [ -e /large ]; then set -- 8G 84G 8G; fi
         i=0
@@ -43,6 +50,7 @@ backup { backup=0 archive=0 }' >/etc/lvm/lvm.conf
 fi
 snap() {
     if [ "$kind" = thin ]; then opt=-K; else opt=-L${2:-16M}; fi
+    if [ "$kind" = thick ] && [ -e /delta-gib ]; then opt=-L128M; fi
     if [ "$kind" = thick ] && [ -e /load-mib ] && [ -e /large ]; then opt=-L3G; fi
     origin=vg/d$1
     if [ "$cmd" = partial ] && [ "$1" = 1 ]; then origin=vg/missing-d1; fi
@@ -80,7 +88,7 @@ while read -r cmd; do
         status) drbdsetup events2 --now --statistics --color=never pilot ;;
         bootstrap) test "$node" = a; drbdadm primary --force pilot ;;
         blank) # Only new, identically zero-filled sparse test disks, before any guest writes.
-            test -e /large && test "$node" = a || exit 1
+            test "$node" = a && { test -e /large || test -e /delta-gib; } || exit 1
             for i in 0 1 2; do drbdadm new-current-uuid --clear-bitmap pilot/$i; done ;;
         primary|secondary) drbdadm "$cmd" pilot ;;
         images) dd if=/root.img of=/dev/drbd0 bs=1M conv=fsync
@@ -107,10 +115,23 @@ while read -r cmd; do
         delta-start) . /ha-reserve.sh; reserve_start ;;
         delta-end) reserve_end ;;
         delta-write) dd if=/dev/urandom of=/dev/drbd2 bs=1M seek=4 count=4 conv=fsync ;;
+        delta-bulk) dd if=/dev/urandom of=/dev/drbd2 bs=1M seek=64 count=256 conv=fsync ;;
+        delta-scatter)
+            for mib in 1 513 1025 2051 4096 5120 6145 8191; do
+                dd if=/dev/urandom of=/dev/drbd2 bs=4096 seek=$((mib*256)) count=1 conv=fsync
+            done ;;
+        delta-overwrite)
+            for i in $(seq 1 $(cat /delta-gib)); do
+                dd if=/dev/urandom of=/dev/drbd2 bs=1M count=1024 seek=$(((i-1)*1024)) conv=fsync
+            done ;;
         delta-discard) blkdiscard -o 5242880 -l 1048576 /dev/drbd2 ;;
         delta-tail) dd if=/dev/urandom of=/dev/drbd2 bs=4096 seek=$(($(cat /sys/block/drbd2/size)/8-1)) count=1 conv=fsync ;;
         delta-save\ *)
-            CASE=${cmd#* } /vmrunner.test -test.run '^TestQEMUHAThinDelta$' -test.v 3>&-
+            if [ "$kind" = thin ]; then
+                minor=$(dmsetup info -c --noheadings -o minor vg-pool_tmeta | tr -d ' ')
+                export META_STAT=/sys/block/dm-$minor/stat
+            fi
+            CASE=${cmd#* } KIND=$kind /vmrunner.test -test.run '^TestQEMUHAThinDelta$' -test.v 3>&-
             if [ "$cmd" = 'delta-save tail' ]; then
                 # Only mutate a detached clone, never a DRBD backing device.
                 lvcreate -y -K -s -prw -n meta vg/s2 3>&-
@@ -137,7 +158,7 @@ while read -r cmd; do
         delta-restore)
             echo stop | /fc --no-api --config-file /restore-a.json >/tmp/restored 2>&1 || { tail /tmp/restored; exit 1; }
             grep '^SNAP-READY ' /tmp/restored || { tail /tmp/restored; exit 1; }
-            rm /bench/copy0 /bench/copy1 /bench/copy2 ;;
+            rm /bench/copy0 /bench/copy1 ;;
         save\ *) /snap-store $cmd 3>&- ;;
         recover-store) /snap-store restore 3>&-
             echo stop | /fc --no-api --config-file /restore-a.json >/tmp/restored 2>&1 || { tail /tmp/restored; exit 1; }

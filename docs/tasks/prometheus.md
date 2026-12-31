@@ -46,15 +46,19 @@ for every alarm. An alert disappearing because its source failed is not recovery
 | `SrvHAPoolReserve` | Check `lvs` data and metadata usage on both hosts. Clear after restoring measured headroom. |
 | `SrvHABackupReserve` | Compare the lowest recorded snapshot reserve with the peak write rate times remaining upload time. Supply `srv_ha_backup_reserve_bytes` per `job,instance`. The recorded minimum can stay low until cleanup. Check the local journal before another capture. |
 
-The thresholds for idle time, pool reserve and backup reserve have no universal
+The thresholds for idle time, pool reserve, backup age and backup reserve have no universal
 default. After measuring normal waits, throttled resync and peak allocation,
-provide recording rules `srv_ha_idle_limit_seconds`, `srv_ha_pool_reserve_bytes` and `srv_ha_backup_reserve_bytes`
+provide recording rules `srv_ha_idle_limit_seconds`, `srv_ha_pool_reserve_bytes`, `srv_ha_backup_age_limit_seconds` and `srv_ha_backup_reserve_bytes`
 with one sample per `job,instance`, for example `up{job="srv-ha"} * 0 + N`
 with the measured value in place of `N`. Each alert needs its corresponding rule to fire.
 Monitor thin metadata separately. `srv_ha_pool_free_bytes` reports allocatable
 data bytes and disappears when the runner cannot confirm capacity.
 
 `srv_ha_backups` counts local jobs by phase. `srv_ha_backup_max_duration_seconds` and `srv_ha_backup_min_reserve_bytes` summarize open runner receipts. `srv_ha_tested_backup_max_age_seconds` measures the oldest tested recovery point across observed owners, not the time since the last drill. Missing samples do not imply a recent backup. Check `ha status NAME` for individual values. The coverage cache refreshes every five minutes.
+
+`srv_ha_backup_max_age_seconds` reports the largest age of the latest confirmed backups across observed owners. Compare `backup_age_seconds` in `ha status NAME` with the tested recovery point to see whether drills lag behind backups. Pending publication can leave the current age unknown.
+
+`srv_ha_resources` counts each `backup_full_scan_*` reason once per binding, even if several disks fell back. A first capture or owner change can legitimately report `backup_full_scan_no_parent`. `SrvHABackupFallback` flags an unusable index, an index size limit or an unclassified reason. Check the manifest for the affected disk. Older manifests can omit the reason, so absence does not prove a delta. For `backup_cleanup_pending`, inspect the runner journal and pool reserve before retrying.
 
 The scrape reads local bindings and a single local runner inventory (three
 seconds for the runner, four for HA). `srv_ha_bindings_up` and `srv_ha_inventory_up`

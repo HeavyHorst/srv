@@ -138,6 +138,10 @@ func (w *DeltaWriter) save(id string, size int64, stream Stream) error {
 	if size == 0 {
 		return errors.New("empty disk")
 	}
+	if w.capturedAt != nil && w.m.Version == 2 {
+		// A framed HA stream uses save rather than Begin for a full-only disk.
+		w.fallback(id, "local delta unavailable")
+	}
 	if w.imageMode == "delta" && size > 0 && !FitsIndex(size, true) {
 		w.fallback(id, "delta index limit exceeded; using full index")
 	}

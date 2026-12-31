@@ -41,6 +41,20 @@ if [ "$1" = store ]; then
         timeout 15 sh -c 'until nc -w 1 127.0.0.1 7070 </dev/null; do sleep .2; done' || { cat /tmp/gateway.log; exit 1; }
     fi
     if [ -f /ha-store.sh ]; then . /ha-store.sh; fi
+    if [ -f /restore-mode ] && [ "$transport" != directory ]; then
+        # Read-only physical inventory, independent of the store's list API.
+        root=/disk/shared
+        if [ "$transport" = s3 ]; then root=/disk/s3/backups/qemu; fi
+        cat >/run/ha-objects <<'EOF'
+#!/bin/sh
+set -eu
+cd "$1"
+find indexes chunks -type f
+echo end
+EOF
+        chmod 700 /run/ha-objects
+        /bin/busybox nc -ll -p 7010 -e /run/ha-objects "$root" &
+    fi
     /sbin/sshd -e -f /dev/null -h /server -o AuthorizedKeysFile=/allowed -o PasswordAuthentication=no -o AllowUsers=root
     timeout=25m
     if [ -f /ha-bench.sh ]; then timeout=4h; fi
@@ -178,6 +192,8 @@ else
     export SRV_TRANSFER_NETWORK_SEND=80MiB/s SRV_TRANSFER_NETWORK_RECEIVE=64MiB/s
 fi
 export SRV_TRANSFER_DISK_READ=1500MiB/s SRV_TRANSFER_DISK_WRITE=800MiB/s SRV_TRANSFER_CONCURRENCY=2
+# Exercise the runner's real read limiter on the instrumented Thin owner.
+if [ -f /ha-reserve.sh ] && [ "$1" = b ]; then export SRV_TRANSFER_DISK_READ=8MiB/s; fi
 for module in $(cat /drivers) loop "$(cat /module)"; do modprobe "$module"; done
 mount -t cgroup2 none /sys/fs/cgroup
 echo '+cpu +memory +pids' >/sys/fs/cgroup/cgroup.subtree_control
@@ -206,6 +222,9 @@ if [ -b /dev/vdb ]; then
     mkdir -p /etc/lvm /run/lock/lvm /usr /var/lib
     ln -s /sbin /usr/sbin
     cat >/etc/lvm/lvm.conf <<'EOF'
+# Only vdb is a host PV. Scanning guest DRBD devices can race the
+# runner's exclusive-opener check while it removes a Thin parent.
+devices { global_filter = [ "a|^/dev/vdb$|", "r|.*|" ] }
 activation { udev_sync=0 udev_rules=0 monitoring=0 }
 backup { backup=0 archive=0 }
 EOF
@@ -490,6 +509,14 @@ EOF
             test "$(wc -l </run/cut-hashes)" = 3
             cat /run/cut-hashes ;;
         ha-disks\ *) ha_disks ${action#* } ;;
+        ha-objects)
+            if [ "$transport" = directory ]; then
+                (cd /archive/shared && find indexes chunks -type f && echo end) >/run/objects
+            else
+                timeout 20 nc 192.0.2.2 7010 </dev/null >/run/objects
+            fi
+            test "$(tail -1 /run/objects)" = end
+            sed 's/^/HA-OBJECT /' /run/objects ;;
         ha-stream-exhaust\ *) ha_stream_exhaust "${action#* }" ;;
         ha-publication\ *)
             grep -Fq "\"id\":\"${action#* }\"" /disk/data/state/ha-publish-*.json

@@ -30,14 +30,14 @@ func OpenPublicationStore(path, id string) (*Store, error) {
 	return Open(*match)
 }
 
-// ResolvePublication returns nil only for a durable exact match or confirmed
-// absence. In either case the ordinary slot check determines whether a new
-// capture is needed. A missing marker, failed lock or failed sync is neither.
-func (s *Store) ResolvePublication(ctx context.Context, storeID string, want Info, digest string) error {
+// ResolvePublication reports a durable exact match (true) or confirmed
+// absence (false). Any error leaves the publication unresolved.
+func (s *Store) ResolvePublication(ctx context.Context, storeID string, want Info, digest string) (bool, error) {
 	if storeID == "" || storeID != s.storeID || !validGenerationID(want.ID) || !validGenerationID(want.SeriesID) || !digestPattern.MatchString(digest) {
-		return errors.New("invalid backup publication identity")
+		return false, errors.New("invalid backup publication identity")
 	}
-	return s.locked(ctx, false, func() error {
+	found := false
+	err := s.locked(ctx, false, func() error {
 		data, err := s.Get(ctx, manifestKey(want.ID), maxVMManifest)
 		if errors.Is(err, fs.ErrNotExist) {
 			return s.syncFiles()
@@ -55,6 +55,8 @@ func (s *Store) ResolvePublication(ctx context.Context, storeID string, want Inf
 		if err := s.checkPresence(ctx, m); err != nil {
 			return err
 		}
+		found = true
 		return s.syncFiles()
 	})
+	return found && err == nil, err
 }

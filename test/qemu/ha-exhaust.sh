@@ -11,7 +11,7 @@ ha_stream_exhaust() (
         srv-test-pv-b)
             # One MiB more than the remaining pool, then unblock queued I/O.
             count=$(dmsetup status vg-pool-tpool | awk '{split($6,c,"/"); print int((c[2]-c[1])/16)+1}')
-            lvcreate -y -V 768M -T vg/pool -n pressure
+            lvcreate -y -V "${count}M" -T vg/pool -n pressure
             dd if=/dev/zero of=/dev/vg/pressure bs=1M count="$count" oflag=direct conv=fsync & fill=$!
             timeout 12 sh -ec 'until dmsetup status vg-pool-tpool | grep -w out_of_data_space; do sleep .05; done'
             kill -CONT "$runner"

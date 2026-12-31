@@ -3,9 +3,11 @@ package offsite
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -229,15 +231,15 @@ type dropManifestAck struct {
 }
 
 func (w dropManifestAck) Write(p []byte) (int, error) {
-	if _, err := os.Stat(filepath.Join(w.dir, "manifests")); err == nil {
+	if entries, err := os.ReadDir(filepath.Join(w.dir, "manifests")); err == nil && len(entries) == 2 {
 		return 0, io.ErrClosedPipe
 	}
 	return w.Writer.Write(p)
 }
 
 func TestLiveSSHManifestReconnect(t *testing.T) {
-	for _, role := range []string{"append", "read"} {
-		t.Run(role, func(t *testing.T) {
+	for _, scenario := range []string{"append", "read", "missing inherited chunk"} {
+		t.Run(scenario, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
 			if err := os.Chmod(dir, 0700); err != nil {
 				t.Fatal(err)
@@ -250,6 +252,16 @@ func TestLiveSSHManifestReconnect(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			opts := CreateOptions{SeriesID: uuid.NewString(), Incremental: true, Slot: 1, PolicyHash: "daily"}
+			base, err := s.CreateHASeries(ctx, "vm", s.storeID, opts, func(_ Info, _ SaveDisk, w *DeltaWriter) (json.RawMessage, error) {
+				if err := w.Begin("rootfs", 512, false); err != nil {
+					return nil, err
+				}
+				return json.RawMessage(deltaMeta), w.Write("rootfs", 0, 512, bytes.NewReader(make([]byte, 512)))
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			var sessions atomic.Int32
 			s.objects = testSSHClient(t, func(sess gssh.Session) {
 				if sessions.Add(1) == 1 {
@@ -258,6 +270,13 @@ func TestLiveSSHManifestReconnect(t *testing.T) {
 					return
 				}
 				// Both roles can read the exact bytes. Only append can sync.
+				role := scenario
+				if scenario == "missing inherited chunk" {
+					role = "append"
+					if err := os.Rename(filepath.Join(dir, "chunks"), filepath.Join(dir, "lost")); err != nil {
+						t.Error(err)
+					}
+				}
 				var requests bytes.Buffer
 				err := serveSSH(ctx, "vault", dir, role, sess.RawCommand(), io.TeeReader(sess, &requests), sess)
 				if !strings.Contains(requests.String(), "\nsync\n") || strings.Contains(requests.String(), "put ") {
@@ -267,17 +286,46 @@ func TestLiveSSHManifestReconnect(t *testing.T) {
 					sess.Exit(1)
 				}
 			})
-			var confirmed time.Time
-			opts := CreateOptions{Live: &LivePublication{CapturedAt: time.Now, BeforePublish: func(context.Context, Info) error { return nil },
-				Confirmed: func(at time.Time, hashes map[string]string) {
-					if !digestPattern.MatchString(hashes["rootfs"]) {
-						t.Fatal("missing reconciled index", hashes)
+			var confirmed string
+			opts.Slot++
+			cut := time.Now().UTC()
+			opts.Live = &LivePublication{CapturedAt: func() time.Time { return cut }, BeforePublish: func(context.Context, Info) error { return nil },
+				Confirmed: func(_ time.Time, hashes map[string]string) {
+					if !digestPattern.MatchString(hashes["rootfs"]) || confirmed != "" {
+						t.Fatal("missing or duplicate reconciled index", hashes)
 					}
-					confirmed = at
-				}}}
-			i, err := s.CreateFullSeries(ctx, "vm", s.storeID, opts, liveDisk)
-			if sessions.Load() != 2 || i.ID == "" || confirmed.IsZero() != (role == "read") || role == "append" && err != nil || role == "read" && !errors.Is(err, ErrPublishUnknown) {
+					confirmed = hashes["rootfs"]
+				}}
+			i, err := s.CreateHASeries(ctx, "vm", s.storeID, opts, func(_ Info, _ SaveDisk, w *DeltaWriter) (json.RawMessage, error) {
+				if w.Parents["rootfs"] != base.ID {
+					t.Fatal("missing baseline")
+				}
+				if err := w.Begin("rootfs", 512, true); err != nil {
+					return nil, err
+				}
+				if scenario == "append" {
+					return json.RawMessage(deltaMeta), w.Write("rootfs", 0, 512, bytes.NewReader(bytes.Repeat([]byte{1}, 512)))
+				}
+				return json.RawMessage(deltaMeta), nil
+			})
+			if sessions.Load() != 2 || i.ID == "" {
 				t.Fatal(sessions.Load(), i, err)
+			}
+			if scenario != "append" {
+				if i.SourceBytes != 0 || confirmed != "" || !errors.Is(err, ErrPublishUnknown) {
+					t.Fatal(i, confirmed, err)
+				}
+				return
+			}
+			indexHash := func(id string) string {
+				data, err := os.ReadFile(filepath.Join(dir, indexKey(id, "rootfs")))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return fmt.Sprintf("%x", sha256.Sum256(data))
+			}
+			if err != nil || i.SourceBytes != 512 || confirmed != indexHash(i.ID) || confirmed == indexHash(base.ID) {
+				t.Fatal(i, confirmed, err)
 			}
 		})
 	}

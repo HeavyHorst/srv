@@ -17,6 +17,7 @@ ha_hash_cut() {
 #!/bin/sh
 set -eu
 case "$*" in
+    *lv_active_locally=0*) ;; # Previous inactive reference, not the new cut.
     *lv_name=srv-backup-*)
         lv=${3#*lv_name=}
         lv=${lv%% *}

@@ -1,6 +1,7 @@
 package provision
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,9 +34,20 @@ func TestHAPublicationStateMachine(t *testing.T) {
 		}
 		ctx := t.Context()
 		s, cfg, stores := haPublicationStore(t, offsite.Config{})
-		cut := hegel.Draw(t, hegel.SampledFrom([]string{"missing-release", "before-record", "publishing", "lost-reply", "published"}))
+		cut := hegel.Draw(t, hegel.SampledFrom([]string{"missing-release", "before-record", "publishing", "before-unlink", "published"}))
 		t.Event("ha-publication-cut/" + cut)
-		opts := offsite.CreateOptions{SeriesID: uuid.NewString()}
+		opts := offsite.CreateOptions{SeriesID: uuid.NewString(), Incremental: hegel.Draw(t, hegel.Booleans())}
+		meta := json.RawMessage(fmt.Sprintf(`{"instance":{"id":%q,"name":"vm","rootfs_size_bytes":512}}`, opts.SeriesID))
+		var base offsite.Info
+		if opts.Incremental {
+			t.Event("ha-publication-delta")
+			var err error
+			base, err = s.CreateHASeries(ctx, "vm", cfg.StoreID, opts, func(_ offsite.Info, _ offsite.SaveDisk, w *offsite.DeltaWriter) (json.RawMessage, error) {
+				must(w.Begin("rootfs", 512, false))
+				return meta, w.Write("rootfs", 0, 512, bytes.NewReader(make([]byte, 512)))
+			})
+			must(err)
+		}
 		if hegel.Draw(t, hegel.Booleans()) {
 			opts.Slot, opts.PolicyHash = 42, "daily"
 		}
@@ -45,8 +57,11 @@ func TestHAPublicationStateMachine(t *testing.T) {
 		interrupted := errors.New("interrupted live backup")
 		var writer *os.File
 		var recorded offsite.Info
+		at := time.Now().UTC()
+		confirmations := 0
 		opts.Live = &offsite.LivePublication{
-			CapturedAt: time.Now,
+			CapturedAt: func() time.Time { return at },
+			Confirmed:  func(time.Time, map[string]string) { confirmations++ },
 			Record: func(i offsite.Info, digest string) error {
 				if cut == "before-record" {
 					return interrupted
@@ -64,23 +79,29 @@ func TestHAPublicationStateMachine(t *testing.T) {
 			},
 		}
 		captures := 0
-		capture := func(_ offsite.Info, save offsite.SaveDisk) (json.RawMessage, error) {
+		capture := func(_ offsite.Info, save offsite.SaveDisk, w *offsite.DeltaWriter) (json.RawMessage, error) {
 			captures++
 			if captures > 1 {
 				t.Fatal("duplicate HA slot triggered another capture")
 			}
-			must(save("rootfs", 512, func(_ context.Context, dst io.Writer) error {
-				_, err := dst.Write(make([]byte, 512))
-				return err
-			}))
-			meta := json.RawMessage(fmt.Sprintf(`{"instance":{"id":%q,"name":"vm","rootfs_size_bytes":512}}`, opts.SeriesID))
+			if opts.Incremental {
+				if w.Parents["rootfs"] != base.ID {
+					t.Fatal("unavailable delta parent")
+				}
+				must(w.Begin("rootfs", 512, true)) // no changed ranges
+			} else {
+				must(save("rootfs", 512, func(_ context.Context, dst io.Writer) error {
+					_, err := dst.Write(make([]byte, 512))
+					return err
+				}))
+			}
 			if cut == "missing-release" {
 				return meta, interrupted // all bytes arrived, but no completion proof
 			}
 			return meta, nil
 		}
-		info, err := s.CreateFullSeries(ctx, "vm", cfg.StoreID, opts, capture)
-		published := cut == "lost-reply" || cut == "published"
+		info, err := s.CreateHASeries(ctx, "vm", cfg.StoreID, opts, capture)
+		published := cut == "before-unlink" || cut == "published"
 		if writer != nil {
 			defer writer.Close()
 		}
@@ -104,7 +125,7 @@ func TestHAPublicationStateMachine(t *testing.T) {
 			}
 			must(writer.Close())
 		}
-		if cut == "lost-reply" && hegel.Draw(t, hegel.Booleans()) {
+		if cut == "before-unlink" && hegel.Draw(t, hegel.Booleans()) {
 			// Still valid JSON with identical metadata, but not the bytes sent.
 			key := filepath.Join(cfg.Directory, "manifests", recorded.ID+".json")
 			original, err := os.ReadFile(key)
@@ -112,7 +133,7 @@ func TestHAPublicationStateMachine(t *testing.T) {
 			must(os.WriteFile(key, append(original, '\n'), 0600))
 			for range 2 {
 				if p.RecoverHAPublications(ctx, stores) == nil || !pending() {
-					t.Fatal("resolved changed HA manifest after lost reply")
+					t.Fatal("resolved changed HA manifest after crash")
 				}
 			}
 			must(os.WriteFile(key, original, 0600))
@@ -123,19 +144,28 @@ func TestHAPublicationStateMachine(t *testing.T) {
 				t.Fatal("resolved HA publication still fenced")
 			}
 			if published && opts.Slot != 0 {
-				got, err := s.CreateFullSeries(ctx, "vm", cfg.StoreID, opts, capture)
+				got, err := s.CreateHASeries(ctx, "vm", cfg.StoreID, opts, capture)
 				must(err)
 				if got != recorded {
 					t.Fatal("wrong HA slot replay")
 				}
 				other := opts
 				other.PolicyHash = "changed"
-				if _, err := s.CreateFullSeries(ctx, "vm", cfg.StoreID, other, capture); !errors.Is(err, offsite.ErrSlotConflict) {
+				if _, err := s.CreateHASeries(ctx, "vm", cfg.StoreID, other, capture); !errors.Is(err, offsite.ErrSlotConflict) {
 					t.Fatal("HA slot accepted changed policy")
 				}
 			}
 			all, err := s.List(ctx, "")
 			must(err)
+			if opts.Incremental {
+				if len(all) == 0 || all[len(all)-1] != base {
+					t.Fatal("previous generation lost")
+				}
+				all = all[:len(all)-1]
+			}
+			if published && confirmations != 1 || !published && confirmations != 0 {
+				t.Fatal("unexpected confirmation after recovery", confirmations)
+			}
 			if published && (len(all) != 1 || all[0] != recorded) || !published && len(all) != 0 {
 				t.Fatal("HA recovery changed manifest set")
 			}

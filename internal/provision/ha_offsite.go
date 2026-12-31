@@ -268,10 +268,19 @@ func (p *Provisioner) resolveHAJournal(ctx context.Context, path, storesPath str
 			return err
 		}
 	}
-	if err := s.ResolvePublication(ctx, pub.StoreID, pub.Manifest, pub.SHA256); err != nil {
+	found, err := s.ResolvePublication(ctx, pub.StoreID, pub.Manifest, pub.SHA256)
+	if err != nil {
 		return fmt.Errorf("unresolved HA publication %s: %w", pub.Manifest.ID, err)
 	}
-	return removeHAJournal(path, f)
+	// The journal proves the store outcome, not the runner's snapshot
+	// binding. Leave unconfirmed candidates for disposal before the next cut.
+	if err := removeHAJournal(path, f); err != nil {
+		return err
+	}
+	if p.log != nil {
+		p.log.Info("resolved HA publication", "manifest", pub.Manifest.ID, "slot", pub.Manifest.Slot, "published", found)
+	}
+	return nil
 }
 
 func readHAJournal(f *os.File) (haPublication, error) {

@@ -1615,7 +1615,7 @@ def run(base, guest, args, archive, *, bench=None):
                     action(host, 'ha-live-disconnect ' + link)
                 else:
                     action(host, f'ha-stream-{fault} ' + resources['alpha'])
-                if fault != 'exhaust':
+                if fault not in ('exhaust', 'quorum'):
                     action(host, f'ha-live-clean {resources["alpha"]} {ledgers["alpha"][-1]}')
             finally:
                 client.advance('resume-upload')
@@ -1624,6 +1624,9 @@ def run(base, guest, args, archive, *, bench=None):
             if link:
                 action(host, 'ha-manual-connect ' + link)
                 action(host, 'ha-stream-reconnected ' + link)
+            if fault == 'quorum':
+                for peer in (0, 2):
+                    action(host, f'ha-stream-reconnected srv-{resources["alpha"]} {peer}')
             if fault == 'exhaust':
                 restart(host)
             require(stream_marker(host, 'after') == acknowledged and manifests(host) == before, fault)
@@ -1734,7 +1737,7 @@ def run(base, guest, args, archive, *, bench=None):
                 require(manifests(host) == before, 'failed live upload published a manifest')
                 # The stream monitor must release the set while the store is
                 # still blocked, not merely fail its final publication probe.
-                for fault in ('witness', 'a', 'pressure', 'exhaust'):
+                for fault in ('witness', 'a', 'quorum', 'pressure', 'exhaust'):
                     monitor_fault(host, fault)
                     clean()
                 # Lose the reply on a manual job with no slot to replay. The
@@ -1837,7 +1840,7 @@ def run(base, guest, args, archive, *, bench=None):
             require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == pid, pid)
             return result
 
-        def check_live_trace(host, result, replace):
+        def check_live_trace(host, result, replace, *, full=False):
             if transport == 'directory':
                 lines = logs[host].read_text(errors='replace').splitlines()
                 trace = [line for line in lines if line.startswith('HA-') and f' {result} ' in line]
@@ -1859,7 +1862,7 @@ def run(base, guest, args, archive, *, bench=None):
                 reads = [line for line in trace if line.startswith('HA-READ ')]
                 chunks = [line for line in trace if line.startswith('HA-CHUNKS ')]
                 require(len(reads) == len(chunks) == 3, trace)
-                mode = 'delta' if replace else 'base' if host == 'b' else 'full'
+                mode = 'delta' if replace else 'base' if host == 'b' and not full else 'full'
                 transferred = {}
                 for line in reads:
                     disk = re.search(r' (\d+) logical=(\d+) read=(\d+) sent=\3 ', line)
@@ -1975,7 +1978,7 @@ def run(base, guest, args, archive, *, bench=None):
                 ssh('restore', f'start {name}')
                 proof('restore', name)
                 require(macs['alpha'] != macs[name], macs)
-                kind = 'delta' if name == 'deltacopy' else 'live'
+                kind = {'deltacopy': 'delta', 'fullcopy': 'rollback'}.get(name, 'live')
                 print(f'PASS ha-{kind}-restore {transport} restore-to-sql={time.monotonic()-started:.3f}s', flush=True)
 
             # Rotate root placement. Swap the attached and detached data pools.
@@ -2029,11 +2032,66 @@ def run(base, guest, args, archive, *, bench=None):
                 changed = stream_marker('b', 'delta', delta_probes)
                 require(stream_marker('b', 'after') == changed, 'guest lost writes during delta')
                 delta_cut = disks('b', 'cut')
+                extra = set()
+                if transport in ('directory', 'ssh'):
+                    def reference():
+                        cmd = 'ha-ref-show ' + resource
+                        nodes['b'].advance(cmd)
+                        ref = json.loads(nodes['b'].until('HA-REFERENCE ').removeprefix('HA-REFERENCE '))
+                        nodes['b'].until('DONE ' + cmd)
+                        require(ref['Backup']['Owner']['pid'] == pid, ref)
+                        return ref
+
+                    if transport == 'directory':
+                        # A restart of the guest would invalidate the parent by itself.
+                        ref = reference()
+                        require(ref['Backup']['ManifestID'] == replacement and ref['IndexHashes'], ref)
+                        action('b', 'ha-full-read')
+                        restart('b')
+                        require(scheduled('b', slot + 7200) == replacement and reference() == ref, ref)
+                        action('b', 'ha-policy-hooks 2')
+                        action('b', 'ha-hash-full')
+                        slot += 3600
+                        restart('b', slot + 7200, *hosts)
+                        full = scheduled('b', slot + 7200)
+                        check_live_trace('b', full, False, full=True)
+                        action('b', 'ha-ref-absent ' + resource)
+                        full_cut = disks('b', 'cut')
+                        action('b', 'ha-live-store ' + store_id)
+                        extra.add(full)
+                    else:
+                        # Lose both reads of a committed delta. Startup may clear
+                        # the journal, but cannot certify the local candidate.
+                        ssh('store', 'arm readback')
+                        slot += 3600
+                        restart('b', slot + 7200, *hosts)
+                        wait_log('b', 'backup manifest publication unconfirmed')
+                        require(ssh('store', 'readback-hit') == 'readback', 'missing readback fault')
+                        ref = reference()
+                        pending = ref['Backup']['ManifestID']
+                        require('IndexHashes' not in ref and pending != replacement, ref)
+                        action('b', 'ha-publication ' + pending)
+                        require(ssh('store', 'disarm') == 'readback', 'expected lost manifest response')
+                        restart('b')
+                        action('b', 'ha-publication-resolved')
+                        require(scheduled('b', slot + 7200) == pending and reference() == ref, ref)
+                        require(manifests('b')[pending]['source_bytes'] < 120 << 20, pending)
+                        extra.add(pending)
+                    action('b', 'ha-policy-hooks 3')
+                    require(inspect('b', 'alpha', 'ready')['firecracker_pid'] == pid, pid)
+                    slot += 3600
+                    restart('b', slot + 7200, *hosts)
+                    fresh = scheduled('b', slot + 7200)
+                    check_live_trace('b', fresh, False)
+                    require(manifests('b')[fresh]['source_bytes'] == 120 << 20, fresh)
+                    action('b', 'ha-policy-hooks 4')
+                    check_live_cut('b', fresh, 2, pid)
+                    extra.add(fresh)
                 ssh('b', 'stop alpha')
                 action('b', 'ha-ref-restart ' + resource)
                 if transport == 'directory':
                     require(full_reads[replacement] == full_reads[thin_base], full_reads)
-                    acquire = reference_bindings[replacement]
+                    acquire = reference_bindings[fresh]
                     reference_request(nodes['b'], 'apply', acquire, 200)
                     invalid = dict(acquire, action='rejoin-isolate', operation_id=str(uuid4()),
                                    rejoin=dict(previous=str(uuid4()), resources=[resource]))
@@ -2048,12 +2106,17 @@ def run(base, guest, args, archive, *, bench=None):
                 action('b', 'ha-ref-absent ' + resource)
                 action('a', 'ha-ref-absent ' + resource)
                 owned('a', 'alpha', 3)
+                # The new owner's maintenance tick holds the same VM lock as
+                # switch. Drain it and verify replay before switching back.
+                restart('a')
+                require(scheduled('a', slot + 7200) == (fresh if extra else replacement), extra)
+                action('a', 'ha-policy-hooks 1')
 
                 # Return to Thin with a fresh reference before the unplanned
                 # loss. Takeover must not depend on reaching B for cleanup.
                 change('a', 'alpha', 'switch alpha --to b --generation 3', 4)
                 slot += 7200
-                second = live_slot('b', slot + 3600, hooks=3, advance=True)
+                second = live_slot('b', slot + 3600, hooks=3 + len(extra), advance=True)
                 ssh('b', 'stop alpha')
                 lose_owner('b', 'a', 'alpha', 4)
                 restart('a')
@@ -2067,8 +2130,8 @@ def run(base, guest, args, archive, *, bench=None):
                 restart('a', slot + 7200, 'a', 'witness')
                 wait_log('a', 'msg="scheduled backup deferred" instance=alpha reason="runner cannot confirm synchronized live HA owner')
                 action('a', 'ha-policy-hooks 1')
-                covered = {first, thin_base, replacement, second}
-                require(len(covered) == 4 and set(manifests('a')) == covered, covered)
+                covered = {first, thin_base, replacement, second} | extra
+                require(len(covered) == 4 + len(extra) and set(manifests('a')) == covered, covered)
                 ssh('a', 'stop alpha')
 
                 # Boot B in maintenance with both DRBD paths blocked. Only
@@ -2105,7 +2168,7 @@ def run(base, guest, args, archive, *, bench=None):
                 cut = disks('a', 'cut')
                 require(cut['archive'] == original['archive'], (cut, original))
                 rows = manifests('a')
-                require(set(rows) == covered | {third} and len(rows) == 5, rows)
+                require(set(rows) == covered | {third} and len(rows) == 5 + len(extra), rows)
                 require(len({r['policy_hash'] for r in rows.values()}) == 1, rows)
                 require(0 < rows[replacement]['source_bytes'] <= 96 << 20, rows[replacement])
                 for saved in (first, thin_base, second, third):
@@ -2126,14 +2189,17 @@ def run(base, guest, args, archive, *, bench=None):
                 check_live_trace('a', latest, False)
                 action('a', 'ha-policy-hooks 3')
                 check_live_cut('a', latest, 5, pid)
-                retained = {replacement, second, third, latest}
+                retained = {replacement, second, third, latest} | extra
                 require(set(manifests('a')) == retained, retained)
                 action('a', 'stop-scheduler')
                 isolated_import(last + 1800)
                 ssh('restore', 'backup vacuum --store shared --keep-days 7 --wait')
                 require(set(manifests('restore')) == retained, retained)
-                for saved in (second, latest):
+                for saved in (second, latest, *extra):
                     ssh('restore', f'backup restore-test {saved} --store shared --wait')
+                if transport == 'directory':
+                    restore_live(full, full_cut, delta_acks.copy(), changed, name='fullcopy')
+                    ssh('restore', 'stop fullcopy')
                 restore_live(replacement, delta_cut, delta_acks, delta_probes, name='deltacopy')
                 ssh('restore', 'stop deltacopy')
                 restore_live(third, cut, ledgers['alpha'].copy())

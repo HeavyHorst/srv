@@ -110,12 +110,23 @@ func TestRecoverHAPublications(t *testing.T) {
 	if err := os.WriteFile(key, data, 0600); err != nil {
 		t.Fatal(err)
 	}
+	index := filepath.Join(cfg.Directory, "indexes", info.ID, "rootfs.caibx")
+	if err := os.Rename(index, index+".lost"); err != nil {
+		t.Fatal(err)
+	}
+	recoverPending() // A missing object is not an absent manifest.
+	if err := os.Rename(index+".lost", index); err != nil {
+		t.Fatal(err)
+	}
 	if got, err := p.CreateOffsite(ctx, vm, nil, s, cfg.StoreID, opts); err != nil || got != info || pending() {
 		t.Fatal("expected exact slot replay without a local disk", got, err)
 	}
 	for _, missing := range []bool{false, true} {
 		if missing {
 			pub.Manifest.ID = uuid.NewString()
+		}
+		if found, err := s.ResolvePublication(ctx, cfg.StoreID, pub.Manifest, pub.SHA256); err != nil || found == missing {
+			t.Fatal("wrong publication outcome", found, missing, err)
 		}
 		f, err := writeHAJournal(path, pub)
 		if err != nil {

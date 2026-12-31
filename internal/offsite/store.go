@@ -523,13 +523,12 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 	if opts.Slot < 0 || (opts.Slot > 0 || incremental || opts.SeriesID != "") && !validGenerationID(opts.SeriesID) {
 		return Info{}, errors.New("invalid backup series or slot")
 	}
-	var committed Info
-	var committedDisks map[string]disk
+	var committed manifest
 	confirmed := func() {
 		at := time.Now().UTC()
 		if opts.Live.Confirmed != nil {
-			hashes := make(map[string]string, len(committedDisks))
-			for key, d := range committedDisks {
+			hashes := make(map[string]string, len(committed.Disks))
+			for key, d := range committed.Disks {
 				if key != "dump" {
 					hashes[key] = d.IndexHash
 				}
@@ -563,7 +562,7 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 			}
 			history := bySeries(all)[opts.SeriesID]
 			if opts.Slot > 0 {
-				committed, err = s.publishedSlotLocked(ctx, history, opts.Slot, opts.PolicyHash)
+				committed.Info, err = s.publishedSlotLocked(ctx, history, opts.Slot, opts.PolicyHash)
 				if err != nil || committed.ID != "" {
 					return err
 				}
@@ -644,7 +643,7 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 		}
 		err = s.publishManifest(ctx, m, opts.Live)
 		if err == nil || errors.Is(err, ErrPublishUnknown) {
-			committed, committedDisks = m.Info, m.Disks
+			committed = m
 		}
 		if err == nil && opts.Live != nil {
 			confirmed()
@@ -656,19 +655,23 @@ func (s *Store) createSeries(ctx context.Context, name string, opts CreateOption
 	if _, ssh := s.objects.(*sshObjects); ssh && errors.Is(err, ErrPublishUnknown) && ctx.Err() == nil {
 		reconciled := false
 		checkErr := s.locked(ctx, false, func() error {
-			e := s.confirmManifest(ctx, manifestKey(committed.ID), opts.Live.uncertain, true)
-			if e == nil {
-				reconciled = true
-				confirmed()
+			if err := s.confirmManifest(ctx, manifestKey(committed.ID), opts.Live.uncertain, true); err != nil {
+				return err
 			}
-			return e
+			// The previous presence check expired with the old lock.
+			if err := s.checkPresence(ctx, committed); err != nil {
+				return err
+			}
+			reconciled = true
+			confirmed()
+			return nil
 		})
 		if reconciled {
-			return committed, checkErr
+			return committed.Info, checkErr
 		}
 		err = errors.Join(err, checkErr)
 	}
-	return committed, err
+	return committed.Info, err
 }
 
 func (s *Store) inventory(ctx context.Context) ([]manifest, error) {

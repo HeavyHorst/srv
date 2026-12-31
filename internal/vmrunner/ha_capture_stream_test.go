@@ -266,6 +266,10 @@ func testHACaptureStream(t *testing.T, v2 bool) {
 				pins = append(pins, pinnedSnapshot{file: f}) // offset is at EOF
 			}
 			captured := time.Now().UTC()
+			empty := v2 && mode == "final-check"
+			if empty {
+				b.Delta = &HADeltaRequest{Parent: uuid.NewString(), IndexHashes: []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}, FullReadAt: []int64{captured.Unix(), captured.Unix()}}
+			}
 			c := receiptHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rc := http.NewResponseController(w)
 				d, e := json.NewDecoder(r.Body), json.NewEncoder(w)
@@ -311,7 +315,9 @@ func testHACaptureStream(t *testing.T, v2 bool) {
 					return nil
 				}
 				var plans []haDiskPlan
-				if v2 {
+				if empty {
+					plans = []haDiskPlan{{"delta", nil}, {"delta", nil}}
+				} else if v2 {
 					plans = []haDiskPlan{{"full", []backupRange{{0, 512}}}, {"base", []backupRange{{0, 1024}}}}
 				}
 				err := monitorHACapture(r.Context(), w, check, func(ctx context.Context) error {
@@ -351,7 +357,7 @@ func testHACaptureStream(t *testing.T, v2 bool) {
 				var err error
 				if v2 {
 					err = ReadHADisks(r, b, at, func(i int, diskMode string) error {
-						if diskMode != []string{"full", "base"}[i] {
+						if empty && diskMode != "delta" || !empty && diskMode != []string{"full", "base"}[i] {
 							t.Fatal("wrong disk mode", i, diskMode)
 						}
 						return nil
@@ -365,7 +371,11 @@ func testHACaptureStream(t *testing.T, v2 bool) {
 				} else {
 					_, err = io.Copy(&got, r)
 				}
-				if mode != "short" && (got.String() != root+data || err != nil) {
+				want := root + data
+				if empty {
+					want = ""
+				}
+				if mode != "short" && (got.String() != want || err != nil) {
 					t.Fatal("wrong payload", got.Len(), err)
 				}
 				if mode == "consumer-failure" {
@@ -465,6 +475,29 @@ func TestHACaptureStreamWindow(t *testing.T) {
 			t.Fatal(err, time.Now(), w.lastWrite)
 		}
 		checkJournal()
+	})
+}
+
+func TestHACaptureBlockedComparison(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		w := haFrameRecorder{httptest.NewRecorder()}
+		lost := errors.New("lost quorum")
+		start := time.Now()
+		err := monitorHACapture(ctx, w, func(context.Context) error {
+			if time.Now().After(start) {
+				return lost
+			}
+			return nil
+		}, func(ctx context.Context) error {
+			// No disk header or range has reached the waiting reader yet.
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		if !errors.Is(err, lost) || ctx.Err() != nil || w.Body.Len() != 0 {
+			t.Fatal(err, ctx.Err(), w.Body.String())
+		}
 	})
 }
 

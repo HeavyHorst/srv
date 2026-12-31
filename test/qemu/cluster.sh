@@ -465,15 +465,15 @@ EOF
         ha-stream-delta)
             cat /run/delta-ack
             rm /run/delta-ack /run/delta-intent ;;
-        ha-hash-cut)
-            if [ "$1" = b ]; then
+        ha-hash-cut|ha-hash-full)
+            if [ "$1" = b ] && [ "$action" = ha-hash-cut ]; then
                 # Thin cuts survive publication; there is no lvremove to intercept.
                 : >/run/cut-hashes
             else
                 ha_hash_cut
             fi ;;
         ha-disks\ cut)
-            if [ "$1" = b ]; then
+            if [ "$1" = b ] && [ ! -e /run/lvremove ]; then
                 while read -r snap uuid; do
                     ha_disk_spec "${snap##*-}"
                     test "$(lvs --noheadings -o lv_uuid "vg/$snap" | awk '{print $1}')" = "$uuid"
@@ -1294,6 +1294,26 @@ EOF
             if [ "${action%% *}" = ha-stream-during ]; then
                 grep -q '"Phase":"streaming"' "$intent"
             fi ;;
+        ha-stream-quorum\ *)
+            # Isolate B from A and the witness, leaving the stalled store
+            # session on .2 intact. A graceful disconnect can retain quorum.
+            test "$1" = b
+            resource=srv-${action#* }
+            intent=/disk/data/jailer/.ha-v1/${action#* }/backup-v1.json
+            grep -q '"Phase":"streaming"' "$intent"
+            for peer in 192.0.2.3 192.0.2.4; do
+                iptables -I INPUT -p tcp -s "$peer" -j DROP
+                iptables -I OUTPUT -p tcp -d "$peer" -j DROP
+            done
+            timeout 24 sh -ec '
+                until drbdsetup events2 --now "$1" >/run/lost-quorum &&
+                    [ "$(grep -c "^exists device .* quorum:no" /run/lost-quorum)" = 3 ] &&
+                    grep -q "suspended:quorum" /run/lost-quorum && [ ! -e "$2" ]; do sleep .1; done
+            ' sh "$resource" "$intent"
+            for peer in 192.0.2.3 192.0.2.4; do
+                iptables -D INPUT -p tcp -s "$peer" -j DROP
+                iptables -D OUTPUT -p tcp -d "$peer" -j DROP
+            done ;;
         ha-stream-pressure\ *)
             # A foreign thin promise consumes the remaining rewrite budget
             # without allocating guest blocks or forcing real I/O errors.
@@ -1302,6 +1322,8 @@ EOF
             lvcreate -y -V 768M -T vg/pool -n pressure
             timeout 15 sh -ec 'while [ -e "$1" ]; do sleep .05; done' sh "$intent"
             lvremove -fy vg/pressure ;;
+        ha-ref-show\ *)
+            echo HA-REFERENCE "$(cat /disk/data/jailer/.ha-v1/${action#* }/backup-reference-v1.json)" ;;
         ha-ref-restart\ *|ha-ref-crash\ *|ha-ref-foreign\ *|ha-ref-tag\ *|ha-ref-undo\ *)
             ref=/disk/data/jailer/.ha-v1/${action#* }/backup-reference-v1.json
             read -r snap uuid </run/checked-refs
@@ -1386,6 +1408,8 @@ EOF
                     test "$(timeout 5 nc "$(cat /run/ha-guest)" "$port" </dev/null)" = "WRITTEN ${args#* }"
                 done
             fi ;;
+        ha-full-read)
+            sed -i 's/"shared":{/"shared":{"incremental":false,/' /etc/srv/backup-stores.json ;;
         shared-store|shared-store\ *|disk-only-store\ *|full-store\ *|ha-probe-store\ *|ha-live-store\ *|ha-witness-store\ *)
             echo "$1" >/run/backup-host
             settings=

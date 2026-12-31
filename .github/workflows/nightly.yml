@@ -67,7 +67,7 @@ jobs:
                        ha-cut/live/{reserved,peer-reserved,peer-isolated,isolated,connecting,peer-standby} \
                        ha-backup-cut/{empty,reserved,fenced,capturing,partial,complete,streaming,cleanup_pending,cleared,unfenced,removed} \
                        ha-backup-lvs/{0,1,2,3}'->0' ha-backup-lvs/{'1->1','2->2','3->3'} \
-                       ha-publication-cut/{missing-release,before-record,publishing,lost-reply,published}; do
+                       ha-publication-cut/{missing-release,before-record,publishing,before-unlink,published} ha-publication-delta; do
             if ! grep -Eq "^[[:space:]]+\\* $event: [0-9.]*[1-9][0-9.]*% of test cases$" lifecycle.log; then
               echo "::error::No lifecycle cases exercised $event"
               status=1

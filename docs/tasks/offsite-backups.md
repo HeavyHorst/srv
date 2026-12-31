@@ -251,6 +251,8 @@ ssh srv backup purge --store remote --instance-id UUID --confirm --wait
 
 ## Recover an interrupted operation
 
-If publication succeeded but the local Thin reference was never confirmed, the next capture reads the affected disk in full. Replaying the same scheduled slot reuses its published generation. For an interrupted ownership transfer, follow [migration recovery](../getting-started/multi-host.md#interrupted-migrations) before allowing another writer.
+After an SSH disconnect, srv takes a new store lock and checks the exact manifest, sync and all referenced objects, including chunks inherited by an empty delta. It never resends the manifest. After a restart, `resolved HA publication` reports `published=true` for an exact match or `published=false` for confirmed absence. A missing index or chunk keeps the publication pending.
+
+The journal alone cannot confirm a local Thin snapshot. Replaying a published slot skips capture. At the next new cut the runner discards any unconfirmed candidate and reads the disks in full. To [return to full scans](drbd-ha.md#live-backups-im-labor-einführen-und-zurücknehmen), set `"incremental": false` on both hosts. For an interrupted ownership transfer, follow [migration recovery](../getting-started/multi-host.md#interrupted-migrations) before allowing another writer.
 
 Retry a busy VM or store later. After a crash or uncertain S3 write, the prefix may retain `.lock`. Stop all clients and timers sharing the prefix, confirm no requests are still in flight, then remove only that stale S3 object. Never remove a directory lock file while it may be held. List and verify the latest generation before retrying: an unlock error can follow a successful upload or import. Check for an existing stopped destination before repeating a restore.

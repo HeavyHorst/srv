@@ -59,6 +59,7 @@ type App struct {
 	haChallenges       sync.Map // operation ID to a single short-lived management challenge
 	migrationMetrics   migrationMetrics
 	haMonitor          haMonitor
+	poolMonitor        poolMonitor
 	transfers          transfer.Budget
 	migrationDial      func(context.Context, string, string) (net.Conn, error)
 	migrations         *front.Router
@@ -729,6 +730,28 @@ func (a *App) Run(ctx context.Context) error {
 	if !guests {
 		return g.Wait()
 	}
+	// Sample immediately and independently so slow LVM reports never delay HA.
+	sampleEvery := func(interval time.Duration, sample func(context.Context)) {
+		g.Go(func() error {
+			tick := time.NewTicker(interval)
+			defer tick.Stop()
+			for {
+				sample(groupCtx)
+				select {
+				case <-groupCtx.Done():
+					return nil
+				case <-tick.C:
+				}
+			}
+		})
+	}
+	runner := vmrunner.NewClient(a.cfg.VMRunnerSocketPath)
+	sampleEvery(poolInterval, func(ctx context.Context) {
+		probe, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		r, err := runner.PoolReport(probe)
+		a.poolMonitor.update(r, err, time.Now())
+	})
 	// A remote store must never delay the control plane or emergency takeover.
 	// CreateOffsite also reconciles its own series before admitting a writer.
 	g.Go(func() error {
@@ -741,6 +764,9 @@ func (a *App) Run(ctx context.Context) error {
 	})
 	if a.cfg.MetricsAddr != "" {
 		g.Go(func() error { return a.runMetrics(groupCtx) })
+		if a.cfg.HA != nil {
+			sampleEvery(15*time.Second, a.sampleHAInventory)
+		}
 	}
 	if a.cfg.HA != nil {
 		g.Go(func() error { return a.watchHARounds(groupCtx) })
@@ -1849,8 +1875,18 @@ func (a *App) cmdStatus(ctx context.Context, actor model.Actor, args []string, o
 	if err != nil {
 		return commandResult{stderr: fmt.Sprintf("status: %v\n", err), exitCode: 1}, err
 	}
+	var pools *poolStatus
+	if a.isAdmin(actor) {
+		pools = a.poolMonitor.status(time.Now())
+		if pools.Up && len(pools.Resources) == 0 {
+			pools = nil
+		}
+	}
 	if outFormat == outputFormatJSON {
-		return jsonResult(summary)
+		return jsonResult(struct {
+			host.CapacitySummary
+			Pools *poolStatus `json:"lvm,omitempty"`
+		}{summary, pools})
 	}
 
 	const col1Width = 12
@@ -1902,6 +1938,9 @@ func (a *App) cmdStatus(ctx context.Context, actor model.Actor, args []string, o
 		for _, detail := range resource.Details {
 			rows = append(rows, [2]string{strings.ToUpper(detail.Label), detail.Value})
 		}
+	}
+	if pools != nil {
+		rows = append(rows, pools.rows()...)
 	}
 
 	var b strings.Builder

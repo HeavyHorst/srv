@@ -76,6 +76,12 @@ func (a *App) metricsHandler() http.Handler {
 type metricFamilies map[string][]string
 
 func (m metricFamilies) add(name, labels string, value any) {
+	if b, ok := value.(bool); ok {
+		value = 0
+		if b {
+			value = 1
+		}
+	}
 	if labels != "" {
 		labels = "{" + labels + "}"
 	}
@@ -98,6 +104,7 @@ func (a *App) collectMetrics(ctx context.Context) (metricFamilies, error) {
 		return nil, err
 	}
 	metrics := metricFamilies{}
+	a.poolMonitor.collect(metrics, time.Now())
 	a.migrationMetrics.collect(metrics, jobs, oldest)
 	metrics.btrfs(a.cfg.DataDirAbs())
 	perVM := make([]metricFamilies, len(instances))

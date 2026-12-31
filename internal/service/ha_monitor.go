@@ -18,6 +18,8 @@ import (
 // credential. Only decreasing data-peer counters count as resync progress.
 type haMonitor struct {
 	sync.Mutex
+	inventory     haObservation
+	bindings      map[string]store.HAOperation
 	lastInventory time.Time
 	history       map[string]haHistory
 	backups       map[string]haBackup
@@ -63,6 +65,37 @@ func (a *App) monitorInventory(ctx context.Context) haObservation {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	return a.localHAInventory(ctx, "")
+}
+
+// Only the periodic sampler publishes inventory. Bracket the runner read with
+// this binding snapshot and the scrape's live query, never the other way round.
+func (a *App) sampleHAInventory(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	bindings := a.monitorBindings(ctx)
+	inv := a.monitorInventory(ctx)
+	m := &a.haMonitor
+	m.Lock()
+	m.inventory, m.bindings = inv, bindings
+	if inv.Error == "" {
+		m.lastInventory = inv.ObservedAt
+	}
+	m.Unlock()
+}
+
+// A nil map means even absence is unknown. An empty map confirms no bindings.
+func (a *App) monitorBindings(ctx context.Context) map[string]store.HAOperation {
+	ops, err := a.store.HABindings(ctx)
+	if err != nil {
+		return nil
+	}
+	active := make(map[string]store.HAOperation, len(ops))
+	for _, op := range ops {
+		if op.Step != "retired" || op.Phase != "completed" {
+			active[op.ResourceID] = op
+		}
+	}
+	return active
 }
 
 func (inv haObservation) fresh(now time.Time) bool {
@@ -277,12 +310,18 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	out := metricFamilies{}
-	ops, err := a.store.HABindings(ctx)
-	if err != nil {
-		out.add("ha_bindings_up", "", 0)
+	m := &a.haMonitor
+	m.Lock()
+	inv, sampled, last := m.inventory, m.bindings, m.lastInventory
+	m.Unlock()
+	if !last.IsZero() {
+		out.add("ha_inventory_last_success_timestamp_seconds", "", last.Unix())
+	}
+	active := a.monitorBindings(ctx)
+	out.add("ha_bindings_up", "", active != nil)
+	if active == nil {
 		return out
 	}
-	out.add("ha_bindings_up", "", 1)
 	var publishing map[string]bool
 	if paths, err := provision.HAPublicationJournals(a.cfg.StateDir()); err == nil {
 		publishing = provision.HAPublicationInstances(paths)
@@ -291,31 +330,28 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 	if publishing == nil {
 		out.add("ha_resources", `reason="backup_journal_unavailable"`, 1)
 	}
-	inv := a.monitorInventory(ctx)
 	now := time.Now()
-	m := &a.haMonitor
-	if inv.fresh(now) {
-		out.add("ha_inventory_up", "", 1)
+	fresh := inv.fresh(now)
+	out.add("ha_inventory_up", "", fresh)
+	if fresh {
 		out.add("ha_pool_free_bytes", "", inv.FreeBytes)
-	} else {
-		out.add("ha_inventory_up", "", 0)
 	}
 	byID := make(map[string]*model.Instance)
 	for i := range instances {
 		byID[instances[i].ID] = &instances[i]
 	}
-	active := make(map[string]bool)
 	roles := make(map[string]int)
 	counts := make(map[string]int)
 	var stalled, waiting int64 = -1, -1
 	var longest, oldest, oldestTested, reserve int64 = -1, -1, -1, -1
 	phases := make(map[string]int)
-	for _, op := range ops {
-		if op.Step == "retired" && op.Phase == "completed" {
-			continue
+	for id, op := range active {
+		h := haHealth{Role: "unknown"}
+		if sampled[id] == op {
+			h = a.localHealth(op, inv, now)
+		} else {
+			h.flag("inventory_unavailable")
 		}
-		active[op.ResourceID] = true
-		h := a.localHealth(op, inv, now)
 		if publishing == nil {
 			h.BackupIssues = append(h.BackupIssues, "backup_journal_unavailable")
 		}
@@ -363,7 +399,22 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 	}
 	for _, r := range inv.Resources {
 		id := r.ManagedID()
-		if id == "" || active[id] {
+		op, bound := active[id]
+		if !fresh || id == "" || bound && sampled[id] == op {
+			continue
+		}
+		// Physical faults need no binding. Orphans require two observations
+		// of absence: a just-retired resource may still be in the sample.
+		var h haHealth
+		h.physical(r)
+		for _, issue := range h.Issues {
+			counts[issue]++
+		}
+		if bound {
+			continue // Already counted as unknown above.
+		}
+		if _, wasBound := sampled[id]; sampled == nil || wasBound {
+			counts["inventory_unavailable"]++
 			continue
 		}
 		counts["unbound_resource"]++
@@ -374,23 +425,12 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 		} else if proof.ReferenceUnknown {
 			counts["inventory_unavailable"]++
 		}
-		var h haHealth
-		h.physical(r)
-		for _, issue := range h.Issues {
-			counts[issue]++
-		}
 	}
 	m.Lock()
 	for id := range m.history {
-		if !active[id] {
+		if _, ok := active[id]; !ok {
 			delete(m.history, id)
 		}
-	}
-	if inv.fresh(now) && inv.ObservedAt.After(m.lastInventory) {
-		m.lastInventory = inv.ObservedAt
-	}
-	if !m.lastInventory.IsZero() {
-		out.add("ha_inventory_last_success_timestamp_seconds", "", m.lastInventory.Unix())
 	}
 	m.Unlock()
 	for role, n := range roles {
@@ -399,26 +439,19 @@ func (a *App) haMetrics(ctx context.Context, instances []model.Instance) metricF
 	for phase, n := range phases {
 		out.add("ha_backups", `phase="`+phase+`"`, n)
 	}
-	if longest >= 0 {
-		out.add("ha_backup_max_duration_seconds", "", longest)
-	}
-	if oldest >= 0 {
-		out.add("ha_backup_max_age_seconds", "", oldest)
-	}
-	if oldestTested >= 0 {
-		out.add("ha_tested_backup_max_age_seconds", "", oldestTested)
-	}
-	if reserve >= 0 {
-		out.add("ha_backup_min_reserve_bytes", "", reserve)
-	}
 	for reason, n := range counts {
 		out.add("ha_resources", `reason="`+reason+`"`, n)
 	}
-	if stalled >= 0 {
-		out.add("ha_resync_max_idle_seconds", "", stalled)
+	addKnown := func(name string, value int64) {
+		if value >= 0 {
+			out.add(name, "", value)
+		}
 	}
-	if waiting >= 0 {
-		out.add("ha_operation_max_idle_seconds", "", waiting)
-	}
+	addKnown("ha_backup_max_duration_seconds", longest)
+	addKnown("ha_backup_max_age_seconds", oldest)
+	addKnown("ha_tested_backup_max_age_seconds", oldestTested)
+	addKnown("ha_backup_min_reserve_bytes", reserve)
+	addKnown("ha_resync_max_idle_seconds", stalled)
+	addKnown("ha_operation_max_idle_seconds", waiting)
 	return out
 }

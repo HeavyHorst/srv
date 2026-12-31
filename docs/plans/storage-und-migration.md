@@ -1823,6 +1823,8 @@ Im bestehenden [Monitoring](../tasks/prometheus.md) `srv_ha_pool_free_bytes` und
 
 Als Startwert alle 30 Sekunden beobachten, nach zwei ausgefallenen Intervallen veraltete Werte kennzeichnen. Scrapes lösen keine LVM-Kommandos aus. Prometheus wertet die Abnahme des freien Platzes über 15 Minuten und zwei Stunden aus. Nur bei ausreichenden Messpunkten und fallender Tendenz prognostizieren. Bei Erweiterung, Identitätswechsel oder Messlücke das betroffene Fenster verwerfen. Fehlende Serien, fehlende Grenzwerte und ausgefallene Ziele separat prüfen. Entwarnung nach fünf Minuten stabil unter der jeweiligen Schwelle mit drei Prozentpunkten Abstand. Alarmverzögerungen gelten nie für die direkte Platzprüfung.
 
+**Stand 6.6.3:** Der lokale Sampler und die [Prometheus-Regeln](../tasks/prometheus.md#monitor-local-and-ha-storage-pools) melden die Stufen. Die Stop-Stufe ist bis 6.6.4 ein Betreiberhinweis. Die bisherigen direkten Prüfungen bleiben aktiv. Im KVM-Gast benötigten 30 Berichte je Größe mit 1, 10 und 100 Thin-LVs jeweils drei LVM-Aufrufe (Median 160,13 / 156,67 / 184,00 ms, p95 183,74 / 199,54 / 226,12 ms). Nach 8 MiB Änderungen meldete der klassische 16-MiB-Snapshot 50,24 %. Die Zustellung an einen realen Alarmempfänger und die Reaktionszeit auf Zielhardware stehen aus.
+
 #### 6.6.4: Neue Arbeit unter der bestehenden Sperre zulassen
 
 1. Im Runner die gemeinsame Rechnung in `admitPoolSpace`, Root- und Snapshot-Prüfungen, `checkLVReserves`, HA-Platzierung, `checkHACapacity` und `returnCapacity` verwenden. Fachliche Prüfungen für Besitz, Identität, Fristen und Snapshot-Gesundheit bleiben am Aufrufort. Nur die Platzrechnung zusammenführen.

@@ -120,8 +120,23 @@ func (p ThinCapacity) backup(target string) (thinPool, error) {
 	}, nil
 }
 
+// UnsafeReason gives the first failed health check without exposing LVM output.
+func (p ThinCapacity) UnsafeReason() string {
+	switch {
+	case !p.Active:
+		return "inactive"
+	case !p.Writable:
+		return "read-only"
+	case !p.Healthy:
+		return "unhealthy"
+	case !p.Zeroing:
+		return "zeroing disabled"
+	}
+	return ""
+}
+
 func (p ThinCapacity) available() (int64, error) {
-	if !p.Active || !p.Writable || !p.Healthy || !p.Zeroing {
+	if p.UnsafeReason() != "" {
 		return 0, errors.New("thin pool must be writable, active and healthy with zeroing enabled")
 	}
 	return min(p.Data.FreeBytes/p.Chunk, p.Metadata.FreeBytes/mappingBytes) * p.Chunk, nil

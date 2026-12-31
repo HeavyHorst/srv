@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"srv/internal/transfer"
@@ -20,11 +21,6 @@ func (p blockPolicy) scheduler(l transfer.Limits) (*transfer.Scheduler, error) {
 	for name := range p.Groups {
 		if !validName.MatchString(name) {
 			return nil, fmt.Errorf("invalid io_group %q", name)
-		}
-	}
-	for name := range p.Options {
-		if _, err := p.target(BlockVolume{Storage: name}); err != nil {
-			return nil, fmt.Errorf("pool_options.%s: %w", name, err)
 		}
 	}
 	if err := p.validateAliases(); err != nil {
@@ -40,6 +36,16 @@ func (p blockPolicy) scheduler(l transfer.Limits) (*transfer.Scheduler, error) {
 }
 
 func (p blockPolicy) validateAliases() error {
+	for name, opt := range p.Options {
+		target, err := p.target(BlockVolume{Storage: name})
+		if err != nil {
+			return fmt.Errorf("pool_options.%s: %w", name, err)
+		}
+		thin := strings.Contains(target, "/")
+		if thin && opt.MinVG != 0 || !thin && (opt.MinData != 0 || opt.MinMetadata != 0) {
+			return fmt.Errorf("pool_options.%s: minimum does not apply to %s", name, target)
+		}
+	}
 	aliases := map[string]poolOptions{}
 	for name, target := range p.Pools {
 		opt := p.Options[name]
@@ -49,6 +55,9 @@ func (p blockPolicy) validateAliases() error {
 		prior, ok := aliases[target]
 		if ok && prior.Group != opt.Group {
 			return fmt.Errorf("conflicting io_groups for %s", target)
+		}
+		if ok && (prior.MinVG != opt.MinVG || prior.MinData != opt.MinData || prior.MinMetadata != opt.MinMetadata) {
+			return fmt.Errorf("conflicting pool minima for %s", target)
 		}
 		if opt.Incremental == nil {
 			opt.Incremental = prior.Incremental

@@ -20,6 +20,45 @@ host. A concurrent scrape, inventory or event query failure, or an expired
 eight-second collection budget returns HTTP 503. Missing live measurements
 are omitted, not reported as zero. No guest agent or Wazuh enrollment is needed.
 
+## Monitor local and HA storage pools
+
+Load [pools.rules.yml](../../contrib/prometheus/pools.rules.yml) under `rule_files`.
+Use a 30-second scrape interval and job `srv` or `srv-ha`. Keep expected targets
+configured: the rules can identify a removed target from history for one hour.
+Test with `promtool test rules contrib/prometheus/pools.test.yml`.
+
+Every 30 seconds srv asks the local runner for one report, even if the exporter
+is off. Scrapes and admin `status` read the cache. `srv_pool_report_up` reports
+host-wide success. `srv_pool_expected_resources` counts resources after alias
+resolution. `pool` is the alphabetically first configured alias. `resource` is
+`vg` for thick storage, `data` or `metadata` for thin storage, or `snapshot`
+for the highest active classic COW percentage in a VG. A full VG alone does
+not imply that a thin pool is full.
+
+Check `srv_pool_up` and `srv_pool_last_success_timestamp_seconds` first. A failed
+query or a report aged 60 seconds suppresses capacity values. `srv_pool_level`
+reports 0 normal, 1 warning (70%), 2 critical (85%), 3 stop advised (90% used
+or projected, or below reserve), 4 unsafe, 5 measurement unavailable. These are lab thresholds.
+Check the runner and LVM before acting on missing or unsafe measurements.
+For level 3 defer new allocations and inspect the affected resource. No rule
+stops guests, deletes data or changes admission. Recovery requires five minutes
+with three percentage points of margin.
+
+`srv_pool_used_percent` shows physical usage. Except for snapshots, compare
+`srv_pool_size_bytes`, `srv_pool_free_bytes` and `srv_pool_promised_bytes`.
+The latter includes potential rewrites of thin LVs. `srv_pool_allocatable_bytes`
+is the rounded balance for **that resource** after commitments and the
+[minimum reserve](volumes.md#pool-reserves). Check both thin resources.
+`srv_pool_reserve_bytes` is absent when unconfigured. This triggers a separate
+warning and disables forecasting for that resource.
+
+Prometheus uses the faster decline in physical free space over 15 minutes or
+two hours. It warns below 24 hours to reserve and pages below two hours.
+`srv_pool_epoch_timestamp_seconds` starts a new window after restart, a failed
+measurement, replacement, resize or reserve change. Missing or repeated samples invalidate
+the affected window. Route `SrvPoolCritical`, `SrvPoolStop`, `SrvPoolUnsafe`
+and collection failures to the on-call operator. Test delivery separately.
+
 ## Managed DRBD pairs
 
 Use a separate job named `srv-ha` with **both data hosts** as static targets.
@@ -60,8 +99,11 @@ data bytes and disappears when the runner cannot confirm capacity.
 
 `srv_ha_resources` counts each `backup_full_scan_*` reason once per binding, even if several disks fell back. A first capture or owner change can legitimately report `backup_full_scan_no_parent`. `SrvHABackupFallback` flags an unusable index, an index size limit or an unclassified reason. Check the manifest for the affected disk. Older manifests can omit the reason, so absence does not prove a delta. For `backup_cleanup_pending`, inspect the runner journal and pool reserve before retrying.
 
-The scrape reads local bindings and a single local runner inventory (three
-seconds for the runner, four for HA). `srv_ha_bindings_up` and `srv_ha_inventory_up`
+The scrape reads local bindings and cached inventory. With the exporter enabled,
+srv refreshes HA inventory every 15 seconds with a three-second timeout.
+Only the background sampler updates this cache. When a binding changes, srv
+waits for a matching observation before comparing roles and receipts.
+`srv_ha_bindings_up` and `srv_ha_inventory_up`
 report query success. A failed runner does not suppress ordinary VM series.
 Use `time() - srv_ha_inventory_last_success_timestamp_seconds` for the age of
 the last successful host query. `ha status NAME` tracks the last complete

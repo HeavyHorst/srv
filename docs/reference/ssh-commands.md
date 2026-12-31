@@ -820,7 +820,7 @@ force promotion or downgrade any node while the operation is pending.
 | `pool list` | Admin-only list reserved memory pools |
 | `pool inspect <name>` | Admin-only show a memory pool and its member VMs |
 | `pool delete <name>` | Admin-only delete an empty memory pool |
-| `status` | Admin-only host capacity and allocation summary |
+| `status` | Admin-only host capacity and allocation summary, including cached [LVM pool measurements](../tasks/prometheus.md#monitor-local-and-ha-storage-pools). `--json` adds `lvm.up` and `lvm.resources` with aliases, age, level and reason. A successful report without pools omits `lvm`. |
 | `wazuh enable <name>` | Admin-only opt a tailnet VM in to Wazuh enrollment; VMs are opted out by default ([Wazuh agent](../../images/arch-base/README.md#wazuh-agent)) |
 | `wazuh disable <name>` | Admin-only opt a tailnet VM out of Wazuh enrollment again |
 

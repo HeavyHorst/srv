@@ -1,0 +1,153 @@
+# Scrape every 30s. Keep both jobs' configured targets in service discovery;
+# disappearing targets can only be identified from recent history.
+groups:
+  - name: srv-pools
+    interval: 30s
+    rules:
+      - alert: SrvPoolTargetDown
+        expr: |
+          up{job=~"srv|srv-ha"} == 0
+          or (present_over_time(up{job=~"srv|srv-ha"}[1h]) unless up)
+          or absent_over_time(up{job=~"srv|srv-ha"}[1h])
+        labels: {severity: critical}
+        annotations:
+          summary: Check the target list, listener and host reachability.
+
+      - alert: SrvPoolReportFailed
+        expr: up{job=~"srv|srv-ha"} == 1 unless (srv_pool_report_up == 1)
+        labels: {severity: critical}
+        annotations:
+          summary: Check the runner and pool report before allocating storage.
+
+      - record: srv_pool:report_ok
+        expr: up{job=~"srv|srv-ha"} == 1 and (srv_pool_report_up == 1)
+
+      # Keep the zero-resource case distinct from a missing expected count.
+      - alert: SrvPoolSeriesMissing
+        expr: |
+          srv_pool:report_ok unless (
+            srv_pool_expected_resources == (
+              count without(pool,resource) (srv_pool_up{job=~"srv|srv-ha"})
+              or srv_pool:report_ok * 0
+            )
+          )
+        labels: {severity: critical}
+        annotations:
+          summary: Compare reported resources with the configured pools.
+
+      - record: srv_pool:fresh
+        expr: |
+          srv_pool_up{job=~"srv|srv-ha"} == 1
+          and ignoring(pool,resource) srv_pool:report_ok
+          and (time() - srv_pool_last_success_timestamp_seconds < 60)
+          and srv_pool_epoch_timestamp_seconds and srv_pool_level and srv_pool_used_percent
+
+      - alert: SrvPoolObservationMissing
+        expr: |
+          (srv_pool_up{job=~"srv|srv-ha"} and ignoring(pool,resource) srv_pool:report_ok)
+          unless (
+            (srv_pool_level == 4)
+            or srv_pool:fresh{resource="snapshot"}
+            or (srv_pool:fresh{resource=~"vg|data|metadata"} and (srv_pool_size_bytes > 0)
+                and srv_pool_free_bytes and srv_pool_promised_bytes and srv_pool_allocatable_bytes)
+          )
+        labels: {severity: critical}
+        annotations:
+          summary: Check failed, stale or incomplete pool measurements on the host.
+
+      - alert: SrvPoolReserveMissing
+        expr: srv_pool:fresh{resource=~"vg|data|metadata"} unless srv_pool_reserve_bytes
+        labels: {severity: warning}
+        annotations:
+          summary: Configure the minimum reserve for this resource.
+
+      # Only physical free space drives the regression. Commitments and the
+      # projected stop threshold are already included in the runner's level.
+      - record: srv_pool:free_bytes
+        expr: |
+          srv_pool_free_bytes{job=~"srv|srv-ha",resource=~"vg|data|metadata"}
+          and srv_pool:fresh and (srv_pool_size_bytes > 0) and srv_pool_reserve_bytes
+
+      # Record the sampler timestamp for each regression point. Scrapes can
+      # succeed while returning the same measurement twice.
+      - record: srv_pool:sample_timestamp_seconds
+        expr: srv_pool_last_success_timestamp_seconds and srv_pool:free_bytes
+
+      # Require a full epoch, every evaluation and every scrape. Exclude the
+      # left endpoint explicitly for consistent counts on Prometheus 2 and 3.
+      - record: srv_pool:consumption_bytes_per_second
+        labels: {window: 15m}
+        expr: |
+          -deriv(srv_pool:free_bytes[14m59s])
+          and (count_over_time(srv_pool:free_bytes[14m59s]) == 30)
+          and (changes(srv_pool:sample_timestamp_seconds[14m59s]) == 29)
+          and (count_over_time(srv_pool_free_bytes{job=~"srv|srv-ha"}[14m59s999ms]) >= 30)
+          and (time() - srv_pool_epoch_timestamp_seconds >= 900)
+      - record: srv_pool:consumption_bytes_per_second
+        labels: {window: 2h}
+        expr: |
+          -deriv(srv_pool:free_bytes[1h59m59s])
+          and (count_over_time(srv_pool:free_bytes[1h59m59s]) == 240)
+          and (changes(srv_pool:sample_timestamp_seconds[1h59m59s]) == 239)
+          and (count_over_time(srv_pool_free_bytes{job=~"srv|srv-ha"}[1h59m59s999ms]) >= 240)
+          and (time() - srv_pool_epoch_timestamp_seconds >= 7200)
+
+      - record: srv_pool:worst_consumption_bytes_per_second
+        expr: max without(window) (srv_pool:consumption_bytes_per_second)
+
+      # Projected headroom above reserve, in percentage points of total size.
+      # Do not assume a rising free-space trend will continue during recovery.
+      - record: srv_pool:projected_margin_percent
+        labels: {horizon: 24h}
+        expr: |
+          100 * (srv_pool:free_bytes - srv_pool_reserve_bytes
+                 - 86400 * clamp_min(srv_pool:worst_consumption_bytes_per_second, 0))
+          / srv_pool_size_bytes
+      - record: srv_pool:projected_margin_percent
+        labels: {horizon: 2h}
+        expr: |
+          100 * (srv_pool:free_bytes - srv_pool_reserve_bytes
+                 - 7200 * clamp_min(srv_pool:worst_consumption_bytes_per_second, 0))
+          / srv_pool_size_bytes
+
+      # Enter immediately only on a falling trend. Retain an existing alarm
+      # until 11 consecutive evaluations span 5m at >=3 points of headroom.
+      # Drop invalid forecasts, not just their input; never bridge an outage.
+      - record: srv_pool:forecast
+        expr: |
+          (srv_pool:projected_margin_percent < 0
+           and ignoring(horizon) (srv_pool:worst_consumption_bytes_per_second > 0))
+          or (srv_pool:projected_margin_percent and (srv_pool:forecast offset 30s)
+              unless (min_over_time(srv_pool:projected_margin_percent[5m1s]) >= 3
+                      and count_over_time(srv_pool:projected_margin_percent[5m1s]) == 11))
+
+      # Emit only the highest applicable severity. The sampler already latches
+      # levels; do not delay them again or treat unsafe as capacity pressure.
+      - record: srv_pool:effective_level
+        expr: |
+          max without(horizon) (
+            (srv_pool_level{job=~"srv|srv-ha"} and srv_pool:fresh)
+            or (srv_pool_level{job=~"srv|srv-ha"} == 4 and ignoring(pool,resource) srv_pool:report_ok)
+            or (srv_pool:forecast{horizon="2h"} * 0 + 2)
+            or (srv_pool:forecast{horizon="24h"} * 0 + 1)
+          )
+      - alert: SrvPoolWarning
+        expr: srv_pool:effective_level == 1
+        labels: {severity: warning}
+        annotations:
+          summary: Check pool growth and the 24-hour reserve forecast.
+      - alert: SrvPoolCritical
+        expr: srv_pool:effective_level == 2
+        labels: {severity: critical}
+        annotations:
+          summary: Check commitments, backup windows and the two-hour reserve forecast.
+      - alert: SrvPoolStop
+        expr: srv_pool:effective_level == 3
+        labels: {severity: critical}
+        annotations:
+          summary: Stop new space-intensive work and check capacity and reservations.
+      - alert: SrvPoolUnsafe
+        expr: srv_pool:effective_level == 4
+        labels: {severity: critical}
+        annotations:
+          summary: Stop allocations and inspect LVM health and pool configuration.

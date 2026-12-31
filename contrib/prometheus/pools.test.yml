@@ -1,0 +1,212 @@
+rule_files: [pools.rules.yml]
+evaluation_interval: 30s
+tests:
+  # A failed target, failed report, missing count and missing resource are
+  # distinct. Zero expected resources is valid. Ignore other scrape jobs.
+  - interval: 30s
+    input_series:
+      - series: 'up{job="other",instance="b"}'
+        values: '0+0x6'
+      - series: 'up{job="srv",instance="a"}'
+        values: '0 1 1 1 1 1 stale'
+      - series: 'srv_pool_report_up{job="srv",instance="a"}'
+        values: '_ _ 0 1 1 1 stale'
+      - series: 'srv_pool_expected_resources{job="srv",instance="a"}'
+        values: '_ _ _ _ 1 0 stale'
+    promql_expr_test:
+      - expr: &alerts 'count by(alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 0s
+        exp_samples: &down [{labels: '{alertname="SrvPoolTargetDown"}', value: 1}]
+      - expr: *alerts
+        eval_time: 30s
+        exp_samples: &report [{labels: '{alertname="SrvPoolReportFailed"}', value: 1}]
+      - expr: *alerts
+        eval_time: 1m
+        exp_samples: *report
+      - expr: *alerts
+        eval_time: 90s
+        exp_samples: &missing [{labels: '{alertname="SrvPoolSeriesMissing"}', value: 1}]
+      - expr: *alerts
+        eval_time: 2m
+        exp_samples: *missing
+      - expr: *alerts
+        eval_time: 150s
+        exp_samples: []
+      - expr: *alerts
+        eval_time: 3m
+        exp_samples: *down
+
+  # No bytes or reserve for COW. The sampler owns all level transitions.
+  - interval: 30s
+    input_series:
+      - {series: 'up{job="srv-ha",instance="b"}', values: '1+0x8'}
+      - {series: 'srv_pool_report_up{job="srv-ha",instance="b"}', values: '1+0x8'}
+      - {series: 'srv_pool_expected_resources{job="srv-ha",instance="b"}', values: '1+0x8'}
+      - {series: 'srv_pool_up{job="srv-ha",instance="b",pool="p",resource="snapshot"}', values: '1 1 1 0 1 1 1 1 0'}
+      - {series: 'srv_pool_epoch_timestamp_seconds{job="srv-ha",instance="b",pool="p",resource="snapshot"}', values: '0 0 0 stale 120+0x3 stale'}
+      - {series: 'srv_pool_last_success_timestamp_seconds{job="srv-ha",instance="b",pool="p",resource="snapshot"}', values: '0 30 60 60 120 150 150 150 stale'}
+      - {series: 'srv_pool_used_percent{job="srv-ha",instance="b",pool="p",resource="snapshot"}', values: '70 85 90 stale 50 70 70 70 stale'}
+      - {series: 'srv_pool_level{job="srv-ha",instance="b",pool="p",resource="snapshot"}', values: '1 2 3 4 0 1 1 1 5'}
+    promql_expr_test:
+      - expr: *alerts
+        eval_time: 0s
+        exp_samples: &warning [{labels: '{alertname="SrvPoolWarning"}', value: 1}]
+      - expr: *alerts
+        eval_time: 30s
+        exp_samples: &critical [{labels: '{alertname="SrvPoolCritical"}', value: 1}]
+      - expr: *alerts
+        eval_time: 1m
+        exp_samples: [{labels: '{alertname="SrvPoolStop"}', value: 1}]
+      - expr: *alerts
+        eval_time: 90s
+        exp_samples: [{labels: '{alertname="SrvPoolUnsafe"}', value: 1}]
+      - expr: *alerts
+        eval_time: 2m
+        exp_samples: []
+      - expr: *alerts
+        eval_time: 3m
+        exp_samples: *warning
+      - expr: *alerts
+        eval_time: 210s
+        exp_samples: &observation [{labels: '{alertname="SrvPoolObservationMissing"}', value: 1}]
+      - expr: *alerts
+        eval_time: 4m
+        exp_samples: *observation
+
+  # At 1 byte/s, exactly 2h triggers only the 24h warning. Reclaiming space
+  # leaves both margins one byte below 3 points, then exactly 3 at 22m30s.
+  - interval: 30s
+    input_series:
+      - {series: 'up{job="srv",instance="a"}', values: '1+0x68'}
+      - {series: 'srv_pool_report_up{job="srv",instance="a"}', values: '1+0x68'}
+      - {series: 'srv_pool_expected_resources{job="srv",instance="a"}', values: '1+0x68'}
+      - {series: 'srv_pool_up{job="srv",instance="a",pool="p",resource="data"}', values: '1+0x68'}
+      - {series: 'srv_pool_epoch_timestamp_seconds{job="srv",instance="a",pool="p",resource="data"}', values: '0+0x67 2040'}
+      - {series: 'srv_pool_last_success_timestamp_seconds{job="srv",instance="a",pool="p",resource="data"}', values: '0+30x68'}
+      - {series: 'srv_pool_level{job="srv",instance="a",pool="p",resource="data"}', values: '0+0x68'}
+      - {series: 'srv_pool_used_percent{job="srv",instance="a",pool="p",resource="data"}', values: '47.3+0.01x31 47+0x36'}
+      - {series: 'srv_pool_size_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '300000+0x68'}
+      - {series: 'srv_pool_free_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '158100-30x31 158999+0x12 159000+0x23'}
+      - {series: 'srv_pool_promised_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '0+0x68'}
+      - {series: 'srv_pool_allocatable_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '8100-30x31 8999+0x12 9000+0x21 stale 159000'}
+      - series: 'srv_pool_reserve_bytes{job="srv",instance="a",pool="p",resource="data"}'
+        values: '150000+0x67 stale'
+    promql_expr_test:
+      - expr: *alerts
+        eval_time: 14m30s
+        exp_samples: []
+      - expr: *alerts
+        eval_time: 15m
+        exp_samples: *warning
+      - expr: *alerts
+        eval_time: 15m30s
+        exp_samples: *critical
+      - expr: *alerts
+        eval_time: 16m
+        exp_samples: *critical
+      - expr: *alerts
+        eval_time: 27m
+        exp_samples: *critical
+      - expr: 'count by(horizon) (srv_pool:forecast)'
+        eval_time: 27m
+        exp_samples: [{labels: '{horizon="2h"}', value: 1}, {labels: '{horizon="24h"}', value: 1}]
+      - expr: *alerts
+        eval_time: 27m30s
+        exp_samples: []
+      - expr: *alerts
+        eval_time: 33m30s
+        exp_samples: *observation
+      - expr: *alerts
+        eval_time: 34m
+        exp_samples: [{labels: '{alertname="SrvPoolReserveMissing"}', value: 1}]
+
+  # Flat short window, continued pressure over 2h. One lost scrape invalidates
+  # both. After 15m only the short window returns. A reserve change starts
+  # a new epoch and invalidates it again despite dense data.
+  - interval: 30s
+    input_series:
+      - {series: 'up{job="srv-ha",instance="b"}', values: '1+0x302'}
+      - {series: 'srv_pool_report_up{job="srv-ha",instance="b"}', values: '1+0x302'}
+      - {series: 'srv_pool_expected_resources{job="srv-ha",instance="b"}', values: '1+0x302'}
+      - {series: 'srv_pool_up{job="srv-ha",instance="b",pool="p",resource="metadata"}', values: '1+0x302'}
+      - {series: 'srv_pool_epoch_timestamp_seconds{job="srv-ha",instance="b",pool="p",resource="metadata"}', values: '0+0x271 8160+0x30'}
+      - {series: 'srv_pool_last_success_timestamp_seconds{job="srv-ha",instance="b",pool="p",resource="metadata"}', values: '0+30x302'}
+      - {series: 'srv_pool_level{job="srv-ha",instance="b",pool="p",resource="metadata"}', values: '0+0x302'}
+      - {series: 'srv_pool_used_percent{job="srv-ha",instance="b",pool="p",resource="metadata"}', values: '30+0x302'}
+      - {series: 'srv_pool_size_bytes{job="srv-ha",instance="b",pool="p",resource="metadata"}', values: '20000+0x302'}
+      - series: 'srv_pool_free_bytes{job="srv-ha",instance="b",pool="p",resource="metadata"}'
+        values: '20000-30x200 14000+0x39 _ 13940-30x29 13040+30x30'
+      - {series: 'srv_pool_promised_bytes{job="srv-ha",instance="b",pool="p",resource="metadata"}', values: '0+0x302'}
+      - {series: 'srv_pool_allocatable_bytes{job="srv-ha",instance="b",pool="p",resource="metadata"}', values: '1000+0x302'}
+      - {series: 'srv_pool_reserve_bytes{job="srv-ha",instance="b",pool="p",resource="metadata"}', values: '8000+0x271 9000+0x30'}
+    promql_expr_test:
+      - expr: *alerts
+        eval_time: 119m30s
+        exp_samples: []
+      - expr: *alerts
+        eval_time: 2h
+        exp_samples: *critical
+      - expr: *alerts
+        eval_time: 120m30s
+        exp_samples: []
+      - expr: &windows 'count by(window) (srv_pool:consumption_bytes_per_second)'
+        eval_time: 135m
+        exp_samples: []
+      - expr: *windows
+        eval_time: 135m30s
+        exp_samples: &short [{labels: '{window="15m"}', value: 1}]
+      - expr: *alerts
+        eval_time: 135m30s
+        exp_samples: *critical
+      - expr: *alerts
+        eval_time: 136m
+        exp_samples: []
+      - expr: *windows
+        eval_time: 150m30s
+        exp_samples: []
+      - expr: *windows
+        eval_time: 151m
+        exp_samples: *short
+      - expr: *alerts
+        eval_time: 151m
+        exp_samples: []
+
+  # Every scrape succeeds, but the sampler repeats 870 at 900. Neither
+  # regression may count the duplicate. At 30m exactly 24h remain at 1 B/s.
+  - interval: 30s
+    input_series:
+      - {series: 'up{job="srv",instance="a"}', values: '1+0x269'}
+      - {series: 'srv_pool_report_up{job="srv",instance="a"}', values: '1+0x269'}
+      - {series: 'srv_pool_expected_resources{job="srv",instance="a"}', values: '1+0x269'}
+      - {series: 'srv_pool_up{job="srv",instance="a",pool="p",resource="data"}', values: '1+0x269'}
+      - {series: 'srv_pool_epoch_timestamp_seconds{job="srv",instance="a",pool="p",resource="data"}', values: '0+0x269'}
+      - {series: 'srv_pool_last_success_timestamp_seconds{job="srv",instance="a",pool="p",resource="data"}', values: '0+30x29 870 930+30x238'}
+      - {series: 'srv_pool_level{job="srv",instance="a",pool="p",resource="data"}', values: '0+0x269'}
+      - {series: 'srv_pool_used_percent{job="srv",instance="a",pool="p",resource="data"}', values: '10.83+0.03x29 11.7+0.03x239'}
+      - {series: 'srv_pool_size_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '100000+0x269'}
+      - {series: 'srv_pool_free_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '89170-30x29 88300-30x239'}
+      - {series: 'srv_pool_promised_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '0+0x269'}
+      - {series: 'srv_pool_allocatable_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '88170-30x29 87300-30x239'}
+      - {series: 'srv_pool_reserve_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '1000+0x269'}
+    promql_expr_test:
+      - expr: *windows
+        eval_time: 15m
+        exp_samples: []
+      - expr: *windows
+        eval_time: 29m
+        exp_samples: []
+      - expr: *windows
+        eval_time: 29m30s
+        exp_samples: *short
+      - expr: *alerts
+        eval_time: 30m
+        exp_samples: []
+      - expr: *alerts
+        eval_time: 30m30s
+        exp_samples: *warning
+      - expr: *windows
+        eval_time: 134m
+        exp_samples: *short
+      - expr: *windows
+        eval_time: 134m30s
+        exp_samples: [{labels: '{window="15m"}', value: 1}, {labels: '{window="2h"}', value: 1}]

@@ -670,17 +670,35 @@ exec /sbin/drbdsetup "$@"
 EOF
             chmod 700 /run/drbdsetup ;;
         ha-metrics|ha-metrics\ *)
-            wget -T 10 -qO /run/metrics http://127.0.0.1:9464/metrics
-            grep '^srv_ha_' /run/metrics
-            grep -qx 'srv_ha_inventory_up 1' /run/metrics
-            grep -qx 'srv_ha_bindings_up 1' /run/metrics
-            if [ "$action" = ha-metrics ]; then
-                if grep '^srv_ha_resources' /run/metrics | grep -vE 'reason="(backup_|maintenance_required|restore_test_due)'; then exit 1; fi
-            else
-                for sample in ${action#* }; do
-                    grep -Fxq "srv_ha_resources{reason=\"${sample%:*}\"} ${sample#*:}" /run/metrics
+            # Status requests no longer refresh the periodic sample. Wait for
+            # a newer observation, including when the daemon just restarted.
+            metrics_start=$(date +%s)
+            ha_metrics_match() {
+                wget -T 10 -qO /run/metrics http://127.0.0.1:9464/metrics || return 1
+                grep -qx 'srv_ha_inventory_up 1' /run/metrics || return 1
+                grep -qx 'srv_ha_bindings_up 1' /run/metrics || return 1
+                awk -v start="$metrics_start" '$1 == "srv_ha_inventory_last_success_timestamp_seconds" && $2 > start {found=1} END {exit !found}' /run/metrics || return 1
+                grep -qx 'srv_pool_report_up 1' /run/metrics || return 1
+                grep -Fxq 'srv_pool_up{pool="thick",resource="vg"} 1' /run/metrics || return 1
+                for resource in data metadata; do
+                    grep -Fxq "srv_pool_up{pool=\"thin\",resource=\"$resource\"} 1" /run/metrics || return 1
                 done
-            fi ;;
+                if [ "$action" = ha-metrics ]; then
+                    ! grep '^srv_ha_resources' /run/metrics | grep -qvE 'reason="(backup_|maintenance_required|restore_test_due)'
+                    return
+                fi
+                for sample in ${action#* }; do
+                    grep -Fxq "srv_ha_resources{reason=\"${sample%:*}\"} ${sample#*:}" /run/metrics || return 1
+                done
+            }
+            until ha_metrics_match; do
+                if [ "$(date +%s)" -ge "$((metrics_start + 45))" ]; then
+                    grep -E '^srv_(ha|pool)_' /run/metrics || true
+                    exit 1
+                fi
+                sleep 1
+            done
+            grep '^srv_ha_' /run/metrics ;;
         ha-live-identity\ *)
             pid=${action#* }
             ticks=$(awk '{print $22}' "/proc/$pid/stat")

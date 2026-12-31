@@ -28,6 +28,12 @@ jobs:
       - name: Check formatting
         run: test -z "$(gofmt -l cmd internal test)"
 
+      - name: Test pool monitoring rules
+        run: |
+          docker run --rm -v "$PWD/contrib/prometheus:/rules:ro" --entrypoint /bin/promtool \
+            prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 \
+            test rules /rules/pools.test.yml
+
       - name: Vet
         run: |
           go vet ./...

@@ -23,6 +23,21 @@ Add these optional fields to the root-owned `/etc/srv/volumes.json` on a VM host
 
 `fast` and `thin` share the production budget. Btrfs, raw devices and pools without a group share `default`. An omitted group rate adds no restriction to the [host limits](../getting-started/multi-host.md#limit-transfer-traffic). Assign all aliases of the same pool to the same group. An unknown pool or group, conflicting aliases or an invalid rate prevents runner startup.
 
+## Pool reserves
+
+In `pool_options`, set `min_vg_bytes` for thick pools and `min_data_bytes` and
+`min_metadata_bytes` for thin pools. Use positive integer byte counts and the
+same settings for every alias of a target. To leave a minimum unset, omit it.
+The runner rounds up to VG extents, thin chunks and 64-byte mapping units,
+respectively. Size each minimum for the largest measured growth during alert
+delivery and operator response, plus space to finish cleanup.
+
+These settings feed [monitoring](prometheus.md#monitor-local-and-ha-storage-pools)
+and admin `status` only. They do not replace existing backup reserves or change
+whether srv admits an operation. Update the runner before adding the options.
+
+## How transfer budgets work
+
 The runner and service share logical transfer budgets. A backup from `thin` to a local image consumes production reads and default writes. Verification consumes reads. A local copy uses no network budget. The offsite VM backup timer uses `--automatic` for low priority.
 
 `srv-store` and `srv-cold-store` require a reachable runner with transfer support. Upgrade the vault commands before the source. On a dedicated vault without a runner, set `SRV_TRANSFER_STANDALONE=1` in the command environment and leave `SRV_VM_RUNNER_SOCKET` unset. This makes each process enforce its own environment limits, so two concurrent sessions can use twice the configured rate. Never give a vault account access to the privileged runner just to enable metering.

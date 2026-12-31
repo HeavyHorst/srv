@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -155,15 +156,37 @@ func TestHAMetricsInventoryFailure(t *testing.T) {
 		}
 		return body
 	}
+	a.sampleHAInventory(t.Context())
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if inv := a.localHAInventory(canceled, ""); inv.Error == "" {
+		t.Fatal("expected canceled peer read to fail")
+	}
 	body := scrape()
 	for _, want := range []string{"srv_ha_pool_free_bytes 8192", `srv_ha_resources{reason="unbound_resource"} 1`, `srv_ha_resources{reason="io_suspended"} 1`, `srv_ha_resources{reason="no_quorum"} 1`, `srv_ha_resources{reason="receipt_missing"} 1`} {
 		if !strings.Contains(body, want) || strings.Contains(body, "26f8d031") {
 			t.Fatal(body)
 		}
 	}
+	good := a.cfg.VMRunnerSocketPath
 	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) { http.Error(w, `{"error":"secret runner dump"}`, 500) })
 	_, _ = a.haBindingStatus(t.Context(), commandRequest{}, store.HAOperation{Phase: "completed", Step: "owned"}, "ready")
-	if body := scrape(); strings.Contains(body, "srv_ha_pool_free_bytes") || !strings.Contains(body, "srv_ha_inventory_up 0") {
+	if body := scrape(); !strings.Contains(body, "srv_ha_inventory_up 1") {
+		t.Fatal(body)
+	}
+	// A complete success/failure pair between scrapes must retain the success.
+	bad := a.cfg.VMRunnerSocketPath
+	a.cfg.VMRunnerSocketPath = good
+	a.sampleHAInventory(t.Context())
+	last := a.haMonitor.inventory.ObservedAt
+	a.cfg.VMRunnerSocketPath = bad
+	a.sampleHAInventory(t.Context())
+	a.cfg.VMRunnerSocketPath = good
+	a.localHAInventory(t.Context(), "")
+	if last.IsZero() || a.haMonitor.lastInventory != last {
+		t.Fatal(last, a.haMonitor.lastInventory)
+	}
+	if body := scrape(); strings.Contains(body, "srv_ha_pool_free_bytes") || !strings.Contains(body, "srv_ha_inventory_up 0") || !strings.Contains(body, fmt.Sprintf("srv_ha_inventory_last_success_timestamp_seconds %d", last.Unix())) {
 		t.Fatal(body)
 	}
 	if strings.Contains(logs.String(), "secret") {
@@ -178,7 +201,7 @@ func TestHAMetricsDoNotOccupyVMWorkers(t *testing.T) {
 	var calls atomic.Int32
 	ready := make(chan struct{})
 	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
-		if calls.Add(1) == 9 {
+		if calls.Add(1) == 8 {
 			close(ready)
 		}
 		select {
@@ -204,12 +227,13 @@ func TestHAMetricsDoNotOccupyVMWorkers(t *testing.T) {
 		}
 	}
 	m, err := a.collectMetrics(t.Context())
-	if err != nil || len(m["vm_memory_current_bytes"]) != 8 || !slices.Equal(m["ha_inventory_up"], []string{" 0"}) {
+	if err != nil || calls.Load() != 8 || len(m["vm_memory_current_bytes"]) != 8 || !slices.Equal(m["ha_inventory_up"], []string{" 0"}) {
 		t.Fatal(err, m)
 	}
 }
 
-func TestHABackupMonitorMetrics(t *testing.T) {
+func haMetricsOwner(t *testing.T) (*App, model.Instance, store.HAOperation) {
+	t.Helper()
 	ctx := t.Context()
 	a := App{cfg: loadServiceTestConfig(t, nil), store: newServiceTestStore(t), log: slog.Default()}
 	a.cfg.Hostname = "a"
@@ -236,6 +260,100 @@ func TestHABackupMonitorMetrics(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return &a, vm, op
+}
+
+func TestHAMetricsBindingTransition(t *testing.T) {
+	ctx := t.Context()
+	a, _, owner := haMetricsOwner(t)
+	resource := owner.ResourceID
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", AllocationUnit: 4096, UsedMinors: []int{}, UsedPorts: []int{},
+			Resources: []vmrunner.HAResource{{Name: "srv-" + resource, Role: "Primary", Suspended: "quorum", Volumes: []vmrunner.HAVolume{{Quorum: "no"}}}},
+			Receipts:  map[string]vmrunner.HAReceipt{resource: {Step: "owned", Generation: owner.Generation}}})
+	})
+	done := make(chan struct{})
+	go func() {
+		a.sampleHAInventory(ctx)
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatal("missing inventory request")
+	}
+	op, _, err := a.store.BeginHATransition(ctx, owner, uuid.NewString(), "ops", "switch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	advance := func(steps ...string) {
+		t.Helper()
+		payload := fmt.Sprintf(`{"request":{"set":{"source":1,"resource_id":%q,"sizes":[1]}}}`, resource)
+		for i, step := range steps {
+			phase := "running"
+			if i == len(steps)-1 {
+				phase = "completed"
+			}
+			op, err = a.store.AdvanceHA(ctx, op, step, phase, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	advance("releasing", "released", "standby")
+	close(release)
+	<-done
+	check := func(want ...string) metricFamilies {
+		t.Helper()
+		m := a.haMetrics(ctx, nil)
+		for _, reason := range append(want, "io_suspended", "no_quorum") {
+			if !slices.Contains(m["ha_resources"], `{reason="`+reason+`"} 1`) {
+				t.Fatal(reason, m)
+			}
+		}
+		return m
+	}
+	unknown := func() metricFamilies {
+		t.Helper()
+		m := check("inventory_unavailable")
+		for _, reason := range []string{"role_conflict", "receipt_conflict", "unbound_resource"} {
+			if strings.Contains(fmt.Sprint(m), reason) {
+				t.Fatal(m)
+			}
+		}
+		return m
+	}
+	if m := unknown(); !slices.Equal(m["ha_bindings"], []string{`{role="unknown"} 1`}) {
+		t.Fatal(m)
+	}
+	a.sampleHAInventory(ctx)
+	check("role_conflict", "receipt_conflict")
+	op, _, err = a.store.BeginHAFollowup(ctx, resource, op.Generation, uuid.NewString(), "ops", "disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	advance("down", "retired")
+	unknown()
+	a.sampleHAInventory(ctx)
+	check("unbound_resource")
+	if calls.Load() != 3 {
+		t.Fatal(calls.Load())
+	}
+}
+
+func TestHABackupMonitorMetrics(t *testing.T) {
+	ctx := t.Context()
+	a, vm, op := haMetricsOwner(t)
 	var calls atomic.Int32
 	a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -248,6 +366,7 @@ func TestHABackupMonitorMetrics(t *testing.T) {
 	now := time.Now()
 	issues := haFullScanIssues("rootfs: expired parent; volume-private: expired parent; secret: index limit exceeded; using parts; disk: unknown secret")
 	a.haMonitor.backups = map[string]haBackup{op.ID: {checked: now, next: now.Add(time.Hour), testDue: now.Add(time.Hour), last: now.Add(-time.Hour), fullScans: issues}}
+	a.sampleHAInventory(ctx)
 	m := a.haMetrics(ctx, []model.Instance{vm})
 	if calls.Load() != 1 || !slices.Equal(m["ha_backup_min_reserve_bytes"], []string{" 4096"}) || len(m["ha_backup_max_age_seconds"]) != 1 || len(m["ha_tested_backup_max_age_seconds"]) != 0 {
 		t.Fatal(calls.Load(), m)

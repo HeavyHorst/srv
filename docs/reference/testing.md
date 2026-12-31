@@ -132,7 +132,9 @@ Use one unchanged checkout and record the revision, local diff, kernel, DRBD
 and Firecracker versions with the logs. Run the Go suite, vet, race detector,
 the ten nightly models with a recorded seed, `python3 test/mutation_audit.py`,
 `go test -tags srv_qemu_ha_runner ./test/qemu` and
-`promtool test rules contrib/prometheus/ha.test.yml`. Check the event coverage
+`promtool test rules contrib/prometheus/ha.test.yml contrib/prometheus/pools.test.yml`.
+The capacity guest needs `dm_snapshot` for the classic COW check. The HA cluster
+checks cached pool measurements on both data hosts. Check the event coverage
 in the nightly workflow. `TestHAStateMachine` reopens both stores twice and
 checks journal ownership and pending fences. It cannot prove a kernel decision.
 `TestHABootRequiresFenceAndOwnership`, `TestHABootDriveOrder` and

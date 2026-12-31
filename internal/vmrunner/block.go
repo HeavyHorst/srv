@@ -225,6 +225,20 @@ type poolOptions struct {
 	MaxAge      verifyInterval `json:"max_full_verify_age,omitempty"`
 	Group       string         `json:"io_group"`
 	Incremental *bool          `json:"incremental_backup"`
+	MinVG       minimumBytes   `json:"min_vg_bytes,omitempty"`
+	MinData     minimumBytes   `json:"min_data_bytes,omitempty"`
+	MinMetadata minimumBytes   `json:"min_metadata_bytes,omitempty"`
+}
+
+type minimumBytes int64
+
+func (m *minimumBytes) UnmarshalJSON(data []byte) error {
+	var n int64
+	if err := json.Unmarshal(data, &n); err != nil || n <= 0 {
+		return errors.New("pool minimum must be a positive int64 byte count")
+	}
+	*m = minimumBytes(n)
+	return nil
 }
 
 // Only omission means inheritance. Explicit null, zero and empty values fail.

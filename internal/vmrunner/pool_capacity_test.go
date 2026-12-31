@@ -18,6 +18,49 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestPoolMinima(t *testing.T) {
+	for _, field := range []string{"min_vg_bytes", "min_data_bytes", "min_metadata_bytes"} {
+		for _, raw := range []string{"null", "0", "-1", "1.1", `"1"`, "9223372036854775808"} {
+			var opt poolOptions
+			if json.Unmarshal([]byte(fmt.Sprintf(`{%q:%s}`, field, raw)), &opt) == nil {
+				t.Errorf("accepted %s=%s", field, raw)
+			}
+		}
+	}
+	for _, options := range []string{
+		`{"vg":{"min_data_bytes":1}}`, `{"vg":{"min_metadata_bytes":1}}`, `{"a":{"min_vg_bytes":1}}`,
+		`{"a":{"min_data_bytes":1}}`, `{"a":{"min_metadata_bytes":1},"b":{"min_metadata_bytes":2}}`,
+	} {
+		p := blockPolicy{Pools: map[string]string{"vg": "vg", "a": "vg/pool", "b": "vg/pool"}}
+		if err := json.Unmarshal([]byte(options), &p.Options); err != nil || p.validateAliases() == nil {
+			t.Fatal(options, err)
+		}
+	}
+	for _, n := range []minimumBytes{0, 63, 64, 65, math.MaxInt64} {
+		o := PoolObservation{Thin: &ThinCapacity{Chunk: 65536}}
+		err := o.observeLimits(poolOptions{MinMetadata: n}, nil)
+		if (err != nil) != (n == math.MaxInt64) || err == nil && o.MinMetadata != int64(n+63)/64*64 {
+			t.Fatal(n, o, err)
+		}
+	}
+}
+
+func TestPoolSnapshotUsage(t *testing.T) {
+	for _, tc := range []struct {
+		attr, percent string
+		want          float64
+	}{
+		{"swi-a-s---", "0", 0}, {"swi-a-s---", "100", 100}, {"swi---s---", "", -1},
+		{"swi-I-s---", "10", -2}, {"swi-a-s---", "NaN", -2}, {"swi-a-s---", "100.1", -2},
+	} {
+		o := PoolObservation{Unit: 4194304}
+		err := o.observeLimits(poolOptions{}, map[string]haCaptureLV{"snap": {attr: tc.attr, dataPercent: tc.percent}})
+		if (err != nil) != (tc.want == -2) || (o.SnapshotUsedPercent == nil) != (tc.want < 0) || tc.want >= 0 && *o.SnapshotUsedPercent != tc.want {
+			t.Fatal(tc, o, err)
+		}
+	}
+}
+
 func TestPoolReport(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
@@ -26,8 +69,14 @@ func TestPoolReport(t *testing.T) {
 	const other = "Other1-0000-1111-2222-3333-4444-555555"
 	t.Setenv("OTHER", other)
 	for tool, script := range map[string]string{
-		"lvm": `case "$*" in *spare) echo "4194304:17:32:$OTHER";; *) echo "4194304:3:256:$VG";; esac`,
+		"lvm": `case "$*" in *vg_uuid,lv_count*spare) echo "$OTHER:0";; *spare) echo "4194304:17:32:$OTHER";; *) echo "4194304:3:256:$VG";; esac`,
 		"lvs": `case "$*" in
+		*spare) exit 0;;
+		*lv_descendants,data_percent*) echo "$VG:5:fast:$ID::536870912:twi-aotz--::::5"
+		echo "$VG:5:slow:$OTHER::536870912:twi-aotz--::::80"
+		echo "$VG:5:foreign:$VG:fast:4194816:Vwi-aotz--::::99"
+		echo "$VG:5:low:Low000-0000-1111-2222-3333-4444-555555::4194304:sri-a-s---:$VG:::3.11"
+		echo "$VG:5:high:High00-0000-1111-2222-3333-4444-555555::4194304:swi-a-s---:$VG:::${USED-85.12}";;
 		*vg_uuid,lv_count*) echo "$VG:3:fast:$ID::536870912:twi-aotz--:::"
 		echo "$VG:3:slow:$OTHER::536870912:twi-aotz--:::"
 		echo "$VG:3:foreign:$VG:fast:4194816:Vwi-aotz--:::";;
@@ -41,6 +90,8 @@ func TestPoolReport(t *testing.T) {
 	}
 	s := &Server{}
 	p := blockPolicy{Pools: map[string]string{"a": "vg/fast", "b": "vg/fast", "c": "vg/slow", "thick": "vg", "d": "spare", "bad": "vg/missing"}}
+	thin := poolOptions{MinData: 65537, MinMetadata: 65}
+	p.Options = map[string]poolOptions{"a": thin, "b": thin, "thick": {MinVG: 4194305}}
 	holds := haPoolHolds{receiptKey("a"): {Pool: "vg", Replica: 8 << 20, Sources: map[string]int64{"vg/fast": 12 << 20}}}
 	if err := atomicColdJSON(poolHoldsPath(dir), holds, 0600); err != nil {
 		t.Fatal(err)
@@ -48,6 +99,12 @@ func TestPoolReport(t *testing.T) {
 	r, err := s.poolReport(t.Context(), p, dir)
 	if err != nil || len(r.Groups) != 2 || len(r.Pools) != 5 || r.Pools["vg/missing"].Error == "" || r.Pools["vg"].Budget.Remaining != 4<<20 || r.Pools["spare"].Budget.Remaining != 68<<20 {
 		t.Fatalf("%+v %v", r, err)
+	}
+	if o := r.Pools["vg"]; o.MinVG != 8<<20 || o.SnapshotUsedPercent == nil || *o.SnapshotUsedPercent != 85.12 || r.Pools["spare"].SnapshotUsedPercent != nil {
+		t.Fatalf("thick limits: %+v", o)
+	}
+	if o := r.Pools["vg/fast"]; o.MinData != 131072 || o.MinMetadata != 128 || o.SnapshotUsedPercent != nil {
+		t.Fatalf("thin limits: %+v", o)
 	}
 	b := r.Pools["vg/fast"].Budget
 	if b.Demand != 65*65536 || b.Promised != 12<<20 || b.DataLeft <= 0 || b.MetadataLeft != 162*64-257*64 || b.Limiting != "metadata" || b.fits() {
@@ -75,6 +132,11 @@ func TestPoolReport(t *testing.T) {
 		if (err != nil) != broken {
 			t.Fatal(broken, err)
 		}
+	}
+	t.Setenv("USED", "")
+	r, err = s.poolReport(t.Context(), p, dir)
+	if o := r.Pools["vg"]; err != nil || o.Error == "" || o.SnapshotUsedPercent != nil || o.Budget != (PoolBudget{}) || r.Pools["vg/fast"].Error != "" {
+		t.Fatal("missing snapshot usage", r, err)
 	}
 	t.Setenv("NEWID", other)
 	r, err = s.poolReport(t.Context(), p, dir)
@@ -122,7 +184,7 @@ func TestPoolReportReplica(t *testing.T) {
 	for tool, script := range map[string]string{
 		"lvm": `case "$*" in *vg_uuid,lv_count*) echo "$VG:$COUNT";; *)
 		if test -e "$PATH/allocated"; then echo "4194304:79:100:$VG"; else echo "4194304:100:100:$VG"; fi;; esac`,
-		"lvs": `echo "$VG:1:$LV:$ID::88080384:-wi-a-----:::"; : > "$PATH/allocated"`,
+		"lvs": `echo "$VG:1:$LV:$ID::88080384:-wi-a-----::::"; : > "$PATH/allocated"`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
 			t.Fatal(err)
@@ -182,6 +244,15 @@ func TestPoolCapacityLab(t *testing.T) {
 		t.Skip("run test/qemu/run.py capacity")
 	}
 	vg, _, _ := strings.Cut(target, "/")
+	if target == vg {
+		r, err := (&Server{}).poolReport(t.Context(), blockPolicy{Pools: map[string]string{"thick": vg}}, t.TempDir())
+		u := r.Pools[vg].SnapshotUsedPercent
+		if err != nil || u == nil || *u < 50 || *u > 55 {
+			t.Fatalf("expected half-full classic snapshot: %+v %v", r, err)
+		}
+		t.Logf("classic snapshot maximum: %.2f%%", *u)
+		return
+	}
 	p := blockPolicy{Pools: map[string]string{"first": target, "second": target, "thick": vg}}
 	dir := t.TempDir()
 	log := filepath.Join(dir, "commands")
@@ -229,6 +300,9 @@ func TestPoolCapacityLab(t *testing.T) {
 		r, err := srv.poolReport(t.Context(), p, dir)
 		times = append(times, time.Since(start))
 		o = r.Pools[target]
+		if thick := r.Pools[vg]; thick.Error != "" || thick.SnapshotUsedPercent != nil || !thick.Budget.fits() {
+			t.Fatalf("thick observation: %+v", thick)
+		}
 		if err != nil || o.Error != "" || o.Thin == nil || len(r.Groups) != 1 || len(r.Pools) != 2 || o.Budget.Demand != demand || o.Budget.fits() != wantFit {
 			t.Fatalf("report: %+v %v", r, err)
 		}

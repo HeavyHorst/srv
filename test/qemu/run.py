@@ -327,7 +327,7 @@ def initramfs(args, base, mode):
     if args.mode in ('lifecycle', 'cluster'):
         drivers += ('dm_thin_pool', 'dm_snapshot')
     if mode == 'capacity':
-        drivers += ('virtio_pci', 'virtio_blk')
+        drivers += ('virtio_pci', 'virtio_blk', 'dm_snapshot')
     if ha_runner or mode == 'capacity':
         drivers += ('dm_mod', 'dm_thin_pool')
     if args.live_snapshot or args.precopy:

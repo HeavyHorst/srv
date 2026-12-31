@@ -30,6 +30,45 @@ type PoolObservation struct {
 	Unit   int64
 	Budget PoolBudget
 	Error  string
+	// Rounded resource minima in bytes, not deducted from Budget.
+	MinVG, MinData, MinMetadata int64
+	SnapshotUsedPercent         *float64 // maximum active classic snapshot, thick only
+}
+
+func (o PoolObservation) validLimits() bool {
+	if o.MinVG < 0 || o.MinData < 0 || o.MinMetadata < 0 {
+		return false
+	}
+	if o.Thin != nil {
+		return o.MinVG == 0 && o.MinData%o.Thin.Chunk == 0 && o.MinMetadata%mappingBytes == 0 && o.SnapshotUsedPercent == nil
+	}
+	p := o.SnapshotUsedPercent
+	return o.MinVG%o.Unit == 0 && o.MinData == 0 && o.MinMetadata == 0 && (p == nil || *p >= 0 && *p <= 100)
+}
+
+func (o *PoolObservation) observeLimits(opt poolOptions, volumes map[string]haCaptureLV) error {
+	if o.Thin != nil {
+		o.MinData = roundUpToMultiple(int64(opt.MinData), o.Thin.Chunk)
+		o.MinMetadata = roundUpToMultiple(int64(opt.MinMetadata), mappingBytes)
+	} else {
+		o.MinVG = roundUpToMultiple(int64(opt.MinVG), o.Unit)
+		for _, lv := range volumes {
+			if lv.attr[0] != 's' && lv.attr[0] != 'S' || lv.attr[4] == '-' {
+				continue
+			}
+			used, err := strconv.ParseFloat(lv.dataPercent, 64)
+			if lv.attr[4] != 'a' || lv.attr[8] != '-' || lv.pool != "" || err != nil || !(used >= 0 && used <= 100) {
+				return errors.New("unknown classic snapshot usage")
+			}
+			if o.SnapshotUsedPercent == nil || used > *o.SnapshotUsedPercent {
+				o.SnapshotUsedPercent = &used
+			}
+		}
+	}
+	if !o.validLimits() {
+		return errors.New("invalid or overflowing pool minimum")
+	}
+	return nil
 }
 
 func (c *Client) PoolReport(ctx context.Context) (PoolReport, error) {
@@ -49,13 +88,16 @@ func (c *Client) PoolReport(ctx context.Context) (PoolReport, error) {
 		vg, _, thin := strings.Cut(target, "/")
 		g := report.Groups[vg]
 		if o.Error != "" {
-			if o.Budget.Remaining != 0 || o.Budget.fits() {
+			if o.Budget.Remaining != 0 || o.Budget.fits() || o.SnapshotUsedPercent != nil {
 				return PoolReport{}, errors.New("invalid failed observation")
 			}
 			continue
 		}
 		if !poolNameRE.MatchString(target) || !g.valid() || thin != (o.Thin != nil) || o.Unit <= 0 || o.Unit%g.Extent != 0 || !o.Thin.validFor(g) {
 			return PoolReport{}, errors.New("invalid pool identity or geometry")
+		}
+		if !o.validLimits() {
+			return PoolReport{}, errors.New("invalid pool limits")
 		}
 		s := poolSample{VG: g, Thin: o.Thin, Unit: o.Unit}
 		var b PoolBudget
@@ -103,38 +145,38 @@ func (s *Server) poolReport(ctx context.Context, p blockPolicy, dir string) (Poo
 			return PoolReport{}, err
 		}
 	}
-	if len(p.Pools) == 0 {
-		return r, nil
-	}
 	if err := p.validateAliases(); err != nil {
 		return PoolReport{}, err
+	}
+	if len(p.Pools) == 0 {
+		return r, nil
 	}
 	holds, err := readPoolHolds(dir)
 	if err != nil {
 		return PoolReport{}, err
 	}
-	inventories := make(map[string]map[string]haCaptureLV)
+	type inventory struct {
+		volumes map[string]haCaptureLV
+		err     error
+	}
+	inventories := make(map[string]inventory)
 	// A thick receipt may discharge a promise only if the allocation was
 	// already visible BEFORE measuring free extents, even with VG aliases.
 	var replicaVG string
 	if replicaTarget != "" && !strings.Contains(replicaTarget, "/") {
-		row, err := blockCommand(ctx, "lvm", "vgs", "--noheadings", "--separator", ":", "-o", "vg_uuid,lv_count", replicaTarget)
+		id, count, err := vgIdentityAndCount(ctx, replicaTarget)
 		if err != nil {
 			return PoolReport{}, err
-		}
-		id, count, _ := strings.Cut(row, ":")
-		if !haLVMID.MatchString(id) {
-			return PoolReport{}, errors.New("invalid HA VG identity")
 		}
 		replicaVG = id
 		volumes := make(map[string]haCaptureLV)
 		if count != "0" {
-			volumes, err = haVGInventory(ctx, replicaTarget, strings.ReplaceAll(id, "-", ""))
+			volumes, err = readVGInventory(ctx, replicaTarget, strings.ReplaceAll(id, "-", ""), true)
 			if err != nil || strconv.Itoa(len(volumes)) != count {
 				return PoolReport{}, errors.Join(err, errors.New("inconsistent HA VG inventory"))
 			}
 		}
-		inventories[replicaTarget] = volumes
+		inventories[replicaTarget] = inventory{volumes: volumes}
 	}
 	for alias := range p.Pools {
 		target, err := p.target(BlockVolume{Storage: alias})
@@ -146,20 +188,26 @@ func (s *Server) poolReport(ctx context.Context, p blockPolicy, dir string) (Poo
 		}
 		c, err := checkPoolSpace(ctx, dir, target, r.Groups)
 		o := PoolObservation{Thin: c.Thin, Unit: c.Unit}
-		if err == nil && (!c.VG.valid() || !c.Thin.validFor(c.VG) || target == replicaTarget && replicaVG != "" && replicaVG != c.VG.UUID) {
+		vg, _, _ := strings.Cut(target, "/")
+		if err == nil && (!c.VG.valid() || !c.Thin.validFor(c.VG) || vg == replicaTarget && replicaVG != "" && replicaVG != c.VG.UUID) {
 			err = errors.New("invalid or changed pool identity")
 		}
+		inv, sampled := inventories[vg]
+		if err == nil && !sampled {
+			inv.volumes, inv.err = readVGInventory(ctx, vg, strings.ReplaceAll(c.VG.UUID, "-", ""), true)
+			inventories[vg] = inv
+		}
 		if err == nil {
-			vg, _, _ := strings.Cut(target, "/")
-			if inventories[vg] == nil && c.Thin != nil {
-				inventories[vg], err = haVGInventory(ctx, vg, strings.ReplaceAll(c.VG.UUID, "-", ""))
-			}
-			if err == nil {
-				err = s.projectWrites(&c, holds, inventories[vg], target == replicaTarget)
-			}
+			err = inv.err
+		}
+		if err == nil {
+			err = s.projectWrites(&c, holds, inv.volumes, target == replicaTarget)
+		}
+		if err == nil && !c.Budget.Overflow {
+			err = o.observeLimits(p.Options[alias], inv.volumes)
 		}
 		if err != nil {
-			o.Error = err.Error()
+			o = PoolObservation{Thin: c.Thin, Unit: c.Unit, Error: err.Error()}
 		} else {
 			o.Budget = c.Budget
 			if c.Budget.Overflow {

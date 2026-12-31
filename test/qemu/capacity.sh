@@ -48,4 +48,11 @@ while [ "$offset" -lt 16384 ]; do
     [ $((100 * ${5%/*})) -lt $((90 * ${5#*/})) ] || break
 done
 SRV_CAPACITY_LAB=vg/pressure /vmrunner.test -test.run '^TestPoolCapacityLab$' -test.v
+
+# Measure a classic COW area separately from the timed thin inventories.
+/sbin/modprobe dm_snapshot
+lvcreate -y -L 64M -n origin vg
+lvcreate -y -s -L 16M -n classic vg/origin
+dd if=/dev/urandom of=/dev/vg/origin bs=1M count=8 conv=fsync status=none
+SRV_CAPACITY_LAB=vg /vmrunner.test -test.run '^TestPoolCapacityLab$' -test.v
 echo SRV-PASS capacity

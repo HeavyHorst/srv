@@ -251,6 +251,7 @@ type haCaptureLV struct {
 	id, pool, attr, origin, tags, descendants string
 	size                                      int64
 	poolUUID, thinID                          string
+	dataPercent                               string
 }
 
 func (d haCaptureDisk) inventory(ctx context.Context) (map[string]haCaptureLV, error) {
@@ -261,15 +262,37 @@ func (d haCaptureDisk) inventory(ctx context.Context) (map[string]haCaptureLV, e
 // Monitoring reads all mappings in one report. Mutations pin the VG UUID
 // up front and recheck each snapshot separately before acting on it.
 func haVGInventory(ctx context.Context, vg, expected string) (map[string]haCaptureLV, error) {
-	columns := "vg_uuid,lv_count,lv_name,lv_uuid,pool_lv,lv_size,lv_attr,origin_uuid,lv_tags,lv_descendants"
-	fields := 10
-	if expected == "" {
-		columns += ",pool_lv_uuid,thin_id"
-		fields = 12
+	return readVGInventory(ctx, vg, expected, false)
+}
+
+func vgIdentityAndCount(ctx context.Context, vg string) (string, string, error) {
+	row, err := blockCommand(ctx, "lvm", "vgs", "--noheadings", "--separator", ":", "-o", "vg_uuid,lv_count", vg)
+	id, count, _ := strings.Cut(row, ":")
+	if err == nil && !haLVMID.MatchString(id) {
+		err = errors.New("invalid HA VG identity")
 	}
+	return id, count, err
+}
+
+func readVGInventory(ctx context.Context, vg, expected string, usage bool) (map[string]haCaptureLV, error) {
+	columns := "vg_uuid,lv_count,lv_name,lv_uuid,pool_lv,lv_size,lv_attr,origin_uuid,lv_tags,lv_descendants"
+	if usage {
+		columns += ",data_percent"
+	} else if expected == "" {
+		columns += ",pool_lv_uuid,thin_id"
+	}
+	fields := strings.Count(columns, ",") + 1
 	report, err := blockCommand(ctx, "lvs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ":", "-o", columns, vg)
 	if err != nil {
 		return nil, err
+	}
+	if usage && report == "" {
+		// An empty lvs report alone proves neither identity nor completeness.
+		id, count, err := vgIdentityAndCount(ctx, vg)
+		if err != nil || strings.ReplaceAll(id, "-", "") != expected || count != "0" {
+			return nil, errors.Join(err, errors.New("unconfirmed empty VG inventory"))
+		}
+		return map[string]haCaptureLV{}, nil
 	}
 	rows := strings.Split(report, "\n")
 	volumes := make(map[string]haCaptureLV, len(rows))
@@ -284,7 +307,9 @@ func haVGInventory(ctx context.Context, vg, expected string) (map[string]haCaptu
 			return nil, errors.New("invalid HA VG volume size")
 		}
 		lv := haCaptureLV{id: f[3], pool: f[4], attr: f[6], origin: f[7], tags: f[8], descendants: f[9], size: size}
-		if fields == 12 {
+		if usage {
+			lv.dataPercent = f[10]
+		} else if expected == "" {
 			lv.poolUUID, lv.thinID = "LVM-"+strings.ReplaceAll(f[0]+f[10], "-", ""), f[11]
 		}
 		volumes[f[2]] = lv

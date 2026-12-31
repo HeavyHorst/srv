@@ -32,7 +32,7 @@ func (req HARoundRequest) handoffBinding() string {
 
 var releaseHandoffSpace = (*Server).changeRoundSpace
 
-var inspectHandoff = func(d haDRBD, ctx context.Context, r haRecord, seq []uint64) error {
+var inspectHandoff = func(d haDRBD, ctx context.Context, r haRecord, seq []uint64, admission bool) error {
 	if d.node == d.set.Source {
 		if err := d.verifyHAFinal(ctx, seq); err != nil {
 			return err
@@ -43,6 +43,11 @@ var inspectHandoff = func(d haDRBD, ctx context.Context, r haRecord, seq []uint6
 	}
 	if d.node == 2 {
 		return d.inspect(ctx, "primary-idle")
+	}
+	if admission {
+		if err := d.checkRoundCapacity(ctx); err != nil {
+			return err
+		}
 	}
 	return d.inspect(ctx, "backup-live") // includes the peer's out-of-sync count
 }
@@ -165,7 +170,7 @@ func (s *Server) haHandoff(ctx context.Context, node int, req HARoundRequest) (H
 		seq = state.Sequences
 	}
 	mark("admission")
-	if err := inspectHandoff(d, ctx, r, seq); err != nil {
+	if err := inspectHandoff(d, ctx, r, seq, !decided); err != nil {
 		return zero, err
 	}
 	mark("inspect")
@@ -202,7 +207,7 @@ func (s *Server) haHandoff(ctx context.Context, node int, req HARoundRequest) (H
 			}
 			mark("reserved-space-release")
 		}
-		if err := inspectHandoff(d, ctx, r, seq); err != nil {
+		if err := inspectHandoff(d, ctx, r, seq, false); err != nil {
 			return zero, err
 		}
 		mark("recheck")

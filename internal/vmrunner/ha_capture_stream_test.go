@@ -539,16 +539,23 @@ func TestHACaptureStreamCapacity(t *testing.T) {
 		t.Run("vg"+pool, func(t *testing.T) {
 			_, disks := captureLVMFixture(t, pool)
 			root := t.TempDir()
-			check := func() error { return checkHACapacity(t.Context(), root, HASet{RequestID: "test"}, disks) }
+			check := func() error { return checkHACapacity(capturePolicy(t, disks), root, HASet{RequestID: "test"}, disks) }
 			if err := check(); err != nil {
 				t.Fatal(err)
 			}
-			rows := strings.Split(strings.ReplaceAll(os.Getenv("INVENTORY"), ":2:", ":4:"), "\n")
+			rows := strings.Split(os.Getenv("INVENTORY"), "\n")
+			count, attr := len(rows)+len(disks), "Vri-aotz--"
+			if pool == "" {
+				attr = "sri-aos---"
+			}
+			for i := range rows {
+				rows[i] = strings.Replace(rows[i], fmt.Sprintf(":%d:", len(rows)), fmt.Sprintf(":%d:", count), 1)
+			}
 			for i, d := range disks {
 				o := d.receipt
 				o.SnapshotUUID = fmt.Sprintf("Snap0%d-0000-1111-2222-3333-4444-555555", i)
 				rows[i] = strings.Replace(rows[i], ":-wi-", ":owi-", 1) + o.Snapshot
-				rows = append(rows, fmt.Sprintf("%s:4:%s:%s:%s:67108864:Vri-aotz--:%s::", captureVG, o.Snapshot, o.SnapshotUUID, pool, o.UUID))
+				rows = append(rows, fmt.Sprintf("%s:%d:%s:%s:%s:67108864:%s:%s:%s,srv.%s:", captureVG, count, o.Snapshot, o.SnapshotUUID, pool, attr, o.UUID, o.Tag, d.origin.SnapshotToken))
 			}
 			inventory := strings.Join(rows, "\n")
 			t.Setenv("INVENTORY", inventory)
@@ -556,13 +563,20 @@ func TestHACaptureStreamCapacity(t *testing.T) {
 			if err := check(); err != nil {
 				t.Fatal("charged COW twice", err)
 			}
-			for _, bad := range []string{"srv.request.test", disks[1].receipt.SnapshotUUID, disks[0].receipt.Snapshot} {
+			for _, bad := range []string{"srv.request.test", disks[1].receipt.SnapshotUUID, disks[0].receipt.Snapshot, disks[0].receipt.Tag} {
 				t.Setenv("INVENTORY", strings.Replace(inventory, bad, "foreign", 1))
 				if check() == nil {
 					t.Fatal("ignored changed binding", bad)
 				}
 			}
 			t.Setenv("INVENTORY", inventory)
+			if pool == "" {
+				t.Setenv("COW", "90")
+				if check() == nil {
+					t.Fatal("ignored classic snapshot pressure")
+				}
+				t.Setenv("COW", "1")
+			}
 			t.Setenv("EXTENTS", "4")
 			t.Setenv("META", "90")
 			if check() == nil {

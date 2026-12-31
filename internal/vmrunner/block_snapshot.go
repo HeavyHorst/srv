@@ -53,18 +53,36 @@ func (c blockClaim) checkSnapshotOrigin() error {
 	return nil
 }
 
-func (claims blockClaims) createSnapshot(ctx context.Context, c blockClaim, registry string, active bool) (_ *os.File, err error) {
+func (d *backupDisk) pinSnapshot(ctx context.Context, p blockPolicy, claims blockClaims) error {
+	if d.request.Action != "snapshot" || !d.request.validBlockRequest() {
+		return errors.New("invalid snapshot request")
+	}
+	c, err := claims.lookup(p, d.request)
+	if err != nil {
+		return err
+	}
+	if c.SnapshotToken != "" {
+		if err := claims.removeSnapshot(ctx, &c, backupRegistry, false); err != nil {
+			return err
+		}
+	}
+	d.file, err = claims.createSnapshot(ctx, c, backupRegistry, true, &d.cow)
+	d.pinned = err == nil
+	return err
+}
+
+func (c blockClaim) snapshotBytes() int64 {
+	if strings.Contains(c.Target, "/") {
+		return c.Block.SizeBytes
+	}
+	return c.snapshotSectors() * 512
+}
+
+func (claims blockClaims) createSnapshot(ctx context.Context, c blockClaim, registry string, active bool, cow *thinWrite) (_ *os.File, err error) {
 	if err := c.checkSnapshotOrigin(); err != nil {
 		return nil, err
 	}
-	if err := checkHAPoolFence(filepath.Dir(registry), c.Target); err != nil {
-		return nil, err
-	}
-	need := c.snapshotSectors() * 512
-	if strings.Contains(c.Target, "/") {
-		need = c.Block.SizeBytes
-	}
-	if err := admitPoolSpace(ctx, filepath.Dir(registry), c.Target, need); err != nil {
+	if err := cow.beginSnapshot(ctx, filepath.Dir(registry), c); err != nil {
 		return nil, err
 	}
 	origin, err := os.Open("/dev/" + c.lv())

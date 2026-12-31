@@ -21,6 +21,7 @@ import (
 )
 
 type haBinding struct {
+	PoolPreflight  bool                     `json:"pool_preflight,omitempty"`
 	SealBeforeBind bool                     `json:"seal_before_bind,omitempty"`
 	ReturnCommit   string                   `json:"return_commit,omitempty"`
 	ReturnBinding  string                   `json:"return_binding,omitempty"`
@@ -176,7 +177,7 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 	}
 	if action == "disable" {
 		b.Previous = previous.ID
-		if _, err := a.haReceipt(ctx, 1-source, b, "standby-preflight", "standby"); err != nil {
+		if err := a.preflightHAHandoff(ctx, b, action); err != nil {
 			return op, err
 		}
 	}
@@ -209,6 +210,9 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 			}
 			if !n.WitnessFirst {
 				return op, fmt.Errorf("%s: HA runner lacks witness-first initialization", n.Host)
+			}
+			if !n.PoolAdmission {
+				return op, fmt.Errorf("%s: HA runner lacks pool admission", n.Host)
 			}
 		}
 		op, fresh, err = a.store.BeginHAEnable(ctx, store.HAEnableRequest{ID: id, Actor: actor, InstanceID: inst.ID, Name: name, Source: a.cfg.Hostname, Target: target, Topology: h.Digest()})
@@ -306,10 +310,10 @@ type haStage struct {
 }
 
 // Both enable paths stop provisioning at the same synchronized target.
-func haPrepareStages(source int, reserveOrder []int) []haStage {
+func haPrepareStages(source int) []haStage {
 	all := []int{0, 1, 2}
 	return []haStage{
-		{"reserve", "reserved", reserveOrder}, {"allocate", "allocated", all},
+		{"reserve", "reserved", []int{source, 1 - source, 2}}, {"allocate", "allocated", all},
 		{"configure", "configured", []int{2, 0, 1}},
 		{"link", "linked", []int{0, 1}}, {"ready", "ready", all},
 		{"bootstrap", "initialized", []int{source}}, {"synced", "synced", all},
@@ -321,7 +325,7 @@ func haStages(action string, source int) []haStage {
 	release := []int{2, 1 - source, source}
 	switch action {
 	case "enable":
-		return append(haPrepareStages(source, all),
+		return append(haPrepareStages(source),
 			haStage{"copy", "copied", local}, haStage{"standby", "standby", peers}, haStage{"owned", "owned", local})
 	case "disable":
 		return []haStage{{"restore", "restored", local}, {"demote", "demoted", local}, {"down", "down", all}, {"retire", "retired", release}}
@@ -354,12 +358,32 @@ func (a *App) coordinateHA(ctx context.Context, op store.HAOperation, b haBindin
 		}
 		for _, node := range stage.nodes {
 			res, e := a.callHA(ctx, node, b)
+			if e != nil && stage.action == "reserve" {
+				read := b
+				read.Request.Action = "reserve-status"
+				res, e = a.callHA(ctx, node, read)
+			}
 			if e != nil {
 				return op, fmt.Errorf("%s node %d: %w", stage.action, node, e)
 			}
 			if stage.action == "reserve" {
+				if node == 1-b.Request.Set.Source && res.Step == "reserve-refused" && res.BootID != "" && res.Rejection != "" && res.Digest == "" && reflect.DeepEqual(res.Set, b.Request.Set) {
+					b.Request.Action = "reserve-cancel"
+					cancelled, e := a.callHA(ctx, b.Request.Set.Source, b)
+					if e != nil || cancelled.Step != "reserve-cancelled" || cancelled.BootID == "" || cancelled.Rejection != "" || cancelled.Digest != "" || !reflect.DeepEqual(cancelled.Set, b.Request.Set) {
+						return op, errors.Join(e, errors.New("unconfirmed HA placement cancellation"))
+					}
+					if err := a.store.RejectHAEnable(ctx, op, nil); err != nil {
+						return op, err
+					}
+					op.Phase = "failed"
+					return op, fmt.Errorf("HA peer rejected placement; retry with a new request ID: %s", res.Rejection)
+				}
 				if node != 2 && !res.WitnessFirst {
 					return op, fmt.Errorf("node %d: HA runner lacks witness-first initialization", node)
+				}
+				if node != 2 && !res.PoolAdmission {
+					return op, fmt.Errorf("node %d: HA runner lacks pool admission", node)
 				}
 				b.Request.Set.Nodes[node] = res.Set.Nodes[node]
 			}

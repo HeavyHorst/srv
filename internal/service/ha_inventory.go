@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +24,7 @@ type haObservation struct {
 	ObservedAt     time.Time             `json:"observed_at"`
 	Version        string                `json:"drbd_version"`
 	WitnessFirst   bool                  `json:"witness_first,omitempty"`
+	PoolAdmission  bool                  `json:"pool_admission,omitempty"`
 	Pool           string                `json:"pool,omitempty"`
 	FreeBytes      int64                 `json:"free_bytes"`
 	AllocationUnit int64                 `json:"allocation_unit,omitempty"`
@@ -36,6 +39,55 @@ type haObservation struct {
 
 func haTopology(h *config.HA) string {
 	return h.Digest()
+}
+
+// A runner can support monitoring without enforcing pool admission.
+func (a *App) requireHAPoolAdmission(ctx context.Context, node int) error {
+	inv, err := vmrunner.NewClient(a.cfg.VMRunnerSocketPath).HAInventory(ctx, a.cfg.HA.Data[node].Pool)
+	if err != nil || !inv.PoolAdmission {
+		return errors.Join(err, errors.New("HA runner lacks pool admission"))
+	}
+	return nil
+}
+
+func (a *App) admitHAHandoff(ctx context.Context, node int) error {
+	if err := a.requireHAPoolAdmission(ctx, node); err != nil {
+		return err
+	}
+	return a.admitHAReplica(ctx, node)
+}
+
+// Check existing commitments against a fresh sample, never the monitor cache.
+func (a *App) admitHAReplica(ctx context.Context, node int) error {
+	r, err := vmrunner.NewClient(a.cfg.VMRunnerSocketPath).PoolReport(ctx)
+	if err != nil {
+		return err
+	}
+	target := r.Aliases[a.cfg.HA.Data[node].Pool]
+	if target == "" || time.Since(r.Measured).Abs() > 30*time.Second {
+		return errors.New("missing or stale HA replica pool observation")
+	}
+	vg, _, _ := strings.Cut(target, "/")
+	return r.Pools[target].Admit(r.Groups[vg])
+}
+
+func (a *App) checkHAReplica(ctx context.Context, q vmrunner.HARequest) error {
+	source := q.Set.Source
+	if a.cfg.HA == nil || source < 0 || source > 1 || a.cfg.HA.Data[source].Name != a.cfg.Hostname {
+		return errors.New("invalid HA capture source")
+	}
+	if q.PreCopy != nil {
+		// The private return candidate does not displace the standby until commit.
+		q.OperationID, q.PreCopy = q.PreCopy.Previous, nil
+	}
+	q.Action = "replica-check"
+	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	r, err := a.callHA(probe, 1-source, haBinding{Request: q})
+	if err != nil || r.Step != "replica-ready" || r.Previous != q.OperationID || !reflect.DeepEqual(r.Set, q.Set) {
+		return errors.Join(err, errors.New("HA peer replication capacity unconfirmed"))
+	}
+	return nil
 }
 
 func haFree(first, last int, used []int) int {
@@ -79,6 +131,7 @@ func (a *App) handleHAInventory(s gssh.Session, args []string) {
 			// Older v1 peers reject unknown members. Keep local diagnostics local.
 			if name == "" {
 				inv.WitnessFirst = false // Only named plans need initialization capabilities.
+				inv.PoolAdmission = false
 			}
 			for i := range inv.Resources {
 				inv.Resources[i].PeerRoles = nil
@@ -128,6 +181,7 @@ func (a *App) localHAInventory(ctx context.Context, name string) haObservation {
 	o.ObservedAt = time.Now().UTC()
 	o.receipts = inv.Receipts
 	o.WitnessFirst = inv.WitnessFirst
+	o.PoolAdmission = inv.PoolAdmission
 	o.Version, o.Resources, o.FreeBytes = inv.Version, inv.Resources, inv.FreeBytes
 	o.AllocationUnit = inv.AllocationUnit
 	o.FreePorts = haFree(h.PortMin, h.PortMax, inv.UsedPorts)

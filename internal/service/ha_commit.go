@@ -126,6 +126,8 @@ func (a *App) commitHA(ctx context.Context, job store.HAOperation, b haBinding, 
 			}
 		} else if err := a.preCopyPair(ctx, b, "precopy-check"); err != nil {
 			return op, err
+		} else if err := a.checkHAReplica(ctx, b.Request); err != nil {
+			return op, err
 		}
 		inst, e := a.store.GetInstance(ctx, op.Name)
 		if e != nil {

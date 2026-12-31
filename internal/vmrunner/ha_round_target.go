@@ -32,7 +32,7 @@ func (s *Server) haRoundTarget(ctx context.Context, node int, req HARoundRequest
 	}
 	cleanup := false
 	switch req.Action {
-	case "reserve", "allocate", "configure", "link", "ready", "bootstrap", "synced", "check":
+	case "reserve", "reserve-status", "allocate", "configure", "link", "ready", "bootstrap", "synced", "check":
 	case "demote", "down", "purge":
 		if req.Action == "demote" && node != base.Source {
 			return HAResult{}, errors.New("only source may demote a pre-copy target")
@@ -53,12 +53,15 @@ func (s *Server) haRoundTarget(ctx context.Context, node int, req HARoundRequest
 	// Serialize even abort-before-reserve with placement publication. A
 	// witness has no name journal, so it too needs a durable tombstone.
 	_, statErr := os.Lstat(dir)
-	if req.Action == "reserve" || cleanup && errors.Is(statErr, os.ErrNotExist) {
+	if req.Action == "reserve" || req.Action == "reserve-status" || cleanup && errors.Is(statErr, os.ErrNotExist) {
 		root, err := s.lockHARoot(ctx)
 		if err != nil {
 			return HAResult{}, err
 		}
 		defer root.Close()
+		if req.Action == "reserve-status" {
+			return s.readHAReservation(ctx, node, q, dir, &job)
+		}
 		unlock, err := s.lockTargetJob(ctx, node, job, "")
 		if err != nil {
 			return HAResult{}, err
@@ -66,7 +69,7 @@ func (s *Server) haRoundTarget(ctx context.Context, node int, req HARoundRequest
 		defer unlock()
 		if req.Action == "reserve" {
 			result, err := s.reserveHALocked(ctx, node, q, dir, &haTargetState{Capacity: node != 2})
-			if err != nil || node == 2 {
+			if err != nil || node == 2 || result.Step != "reserved" {
 				return result, err
 			}
 			if err := s.changeRoundSpace(ctx, node, job, false); err != nil {
@@ -149,6 +152,11 @@ func (s *Server) haRoundTarget(ctx context.Context, node int, req HARoundRequest
 		}
 		if err := r.verifyLVs(ctx, d); err != nil {
 			return HAResult{}, err
+		}
+		if req.Action == "check" {
+			if err := d.checkRoundCapacity(ctx); err != nil {
+				return HAResult{}, err
+			}
 		}
 		// Require zero out-of-sync KiB per disk on each data host. The
 		// diskless witness has no bitmap, but must see both current peers.

@@ -93,31 +93,25 @@ func TestRootLVMove(t *testing.T) {
 
 func TestRootLVCapacity(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("PATH", dir)
-	for tool, report := range map[string]string{"lvm": "GROUP", "lvs": "POOL"} {
-		if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\necho \"$"+report+"\"\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("GROUP", "4194304:1:64:a")
+	installAdmissionLVM(t, dir, 4<<20, 8, 64, "")
+	ctx := withPoolPolicy(t.Context(), blockPolicy{Pools: map[string]string{"fast": "vg", "thin": "vg/pool"}})
 	c := blockClaim{Target: "vg"}
-	if c.rootCapacity(t.Context(), 4<<20) != nil || c.rootCapacity(t.Context(), 8<<20) == nil || c.rootCapacity(t.Context(), 512) == nil {
+	if c.rootCapacity(ctx, dir, 4<<20) != nil || c.rootCapacity(ctx, dir, 8<<20) == nil || c.rootCapacity(ctx, dir, 512) == nil {
 		t.Fatal("incorrect extent accounting")
 	}
 	c.Target = "vg/pool"
-	t.Setenv("GROUP", "4194304:0:64:a")
 	for report, ok := range map[string]bool{
 		"50.00:25.00": true, "90.00:25.00": false,
 		"50.00:99.90": false, "50.00:": false,
 	} {
-		t.Setenv("POOL", "a:p:m:pool:twi-a-tz--:"+report+":65536:16777216:1048576")
-		if err := c.rootCapacity(t.Context(), 4<<20); (err == nil) != ok {
+		installAdmissionLVM(t, dir, 4<<20, 0, 64, "a:p:m:pool:twi-a-tz--:"+report+":65536:16777216:1048576")
+		if err := c.rootCapacity(ctx, dir, 4<<20); (err == nil) != ok {
 			t.Fatalf("%s: %v", report, err)
 		}
 	}
 	for _, pool := range []string{"", ":other:twi-a-tz--", ":pool:twi-a-t---"} {
-		t.Setenv("POOL", "a:p:m"+pool+":50.00:25.00:65536:16777216:1048576")
-		if c.rootCapacity(t.Context(), 4<<20) == nil {
+		installAdmissionLVM(t, dir, 4<<20, 0, 64, "a:p:m"+pool+":50.00:25.00:65536:16777216:1048576")
+		if c.rootCapacity(ctx, dir, 4<<20) == nil {
 			t.Fatalf("accepted invalid thin pool report %q", pool)
 		}
 	}
@@ -257,6 +251,7 @@ exit 4
 		t.Fatal(err)
 	}
 	oldPath := os.Getenv("PATH")
+	installAdmissionLVM(t, dir, 4<<20, 32, 64, "")
 	t.Setenv("PATH", dir+":"+oldPath)
 	var exit *exec.ExitError
 	if _, _, err := r.apply(ctx, q); !errors.As(err, &exit) || exit.ExitCode() != 4 {

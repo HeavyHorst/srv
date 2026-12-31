@@ -19,10 +19,33 @@ import (
 // releases it even on process death. Never hold the registry across a copy.
 type thinWrite struct{ lock *os.File }
 
+// A rewrite replaces the inventory projection for this exact LV. A COW
+// lease, an old size-only lease or an unbound claim never gets that credit.
+func (c blockClaim) rewriteKey() string {
+	if c.Block.Token == "" || c.Block.SizeBytes <= 0 || !strings.HasPrefix(c.Identity, "dm/uuid:LVM-") {
+		return ""
+	}
+	return receiptKey(c.Block.Token + ":" + c.Identity)
+}
+
 func (w *thinWrite) close() {
 	if w.lock != nil {
 		w.lock.Close()
 	}
+}
+
+// A thin cut can force every subsequent origin write to allocate a chunk.
+// HA already holds this space durably; classic snapshots pay at lvcreate.
+func (w *thinWrite) beginSnapshot(ctx context.Context, dir string, c blockClaim) error {
+	owner, _ := ctx.Value(haSnapshotOwner{}).(string)
+	if strings.Contains(c.Target, "/") && owner == "" {
+		c.Identity = "" // COW is additional to the origin's possible writes.
+		return w.begin(ctx, dir, c)
+	}
+	if err := checkHAPoolFence(dir, c.Target); err != nil {
+		return err
+	}
+	return admitPoolSpace(ctx, dir, c.Target, c.snapshotBytes())
 }
 
 func (w *thinWrite) begin(ctx context.Context, dir string, c blockClaim) error {
@@ -32,15 +55,15 @@ func (w *thinWrite) begin(ctx context.Context, dir string, c blockClaim) error {
 	if err := checkHAPoolFence(dir, c.Target); err != nil {
 		return err
 	}
-	if err := admitPoolSpace(ctx, dir, c.Target, c.Block.SizeBytes); err != nil {
+	if err := admitAllocation(ctx, dir, c.Target, false, &c, c.Block.SizeBytes); err != nil {
 		return err
 	}
-	if _, err := thinWrites(dir, c.Target, true); err != nil {
+	if _, err := thinWrites(dir, c.Target, true, nil); err != nil {
 		return err
 	}
 	// Readers don't take the registry lock. Keep the name out of their
 	// scan until LOCK_EX prevents them from acquiring LOCK_SH.
-	f, err := os.CreateTemp(dir, fmt.Sprintf(".thin-write-%s-%d-", receiptKey(c.Target), c.Block.SizeBytes))
+	f, err := os.CreateTemp(dir, fmt.Sprintf(".thin-write-%s-%d-%s-", receiptKey(c.Target), c.Block.SizeBytes, c.rewriteKey()))
 	if err != nil {
 		return err
 	}
@@ -59,7 +82,7 @@ func (w *thinWrite) begin(ctx context.Context, dir string, c blockClaim) error {
 
 // Only a new writer, under LOCK_EX, reaps stale names. Advisory inventory
 // and stream monitors can also read this list without taking that lock.
-func thinWrites(dir, target string, reap bool) ([]int64, error) {
+func thinWrites(dir, target string, reap bool, rewrites map[string]int64) ([]int64, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) && !reap {
 		return nil, nil
@@ -95,10 +118,13 @@ func thinWrites(dir, target string, reap bool) ([]int64, error) {
 		if !errors.Is(err, unix.EWOULDBLOCK) {
 			return nil, err
 		}
-		raw, _, ok := strings.Cut(suffix, "-")
+		raw, rest, ok := strings.Cut(suffix, "-")
 		n, err := strconv.ParseInt(raw, 10, 64)
 		if !ok || err != nil || n <= 0 {
 			return nil, errors.New("invalid thin write reservation")
+		}
+		if key, _, ok := strings.Cut(rest, "-"); ok && len(key) == 64 && rewrites != nil {
+			rewrites[key] = n
 		}
 		sizes = append(sizes, n)
 	}

@@ -57,7 +57,7 @@ func TestHACoordination(t *testing.T) {
 	storage.SnapshotSubvolume = func(_ context.Context, src, dst string, _ bool) error {
 		return os.CopyFS(dst, os.DirFS(src))
 	}
-	for _, fail := range []string{"", "old-peer", "old-local", "configure", "link", "link-last", "ready", "ready-last", "bootstrap", "copy", "standby", "collision", "precopy", "precopy-ssh", "precopy-stop", "precopy-rollback", "precopy-legacy", "restore", "disable-cancel"} {
+	for _, fail := range []string{"", "old-peer", "old-local", "old-pool-peer", "old-pool-local", "reject-placement", "reject-placement-legacy", "lost-placement", "configure", "link", "link-last", "ready", "ready-last", "bootstrap", "copy", "standby", "collision", "precopy", "precopy-ssh", "precopy-stop", "precopy-rollback", "precopy-legacy", "restore", "disable-cancel"} {
 		t.Run("failure-"+fail, func(t *testing.T) {
 			ctx := t.Context()
 			h := &config.HA{Data: [2]config.HANode{{Name: "a", NodeID: "id-a"}, {Name: "b", NodeID: "id-b"}}, Witness: config.HANode{Name: "w"}}
@@ -95,8 +95,12 @@ func TestHACoordination(t *testing.T) {
 				cfg.OutboundInterface = "fixture0"
 				cfg.VMNetworkCIDR = "172.28.0.0/16"
 				legacy := fail == "old-peer" && node == 0 || fail == "old-local" && node == 1
+				oldPool := fail == "old-pool-peer" && node == 0 || fail == "old-pool-local" && node == 1
 				cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
+					case "/vm/pool-report-v1":
+						_ = json.NewEncoder(w).Encode(testHAReplicaReport(n.Pool, 0))
+						return
 					case "/vm/ha-round-v1":
 						var req vmrunner.HARoundRequest
 						if fail != "precopy-rollback" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Set.Nodes[node].Port != 7789+node || req.Job.PreCopy != nil && req.Job.PreCopy.AbortID != "" {
@@ -112,7 +116,7 @@ func TestHACoordination(t *testing.T) {
 						_ = json.NewEncoder(w).Encode(vmrunner.HAResult{RoundID: req.ID, RoundAction: req.Action, Set: req.Set, Step: step})
 						return
 					case "/vm/ha-inventory-v1":
-						_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", WitnessFirst: !legacy || upgraded.Load(), FreeBytes: 1 << 30, AllocationUnit: 4096, UsedMinors: []int{}, UsedPorts: []int{}, Resources: []vmrunner.HAResource{}})
+						_ = json.NewEncoder(w).Encode(vmrunner.HAInventory{Version: "9.2.21", PoolAdmission: !oldPool || upgraded.Load(), WitnessFirst: !legacy || upgraded.Load(), FreeBytes: 1 << 30, AllocationUnit: 4096, UsedMinors: []int{}, UsedPorts: []int{}, Resources: []vmrunner.HAResource{}})
 						return
 					case "/vm/start-result":
 						// Purge's local backup also resolves the old start after retirement.
@@ -181,7 +185,7 @@ func TestHACoordination(t *testing.T) {
 						} else if node == 1 && step == "aborted" && (fail == "precopy" || fail == "precopy-rollback") && !lostAbort.Swap(true) {
 							q.PreCopy.AbortID = uuid.NewString()
 						}
-						_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: step, PreCopy: q.PreCopy})
+						_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: step, PreCopy: q.PreCopy, PoolAdmission: true})
 						return
 					}
 					if q.Action == "bootstrap" {
@@ -231,14 +235,35 @@ func TestHACoordination(t *testing.T) {
 						http.Error(w, "lost reply", 500)
 						return
 					}
-					if q.Action == "reserve" {
+					if node == 0 && q.Action == "reserve" && strings.HasPrefix(fail, "reject-placement") && effects.Load() == 0 {
+						if q.Set.Nodes[1].Port == 0 {
+							t.Error("peer reserved before owner")
+						}
+						_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: "reserve-rejected", BootID: "boot", Rejection: "insufficient space", PoolAdmission: true})
+						return
+					}
+					if node == 0 && q.Action == "reserve" && fail == "lost-placement" {
+						if lostReserve.Swap(true) {
+							t.Error("created a second reservation")
+						}
+						panic(http.ErrAbortHandler)
+					}
+					if q.Action == "reserve-cancel" || q.Action == "reserve-status" {
+						effects.Add(1)
+					}
+					if q.Action == "reserve-cancel" && fail != "reject-placement-legacy" {
+						_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: "reserve-cancelled", BootID: "boot"})
+						return
+					}
+					if q.Action == "reserve" || q.Action == "reserve-status" {
 						q.Set.Nodes[node] = vmrunner.HAPlacement{Port: 7789 + node, Minors: []int{node}}
 					}
 					steps := map[string]string{"reserve": "reserved", "allocate": "allocated", "configure": "configured", "ready": "ready", "bootstrap": "initialized", "synced": "synced", "copy": "copied", "standby": "standby", "owned": "owned", "restore": "restored", "demote": "demoted", "down": "down", "retire": "retired", "purge": "purged"}
 					steps["link"] = "linked"
+					steps["reserve-status"], steps["reserve-cancel"] = "reserved", "purged"
 					steps["recover-up"], steps["recover-check"] = "recover-up", "recover-check"
 					steps["recover-owner"], steps["recover-standby"] = "owned", "standby"
-					_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: steps[q.Action], BootID: "boot", Digest: "verified", WitnessFirst: q.Action == "reserve" && !legacy})
+					_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: steps[q.Action], BootID: "boot", Digest: "verified", WitnessFirst: steps[q.Action] == "reserved" && !legacy, PoolAdmission: !oldPool})
 				})
 				cfg.NetHelperSocketPath = cfg.VMRunnerSocketPath
 				path := filepath.Join(t.TempDir(), "app.db")
@@ -558,6 +583,35 @@ func TestHACoordination(t *testing.T) {
 			}
 			args := strings.Fields("ha enable db --to a --request-id " + id)
 			op, err := a.changeHA(ctx, "ops", args)
+			if fail == "reject-placement-legacy" {
+				current, readErr := a.store.HAForName(ctx, inst.Name)
+				if err == nil || readErr != nil || current.Phase != "recovery_required" || effects.Load() != 1 {
+					t.Fatal("accepted legacy cancellation", current, err, readErr)
+				}
+				return
+			}
+			if fail == "lost-placement" || fail == "reject-placement" {
+				if effects.Load() != 1 || fail == "lost-placement" && (err != nil || !lostReserve.Load() || op.Step != "owned") || fail == "reject-placement" && (err == nil || boots.Load() != 0) {
+					t.Fatal(op.Step, err, effects.Load())
+				}
+				if fail == "reject-placement" {
+					for _, host := range apps[:2] {
+						failed, e := host.store.HAOperation(ctx, id)
+						if e != nil || failed.Phase != "failed" || host.store.CheckHAFence(ctx, inst.Name) != nil {
+							t.Fatal("rejection stranded binding", failed, e)
+						}
+					}
+					before := applies.Load()
+					if replay, _ := a.changeHA(ctx, "ops", args); replay != op || applies.Load() != before {
+						t.Fatal("replayed rejected request", replay)
+					}
+					args[len(args)-1] = uuid.NewString()
+					if next, e := a.changeHA(ctx, "ops", args); e != nil || next.Step != "owned" || next.ResourceID == op.ResourceID {
+						t.Fatal("fresh enable blocked", next, e)
+					}
+				}
+				return
+			}
 			if fail == "restore" || fail == "disable-cancel" {
 				if err != nil {
 					t.Fatal(err)
@@ -580,7 +634,11 @@ func TestHACoordination(t *testing.T) {
 				return
 			}
 			if strings.HasPrefix(fail, "old-") {
-				if err == nil || !strings.Contains(err.Error(), "lacks witness-first initialization") || applies.Load() != 0 {
+				missing := "lacks witness-first initialization"
+				if strings.HasPrefix(fail, "old-pool-") {
+					missing = "lacks pool admission"
+				}
+				if err == nil || !strings.Contains(err.Error(), missing) || applies.Load() != 0 {
 					t.Fatal("legacy runner not rejected before apply", err, applies.Load())
 				}
 				if backups, err := a.provisioner.ListBackups(ctx, inst.Name); err != nil || len(backups) != 0 {
@@ -597,8 +655,8 @@ func TestHACoordination(t *testing.T) {
 				// Retry the same ID after upgrade, then race a downgrade at reserve.
 				upgraded.Store(true)
 				op, err = a.changeHA(ctx, "ops", args)
-				if err == nil || !strings.Contains(err.Error(), "lacks witness-first initialization") {
-					t.Fatal("missing witness-first capability not rejected at reserve")
+				if err == nil || !strings.Contains(err.Error(), missing) {
+					t.Fatal("missing capability not rejected at reserve", err)
 				}
 			}
 			if fail != "" && err == nil || fail == "" && err != nil {

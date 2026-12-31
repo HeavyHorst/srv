@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,46 @@ import (
 	"testing"
 	"time"
 )
+
+func TestSnapshotGroupPreflight(t *testing.T) {
+	for _, target := range []string{"vg", "vg/pool"} {
+		t.Run(target, func(t *testing.T) {
+			dir := t.TempDir()
+			p := blockPolicy{Pools: map[string]string{"fast": target, "alias": target}}
+			claims := blockClaims{}
+			r := blockRegistry{dir, func(bool) (blockPolicy, blockClaims, error) { return p, claims, nil }}
+			g := snapshotBlocksRequest{Name: "vm"}
+			// Each cut rounds to 45 MiB. Rounding the sum instead of each
+			// LV would leave one thin chunk or VG extent below the stop.
+			size := int64(45<<20 - 65536 + 512)
+			report := "a:p:m:pool:twi-aotz--:0:0:65536:104857600:67108864"
+			if target == "vg" {
+				size = (44<<20 + 512) * 4
+				report = ""
+			}
+			installAdmissionLVM(t, dir, 1<<20, 99, 99, report)
+			for _, id := range []string{"fast", "alias"} {
+				b := BlockVolume{Storage: id, Token: id, SizeBytes: size}
+				claims[id] = blockClaim{Name: g.Name, ID: id, Target: target, Identity: "dm/uuid:LVM-" + id, Block: b}
+				g.Requests = append(g.Requests, BlockRequest{ID: id, Block: b})
+			}
+			before := maps.Clone(claims)
+			one := snapshotBlocksRequest{g.Name, g.Requests[:1]}
+			if err := one.checkSpace(t.Context(), r); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.checkSpace(t.Context(), r); err == nil || !strings.Contains(err.Error(), "needs") {
+				t.Fatal("combined cuts did not hit the stop level", err)
+			}
+			if !maps.Equal(before, claims) {
+				t.Fatal("preflight mutated claims")
+			}
+			if err := one.checkSpace(t.Context(), r); err != nil {
+				t.Fatal("preflight retained space", err)
+			}
+		})
+	}
+}
 
 func TestSnapshotBlocks(t *testing.T) {
 	requests := []BlockRequest{

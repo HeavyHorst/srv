@@ -93,22 +93,23 @@ func (c *Client) PoolReport(ctx context.Context) (PoolReport, error) {
 			}
 			continue
 		}
-		if !poolNameRE.MatchString(target) || !g.valid() || thin != (o.Thin != nil) || o.Unit <= 0 || o.Unit%g.Extent != 0 || !o.Thin.validFor(g) {
+		if !poolNameRE.MatchString(target) || thin != (o.Thin != nil) || !o.validBudget(g) {
 			return PoolReport{}, errors.New("invalid pool identity or geometry")
-		}
-		if !o.validLimits() {
-			return PoolReport{}, errors.New("invalid pool limits")
-		}
-		s := poolSample{VG: g, Thin: o.Thin, Unit: o.Unit}
-		var b PoolBudget
-		s.account(&b, &b.Promised, o.Budget.Promised, 1)
-		s.account(&b, &b.Demand, o.Budget.Demand, 1)
-		s.account(&b, &b.Reserve, o.Budget.Reserve, 1)
-		if b.Overflow || b != o.Budget {
-			return PoolReport{}, errors.New("inconsistent pool budget")
 		}
 	}
 	return report, nil
+}
+
+func (o PoolObservation) validBudget(g VGCapacity) bool {
+	if o.Error != "" || !g.valid() || o.Unit <= 0 || o.Unit%g.Extent != 0 || !o.Thin.validFor(g) || !o.validLimits() {
+		return false
+	}
+	s := poolSample{VG: g, Thin: o.Thin, Unit: o.Unit}
+	var b PoolBudget
+	s.account(&b, &b.Promised, o.Budget.Promised, 1)
+	s.account(&b, &b.Demand, o.Budget.Demand, 1)
+	s.account(&b, &b.Reserve, o.Budget.Reserve, 1)
+	return !b.Overflow && b == o.Budget
 }
 
 func (s *Server) handlePoolReport(w http.ResponseWriter, r *http.Request) {

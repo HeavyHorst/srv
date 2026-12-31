@@ -40,9 +40,11 @@ query or a report aged 60 seconds suppresses capacity values. `srv_pool_level`
 reports 0 normal, 1 warning (70%), 2 critical (85%), 3 stop advised (90% used
 or projected, or below reserve), 4 unsafe, 5 measurement unavailable. These are lab thresholds.
 Check the runner and LVM before acting on missing or unsafe measurements.
-For level 3 defer new allocations and inspect the affected resource. No rule
-stops guests, deletes data or changes admission. Recovery requires five minutes
-with three percentage points of margin.
+At level 3 inspect the affected resource. The runner independently checks
+[pool reserves](volumes.md#pool-reserves) before allocating space. Its decision
+does not wait for an alert or its recovery window. Local virtual thin volumes
+can still overcommit. No rule stops guests or deletes data. Alerts clear after
+five minutes with three percentage points of margin.
 
 `srv_pool_used_percent` shows physical usage. Except for snapshots, compare
 `srv_pool_size_bytes`, `srv_pool_free_bytes` and `srv_pool_promised_bytes`.

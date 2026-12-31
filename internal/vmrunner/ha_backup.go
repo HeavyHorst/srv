@@ -23,6 +23,22 @@ type haBackupRequest struct {
 	Probe   bool      `json:"probe"`
 }
 
+type haPeerCheckKey struct{}
+
+// WithHAPeerCheck supplies the coordinator's read-only replication check.
+// Only live cuts need it. Stopped backups read directly from the owner,
+// including after takeover while the fenced peer is offline.
+func WithHAPeerCheck(ctx context.Context, check func(context.Context, HARequest) error) context.Context {
+	return context.WithValue(ctx, haPeerCheckKey{}, check)
+}
+
+func checkHAPeer(ctx context.Context, q HARequest) error {
+	if check, ok := ctx.Value(haPeerCheckKey{}).(func(context.Context, HARequest) error); ok {
+		return check(ctx, q)
+	}
+	return nil
+}
+
 // BackupHA streams the complete ordered set, including detached disks. A nil
 // consumer only verifies the stopped owner (slot replay and maintenance).
 func (c *Client) BackupHA(ctx context.Context, q HARequest, consume func(io.Reader) error) error {

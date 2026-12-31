@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/exec"
 	"strconv"
@@ -18,14 +17,14 @@ func (p MigrationPlan) checkLVReserves(ctx context.Context, name, instanceID, pa
 	for _, part := range p.Parts {
 		if part.Block.Token != "" {
 			return withBlockRegistry(ctx, unix.LOCK_SH, true, func(ctx context.Context, policy blockPolicy, claims blockClaims) error {
-				return p.checkLVClaims(ctx, name, instanceID, parent, policy, claims)
+				return p.checkLVClaims(ctx, blockDir, name, instanceID, parent, policy, claims)
 			})
 		}
 	}
 	return nil // File-only plans need no local registry.
 }
 
-func (p MigrationPlan) checkLVClaims(ctx context.Context, name, instanceID, parent string, policy blockPolicy, claims blockClaims) error {
+func (p MigrationPlan) checkLVClaims(ctx context.Context, dir, name, instanceID, parent string, policy blockPolicy, claims blockClaims) error {
 	for _, part := range p.Parts {
 		if part.Block.Token == "" {
 			continue
@@ -79,26 +78,14 @@ func (p MigrationPlan) checkLVClaims(ctx context.Context, name, instanceID, pare
 			if current.Root != "-" {
 				return errors.New("thin pool metadata reservation already held")
 			}
-			holds, err := readPoolHolds(blockDir)
-			if err == nil {
-				observeAllocation(ctx, blockDir, c.Target, c.Block.SizeBytes, math.MaxInt64-holds.available(math.MaxInt64, c.Target, "", true)).compare(c.Target, true)
-			} else {
-				PoolBudget{}.compare(c.Target, true)
-			}
-			continue
 		}
-		// Each thick snapshot is removed before the next disk is copied.
-		s, err := samplePool(ctx, c.Target, nil)
-		if err != nil {
+		// Each disk is streamed separately. Recheck and publish the actual
+		// cut under LOCK_EX in pinMigration, never across guest freeze.
+		if err := checkHAPoolFence(dir, c.Target); err != nil {
 			return err
 		}
-		need := c.snapshotSectors() * 512
-		var b PoolBudget
-		s.account(&b, &b.Demand, need, s.Unit)
-		allowed := 1+(need-1)/s.Unit <= s.VG.FreeExtents
-		b.compare(c.Target, allowed)
-		if !allowed {
-			return fmt.Errorf("insufficient free VG extents for migration snapshot: %s", b)
+		if err := admitPoolSpace(ctx, dir, c.Target, c.snapshotBytes()); err != nil {
+			return fmt.Errorf("migration snapshot on %s: %w", c.Target, err)
 		}
 	}
 	return nil
@@ -116,6 +103,7 @@ func copyMigrationLVStat(ctx context.Context, q BlockRequest, generation, parent
 		return "", errors.New("invalid migration snapshot request")
 	}
 	d := backupDisk{request: q, generation: generation, parent: parent}
+	defer d.cow.close()
 	defer func() {
 		if d.file != nil {
 			err = errors.Join(err, d.file.Close())
@@ -235,7 +223,7 @@ func (d *backupDisk) pinMigration(ctx context.Context, p blockPolicy, claims blo
 		}
 	}
 	c.SnapshotMigration = d.generation
-	d.file, err = claims.createSnapshot(ctx, c, backupRegistry, parent.Token == "")
+	d.file, err = claims.createSnapshot(ctx, c, backupRegistry, parent.Token == "", &d.cow)
 	if err != nil {
 		return err
 	}

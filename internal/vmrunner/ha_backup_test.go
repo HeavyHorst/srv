@@ -445,7 +445,11 @@ func TestHABackupCommit(t *testing.T) {
 					return err
 				}
 			}
-			if err := c.BackupHA(t.Context(), q, consume); (err == nil) != (mode == "full" || mode == "probe") {
+			ctx := WithHAPeerCheck(t.Context(), func(context.Context, HARequest) error {
+				t.Error("stopped backup contacted the fenced peer")
+				return errors.New("peer offline")
+			})
+			if err := c.BackupHA(ctx, q, consume); (err == nil) != (mode == "full" || mode == "probe") {
 				t.Fatal(err)
 			}
 		})

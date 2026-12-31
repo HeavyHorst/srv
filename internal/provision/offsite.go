@@ -309,8 +309,20 @@ func (p *Provisioner) captureOffsite(ctx context.Context, expected model.Instanc
 		}
 		return checkImageSize(dest, size)
 	}
+	requests := snapshotRequests(inst, volumes)
 	thaw := func() error { return nil }
 	if len(freeze) > 0 {
+		if len(requests) > 0 {
+			runner, ok := p.vmRunner.(interface {
+				CheckSnapshotBlocks(context.Context, string, []vmrunner.BlockRequest) error
+			})
+			if !ok {
+				return nil, errors.New("runner lacks LVM snapshot preflight")
+			}
+			if err := runner.CheckSnapshotBlocks(ctx, name, requests); err != nil {
+				return nil, err
+			}
+		}
 		thaw, err = freezeGuest(ctx, name, freeze)
 		if err != nil {
 			return nil, err
@@ -333,7 +345,7 @@ func (p *Provisioner) captureOffsite(ctx context.Context, expected model.Instanc
 			}
 		}
 	}
-	if err := p.captureOffsiteBlocks(ctx, inst, snapshotRequests(inst, volumes), thaw, save, c); err != nil {
+	if err := p.captureOffsiteBlocks(ctx, inst, requests, thaw, save, c); err != nil {
 		return nil, err
 	}
 	if !m.ManagedRoot {

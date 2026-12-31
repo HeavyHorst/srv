@@ -291,7 +291,7 @@ func TestHARoundSchedulerProbeFailures(t *testing.T) {
 			unavailable.Add(1)
 			panic(http.ErrAbortHandler)
 		}
-		_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, RoundID: q.ID, RoundAction: q.Action, Step: "supported", BootID: boot})
+		_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, RoundID: q.ID, RoundAction: q.Action, Step: "supported", BootID: boot, PoolAdmission: true})
 	})
 	for i, name := range []string{"slow", "restarted", "rebooted", "unavailable"} {
 		preparedHAEnable(t, &a, name, i)
@@ -362,7 +362,7 @@ func TestHACommitLegacySource(t *testing.T) {
 	a.cfg.HA = &config.HA{Data: [2]config.HANode{{Name: "a"}, {Name: "b"}}, Witness: config.HANode{Name: "w"}}
 	reply := func(q vmrunner.HARoundRequest, boot string) vmrunner.HAResult {
 		step := map[string]string{"probe": "supported", "check": "checked", "copy": "prepared", "commit-probe": "gated"}[q.Action]
-		r := vmrunner.HAResult{Step: step, RoundID: q.ID, RoundAction: q.Action, Set: q.Set, BootID: boot}
+		r := vmrunner.HAResult{Step: step, RoundID: q.ID, RoundAction: q.Action, Set: q.Set, BootID: boot, PoolAdmission: true}
 		if q.Action == "copy" {
 			r.Data = &vmrunner.HADataResult{Digest: strings.Repeat("a", 64), Disks: []vmrunner.HADataDisk{{ID: "root"}}}
 		}

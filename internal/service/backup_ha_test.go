@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	gssh "github.com/gliderlabs/ssh"
 	"github.com/google/uuid"
 	"srv/internal/config"
 	"srv/internal/model"
@@ -23,6 +25,12 @@ import (
 	"srv/internal/store"
 	"srv/internal/vmrunner"
 )
+
+func testHAReplicaReport(alias string, promised int64) vmrunner.PoolReport {
+	return vmrunner.PoolReport{Measured: time.Now(), Aliases: map[string]string{alias: "resolved"},
+		Groups: map[string]vmrunner.VGCapacity{"resolved": {UUID: "GrOuP1-0000-1111-2222-3333-4444-555555", Extent: 1, TotalExtents: 100, FreeExtents: 50}},
+		Pools:  map[string]vmrunner.PoolObservation{"resolved": {Unit: 1, Budget: vmrunner.PoolBudget{Promised: promised, Limiting: "vg", VGLeft: 50 - promised, Remaining: 50 - promised}}}}
+}
 
 func TestHAStopInterruptsOnlyMatchingBackup(t *testing.T) {
 	a := App{cfg: loadServiceTestConfig(t, nil), store: newServiceTestStore(t)}
@@ -118,15 +126,25 @@ func testBackupScheduleHA(t *testing.T, freeze bool) {
 		t.Fatal(err)
 	}
 	var captures, probes, liveProbes atomic.Int32
+	var promised atomic.Int64
 	var stopped atomic.Bool
 	streaming, abort := make(chan struct{}), make(chan struct{})
+	h := &config.HA{ManagementNodeID: "manager", Data: [2]config.HANode{{Name: "a", Pool: "one"}, {Name: "b", Pool: "two"}}}
 	host := func(name string) *App {
 		a := &App{store: newServiceTestStore(t), cfg: loadServiceTestConfig(t, nil), log: slog.Default()}
 		t.Cleanup(a.backupJobs.shutdown)
 		a.cfg.Hostname, a.cfg.AdminUsers = name, []string{"admin"}
-		a.cfg.HA = &config.HA{ManagementNodeID: "manager", Data: [2]config.HANode{{Name: "a"}, {Name: "b"}}}
+		a.cfg.HA = h
+		a.migrationDial = (&net.Dialer{}).DialContext
+		node := 0
+		if name == "b" {
+			node = 1
+		}
 		a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
+			case "/vm/pool-report-v1":
+				_ = json.NewEncoder(w).Encode(testHAReplicaReport(h.Data[node].Pool, promised.Load()))
+				return
 			case "/vm/start-result":
 				result := vmrunner.StartResponse{Outcome: vmrunner.StartRunning, PID: os.Getpid()}
 				if stopped.Load() {
@@ -189,6 +207,21 @@ func testBackupScheduleHA(t *testing.T, freeze bool) {
 		return a
 	}
 	a, b := host("a"), host("b")
+	for i, peer := range []*App{a, b} {
+		testHAPeer(t, &h.Data[i], func(s gssh.Session) {
+			var req haBinding
+			if json.NewDecoder(s).Decode(&req) != nil || req.Request.Action != "replica-check" {
+				t.Error("unexpected backup peer request")
+				return
+			}
+			res, err := peer.applyPeerHA(s.Context(), req)
+			if err != nil {
+				_ = s.Exit(1)
+				return
+			}
+			_ = json.NewEncoder(s).Encode(res)
+		})
+	}
 	status := func(app *App) []scheduleRow {
 		t.Helper()
 		r, err := app.showBackupSchedule(ctx, path, false, outputFormatJSON)
@@ -243,6 +276,14 @@ func testBackupScheduleHA(t *testing.T, freeze bool) {
 	peer := advance(b, op, "reserved", "allocated", "configured", "ready", "standby")
 	op = advance(a, op, "reserved", "allocated", "configured", "ready", "bootstrap", "synced", "copied", "owned")
 	checkOwner("owned", true)
+	promised.Store(40)
+	if err := a.checkHAReplica(ctx, q); err == nil {
+		t.Fatal("peer holds project 90% usage")
+	}
+	promised.Store(39)
+	if err := a.checkHAReplica(ctx, q); err != nil {
+		t.Fatal(err)
+	}
 	slot := p.Slot(time.Now())
 	if freeze {
 		// Only a manual direct stream is allowed while this owner is stopped.
@@ -394,6 +435,16 @@ func testBackupScheduleHA(t *testing.T, freeze bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		peer, err = b.store.BeginHARejoin(ctx, peer, q.OperationID, "admin", "a", string(payload))
+		if err == nil {
+			peer, err = b.store.MarkHAIsolated(ctx, peer)
+		}
+		if err == nil {
+			peer, err = b.store.CompleteHARejoin(ctx, peer, "standby")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
 		checkDeferred()
 		if liveProbes.Load() == 0 || cycle == 1 && a.backupSchedule.get(vm.ID).slot != slot {
 			t.Fatal("did not check shared slot on live owner", a.backupSchedule.get(vm.ID))
@@ -466,6 +517,7 @@ func testBackupScheduleHA(t *testing.T, freeze bool) {
 	}
 	checkSkipped(a)
 	checkSkipped(b)
+	q.Set.Source = 1
 	advance(a, op, "releasing", "released", "standby")
 	advance(b, peer, "acquiring", "owned")
 	checkOwner("standby", false)

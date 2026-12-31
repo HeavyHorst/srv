@@ -10,9 +10,12 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+
+	"golang.org/x/sys/unix"
 )
 
 const snapshotBlocksEndpoint = "/vm/snapshot-blocks-v1"
+const checkSnapshotBlocksEndpoint = "/vm/check-snapshot-blocks-v1"
 
 type snapshotBlocksRequest struct {
 	Name     string         `json:"name"`
@@ -34,6 +37,45 @@ func (g snapshotBlocksRequest) size() (int64, error) {
 		total += q.Block.SizeBytes
 	}
 	return total, nil
+}
+
+// CheckSnapshotBlocks checks the whole group before freeze. It grants no
+// lease: pinning still checks each cut against fresh space after freeze.
+func (c *Client) CheckSnapshotBlocks(ctx context.Context, name string, requests []BlockRequest) error {
+	g := snapshotBlocksRequest{Name: name, Requests: requests}
+	if _, err := g.size(); err != nil {
+		return err
+	}
+	return c.postBackup(ctx, checkSnapshotBlocksEndpoint, g, name)
+}
+
+func (g snapshotBlocksRequest) checkSpace(ctx context.Context, r blockRegistry) error {
+	return r.withLock(ctx, unix.LOCK_SH, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+		byTarget := make(map[string][]int64)
+		for _, q := range g.Requests {
+			q.Name, q.Action = g.Name, "snapshot"
+			if !q.validBlockRequest() || q.Block.SizeBytes%512 != 0 {
+				return errors.New("invalid snapshot request")
+			}
+			c, err := claims.lookup(p, q)
+			if err != nil {
+				return err
+			}
+			if err := c.checkSnapshotOrigin(); err != nil {
+				return err
+			}
+			byTarget[c.Target] = append(byTarget[c.Target], c.snapshotBytes())
+		}
+		for target, sizes := range byTarget {
+			if err := checkHAPoolFence(r.dir, target); err != nil {
+				return err
+			}
+			if err := admitPoolSpace(ctx, r.dir, target, sizes...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // SnapshotBlocks calls ready once all snapshots are pinned, before reading
@@ -87,9 +129,25 @@ func (s *Server) serveSnapshots(w http.ResponseWriter, r *http.Request, g snapsh
 		return
 	}
 	defer unlock()
+	if r.URL.Path == checkSnapshotBlocksEndpoint {
+		if err := g.checkSpace(ctx, blockRegistry{blockDir, loadBlockState}); err != nil {
+			respondBlockError(w, err)
+			return
+		}
+		_, _ = io.WriteString(w, g.Name)
+		return
+	}
 	g.stream(w, total, s.log, func(q BlockRequest) (pinnedSnapshot, error) {
-		_, f, err := blockLocked(ctx, q)
-		return pinnedSnapshot{f, func() error { return finishSnapshot(context.WithoutCancel(ctx), q) }}, err
+		d := backupDisk{request: q}
+		if err := withBlockRegistry(ctx, unix.LOCK_EX, true, d.pinSnapshot); err != nil {
+			d.cow.close()
+			return pinnedSnapshot{}, err
+		}
+		f := blockReader(ctx, d.file, q.Block.Storage)
+		return pinnedSnapshot{f, func() error {
+			defer d.cow.close()
+			return finishSnapshot(context.WithoutCancel(ctx), q)
+		}}, nil
 	})
 }
 

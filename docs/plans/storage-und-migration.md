@@ -1757,7 +1757,7 @@ Go-, Race-, Zustandsmodell- und Mutationstests um die neuen Übergänge erweiter
 
 ### 6.14. Phase 6.6: Poolreserven und Alarme
 
-**6.6.1 und 6.6.2 laufen beobachtend.** Vor einem geplanten HA-Auftrag muss jeder Datenhost für sich beantworten: Welcher Pool begrenzt den Auftrag, wie viel Platz fehlt und was bleibt für laufende Gäste und die Rückkehr in einen sicheren Zustand? 200 GiB freie Thin-Daten auf A helfen nicht, wenn B keine Metadaten mehr anlegen kann. Der disklose Witness braucht keine LVM-Abfrage.
+**Seit 6.6.4 entscheidet jeder Datenhost anhand einer frischen Messung.** 200 GiB freie Thin-Daten auf A helfen nicht, wenn B keine Metadaten mehr anlegen kann. Der disklose Witness braucht keine LVM-Abfrage.
 
 Die Reihenfolge ist bewusst: erst messen, dann die Rechnung mit den heutigen Entscheidungen vergleichen, zuletzt neue Sperren aktivieren. 6.5 verwendet dieselbe Prüfung für spätere Volume-Änderungen. 6.6 verändert weder Disks noch Startrechte, Fencing oder DRBD-Quorum. Die [Hardwareabnahme](../tasks/drbd-ha.md#vom-labor-zum-einzelpilot) bleibt separat.
 
@@ -1804,7 +1804,7 @@ Beispiel für den Datenanteil: Von 100 GiB frei bleiben nach 32 GiB offenen Zusa
 
 `ha-space-v1.json`, HA-Journale, Claims und aktive `thinWrites` bleiben die Quellen. Eine Replikazusage entweder aus dem Journal oder aus dem Hold berechnen. Nur ein passender Beleg mit UUID, Ziel und Größe ersetzt die Zusage durch eine tatsächliche Zuteilung. Bei Thick sind zugeteilte Extents bereits abgezogen. Ein angelegtes Thin-LV garantiert dagegen keinen Platz für spätere Writes. Wegen geteilter Blöcke niemals einfach `virtuell − belegt` als maximalen Zuwachs annehmen. Den konservativen Ansatz aus `checkHACapacity` einschließlich fremder LVs beibehalten. Nur nachweislich unveränderliche, gebundene Schnitte ausnehmen. Bei unklarer Überschneidung lieber zu viel berechnen und den Grund anzeigen.
 
-Die bisherige Prüfung entscheidet. Der Runner protokolliert Abweichungen als `LVM capacity shadow mismatch` und fehlende zusätzliche Messwerte als `LVM capacity shadow unavailable`. So bleibt eine lokale Überbuchung auch ohne HA-Zusagen möglich. Die Vergleichsrechnung kann strenger ausfallen, weil sie auch bereits angelegte Thin-LVs vollständig einrechnet. Für die lokale Platzierung ohne LV-Belege zählen alle offenen Replikazusagen. Der Hostbericht gleicht dagegen Belege und Inventar ab. Bei Thick liest er das Inventar vor den freien Extents, damit eine neue Zuteilung nicht aus beiden Rechnungen verschwindet. Der Bericht ist auch im Rejoin-Wartungsmodus verfügbar.
+Die Vergleichsrechnung aus 6.6.2 ist jetzt verbindlich. Für die Platzierung ohne LV-Belege zählen alle offenen Replikazusagen. Der Hostbericht gleicht dagegen Belege und Inventar ab. Bei Thick liest er das Inventar vor den freien Extents, damit eine neue Zuteilung nicht aus beiden Rechnungen verschwindet. Der Bericht ist auch im Rejoin-Wartungsmodus verfügbar.
 
 #### 6.6.3: Betriebsgrenzen und Alarme erproben
 
@@ -1823,7 +1823,7 @@ Im bestehenden [Monitoring](../tasks/prometheus.md) `srv_ha_pool_free_bytes` und
 
 Als Startwert alle 30 Sekunden beobachten, nach zwei ausgefallenen Intervallen veraltete Werte kennzeichnen. Scrapes lösen keine LVM-Kommandos aus. Prometheus wertet die Abnahme des freien Platzes über 15 Minuten und zwei Stunden aus. Nur bei ausreichenden Messpunkten und fallender Tendenz prognostizieren. Bei Erweiterung, Identitätswechsel oder Messlücke das betroffene Fenster verwerfen. Fehlende Serien, fehlende Grenzwerte und ausgefallene Ziele separat prüfen. Entwarnung nach fünf Minuten stabil unter der jeweiligen Schwelle mit drei Prozentpunkten Abstand. Alarmverzögerungen gelten nie für die direkte Platzprüfung.
 
-**Stand 6.6.3:** Der lokale Sampler und die [Prometheus-Regeln](../tasks/prometheus.md#monitor-local-and-ha-storage-pools) melden die Stufen. Die Stop-Stufe ist bis 6.6.4 ein Betreiberhinweis. Die bisherigen direkten Prüfungen bleiben aktiv. Im KVM-Gast benötigten 30 Berichte je Größe mit 1, 10 und 100 Thin-LVs jeweils drei LVM-Aufrufe (Median 160,13 / 156,67 / 184,00 ms, p95 183,74 / 199,54 / 226,12 ms). Nach 8 MiB Änderungen meldete der klassische 16-MiB-Snapshot 50,24 %. Die Zustellung an einen realen Alarmempfänger und die Reaktionszeit auf Zielhardware stehen aus.
+Der lokale Sampler und die [Prometheus-Regeln](../tasks/prometheus.md#monitor-local-and-ha-storage-pools) melden die Stufen unabhängig von der Zulassung. Im KVM-Gast benötigten 30 Berichte je Größe mit 1, 10 und 100 Thin-LVs jeweils drei LVM-Aufrufe (Median 160,13 / 156,67 / 184,00 ms, p95 183,74 / 199,54 / 226,12 ms). Nach 8 MiB Änderungen meldete der klassische 16-MiB-Snapshot 50,24 %. Die Zustellung an einen realen Alarmempfänger und die Reaktionszeit auf Zielhardware stehen aus.
 
 #### 6.6.4: Neue Arbeit unter der bestehenden Sperre zulassen
 
@@ -1832,7 +1832,13 @@ Als Startwert alle 30 Sekunden beobachten, nach zwei ausgefallenen Intervallen v
 3. Für geplante HA-Änderungen mit Bedarf auf beiden Hosts erst beide lokalen Zusagen an dieselbe Ressource, Generation und Anfrage binden. Bei Ablehnung auf B die eigene Zusage auf A kontrolliert zurücknehmen. Bei Antwortverlust den bestehenden Auftrag nachlesen, keine zweite Reservierung anlegen. Ungeklärte Zusagen über Neustarts behalten. Bei rein lokalem Schnitt nur dort COW berechnen, die Replikationsreserve des Peers separat prüfen.
 4. Vor Freeze, Übergabe und weiterer Zuteilung erneut prüfen. Während der Kopie die bestehenden Druckwächter verwenden. Bei Reserveverlust keine neue Runde beginnen, den Gast über den vorhandenen Freigabepfad lösen und nur eigene bestätigte Ressourcen abbauen. Der Wechsel von Delta auf Vollscan darf wie bisher nur vor Freeze und nach erfolgreicher neuer Prüfung erfolgen.
 
-Vorschlag: Bestehende lokale Thin-Pools dürfen ihre bisherige Überbuchung behalten, müssen sie aber anzeigen. HA und kritische Gäste nur auf Pools mit gedeckter Vollbelegung zulassen. Das kostet Dichte, verhindert aber, dass ein anderer Gast die Reserve für den Resync verplant. Gemeinsam genutzte Pools nur zulassen, wenn alle Schreibmöglichkeiten gedeckt sind. Keine automatischen Umzüge bestehender Gäste.
+Lokale Thin-Datenvolumes dürfen virtuell überbuchen. Auf dem konfigurierten HA-Ziel gilt die Vollbelegung auch nach der Übergabe und für lokale Aufträge über andere Aliase. Der Runner verschiebt bestehende Gäste nicht. Er verweigert neue Arbeit, sobald die Projektion 90 % erreicht oder die gerundete Mindestreserve unterschreitet. Beim Backup gilt für denselben Zweck die höhere Reserve.
+
+Lokale Offsite-Backups prüfen vor dem Freeze alle gleichzeitig benötigten Schnitte pro Ziel. Die Vorprüfung reserviert nichts. Bei der Zuteilung prüft der Runner erneut und hält für Thin-Schnitte eine Schreibzusage bis zum Abbau. Bei HA schützt eine persistente Poolsperre den Schnitt über Freeze und Thaw hinweg. Die Registry bleibt währenddessen für andere Pools frei.
+
+Lehnt der zweite Datenhost ein kaltes `ha enable` vor der LV-Zuteilung nachweislich ab, sperren beide Runner den alten Auftrag gegen verspätete Befehle. Erst nach bestätigter Rücknahme darf die lokale VM wieder starten. Bei einer verlorenen Reservierungsantwort prüft srv die Boot-ID, das Journal und die zugehörigen Platzreservierungen. Eine vorhandene Platzierung allein reicht nicht.
+
+Vor einem geplanten Wechsel prüft srv beide Datenhosts vor dem Stoppen und vor der Freigabe des bisherigen Besitzers. Eine bereits entschiedene Übergabe darf auch bei neuem Platzdruck abschließen. Beim Rejoin prüft der zurückkehrende Host vor einer neuen Datenverbindung, ob alle Thin-LVs vollständig beschrieben werden können. Die Verbindung zum Witness und die Beobachtung einer laufenden Synchronisierung brauchen keine neue Zusage.
 
 #### 6.6.5: Platzdruck und Wiederanlauf beherrschen
 

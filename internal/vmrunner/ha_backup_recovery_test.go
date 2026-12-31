@@ -76,10 +76,10 @@ func backupRecoveryFixture(t *testing.T) (*haBackupIntent, haDRBD, HARequest) {
 			id := recoveryIDs[i]
 			tags := o.Tag + ",srv." + disks[i].origin.SnapshotToken
 			rows[i] += o.Snapshot
-			rows = append(rows, fmt.Sprintf("%s:2:%s:%s:thin:67108864:Vri-a-tz--:%s:%s:", captureVG, o.Snapshot, id, o.UUID, tags))
+			rows = append(rows, fmt.Sprintf("%s:3:%s:%s:thin:67108864:Vri-a-tz--:%s:%s:", captureVG, o.Snapshot, id, o.UUID, tags))
 			maps += "\nvg-" + strings.ReplaceAll(o.Snapshot, "-", "--") + ":LVM-" + o.VG + strings.ReplaceAll(id, "-", "") + ":L--r"
 		}
-		t.Setenv("INV"+strconv.Itoa(mask), strings.ReplaceAll(strings.Join(rows, "\n"), ":2:", ":"+strconv.Itoa(len(rows))+":"))
+		t.Setenv("INV"+strconv.Itoa(mask), strings.ReplaceAll(strings.Join(rows, "\n"), ":3:", ":"+strconv.Itoa(len(rows))+":"))
 		t.Setenv("MAPS"+strconv.Itoa(mask), maps)
 	}
 	// Apply only the UUIDs actually selected by the fake lvremove. A single
@@ -104,9 +104,9 @@ case "$*" in
     *"vg/` + b.Origins[1].Snapshot + `") [ $((mask & 2)) != 0 ] || exit 5; STATUS=$STATUS1;;
 esac
 case "$*" in
-    *pool_lv_uuid,thin_id,lv_size*) echo "${STATUS%:67108864:}:lv:${THIN_ID:-7}:67108864"; exit;;
+    *pool_lv_uuid,thin_id,lv_size*) echo "${STATUS%:67108864:}:` + capturePool + `:${THIN_ID:-7}:67108864"; exit;;
     info*uuid\ vg-thin-tpool) echo "$POOL_UUID-tpool"; exit;;
-    info*uuid\ vg-thin_tmeta) echo "${POOL_UUID%lv}meta"; exit;;
+    info*uuid\ vg-thin_tmeta) echo "$META_UUID"; exit;;
     status*vg-thin-tpool) echo "0 1 thin-pool 1 10/100 10/100 ${HOLD:--} rw"; exit;;
 esac
 `
@@ -193,8 +193,9 @@ func recoveryCheck(t *testing.T) func(error) {
 func recoveryReference(t testing.TB, b *haBackupIntent, d haDRBD) haReference {
 	t.Helper()
 	ref := haReference{}
-	pool := "LVM-" + b.Origins[0].VG + "lv"
+	pool := "LVM-" + b.Origins[0].VG + strings.ReplaceAll(capturePool, "-", "")
 	t.Setenv("POOL_UUID", pool)
+	t.Setenv("META_UUID", "LVM-"+b.Origins[0].VG+strings.ReplaceAll(captureMeta, "-", ""))
 	setRecoveryLVs(t, 3)
 	t.Setenv("MAPS", os.Getenv("MAPS0"))
 	t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INV3"), "Vri-a-tz--", inactiveHAThin))
@@ -310,7 +311,7 @@ func TestHAReferenceRecovery(t *testing.T) {
 			t.Fatal("inventory did not respect request deadline")
 		}
 		t.Setenv("SCANS", filepath.Join(tools, "scans"))
-		must(os.WriteFile(lvs, []byte("#!/bin/sh\necho scan >>\"$SCANS\"\necho \"$INVENTORY\" | /bin/sed 's/$/:lv:7/'\n"), 0700))
+		must(os.WriteFile(lvs, []byte("#!/bin/sh\necho scan >>\"$SCANS\"\necho \"$INVENTORY\" | /bin/sed 's/$/:"+capturePool+":7/'\n"), 0700))
 		other := uuid.NewString()
 		otherDir := filepath.Join(s.haRoot(), other)
 		must(os.MkdirAll(otherDir, 0700))
@@ -431,7 +432,7 @@ func TestHAReferenceRecovery(t *testing.T) {
 func testHAReferencePair(t *testing.T, s *Server, r haRecord, d haDRBD, dir string, ref haReference) {
 	t.Helper()
 	must := recoveryCheck(t)
-	ctx := t.Context()
+	ctx := withPoolPolicy(t.Context(), blockPolicy{Pools: map[string]string{"fast": "vg/thin"}})
 	ref.IndexHashes = []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}
 	b := haBackupIntent{HALiveBackup: ref.Backup.HALiveBackup, Phase: "streaming", ReferenceJob: ref.Backup.JobID, Expires: time.Now().UTC(), keepReference: true}
 	b.JobID, b.ManifestID = uuid.NewString(), uuid.NewString()
@@ -514,7 +515,7 @@ echo '</superblock>'
 		rows := strings.Split(os.Getenv("INV0"), "\n")
 		for i, o := range ref.Backup.Origins {
 			var names []string
-			row := strings.Split(os.Getenv("INV3"), "\n")[2+i]
+			row := strings.Split(os.Getenv("INV3"), "\n")[3+i]
 			if mask&(1<<i) != 0 {
 				names = append(names, o.Snapshot)
 				rows = append(rows, strings.ReplaceAll(row, "Vri-a-tz--", inactiveHAThin))
@@ -538,7 +539,7 @@ echo '</superblock>'
 	}
 	for i, o := range b.Origins {
 		status := swap.Replace(strings.ReplaceAll(os.Getenv("STATUS"+strconv.Itoa(i)), inactiveHAThin, "Vri-a-tz--"))
-		script += fmt.Sprintf("case \"$*\" in *pool_lv_uuid,thin_id,lv_size*vg/%s) echo '%s:lv:%d:67108864'; exit;; *vg/%s) echo '%s'; exit;; esac\n", o.Snapshot, strings.TrimSuffix(status, ":67108864:"), 8+i, o.Snapshot, status)
+		script += fmt.Sprintf("case \"$*\" in *pool_lv_uuid,thin_id,lv_size*vg/%s) echo '%s:%s:%d:67108864'; exit;; *vg/%s) echo '%s'; exit;; esac\n", o.Snapshot, strings.TrimSuffix(status, ":67108864:"), capturePool, 8+i, o.Snapshot, status)
 	}
 	for _, tool := range []string{"lvs", "dmsetup"} {
 		file := filepath.Join(os.Getenv("PATH"), tool)
@@ -597,7 +598,7 @@ echo '</superblock>'
 			must(atomicColdJSON(path, ref, 0600))
 			must(atomicColdJSON(fence, f, 0600))
 			must(atomicColdJSON(f.Journal, b, 0600))
-			pool := thinPool{uuid: os.Getenv("POOL_UUID"), mapper: "vg-thin", metadataUUID: strings.TrimSuffix(os.Getenv("POOL_UUID"), "lv") + "meta"}
+			pool := thinPool{uuid: os.Getenv("POOL_UUID"), mapper: "vg-thin", metadataUUID: os.Getenv("META_UUID")}
 			reservation := pool.reservationPath(s.haRecoveryRegistry.dir)
 			switch tc.name {
 			case "owned metadata", "ambiguous metadata":

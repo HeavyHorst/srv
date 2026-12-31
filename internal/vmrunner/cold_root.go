@@ -291,7 +291,7 @@ func (d coldRootRegistry) restore(ctx context.Context, q ColdRequest, r *coldDis
 		if err := checkHAPoolFence(d.dir, target); err != nil {
 			return err
 		}
-		if err := admitPoolSpace(ctx, d.dir, target, c.RequestedBytes); err != nil {
+		if err := c.rootCapacity(ctx, d.dir, c.RequestedBytes); err != nil {
 			return err
 		}
 		for token, other := range claims {
@@ -303,9 +303,6 @@ func (d coldRootRegistry) restore(ctx context.Context, q ColdRequest, r *coldDis
 			return err
 		} else if present {
 			return errors.New("cold root destination LV already exists")
-		}
-		if err := c.checkPool(ctx, c.RequestedBytes); err != nil {
-			return err
 		}
 		claims[c.Block.Token] = c
 		if err := atomicColdJSON(registry, claims, 0600); err != nil {

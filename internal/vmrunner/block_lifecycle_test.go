@@ -75,10 +75,12 @@ while test -f "$1"; do sleep 0.01; done
 
 func TestBlockThinZeroing(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("PATH", dir)
+	installAdmissionLVM(t, dir, 1<<20, 0, 512, "")
+	t.Setenv("GROUP", captureVG)
+	t.Setenv("POOL", captureID)
 	script := `#!/bin/sh
 case "$*" in
-*lv_name,lv_attr\ vg/pool) echo "$REPORT";;
+*metadata_lv_uuid*) echo "$GROUP:$POOL:Meta01-0000-1111-2222-3333-4444-555555:$REPORT:0:0:65536:104857600:67108864";;
 *lv_kernel_major,lv_kernel_minor,lv_tags,pool_lv,lv_attr\ vg/srv-test) echo "$IDENTITY:$REPORT";;
 *lv_kernel_major,lv_kernel_minor,lv_tags\ vg/srv-test) echo "253:1:srv.test";;
 *) exit 1;;
@@ -87,6 +89,7 @@ esac`
 		t.Fatal(err)
 	}
 	c := blockClaim{Target: "vg/pool", Block: BlockVolume{Token: "test", Storage: "thin"}}
+	ctx := withPoolPolicy(t.Context(), blockPolicy{Pools: map[string]string{"thin": c.Target}})
 	dev := unix.Mkdev(253, 1)
 	t.Setenv("IDENTITY", "253:1:srv.test")
 	for _, tc := range []struct {
@@ -98,7 +101,7 @@ esac`
 		{"other:Vwi-a-tz--", false, false}, {"", false, false},
 	} {
 		t.Setenv("REPORT", tc.report)
-		if err := c.checkPool(t.Context(), 512); (err == nil) != tc.create {
+		if err := c.admitLV(ctx, dir, 512); (err == nil) != tc.create {
 			t.Fatalf("create: report %q: %v", tc.report, err)
 		}
 		if err := c.verifyLV(t.Context(), dev, true); (err == nil) != tc.open {

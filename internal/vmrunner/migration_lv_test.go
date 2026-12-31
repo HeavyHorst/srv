@@ -19,16 +19,25 @@ import (
 func TestMigrationLVReserves(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
+	const meta = "Meta01-0000-1111-2222-3333-4444-555555"
+	vg := "LVM-" + strings.ReplaceAll(captureVG, "-", "")
+	pool := vg + strings.ReplaceAll(captureID, "-", "")
+	t.Setenv("GROUP", captureVG)
+	t.Setenv("POOL", captureID)
+	t.Setenv("META", meta)
+	t.Setenv("DMPOOL", pool)
+	t.Setenv("DMMETA", vg+strings.ReplaceAll(meta, "-", ""))
 	for name, script := range map[string]string{
-		"lvm": `test "$1" = vgs && echo "$VG_REPORT:262144:a"`,
+		"lvm": `test "$1" = vgs && echo "$VG_REPORT:262144:$GROUP"`,
 		"dmsetup": `case "$*" in
-info*tmeta) echo LVM-am;;
-info*tpool) echo LVM-ap-tpool;;
+info*tmeta) echo "$DMMETA";;
+info*tpool) echo "$DMPOOL-tpool";;
 status*) echo "0 512 thin-pool 1 1/10 1/10 $HELD rw";;
 esac`,
 		"lvs": `case "$*" in
-*origin_uuid*pool_lv_uuid,thin_id,lv_size*) echo "a:c:b:srv-$ORIGIN:srv.$SNAP:pool:Vri---tz-k::$REPORT";;
-*) echo "a:p:m:pool:twi-aotz--:$USAGE:65536:536870912:4194304";;
+*origin_uuid*pool_lv_uuid,thin_id,lv_size*) echo "$GROUP:c:b:srv-$ORIGIN:srv.$SNAP:pool:Vri---tz-k::$REPORT";;
+*lv_descendants,data_percent*) echo "$GROUP:1:pool:$POOL::536870912:twi-aotz--::::0";;
+*) echo "$GROUP:$POOL:$META:pool:twi-aotz--:$USAGE:65536:536870912:4194304";;
 esac`,
 	} {
 		if err := os.WriteFile(dir+"/"+name, []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
@@ -52,7 +61,7 @@ esac`,
 	check := func(want string) {
 		t.Helper()
 		before := maps.Clone(claims)
-		err := plan.checkLVClaims(t.Context(), "vm", "instance", parent, policy, claims)
+		err := plan.checkLVClaims(withPoolPolicy(t.Context(), policy), dir, "vm", "instance", parent, policy, claims)
 		if !maps.Equal(before, claims) || (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
 			t.Fatalf("preflight: got %v, want %q and unchanged claims", err, want)
 		}
@@ -60,13 +69,14 @@ esac`,
 	// The second disk needs one extra sector, hence a second extent.
 	add("", "fast", 4*4096)
 	add("data", "fast", 4*4096+512)
-	t.Setenv("VG_REPORT", "4096:2")
+	// Leave 26,215 whole extents for the strict 90% ceiling.
+	t.Setenv("VG_REPORT", "4096:26217")
 	check("")
-	t.Setenv("VG_REPORT", "4096:1")
-	check("insufficient free VG extents")
+	t.Setenv("VG_REPORT", "4096:26216")
+	check("vg needs")
 	t.Setenv("VG_REPORT", "0:2")
 	check("invalid VG capacity")
-	t.Setenv("VG_REPORT", "4096:2")
+	t.Setenv("VG_REPORT", "4096:26217")
 	c := add("logs", "thin", 4096)
 	for _, usage := range []string{"90:10", "10:90"} {
 		t.Setenv("USAGE", usage)
@@ -74,16 +84,16 @@ esac`,
 	}
 	t.Setenv("USAGE", "10:20")
 	check("missing thin migration parent")
-	c.Identity = "dm/uuid:LVM-ab"
-	c.MigrationRefs[1] = backupRef{Generation: parent, Token: uuid.NewString(), Identity: "dm/uuid:LVM-ac", PoolUUID: "LVM-ap", ThinID: 7, Size: 4096}
+	c.Identity = "dm/uuid:" + vg + "b"
+	c.MigrationRefs[1] = backupRef{Generation: parent, Token: uuid.NewString(), Identity: "dm/uuid:" + vg + "c", PoolUUID: pool, ThinID: 7, Size: 4096}
 	claims[c.Block.Token] = c
 	t.Setenv("ORIGIN", c.Block.Token)
 	t.Setenv("SNAP", c.MigrationRefs[1].Token)
-	for _, bad := range []string{"other:7:4096", "p:8:4096", "p:7:8192", "p:7", "p:7:4096\nother"} {
+	for _, bad := range []string{"other:7:4096", captureID + ":8:4096", captureID + ":7:8192", captureID + ":7", captureID + ":7:4096\nother"} {
 		t.Setenv("REPORT", bad)
 		check("parent unavailable or changed")
 	}
-	t.Setenv("REPORT", "p:7:4096")
+	t.Setenv("REPORT", captureID+":7:4096")
 	check("thin_delta")
 	if err := os.WriteFile(dir+"/thin_delta", []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
@@ -92,6 +102,9 @@ esac`,
 	check("reservation already held")
 	t.Setenv("HELD", "-")
 	check("")
+	policy.Options = map[string]poolOptions{"thin": {MinData: 480 << 20}}
+	check("data needs")
+	policy.Options = nil
 	c.MigrationRefs[0] = backupRef{Generation: uuid.NewString(), Token: uuid.NewString(), Identity: uuid.NewString()}
 	claims[c.Block.Token] = c
 	check("release previous migration generation")

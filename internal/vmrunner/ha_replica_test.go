@@ -87,9 +87,8 @@ func TestHAReplicaCreateFailureNeverAdoptsOrRemoves(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
 	t.Setenv("LOG", filepath.Join(dir, "calls"))
+	installAdmissionLVM(t, dir, 4194304, 1024, 4096, "a:p:m:thin:twi-aotz--:0:0:65536:4294967296:67108864")
 	for tool, script := range map[string]string{
-		"lvm":      "echo 4194304:1024:4096:a",
-		"lvs":      "echo a:p:m:thin:twi-aotz--:0:0:65536:4294967296:67108864",
 		"lvcreate": `echo "$*" >> "$LOG"; echo 'already exists' >&2; exit 5`,
 		"lvremove": `echo remove >> "$LOG"; exit 5`,
 	} {

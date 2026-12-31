@@ -125,7 +125,7 @@ func (s *Server) replayHAFinal(ctx context.Context, req HARoundRequest, r haReco
 		return zero, err
 	}
 	d := haDRBD{h: s.config.HA, node: q.Set.Source, set: q.Set, lvs: r.LVs, dir: dir}
-	if err := inspectHandoff(d, ctx, r, state.Sequences); err != nil {
+	if err := inspectHandoff(d, ctx, r, state.Sequences, false); err != nil {
 		return zero, err
 	}
 	return HAResult{Set: q.Set, Step: "verified", BootID: boot, Data: &state.Final.Data}, syncDirectory(dir)

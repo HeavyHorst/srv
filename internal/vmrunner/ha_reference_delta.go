@@ -184,6 +184,9 @@ func (s *Server) prepareHADelta(ctx context.Context, b *haBackupIntent, at time.
 		if _, _, err := b.inspectHAPair(ctx, disks, claims, ref, true); err != nil {
 			return err
 		}
+		if err := checkHACapacity(ctx, s.haRoot(), d.set, disks); err != nil {
+			return err
+		}
 		plans, err = b.compareHAReference(ctx, disks, ref, at)
 		if err != nil {
 			return err

@@ -94,27 +94,20 @@ func (c blockClaim) lv() string {
 // A partial write in a non-zeroing thin pool can expose the rest of a
 // recycled chunk. Before creation check the pool, then check the actual
 // thin LV on each writable open. Read-only recovery/removal must still work.
-func (c blockClaim) checkThinZeroing(report string, kind byte) error {
+func (c blockClaim) checkThinZeroing(report string) error {
 	_, pool, _ := strings.Cut(c.Target, "/")
 	got, attr, _ := strings.Cut(report, ":")
-	if got != pool || len(attr) != 10 || attr[0] != kind || attr[7] != 'z' {
+	if got != pool || len(attr) != 10 || attr[0] != 'V' || attr[7] != 'z' {
 		return fmt.Errorf("expected LVM thin pool %s with zeroing enabled", c.Target)
 	}
 	return nil
 }
 
-func (c blockClaim) checkPool(ctx context.Context, size int64) error {
+func (c blockClaim) admitLV(ctx context.Context, dir string, size int64) error {
 	if rootID(c.ID) {
-		return c.rootCapacity(ctx, size)
+		return c.rootCapacity(ctx, dir, size)
 	}
-	if !strings.Contains(c.Target, "/") {
-		return nil
-	}
-	report, err := blockCommand(ctx, "lvs", "--noheadings", "--separator", ":", "-o", "lv_name,lv_attr", c.Target)
-	if err != nil {
-		return err
-	}
-	return c.checkThinZeroing(report, 't')
+	return admitVirtualSpace(ctx, dir, c.Target, size)
 }
 
 func (c *blockClaim) createLV(ctx context.Context, size int64, claims blockClaims) (err error) {
@@ -230,7 +223,7 @@ func (c blockClaim) verifyLV(ctx context.Context, dev uint64, writable bool) err
 		return errors.New("LV does not match expected device and ownership tag")
 	}
 	if checkPool {
-		return c.checkThinZeroing(fields[3], 'V')
+		return c.checkThinZeroing(fields[3])
 	}
 	return nil
 }
@@ -258,11 +251,6 @@ func (c *blockClaim) growLV(ctx context.Context, size int64) error {
 			return nil
 		}
 		return c.zeroThick(f, old)
-	}
-	if rootID(c.ID) {
-		if err := c.rootCapacity(ctx, size-old); err != nil {
-			return err
-		}
 	}
 	if err := f.Close(); err != nil {
 		return err

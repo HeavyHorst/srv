@@ -59,11 +59,12 @@ func TestSnapshotBlockClaim(t *testing.T) {
 	b := BlockVolume{Device: "raw", Token: uuid.NewString(), SizeBytes: 4096}
 	claims := blockClaims{b.Token: {Name: "vm", ID: "db", Target: "/dev/unused", Block: b, Identity: "dm/uuid:LVM-ab"}}
 	q := BlockRequest{Action: "snapshot", Name: "vm", ID: "db", Block: b}
-	if _, _, err := claims.apply(t.Context(), p, q, ""); err == nil || !strings.Contains(err.Error(), "managed LV") {
+	d := backupDisk{request: q}
+	if err := d.pinSnapshot(t.Context(), p, claims); err == nil || !strings.Contains(err.Error(), "managed LV") {
 		t.Fatalf("RAW snapshot: %v", err)
 	}
-	q.Block.SizeBytes -= 512
-	if _, _, err := claims.apply(t.Context(), p, q, ""); err == nil || !strings.Contains(err.Error(), "does not match") {
+	d.request.Block.SizeBytes -= 512
+	if err := d.pinSnapshot(t.Context(), p, claims); err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("stale descriptor: %v", err)
 	}
 }

@@ -77,8 +77,9 @@ func PlanHARead(ctx context.Context, pool string, sizes []int64, remote bool, me
 
 type haCaptureRequest struct {
 	HALiveBackup
-	Nonce  string
-	Stream bool
+	Nonce     string
+	Stream    bool
+	PeerCheck bool `json:",omitempty"`
 }
 
 // Keep the comparison request out of both the v1 decoder and the journal.
@@ -110,7 +111,11 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 	if b.Window != nil && consume == nil {
 		return time.Time{}, errors.New("invalid HA stream window")
 	}
-	request := haCaptureRequest{b, uuid.NewString(), consume != nil}
+	if err := checkHAPeer(ctx, b.Binding); err != nil {
+		return time.Time{}, err
+	}
+	// Strict older decoders reject this field before creating any fence.
+	request := haCaptureRequest{b, uuid.NewString(), consume != nil, ctx.Value(haPeerCheckKey{}) != nil}
 	endpoint := haCaptureEndpoint
 	var wire any = request
 	if b.Delta != nil {
@@ -171,6 +176,21 @@ func (c *Client) CaptureHA(ctx context.Context, b HALiveBackup, freeze func(cont
 		return nil
 	}
 	var cut haCut
+	if request.PeerCheck {
+		// Preparation can include a delta fallback. Recheck after it but
+		// before the runner authorizes freeze or starts the guest deadline.
+		want := haCut{Step: "peer-check", JobID: b.JobID, Manifest: b.ManifestID, Nonce: request.Nonce}
+		if receive(&cut) != nil || cut != want {
+			return time.Time{}, errors.New("missing HA peer check request")
+		}
+		if err := checkHAPeer(ctx, b.Binding); err != nil {
+			return time.Time{}, err
+		}
+		cut.Step = "peer-ready"
+		if err := json.NewEncoder(writer).Encode(cut); err != nil {
+			return time.Time{}, err
+		}
+	}
 	if receive(&cut) != nil || cut.Step != "freeze" || cut.JobID != b.JobID || cut.Manifest != b.ManifestID || cut.Nonce != request.Nonce || !cut.Captured.IsZero() || !cut.ReadUntil.IsZero() {
 		return time.Time{}, errors.New("missing HA freeze authorization")
 	}
@@ -362,6 +382,11 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 		intent.keepReference = b.Stream && b.Binding.PreCopy == nil && r.Header.Get("Srv-HA-Reference") == "1"
 		registry := blockRegistry{blockDir, loadBlockState}
 		return registry.runHACapture(ctx, s.haRoot(), intent, func(ctx context.Context, pin func(context.Context) ([]pinnedSnapshot, error)) error {
+			if b.PeerCheck {
+				if err := exchange("peer-check", "peer-ready"); err != nil {
+					return err
+				}
+			}
 			// The guest watchdog has its own independent 15 second limit.
 			limit := time.Now().Add(haCutWindow)
 			if deadline.Before(limit) {
@@ -381,8 +406,7 @@ func (s *Server) handleHACapture(w http.ResponseWriter, r *http.Request) {
 				if !b.Stream && local == nil {
 					return nil
 				}
-				// The cut's cleanup callbacks capture the old registry and its
-				// inherited locks. Transfer only the verified readers.
+				// The stream owns teardown now. Transfer only verified readers.
 				for i := range pins {
 					pins[i].finish = nil
 				}
@@ -469,7 +493,7 @@ func captureSet(ctx context.Context, intent *haBackupIntent, pin func(context.Co
 	if e := intent.releaseCapture(path, pinned, thawErr); e != nil {
 		return errors.Join(err, e)
 	}
-	intent.Cleared = true // withHAPoolFence commits removal under the registry lock.
+	intent.Cleared = true // The fence is released under a fresh registry lock.
 	return errors.Join(err, ctx.Err())
 }
 

@@ -17,9 +17,23 @@ import (
 )
 
 const (
-	captureVG = "GrOuP1-0000-1111-2222-3333-4444-555555"
-	captureID = "Snap01-0000-1111-2222-3333-4444-555555"
+	captureVG   = "GrOuP1-0000-1111-2222-3333-4444-555555"
+	captureID   = "Snap01-0000-1111-2222-3333-4444-555555"
+	capturePool = "Thin01-0000-1111-2222-3333-4444-555555"
+	captureMeta = "Meta01-0000-1111-2222-3333-4444-555555"
 )
+
+func withHAPoolFence(dir, target, journal string, intent *haBackupIntent, use func() error) error {
+	f := haPoolReservation{target, journal, intent.JobID}
+	if err := f.publish(dir); err != nil {
+		return err
+	}
+	return errors.Join(use(), f.release(dir, intent))
+}
+
+func capturePolicy(t *testing.T, disks []haCaptureDisk) context.Context {
+	return withPoolPolicy(t.Context(), blockPolicy{Pools: map[string]string{"fast": disks[0].origin.Target}})
+}
 
 func captureLVMFixture(t *testing.T, pool string) (*haBackupIntent, []haCaptureDisk) {
 	t.Helper()
@@ -27,11 +41,12 @@ func captureLVMFixture(t *testing.T, pool string) (*haBackupIntent, []haCaptureD
 	t.Setenv("PATH", dir)
 	t.Setenv("LOG", filepath.Join(dir, "log"))
 	for name, script := range map[string]string{
-		"lvm": `echo "4194304:$EXTENTS:256:` + captureVG + `"`,
+		"lvm": `echo "4194304:$EXTENTS:49:` + captureVG + `"`,
 		"lvs": `case "$*" in
+            *lv_descendants,data_percent*) echo "$INVENTORY" | /bin/sed "s/$/:${COW:-1}/" ;;
             *vg_uuid,lv_count*) echo "$INVENTORY" ;;
             *lv_descendants*) echo "$STATUS" ;;
-            *metadata_lv_uuid*) echo "` + captureVG + `:lv:meta:thin:twi-aotz--:$DATA:$META:65536:536870912:4194304" ;;
+            *metadata_lv_uuid*) echo "` + captureVG + `:` + capturePool + `:` + captureMeta + `:thin:twi-aotz--:$DATA:$META:65536:536870912:4194304" ;;
             *) exit 4 ;; esac`,
 		"lvcreate": `echo "$*" >> "$LOG"; case "$*" in *srv-ha-${FAIL_DISK:-1}) exit 5;; esac`,
 		"lvremove": `echo "remove $*" >> "$LOG"`,
@@ -58,7 +73,7 @@ func captureLVMFixture(t *testing.T, pool string) (*haBackupIntent, []haCaptureD
 		b.addOrigin(i, vg, id)
 		identity := "LVM-" + vg + strings.ReplaceAll(id, "-", "")
 		c := blockClaim{Target: target, Identity: "dm/uuid:" + identity, SnapshotToken: strings.TrimPrefix(b.Origins[i].Snapshot, "srv-"), Block: BlockVolume{Storage: "fast", SizeBytes: 64 << 20, Token: fmt.Sprintf("ha-%d", i)}}
-		disks = append(disks, haCaptureDisk{origin: c})
+		disks = append(disks, haCaptureDisk{origin: c, registry: dir})
 		inventory = append(inventory, fmt.Sprintf("%s:2:srv-ha-%d:%s:%s:67108864:%s::srv.ha-%d,srv.request.test:", captureVG, i, id, pool, attr, i))
 		maps = append(maps, fmt.Sprintf("vg-srv--ha--%d:%s:L--w", i, identity))
 		status := "0 131072 linear"
@@ -70,7 +85,10 @@ func captureLVMFixture(t *testing.T, pool string) (*haBackupIntent, []haCaptureD
 	for i := range disks {
 		disks[i].receipt = &b.Origins[i]
 	}
-	t.Setenv("INVENTORY", strings.Join(inventory, "\n"))
+	if pool != "" {
+		inventory = append(inventory, captureVG+":2:thin:"+capturePool+"::536870912:twi-aotz--:::")
+	}
+	t.Setenv("INVENTORY", strings.ReplaceAll(strings.Join(inventory, "\n"), ":2:", fmt.Sprintf(":%d:", len(inventory))))
 	t.Setenv("MAPS", strings.Join(maps, "\n"))
 	t.Setenv("DATA", "20")
 	t.Setenv("META", "10")
@@ -85,7 +103,7 @@ func TestHACaptureCapacity(t *testing.T) {
 		t.Run("vg"+pool, func(t *testing.T) {
 			_, disks := captureLVMFixture(t, pool)
 			root := t.TempDir()
-			check := func() error { return checkHACapacity(t.Context(), root, HASet{}, disks) }
+			check := func() error { return checkHACapacity(capturePolicy(t, disks), root, HASet{}, disks) }
 			if err := check(); err != nil {
 				t.Fatal(err)
 			}
@@ -101,7 +119,7 @@ func TestHACaptureCapacity(t *testing.T) {
 			} else {
 				for key, value := range map[string]string{
 					"DATA": "38", "META": "94",
-					"INVENTORY": strings.ReplaceAll(os.Getenv("INVENTORY"), ":2:", ":3:") + "\n" + captureVG + ":3:resync:" + captureID + ":thin:134217728:Vwi-aotz--:::",
+					"INVENTORY": strings.ReplaceAll(os.Getenv("INVENTORY"), ":3:", ":4:") + "\n" + captureVG + ":4:resync:" + captureID + ":thin:134217728:Vwi-aotz--:::",
 				} {
 					old := os.Getenv(key)
 					t.Setenv(key, value)
@@ -112,6 +130,14 @@ func TestHACaptureCapacity(t *testing.T) {
 				}
 			}
 			r := haRecord{Step: "reserved", Request: HARequest{Set: HASet{ResourceID: uuid.NewString(), Sizes: []int64{96 << 20}}}}
+			target := disks[0].origin.Target
+			holds := haPoolHolds{haSpaceKey(r.Request.Set): {Pool: target, Replica: 116 << 20, Sources: map[string]int64{}}}
+			if err := atomicColdJSON(poolHoldsPath(disks[0].registry), holds, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := check(); !errors.Is(err, errHAReserve) {
+				t.Fatal("orphan replica hold not charged", err)
+			}
 			dir := filepath.Join(root, r.Request.Set.ResourceID)
 			if err := os.Mkdir(dir, 0700); err != nil {
 				t.Fatal(err)
@@ -135,8 +161,39 @@ func TestHACaptureCapacity(t *testing.T) {
 				if err := check(); err != nil {
 					t.Fatal("double-charged allocated extents", err)
 				}
+				holds[haSpaceKey(r.Request.Set)].Sources[target] = 4 << 20
+				if err := atomicColdJSON(poolHoldsPath(disks[0].registry), holds, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := check(); !errors.Is(err, errHAReserve) {
+					t.Fatal("replica receipt discharged source hold", err)
+				}
 			}
 		})
+	}
+}
+
+func TestHACaptureLimits(t *testing.T) {
+	_, disks := captureLVMFixture(t, "thin")
+	root := t.TempDir()
+	// 296 MiB of writes into a 512 MiB pool. At 32.2% the writes would
+	// exceed 90% even though the independent 10% operating margin fits.
+	for _, tc := range []struct {
+		data, meta string
+		minimum    minimumBytes
+		allow      bool
+	}{
+		{"32", "10", 0, true}, {"32.2", "10", 0, false},
+		{"20", "82", 0, true}, {"20", "83", 0, false},
+		{"20", "10", 112 << 20, true}, {"20", "10", 114 << 20, false},
+	} {
+		t.Setenv("DATA", tc.data)
+		t.Setenv("META", tc.meta)
+		p := blockPolicy{Pools: map[string]string{"fast": "vg/thin"}, Options: map[string]poolOptions{"fast": {MinData: tc.minimum}}}
+		err := checkHACapacity(withPoolPolicy(t.Context(), p), root, HASet{}, disks)
+		if (err == nil) != tc.allow || err != nil && !errors.Is(err, errHAReserve) {
+			t.Fatalf("%+v: %v", tc, err)
+		}
 	}
 }
 
@@ -145,7 +202,7 @@ func TestHACapturePartial(t *testing.T) {
 		t.Run("vg"+pool, func(t *testing.T) {
 			b, disks := captureLVMFixture(t, pool)
 			path := filepath.Join(t.TempDir(), "backup-v1.json")
-			if err := checkHACapacity(t.Context(), t.TempDir(), HASet{}, disks); err != nil {
+			if err := checkHACapacity(capturePolicy(t, disks), t.TempDir(), HASet{}, disks); err != nil {
 				t.Fatal(err)
 			}
 			if pool == "" {
@@ -155,7 +212,7 @@ func TestHACapturePartial(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
-			pins, err := b.pinHALVs(ctx, disks, nil, path)
+			pins, err := b.pinHALVs(ctx, disks, nil, path, func() error { return b.removeCut(t.Context(), disks, nil, filepath.Dir(path)) })
 			cancel()
 			if err == nil || len(pins) != 2 {
 				t.Fatal(len(pins), err)
@@ -207,7 +264,7 @@ func TestHACaptureRefusesUnsafeCleanup(t *testing.T) {
 		t.Fatal("ignored leftover COW mapper")
 	}
 	t.Setenv("MAPS", maps)
-	t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INVENTORY"), ":2:", ":3:")+"\n"+captureVG+":3:"+o.Snapshot+":"+captureID+":thin:67108864:Vri-a-tz--:::")
+	t.Setenv("INVENTORY", strings.ReplaceAll(os.Getenv("INVENTORY"), ":3:", ":4:")+"\n"+captureVG+":4:"+o.Snapshot+":"+captureID+":thin:67108864:Vri-a-tz--:::")
 	if err := verifyHAOrigins(t.Context(), disks); err == nil {
 		t.Fatal("adopted ambiguous creation")
 	}
@@ -226,7 +283,7 @@ func TestHACaptureOriginRestoration(t *testing.T) {
 				{"INVENTORY", strings.Replace(inventory, b.Origins[1].UUID, captureID, 1)},
 				{"INVENTORY", strings.Replace(inventory, "wi-ao", "wi-so", 1)},
 				{"INVENTORY", strings.Replace(inventory, "wi-ao", "ri-ao", 1)},
-				{"INVENTORY", inventory + "child"},
+				{"INVENTORY", strings.Replace(inventory, "srv.request.test:", "srv.request.test:child", 1)},
 				{"MAPS", maps + "\nvg-srv--ha--1-real:foreign:L--w"},
 				{"MAPS", maps + "\nrenamed:" + id + "-real:L--w"},
 				{"MAPS", strings.Replace(maps, "L--w", "L-sw", 1)},
@@ -248,7 +305,7 @@ func TestHACaptureOriginRestoration(t *testing.T) {
 			// The first lvcreate fails. Even the unattempted second origin
 			// must be intact before the intent may disappear.
 			t.Setenv("FAIL_DISK", "0")
-			pins, err := b.pinHALVs(t.Context(), disks, nil, "")
+			pins, err := b.pinHALVs(t.Context(), disks, nil, "", func() error { return b.removeCut(t.Context(), disks, nil, "") })
 			if err == nil || len(pins) != 1 {
 				t.Fatal(err, len(pins))
 			}
@@ -267,8 +324,44 @@ type haCaptureReader struct {
 
 func (p haCaptureReader) Close() error { close(p.closed); return nil }
 
+func TestHAReplicaCapacity(t *testing.T) {
+	_, disks := captureLVMFixture(t, "thin")
+	d := testDRBD(t, 0)
+	d.h.Data[0].Pool = "fast"
+	target := disks[0].origin.Target
+	r := blockRegistry{t.TempDir(), func(bool) (blockPolicy, blockClaims, error) {
+		return blockPolicy{Pools: map[string]string{"fast": target}}, nil, nil
+	}}
+	for _, staged := range []bool{false, true} {
+		if staged {
+			if r.checkReplicaCapacity(t.Context(), d, true) == nil {
+				t.Fatal("missing staging hold accepted")
+			}
+			holds := haPoolHolds{haSpaceKey(d.set): {Pool: target, Replica: 128 << 20, Sources: map[string]int64{}}}
+			if err := atomicColdJSON(poolHoldsPath(r.dir), holds, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Two 64 MiB devices in a 512 MiB pool fit at 64%, but not twice.
+		t.Setenv("DATA", "64")
+		t.Setenv("META", "10")
+		if err := r.checkReplicaCapacity(t.Context(), d, staged); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DATA", "65")
+		if err := r.checkReplicaCapacity(t.Context(), d, staged); err == nil || !strings.Contains(err.Error(), "data needs") {
+			t.Fatal(err)
+		}
+		t.Setenv("DATA", "20")
+		t.Setenv("META", "89")
+		if err := r.checkReplicaCapacity(t.Context(), d, staged); err == nil || !strings.Contains(err.Error(), "metadata needs") {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestHACaptureConcurrentPools(t *testing.T) {
-	for _, mode := range []string{"ok", "cancel", "claimed", "foreign-fence"} {
+	for _, mode := range []string{"ok", "cancel", "claimed", "foreign-fence", "reserve-lost", "peer-refused"} {
 		t.Run(mode, func(t *testing.T) {
 			b, disks := captureLVMFixture(t, "thin")
 			d := testDRBD(t, 0)
@@ -300,8 +393,41 @@ func TestHACaptureConcurrentPools(t *testing.T) {
 				}
 				return policy, claims, err
 			}}
+			if mode == "reserve-lost" {
+				err := r.withHACapacity(t.Context(), root, b, func(ctx context.Context, pin func(context.Context) ([]pinnedSnapshot, error)) error {
+					b.Phase = "capturing"
+					t.Setenv("DATA", "50") // Fits physically, but projected usage now exceeds 90%.
+					pins, err := pin(ctx)
+					if len(pins) != 0 {
+						t.Fatal("created snapshots after reserve loss")
+					}
+					b.Cleared = true // confirmed thaw, no devices to remove
+					return err
+				})
+				if !errors.Is(err, errHAReserve) || checkHAPoolFence(dir, target) != nil {
+					t.Fatal("failed to recheck or release after thaw", err)
+				}
+				return
+			}
 			reader := haCaptureReader{strings.NewReader("data"), make(chan struct{})}
-			cut := func(context.Context, func(context.Context) ([]pinnedSnapshot, error)) error {
+			refused := errors.New("peer refused before freeze")
+			cut := func(ctx context.Context, _ func(context.Context) ([]pinnedSnapshot, error)) error {
+				// Freeze and thaw must not wait on a peer with either global
+				// lock held, but the pool must already be durably fenced.
+				lock, err := lockHADir(ctx, root)
+				if err != nil {
+					return err
+				}
+				defer lock.Close()
+				if err := r.reserveCapacity(ctx, "alias", &HAInventory{}); err == nil || !strings.Contains(err.Error(), "HA capture fence") {
+					return fmt.Errorf("missing fence during cut: %v", err)
+				}
+				if err := r.reserveCapacity(ctx, "bulk", &HAInventory{}); err != nil {
+					return err
+				}
+				if mode == "peer-refused" {
+					return refused
+				}
 				disk.receipt.SnapshotUUID = captureID
 				b.disks = []haCaptureDisk{disk}
 				b.pins = []pinnedSnapshot{{file: reader}}
@@ -309,6 +435,13 @@ func TestHACaptureConcurrentPools(t *testing.T) {
 			}
 			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			defer stop()
+			if mode == "peer-refused" {
+				err := r.runHACapture(ctx, root, b, cut, func() error { return errors.New("unexpected stream") })
+				if _, stat := os.Stat(journal); !errors.Is(stat, os.ErrNotExist) || !errors.Is(err, refused) || checkHAPoolFence(dir, target) != nil || b.Phase != "reserved" {
+					t.Fatal("peer rejection leaked capture state", stat, err, b.Phase)
+				}
+				return
+			}
 			upload, cancel := context.WithCancel(ctx)
 			defer cancel()
 			streaming, resume := make(chan struct{}), make(chan struct{})
@@ -455,11 +588,13 @@ func TestHACapturePoolFence(t *testing.T) {
 		for _, req := range []BlockRequest{
 			{Name: "vm", ID: "new", Action: "create", Storage: "alias", FS: "ext4", OperationID: uuid.NewString(), SizeBytes: 512},
 			{Name: "vm", ID: "data", Action: "grow", Block: claims["test"].Block, SizeBytes: 1024},
-			{Name: "vm", ID: "data", Action: "snapshot", Block: claims["test"].Block},
 		} {
 			_, _, err := r.apply(t.Context(), req)
 			blocked(err)
 		}
+		var cow thinWrite
+		_, err = claims.createSnapshot(t.Context(), claims["test"], filepath.Join(dir, "claims.json"), true, &cow)
+		blocked(err)
 		captureLVMFixture(t, "thin")
 		if err := r.reserveCapacity(t.Context(), "bulk", &HAInventory{}); err != nil || checkHAPoolFence(dir, "vg/other") != nil {
 			t.Fatal("fenced independent pool", err)

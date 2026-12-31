@@ -302,6 +302,7 @@ func (s *Server) handleBackupBlocks(w http.ResponseWriter, r *http.Request) {
 		var disks []*backupDisk
 		defer func() {
 			for _, d := range disks {
+				defer d.cow.close()
 				if d.pinned {
 					var closeErr error
 					if d.file != nil {
@@ -373,6 +374,7 @@ func (w *offsiteWriter) Write(p []byte) (int, error) {
 
 type backupDisk struct {
 	probe              backupProbe
+	cow                thinWrite
 	request            BlockRequest
 	parent, generation string
 	scope              string
@@ -413,11 +415,9 @@ func (d *backupDisk) pin(ctx context.Context, p blockPolicy, claims blockClaims)
 			}
 		}
 	}
-	_, d.file, err = claims.apply(ctx, p, q, backupRegistry)
-	if err != nil {
+	if err := d.pinSnapshot(ctx, p, claims); err != nil {
 		return err
 	}
-	d.pinned = true
 	d.ranges = []backupRange{{0, q.Block.SizeBytes}}
 	if !track {
 		return nil

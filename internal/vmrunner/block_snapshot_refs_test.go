@@ -261,7 +261,7 @@ func TestBackupPoolPressureIntegration(t *testing.T) {
 	h := httptest.NewServer(http.HandlerFunc(s.handleBackupBlocks))
 	defer h.Close()
 	client := Client{baseURL: h.URL, httpClient: h.Client()}
-	q := BlockRequest{Name: "pressure", ID: "data", Action: "create", OperationID: uuid.NewString(), Storage: "thin", FS: "unknown", Image: true, SizeBytes: 60 << 20}
+	q := BlockRequest{Name: "pressure", ID: "data", Action: "create", OperationID: uuid.NewString(), Storage: "thin", FS: "unknown", Image: true, SizeBytes: 56 << 20}
 	var b BlockVolume
 	must(withBlockRegistry(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		var err error
@@ -277,8 +277,8 @@ func TestBackupPoolPressureIntegration(t *testing.T) {
 		return claims[b.Token]
 	}
 	origin := readClaim()
-	write := func(value byte, mib int) {
-		f, err := origin.open(ctx, true)
+	write := func(c blockClaim, value byte, mib int) {
+		f, err := c.open(ctx, true)
 		must(err)
 		defer f.Close()
 		buf := bytes.Repeat([]byte{value}, 1<<20)
@@ -288,7 +288,7 @@ func TestBackupPoolPressureIntegration(t *testing.T) {
 		}
 		must(f.Sync())
 	}
-	write(1, 1)
+	write(origin, 1, 1)
 	image, err := os.CreateTemp("/disk", "backup-*")
 	must(err)
 	defer os.Remove(image.Name())
@@ -305,8 +305,17 @@ func TestBackupPoolPressureIntegration(t *testing.T) {
 	if ref.Generation != gen {
 		t.Fatal("missing confirmed backup")
 	}
-	// 60 MiB live plus 1 MiB unique to the snapshot: 95.31%, never ENOSPC.
-	write(2, 60)
+	// The initial cut must fit below 90%. After confirmation another
+	// writer takes 4 MiB: 60 MiB live + 1 MiB unique to the snapshot.
+	other := q
+	other.ID, other.OperationID, other.SizeBytes = "other", uuid.NewString(), 4<<20
+	extra, _, err := blockLocked(ctx, other)
+	must(err)
+	_, claims, err := readBlockState()
+	must(err)
+	defer func() { must(claims[extra.Token].removeLV(ctx)) }()
+	write(claims[extra.Token], 3, 4)
+	write(origin, 2, 56)
 	usage, err := blockCommand(ctx, "lvs", "--noheadings", "-o", "data_percent", origin.Target)
 	must(err)
 	var percent float64
@@ -333,7 +342,7 @@ func TestBackupPoolPressureIntegration(t *testing.T) {
 			}
 		}
 	}()
-	// Even without the old snapshot the live LV still occupies 60/64 MiB.
+	// Even without the old snapshot the live LVs still occupy 60/64 MiB.
 	next := uuid.NewString()
 	err = client.BackupBlocks(ctx, q.Name, next, requests, nil, func(string, int64, int64, io.Reader) error {
 		return errors.New("unexpected stream under pool pressure")
@@ -358,7 +367,7 @@ func TestBackupPoolPressureIntegration(t *testing.T) {
 	must(err)
 	want.Write(bytes.Repeat([]byte{1}, 1<<20))
 	zeros := make([]byte, 1<<20)
-	for range 59 {
+	for range 55 {
 		want.Write(zeros)
 	}
 	if n != b.SizeBytes || !bytes.Equal(got.Sum(nil), want.Sum(nil)) {

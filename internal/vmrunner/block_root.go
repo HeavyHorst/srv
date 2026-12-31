@@ -64,33 +64,16 @@ func (q BlockRequest) validBlockRequest() bool {
 // Do not let LVM silently round an image up: the journal, stream and LV must
 // all agree about the exact number of bytes. For thin LVs check the pool's
 // physical data and metadata space, not the VG space outside the pool.
-func (c blockClaim) rootCapacity(ctx context.Context, need int64) error {
-	s, err := samplePool(ctx, c.Target, nil)
+func (c blockClaim) rootCapacity(ctx context.Context, dir string, need int64) error {
+	vg, _, _ := strings.Cut(c.Target, "/")
+	g, err := readVG(ctx, vg)
 	if err != nil {
 		return err
 	}
-	if need <= 0 || need%s.VG.Extent != 0 {
-		return fmt.Errorf("root size not aligned to %d-byte extents", s.VG.Extent)
+	if need <= 0 || need%g.Extent != 0 {
+		return fmt.Errorf("root size not aligned to %d-byte extents", g.Extent)
 	}
-	// Unlike DRBD, a root must align to extents but can end inside a chunk.
-	available, unit := s.Free, s.Unit
-	if s.Thin != nil {
-		available, err = s.Thin.available()
-		if err != nil {
-			return err
-		}
-		unit = s.Thin.Chunk
-	}
-	var b PoolBudget
-	s.account(&b, &b.Demand, need, unit)
-	b.compare(c.Target, need <= available)
-	if need > available {
-		if s.Thin == nil {
-			return fmt.Errorf("insufficient free VG extents for root LV: %s", b)
-		}
-		return fmt.Errorf("invalid or insufficient thin pool data or metadata capacity: %s", b)
-	}
-	return nil
+	return admitAllocation(ctx, dir, c.Target, false, &c, need)
 }
 
 func (c blockClaim) pinRoot(ctx context.Context) (*os.File, error) {

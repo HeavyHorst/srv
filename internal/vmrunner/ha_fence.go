@@ -28,6 +28,34 @@ func (s *Server) installHAStartFence(ctx context.Context, binding haStartFence) 
 	return s.bindHAFence(ctx, binding, nil)
 }
 
+// No journal does not imply no fence: an earlier attempt could have died
+// between installing the fence and publishing its reservation. Only an
+// untouched predecessor is compatible with a definitive refusal.
+func (s *Server) rejectHAPlacement(ctx context.Context, r haRecord, dir string) error {
+	unlock, err := s.lockNameContext(ctx, r.Request.Name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	path := s.haFencePath(r.Request.Name)
+	info, err := os.Lstat(path)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("invalid HA start fence")
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := s.checkRetainedHAFence(r.Request, got); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return r.publishLocked(dir)
+}
+
 func (s *Server) bindHAFence(ctx context.Context, binding haStartFence, standby *haRecord) error {
 	if !canonicalColdUUID(binding.InstanceID) || !canonicalColdUUID(binding.ResourceID) || !canonicalColdUUID(binding.RequestID) {
 		return errors.New("invalid HA start fence identity")
@@ -63,17 +91,8 @@ func (s *Server) bindHAFence(ctx context.Context, binding haStartFence, standby 
 		return err
 	}
 	if standby != nil {
-		// Only a new standby can inherit a fence. A reservation replay
-		// needs its own journal; a fence alone cannot prove its history.
-		var prev haStartFence
-		if json.Unmarshal(got, &prev) != nil || !canonicalColdUUID(prev.ResourceID) || prev.Name != binding.Name || prev.InstanceID != binding.InstanceID || prev.ResourceID == binding.ResourceID || prev.RequestID == binding.RequestID {
-			return errors.New("conflicting HA standby fence")
-		}
-		old, err := readHARecord(filepath.Join(s.haRoot(), prev.ResourceID))
-		q := standby.Request
-		if err != nil || old.Step != "purged" || old.Pending != "" || !old.RetainedLocal || old.Request.Action != "purge" || old.Request.fence() != prev ||
-			old.Request.Set.Topology != q.Set.Topology || old.Request.Set.Source != q.Set.Source || !slices.Equal(old.Request.Disks, q.Disks) {
-			return errors.New("HA standby does not match purged local disks")
+		if err := s.checkRetainedHAFence(standby.Request, got); err != nil {
+			return err
 		}
 		standby.RetainedLocal = true
 		return atomicColdJSON(path, binding, 0600)
@@ -83,4 +102,18 @@ func (s *Server) bindHAFence(ctx context.Context, binding haStartFence, standby 
 	}
 	// The previous attempt may have failed after rename but before fsync.
 	return syncDirectory(filepath.Dir(path))
+}
+
+func (s *Server) checkRetainedHAFence(q HARequest, got []byte) error {
+	binding := q.fence()
+	var prev haStartFence
+	if json.Unmarshal(got, &prev) != nil || !canonicalColdUUID(prev.ResourceID) || prev.Name != binding.Name || prev.InstanceID != binding.InstanceID || prev.ResourceID == binding.ResourceID || prev.RequestID == binding.RequestID {
+		return errors.New("conflicting HA standby fence")
+	}
+	old, err := readHARecord(filepath.Join(s.haRoot(), prev.ResourceID))
+	if err != nil || old.Step != "purged" || old.Pending != "" || !old.RetainedLocal || old.Request.Action != "purge" || old.Request.fence() != prev ||
+		old.Request.Set.Topology != q.Set.Topology || old.Request.Set.Source != q.Set.Source || !slices.Equal(old.Request.Disks, q.Disks) {
+		return errors.New("HA standby does not match purged local disks")
+	}
+	return nil
 }

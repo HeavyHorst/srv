@@ -22,6 +22,8 @@ func preCopyStep(action string) string {
 		return "checked"
 	case "precopy-reserve":
 		return "reserved"
+	case "precopy-status":
+		return "reservation-confirmed"
 	case "precopy-abort-check":
 		return "abort-checked"
 	case "precopy-abort":
@@ -193,14 +195,14 @@ func (s *Server) applyPreCopy(ctx context.Context, node int, q HARequest) (HARes
 		defer lock.Close()
 		ctx = storage.WithInheritedLock(ctx, lock)
 	}
-	if q.Action == "precopy-check" {
+	if q.Action == "precopy-check" || q.Action == "precopy-status" {
 		lock, err := storage.OpenNoSymlinks(filepath.Join(s.receiptDir(q.Name), "lock"), unix.O_RDONLY|unix.O_NONBLOCK)
 		if err == nil {
 			defer lock.Close()
 			if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
 				return HAResult{}, err
 			}
-		} else if !errors.Is(err, os.ErrNotExist) || node == q.Set.Source || q.PreCopy.Direction != "enable" {
+		} else if !errors.Is(err, os.ErrNotExist) || q.Action == "precopy-status" || node == q.Set.Source || q.PreCopy.Direction != "enable" {
 			return HAResult{}, err
 		}
 	} else {
@@ -384,6 +386,17 @@ func (s *Server) preCopyLocked(ctx context.Context, node int, q HARequest) error
 	}
 	if _, ok := j.Aborted[q.OperationID]; ok {
 		return errors.New("HA pre-copy already aborted")
+	}
+	if action == "precopy-status" {
+		// The resource may already have sealed a disable while the name
+		// journal still shows Active. Check both before confirming the rename.
+		if !reflect.DeepEqual(j.Active, &q) || j.Return != nil {
+			return errors.New("unconfirmed HA pre-copy reservation")
+		}
+		if err := s.checkPreCopy(ctx, node, q); err != nil {
+			return err
+		}
+		return syncColdStateDir(s.receiptDir(q.Name))
 	}
 	if j.Active != nil {
 		if !reflect.DeepEqual(*j.Active, q) {

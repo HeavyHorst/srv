@@ -13,6 +13,27 @@ import (
 	"srv/internal/vmrunner"
 )
 
+// Older services reject the new wire field rather than attesting to runner
+// support based on a successful monitoring request. Never persist the flag.
+func (a *App) preflightHAHandoff(ctx context.Context, b haBinding, action string) error {
+	owner := b.Request.Set.Source
+	check := "standby-preflight"
+	switch action {
+	case "switch":
+		check = "switch-preflight"
+		if err := a.admitHAHandoff(ctx, owner); err != nil {
+			return err
+		}
+	case "disable":
+		if err := a.requireHAPoolAdmission(ctx, owner); err != nil {
+			return err
+		}
+	}
+	b.PoolPreflight = action != "recover"
+	_, err := a.haReceipt(ctx, 1-owner, b, check, "standby")
+	return err
+}
+
 func (a *App) haReceipt(ctx context.Context, node int, b haBinding, action, step string) (string, error) {
 	b.Request.Action = action
 	r, err := a.callHA(ctx, node, b)
@@ -20,6 +41,9 @@ func (a *App) haReceipt(ctx context.Context, node int, b haBinding, action, step
 		return "", fmt.Errorf("%s node %d: %w", action, node, err)
 	}
 	receipt := r.BootID
+	if b.PoolPreflight && !r.PoolAdmission {
+		return "", errors.New("HA peer did not confirm pool admission")
+	}
 	if action == "standby-preflight" {
 		receipt = r.Previous
 		if receipt != b.Previous {
@@ -44,9 +68,7 @@ func (a *App) transitionHA(ctx context.Context, inst model.Instance, previous st
 	peer := 1 - owner
 	b.Previous = previous.ID
 	b.Request.OperationID, b.Running, b.Release = id, action == "switch" && inst.State == model.StateReady, ""
-	check := "standby-preflight"
 	if action == "switch" {
-		check = "switch-preflight"
 		if _, err = a.haReceipt(ctx, owner, b, "backup-check", "backup-clear"); err != nil {
 			return op, err
 		}
@@ -56,7 +78,7 @@ func (a *App) transitionHA(ctx context.Context, inst model.Instance, previous st
 	}
 	// A released peer may still need our current receipt after a lost reply.
 	// Do not replace it, even for a recovery in the same generation.
-	if _, err = a.haReceipt(ctx, peer, b, check, "standby"); err != nil {
+	if err = a.preflightHAHandoff(ctx, b, action); err != nil {
 		return op, err
 	}
 	op, fresh, err := a.store.BeginHATransition(ctx, previous, id, actor, action)
@@ -106,12 +128,18 @@ func (a *App) transitionHA(ctx context.Context, inst model.Instance, previous st
 		if _, err = a.haReceipt(ctx, owner, b, "backup-check", "backup-clear"); err != nil {
 			return op, err
 		}
+		if err = a.confirmHAPreparation(ctx, action, b); err != nil {
+			return op, err
+		}
 		if inst, err = a.provisioner.StopHASwitch(ctx, op); err != nil {
 			return op, err
 		}
 	}
 	if inst.State != model.StateStopped || inst.FirecrackerPID != 0 {
 		return op, errors.New("HA source did not stop")
+	}
+	if err = a.confirmHAPreparation(ctx, action, b); err != nil {
+		return op, err
 	}
 	b.Release, err = a.haReceipt(ctx, owner, b, "release", "released")
 	if err != nil {
@@ -175,6 +203,21 @@ func (a *App) peerTransition(ctx context.Context, b haBinding, actor string) (re
 		}
 	}
 	b.Request.Disks = local.Request.Disks
+	if q.Action == "prepare-status" {
+		if op.Action == "switch" {
+			if op.ID != q.OperationID || op.Actor != actor || op.Phase != "running" || op.Step != "prepared" || op.Generation != q.Generation+1 || op.Source != a.cfg.Hostname || local.Previous != b.Previous || local.Running != b.Running || !reflect.DeepEqual(local.Request.Set, q.Set) {
+				return res, errors.New("missing HA switch reservation")
+			}
+		} else if (op.Action != "disable" && op.Action != "recover") || !matchesHAReservation(op, b, local, actor, op.Action) {
+			return res, errors.New("missing HA reservation")
+		}
+		if op.Action != "recover" {
+			if err := a.admitHAHandoff(ctx, 1-q.Set.Source); err != nil {
+				return res, err
+			}
+		}
+		return vmrunner.HAResult{Set: q.Set, Step: op.Action + "-prepared", Previous: b.Previous, PoolAdmission: op.Action != "recover"}, nil
+	}
 	if q.Action == "standby-preflight" || q.Action == "switch-preflight" || isHAReservation(q.Action) {
 		if op.Target != a.cfg.Hostname || op.Source != a.cfg.HA.Data[q.Set.Source].Name || op.Generation != q.Generation || local.Request.OperationID != b.Previous || !reflect.DeepEqual(local.Request.Set, q.Set) {
 			return res, errors.New("stale HA standby")
@@ -185,8 +228,19 @@ func (a *App) peerTransition(ctx context.Context, b haBinding, actor string) (re
 		if op.Phase != "completed" || op.Step != "standby" || op.ID != b.Previous {
 			return res, errors.New("stale HA standby")
 		}
-		if q.Action == "standby-preflight" {
+		if q.Action == "standby-preflight" && !b.PoolPreflight {
 			return vmrunner.HAResult{Set: q.Set, Step: "standby", Previous: op.ID}, nil
+		}
+		if q.Action != "recover-reserve" {
+			if err := a.admitHAHandoff(ctx, 1-q.Set.Source); err != nil {
+				if isHAReservation(q.Action) {
+					return vmrunner.HAResult{Set: q.Set, Step: "rejected", Previous: op.ID}, nil
+				}
+				return res, err
+			}
+		}
+		if q.Action == "standby-preflight" {
+			return vmrunner.HAResult{Set: q.Set, Step: "standby", Previous: op.ID, PoolAdmission: true}, nil
 		}
 		if q.Action == "switch-check" || q.Action == "switch-preflight" {
 			b.Request.Action = "switch-check"
@@ -194,7 +248,9 @@ func (a *App) peerTransition(ctx context.Context, b haBinding, actor string) (re
 				if err = a.provisioner.CheckHASwitch(ctx, b.Config, b.Request.Disks); err != nil {
 					return res, err
 				}
-				return vmrunner.NewClient(a.cfg.VMRunnerSocketPath).ApplyHA(ctx, b.Request)
+				res, err = vmrunner.NewClient(a.cfg.VMRunnerSocketPath).ApplyHA(ctx, b.Request)
+				res.PoolAdmission = err == nil // Runner inventory and fresh capacity checked above.
+				return res, err
 			}
 			rejected := vmrunner.HAResult{Set: q.Set, Step: "rejected", Previous: op.ID}
 			if res, err = vmrunner.NewClient(a.cfg.VMRunnerSocketPath).ApplyHA(ctx, b.Request); err != nil || res.Step != "standby" || res.BootID == "" || !reflect.DeepEqual(res.Set, q.Set) {
@@ -215,6 +271,7 @@ func (a *App) peerTransition(ctx context.Context, b haBinding, actor string) (re
 			if !attempted {
 				return rejected, nil
 			}
+			res.PoolAdmission = true
 			return res, err
 		}
 		var fresh bool
@@ -226,7 +283,7 @@ func (a *App) peerTransition(ctx context.Context, b haBinding, actor string) (re
 		if err != nil || !fresh {
 			return res, errors.Join(err, errors.New("HA transition already bound"))
 		}
-		return vmrunner.HAResult{Set: q.Set, Step: "reserved", Previous: b.Previous}, nil
+		return vmrunner.HAResult{Set: q.Set, Step: "reserved", Previous: b.Previous, PoolAdmission: q.Action == "disable-reserve"}, nil
 	} else if q.Action == "recover-up" {
 		if !matchesHAReservation(op, b, local, actor, "recover") {
 			return res, errors.New("missing HA recovery reservation")

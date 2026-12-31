@@ -96,6 +96,7 @@ type HAResult struct {
 	RoundID       string             `json:"round_id,omitempty"`
 	RoundAction   string             `json:"round_action,omitempty"`
 	WitnessFirst  bool               `json:"witness_first,omitempty"`
+	PoolAdmission bool               `json:"pool_admission,omitempty"`
 	MoreLinks     bool               `json:"more_links,omitempty"`
 	RejoinVersion int                `json:"rejoin_version,omitempty"`
 	PreCopy       *HAPreCopy         `json:"pre_copy,omitempty"`

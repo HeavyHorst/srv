@@ -26,6 +26,7 @@ const haInventoryEndpoint = "/vm/ha-inventory-v1"
 type HAInventory struct {
 	Version        string               `json:"version"`
 	WitnessFirst   bool                 `json:"witness_first,omitempty"`
+	PoolAdmission  bool                 `json:"pool_admission,omitempty"`
 	UsedMinors     []int                `json:"used_minors"`
 	UsedPorts      []int                `json:"used_ports"`
 	FreeBytes      int64                `json:"free_bytes"`
@@ -169,6 +170,7 @@ func (s *Server) handleHAInventory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	inv.WitnessFirst = true
+	inv.PoolAdmission = true
 	inv.Receipts = s.observeHAReceipts(r.Context(), inv.Resources)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(inv)

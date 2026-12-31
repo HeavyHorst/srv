@@ -18,6 +18,27 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Model an empty VG or a VG containing only the named thin pool.
+func installAdmissionLVM(t *testing.T, dir string, extent, free, total int64, thinReport string) {
+	t.Helper()
+	t.Setenv("PATH", dir)
+	count, inventory := 0, ""
+	if thinReport != "" {
+		count = 1
+		pool := strings.Split(thinReport, ":")[3]
+		thinReport = strings.Replace(thinReport, "a:p:m:", captureVG+":"+captureID+":Meta01-0000-1111-2222-3333-4444-555555:", 1)
+		inventory = captureVG + ":1:" + pool + ":" + captureID + "::536870912:twi-aotz--:::"
+	}
+	for name, script := range map[string]string{
+		"lvm": fmt.Sprintf(`case "$*" in *vg_uuid,lv_count*) echo %s:%d;; *) echo %d:%d:%d:%s;; esac`, captureVG, count, extent, free, total, captureVG),
+		"lvs": fmt.Sprintf(`case "$*" in *lv_descendants,data_percent*) echo '%s';; *lv_descendants*) echo '%s';; *) echo '%s';; esac`, inventory+strings.Repeat(":0", count), inventory, thinReport),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestPoolMinima(t *testing.T) {
 	for _, field := range []string{"min_vg_bytes", "min_data_bytes", "min_metadata_bytes"} {
 		for _, raw := range []string{"null", "0", "-1", "1.1", `"1"`, "9223372036854775808"} {
@@ -113,11 +134,15 @@ func TestPoolReport(t *testing.T) {
 	if slow := r.Pools["vg/slow"].Budget; slow.Demand != 0 || slow.Limiting != "data" || slow.Remaining != 100<<20 {
 		t.Fatal(slow)
 	}
-	if err := admitPoolSpace(t.Context(), dir, "vg/slow", 120<<20); err != nil {
+	ctx := withPoolPolicy(t.Context(), p)
+	if err := admitVirtualSpace(ctx, dir, "vg/slow", 120<<20); err != nil {
 		t.Fatal("observation changed overcommit policy", err)
 	}
-	if b := observeAllocation(t.Context(), t.TempDir(), "vg/fast", 8<<20, 0); b.fits() || b.Demand != 65*65536+8<<20 || b.MetadataLeft >= 0 {
-		t.Fatal(b)
+	if err := admitPoolSpace(ctx, dir, "vg/slow", 120<<20); err == nil {
+		t.Fatal("physical writer used virtual overcommit")
+	}
+	if err := admitPoolSpace(ctx, dir, "vg/fast", 8<<20); err == nil || !strings.Contains(err.Error(), "metadata") {
+		t.Fatal("missing metadata shortfall", err)
 	}
 	for _, broken := range []bool{false, true} {
 		if broken {
@@ -236,6 +261,40 @@ func TestPoolBudgetBoundaries(t *testing.T) {
 	}
 }
 
+func TestPoolAdmission(t *testing.T) {
+	const unit = 1 << 20
+	g := VGCapacity{UUID: captureVG, Extent: unit, TotalExtents: 100, FreeExtents: 100}
+	thin := &ThinCapacity{VGUUID: g.UUID, UUID: captureID, MetadataUUID: "Meta01-0000-1111-2222-3333-4444-555555",
+		Active: true, Writable: true, Healthy: true, Zeroing: true, Chunk: unit,
+		Data: PoolSpace{Bytes: 100 * unit, FreeBytes: 100 * unit}, Metadata: PoolSpace{Bytes: 100 * 64, FreeBytes: 100 * 64}}
+	for _, p := range []*ThinCapacity{nil, thin} {
+		s := poolSample{VG: g, Unit: unit, Thin: p}
+		for _, tc := range []struct {
+			demand, reserve, minimum int64
+			pass                     bool
+		}{
+			{89, 0, 0, true}, {90, 0, 0, false}, {91, 0, 0, false},
+			{84, 16, 16, true}, {84, 16, 17, false}, {85, 16, 0, false},
+		} {
+			o := PoolObservation{Unit: unit, Thin: p}
+			if p == nil {
+				o.MinVG = tc.minimum * unit
+			} else {
+				o.MinMetadata = tc.minimum * 64
+			}
+			s.account(&o.Budget, &o.Budget.Demand, tc.demand*unit, unit)
+			s.account(&o.Budget, &o.Budget.Reserve, tc.reserve*unit, unit)
+			if err := o.Admit(g); (err == nil) != tc.pass {
+				t.Errorf("thin=%t %+v: %v", p != nil, tc, err)
+			}
+			o.Budget.Remaining++
+			if o.Admit(g) == nil {
+				t.Fatal("accepted inconsistent budget")
+			}
+		}
+	}
+}
+
 // Opt-in, read-only on an isolated QEMU pool. Count actual commands,
 // including accidental repeats for aliases, and check the kernel independently.
 func TestPoolCapacityLab(t *testing.T) {
@@ -310,6 +369,16 @@ func TestPoolCapacityLab(t *testing.T) {
 	b, err := os.ReadFile(log)
 	if err != nil || strings.Count(string(b), "lvs\n") != 2*len(times) || strings.Count(string(b), "lvm\n") != len(times) {
 		t.Fatalf("commands: %s %v", b, err)
+	}
+	ctx := withPoolPolicy(t.Context(), p)
+	if err := admitVirtualSpace(ctx, dir, target, 2<<40); (err == nil) != (target != "vg/pressure") {
+		t.Fatalf("virtual admission on %s: %v", target, err)
+	}
+	if err := admitPoolSpace(ctx, dir, target, 2<<40); err == nil {
+		t.Fatal("admitted a physical write larger than the pool")
+	}
+	if err := admitPoolSpace(ctx, dir, target, 4<<20); (err == nil) != (target != "vg/pressure") {
+		t.Fatalf("physical admission on %s: %v", target, err)
 	}
 	pool, err := o.Thin.backup(target)
 	if err != nil {

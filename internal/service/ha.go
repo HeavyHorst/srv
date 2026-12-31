@@ -235,6 +235,9 @@ func (r *haReport) checkNodes() {
 			if !n.WitnessFirst {
 				r.Blockers = append(r.Blockers, n.Host+":missing_witness_first")
 			}
+			if !n.PoolAdmission {
+				r.Blockers = append(r.Blockers, n.Host+":missing_pool_admission")
+			}
 			var ok bool
 			n.RequiredBytes, ok = r.estimate(n.AllocationUnit)
 			if !ok {

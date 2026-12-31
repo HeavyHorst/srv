@@ -18,6 +18,8 @@ import (
 	"srv/internal/vmrunner"
 )
 
+var errPreCopyBusy = errors.New("instance_busy")
+
 func haPreCopyID(id string) bool {
 	u, err := uuid.Parse(id)
 	return err == nil && u != uuid.Nil && u.String() == id
@@ -112,7 +114,7 @@ func (a *App) cmdHAPreCopy(ctx context.Context, actor string, req commandRequest
 		}
 	}
 	if unlock == nil {
-		return commandFailure(1, errors.New("instance_busy"))
+		return commandFailure(1, errPreCopyBusy)
 	}
 	defer unlock()
 	if verb == "abort" || verb == "commit" {
@@ -308,8 +310,15 @@ func (a *App) preCopyPair(ctx context.Context, b haBinding, action string) error
 
 func (a *App) preCopyNode(ctx context.Context, b haBinding, node int) error {
 	res, err := a.callHA(ctx, node, b)
+	if err != nil && b.Request.Action == "precopy-reserve" && ctx.Err() == nil {
+		b.Request.Action = "precopy-status"
+		res, err = a.callHA(ctx, node, b)
+	}
 	if err != nil || !b.Request.MatchesPreCopy(res) {
 		return errors.Join(fmt.Errorf("%s: missing HA pre-copy v1 receipt for %s", a.cfg.HA.Data[node].Name, b.Request.Action), err)
+	}
+	if (b.Request.Action == "precopy-check" || b.Request.Action == "precopy-reserve" || b.Request.Action == "precopy-status") && !res.PoolAdmission {
+		return errors.New("HA runner lacks pool admission")
 	}
 	return nil
 }
@@ -402,6 +411,11 @@ func (a *App) peerPreCopy(ctx context.Context, b haBinding, actor string, identi
 		}
 		held := a.haReturnClaim(q, actor, p.Binding)
 		switch q.Action {
+		case "precopy-status":
+			if old, err := a.store.HAOperation(ctx, q.OperationID); err != nil || old != held {
+				return res, errors.New("missing peer HA return reservation")
+			}
+			return runner.ApplyHA(ctx, q)
 		case "precopy-abort":
 			op, err := a.store.HAOperation(ctx, q.OperationID)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -507,6 +521,12 @@ func (a *App) peerPreCopy(ctx context.Context, b haBinding, actor string, identi
 	}
 	if lookup == nil && (op.Step != "preparing" || op.Phase != "running") {
 		return res, errors.New("HA pre-copy no longer active")
+	}
+	if q.Action == "precopy-status" {
+		if lookup != nil {
+			return res, errors.New("missing HA peer reservation")
+		}
+		return runner.ApplyHA(ctx, q)
 	}
 	if lookup != nil {
 		if !a.admitsHAPreCopy(p.Direction) {

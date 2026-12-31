@@ -32,9 +32,17 @@ The runner rounds up to VG extents, thin chunks and 64-byte mapping units,
 respectively. Size each minimum for the largest measured growth during alert
 delivery and operator response, plus space to finish cleanup.
 
-These settings feed [monitoring](prometheus.md#monitor-local-and-ha-storage-pools)
-and admin `status` only. They do not replace existing backup reserves or change
-whether srv admits an operation. Update the runner before adding the options.
+The runner rejects new allocations that would leave less than the minimum or
+use 90% or more of a resource. Check thin data and metadata separately. A full
+VG does not block writes to an existing healthy thin pool. HA backups also
+keep at least 16 MiB and 10% of the free entry budget. The larger reserve wins.
+
+Local thin data volumes can still overcommit virtual space. On the configured
+HA pool, even a local allocation must leave room to rewrite existing thin LVs.
+The [monitor](prometheus.md#monitor-local-and-ha-storage-pools) shows this
+worst case on all pools. The runner reads LVM again for each decision.
+Upgrade the runners on both data hosts before the services. Older runners
+cannot confirm HA admission or check grouped LV snapshots before guest freeze.
 
 ## How transfer budgets work
 

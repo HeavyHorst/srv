@@ -75,6 +75,13 @@ func (d haDRBD) connectRejoin(ctx context.Context) (bool, error) {
 				continue
 			}
 		}
+		// Only a new data link can start a resync. The existing backing
+		// is in the inventory; no staging reservation survives handoff.
+		if peer == d.set.Source {
+			if err := (blockRegistry{blockDir, loadBlockState}).checkReplicaCapacity(ctx, d, false); err != nil {
+				return false, err
+			}
+		}
 		if _, err := blockCommand(ctx, "drbdsetup", "connect", d.name(), strconv.Itoa(peer)); err != nil {
 			return false, err
 		}

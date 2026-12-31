@@ -102,12 +102,7 @@ func TestHARoundSpace(t *testing.T) {
 				}
 			}
 			dir := t.TempDir()
-			t.Setenv("PATH", dir)
-			for name, report := range map[string]string{"lvm": "1048576:70:2048:a", "lvs": tc.report} {
-				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+report+"\n"), 0700); err != nil {
-					t.Fatal(err)
-				}
-			}
+			installAdmissionLVM(t, dir, 1048576, 70, 100, tc.report)
 			claims := make(blockClaims)
 			registry := blockRegistry{dir, func(bool) (blockPolicy, blockClaims, error) {
 				return blockPolicy{Pools: map[string]string{"replica": tc.target, "thin": tc.target}}, claims, nil
@@ -121,7 +116,7 @@ func TestHARoundSpace(t *testing.T) {
 				return q
 			}
 			a, b := job(), job()
-			ctx := t.Context()
+			ctx := withPoolPolicy(t.Context(), blockPolicy{Pools: map[string]string{"replica": tc.target}})
 			checkHARoundAdmission(t, s, func() error {
 				return s.updateRoundSpace(ctx, registry, 0, a, false)
 			})

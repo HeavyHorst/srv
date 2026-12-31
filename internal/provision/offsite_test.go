@@ -382,6 +382,59 @@ func TestOffsiteRestoreRefusesOverwriteAndRollsBack(t *testing.T) {
 	}
 }
 
+type preflightRunner struct {
+	offsiteRunner
+	err error
+}
+
+func (r preflightRunner) CheckSnapshotBlocks(_ context.Context, name string, qs []vmrunner.BlockRequest) error {
+	if name != "demo" || len(qs) != 1 || qs[0].ID != "live" || qs[0].Block.Token != "claim-live" {
+		return errors.New("wrong preflight group")
+	}
+	return r.err
+}
+
+func TestOffsiteSnapshotPreflightBeforeFreeze(t *testing.T) {
+	p, dir := volumeBackupFixture(t)
+	ctx := t.Context()
+	vm, err := p.store.GetInstance(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.State, vm.FirecrackerPID, vm.RootFSSizeBytes = model.StateReady, os.Getpid(), 512
+	if err := p.store.UpdateInstance(ctx, vm); err != nil {
+		t.Fatal(err)
+	}
+	vol := filepath.Join(dir, "volumes", "live")
+	if err := os.MkdirAll(vol, 0770); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBinding(vol, vmrunner.BlockVolume{Token: "claim-live", Storage: "fast", SizeBytes: 512}); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "frozen")
+	hook := []string{"/bin/sh", "-c", `echo frozen > "$1"; echo FROZEN; read -r request && echo THAWED`, "hook", marker}
+	runner := offsiteRunner{&volumeTestRunner{cleanupRunner: p.vmRunner.(cleanupRunner)}}
+	denied := errors.New("snapshot group too large")
+	p.vmRunner = preflightRunner{runner, denied}
+	if _, err := p.CaptureOffsite(ctx, vm.Name, hook, nil); !errors.Is(err, denied) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("freeze hook ran before admission", err)
+	}
+	p.vmRunner = preflightRunner{runner, nil}
+	_, err = p.CaptureOffsite(ctx, vm.Name, hook, func(_ string, _ int64, stream func(context.Context, io.Writer) error) error {
+		return stream(ctx, io.Discard)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("missing freeze after successful admission", err)
+	}
+}
+
 func TestOffsiteFreezeWrapperTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()

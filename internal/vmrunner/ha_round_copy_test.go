@@ -439,18 +439,10 @@ func TestHAFinalThinMapping(t *testing.T) {
 
 func TestHARoundCopyLVCapacity(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("PATH", dir)
-	for name, report := range map[string]string{
-		"lvm": "1048576:30:2048:a",
-		"lvs": "a:p:m:pool:twi-aotz--:0:0:65536:1073741824:98304",
-	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+report+"\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
+	installAdmissionLVM(t, dir, 1048576, 30, 64, "a:p:m:pool:twi-aotz--:0:0:65536:1073741824:98304")
 	// Each disk fits alone. Together they exceed the VG's COW extents or
 	// the thin metadata budget, despite ample free thin data space.
-	for target, want := range map[string]string{"vg": "thick COW", "vg/pool": "thin data or metadata"} {
+	for target, want := range map[string]string{"vg": "vg needs", "vg/pool": "metadata needs"} {
 		policy := blockPolicy{Pools: map[string]string{"local": target}}
 		claims := blockClaims{}
 		var sources haRoundSources
@@ -459,7 +451,7 @@ func TestHARoundCopyLVCapacity(t *testing.T) {
 			claims[b.Token] = blockClaim{Name: "vm", ID: id, Block: b, Target: target, Identity: "dm/uuid:LVM-" + b.Token}
 			sources.lvs = append(sources.lvs, &backupDisk{request: BlockRequest{Name: "vm", Action: "snapshot", ID: id, Block: b}})
 		}
-		err := sources.pinLVs(t.Context(), policy, claims, HARequest{}, &haRoundProof{}, haRoundProof{})
+		err := sources.pinLVs(withPoolPolicy(t.Context(), policy), policy, claims, HARequest{}, &haRoundProof{}, haRoundProof{})
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("%s: %v", target, err)
 		}

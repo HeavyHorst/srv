@@ -57,6 +57,10 @@ func (s *Server) handleHARound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res.RoundID, res.RoundAction = req.ID, req.Action
+	switch req.Action {
+	case "probe", "reserve", "reserve-status", "check", "commit-probe":
+		res.PoolAdmission = s.config.HAHost != s.config.HA.Witness.Name
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
 }
@@ -102,7 +106,7 @@ func (s *Server) applyHARound(ctx context.Context, req HARoundRequest) (HAResult
 			return zero, errors.New("only the source may copy")
 		}
 		return s.localHARound(ctx, req)
-	case "reserve", "allocate", "configure", "link", "ready", "bootstrap", "synced", "check", "demote", "down", "purge":
+	case "reserve", "reserve-status", "allocate", "configure", "link", "ready", "bootstrap", "synced", "check", "demote", "down", "purge":
 		return s.haRoundTarget(ctx, node, req)
 	default:
 		return zero, errors.New("unknown HA round action")
@@ -345,7 +349,7 @@ func (s *Server) localHARound(ctx context.Context, req HARoundRequest) (out HARe
 			return out, err
 		}
 		mark("unpin")
-		if err := inspectHandoff(d, ctx, r, seq); err != nil {
+		if err := inspectHandoff(d, ctx, r, seq, true); err != nil {
 			return out, err
 		}
 		mark("target-verification")

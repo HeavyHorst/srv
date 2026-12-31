@@ -186,6 +186,25 @@ func TestHASwitchRoundTrip(t *testing.T) {
 			if s.BeginHAStandby(ctx, reuse, wrong) == nil || s.CheckHAFence(ctx, inst.Name) == nil {
 				t.Fatal("lost standby fence after purge")
 			}
+			retired, err := s.HAForName(ctx, inst.Name)
+			if err != nil || s.BeginHAStandby(ctx, reuse, identity) != nil {
+				t.Fatal("cannot reserve retained standby", err)
+			}
+			attempt := advanceTestHA(t, s, reuse, "staging")
+			if s.RejectHAEnable(ctx, attempt, &wrong) == nil || s.RejectHAEnable(ctx, attempt, nil) == nil {
+				t.Fatal("accepted wrong standby identity or role")
+			}
+			if err := s.RejectHAEnable(ctx, attempt, &identity); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := s.HAForName(ctx, inst.Name); err != nil || got != retired || s.CheckHAFence(ctx, inst.Name) == nil || s.BeginHAStandby(ctx, reuse, identity) == nil {
+				t.Fatal("lost retired standby after refusal", got, err)
+			}
+			reuse.ID = uuid.NewString()
+			if s.BeginHAStandby(ctx, reuse, identity) == nil {
+				t.Fatal("reused rejected resource")
+			}
+			reuse.ResourceID = uuid.NewString()
 			for range 2 {
 				if err := s.BeginHAStandby(ctx, reuse, identity); err != nil {
 					t.Fatal(err)

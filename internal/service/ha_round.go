@@ -42,20 +42,32 @@ func (b haBinding) applyRound(ctx context.Context, c *vmrunner.Client) (vmrunner
 	return c.ApplyHARound(ctx, q)
 }
 
+var errHAPlacementRejected = errors.New("HA peer rejected placement")
+
 func (a *App) roundStep(ctx context.Context, b haBinding, node int, action, step string) (vmrunner.HAResult, error) {
 	b.Round.Action = action
 	r, err := a.callHA(ctx, node, b)
+	if err != nil && action == "reserve" {
+		b.Round.Action = "reserve-status"
+		r, err = a.callHA(ctx, node, b)
+	}
 	if err != nil {
 		return r, fmt.Errorf("HA round %s node %d: %w", action, node, err)
 	}
 	want := b.Round.Set
+	if node != 2 && (action == "probe" || action == "reserve" || action == "check" || action == "commit-probe") && !r.PoolAdmission {
+		return r, errors.New("HA runner lacks pool admission")
+	}
 	if action == "reserve" {
+		if node == 1-want.Source && r.Step == "reserve-rejected" && r.Rejection != "" && r.RoundID == b.Round.ID && r.RoundAction == "reserve" && reflect.DeepEqual(want, r.Set) {
+			return r, errHAPlacementRejected
+		}
 		if !r.WitnessFirst || r.Set.Nodes[node].Port == 0 {
 			return r, errors.New("missing witness-first placement")
 		}
 		want.Nodes[node] = r.Set.Nodes[node]
 	}
-	if r.RoundID != b.Round.ID || r.RoundAction != action || r.Step != step || !reflect.DeepEqual(want, r.Set) {
+	if r.RoundID != b.Round.ID || r.RoundAction != b.Round.Action || r.Step != step || !reflect.DeepEqual(want, r.Set) {
 		return r, fmt.Errorf("invalid HA round %s receipt on node %d", action, node)
 	}
 	return r, nil
@@ -147,7 +159,7 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 		if !reverse {
 			// Reserve locally first so the runner can find remote placements
 			// even after a SQLite rollback.
-			stages = haPrepareStages(source, []int{source, 1 - source, 2})
+			stages = haPrepareStages(source)
 		}
 	}
 	check := haStage{"check", "checked", all}
@@ -168,10 +180,15 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 				if lookup != nil {
 					return op, lookup
 				}
-				data, copyErr := a.provisioner.SyncHAReturn(ctx, inst, b.Request, id, round)
+				work := vmrunner.WithHAPeerCheck(ctx, a.checkHAReplica)
+				data, copyErr := a.provisioner.SyncHAReturn(work, inst, b.Request, id, round)
 				r.Data, e = &data, copyErr
 			} else {
 				r, e = a.roundStep(ctx, b, node, stage.action, stage.step)
+			}
+			if errors.Is(e, errHAPlacementRejected) {
+				abortID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("ha-abort:"+op.ID)).String()
+				return op, errors.Join(e, a.cleanupHARound(ctx, b, op, abortID))
 			}
 			if e != nil {
 				return op, e
@@ -357,7 +374,9 @@ func (a *App) watchHARounds(ctx context.Context) error {
 					result := attempt{job: op.ID}
 					args := []string{"ha", "sync", op.ID, "--round", strconv.FormatInt(op.Round, 10), "--request-id", uuid.NewString()}
 					work := transfer.WithPriority(a.transferContext(ctx), transfer.Sync)
-					if _, err := a.cmdHAPreCopy(work, op.Actor, commandRequest{args: args}); err != nil {
+					// The first job is visible while enable still holds the VM
+					// lock for peer admission. No round has started in that case.
+					if _, err := a.cmdHAPreCopy(work, op.Actor, commandRequest{args: args}); err != nil && !(op.Round == 0 && errors.Is(err, errPreCopyBusy)) {
 						result.retry = time.Now().Add(max(30*time.Second, b.Interval))
 						a.log.Warn("scheduled HA sync failed", "job", op.ID, "err", err)
 					}

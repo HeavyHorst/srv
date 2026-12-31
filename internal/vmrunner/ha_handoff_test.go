@@ -42,7 +42,10 @@ func TestHAHandoffStandby(t *testing.T) {
 		}
 		var lost = errors.New("lost quorum")
 		checks := 0
-		inspectHandoff = func(d haDRBD, _ context.Context, r haRecord, _ []uint64) error {
+		inspectHandoff = func(d haDRBD, _ context.Context, r haRecord, _ []uint64, admission bool) error {
+			if admission != (checks < 2) {
+				t.Fatal("capacity gate must precede the durable decision and never block recovery")
+			}
 			if d.node != node || !reflect.DeepEqual(d.set, q.Set) {
 				t.Fatal("misplaced check")
 			}
@@ -322,7 +325,7 @@ func TestHAHandoffOwner(t *testing.T) {
 	}
 	oldInspect, oldRelease := inspectHandoff, releaseHandoffSpace
 	t.Cleanup(func() { inspectHandoff, releaseHandoffSpace = oldInspect, oldRelease })
-	inspectHandoff = func(d haDRBD, _ context.Context, _ haRecord, seq []uint64) error {
+	inspectHandoff = func(d haDRBD, _ context.Context, _ haRecord, seq []uint64, _ bool) error {
 		if d.node != 0 || !reflect.DeepEqual(seq, proof.Sequences) {
 			t.Fatal("changed pins")
 		}

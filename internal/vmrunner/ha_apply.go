@@ -74,6 +74,9 @@ func (s *Server) handleHAApply(w http.ResponseWriter, r *http.Request) {
 		respondError(w, 409, err)
 		return
 	}
+	if q.Action == "reserve" || q.Action == "reserve-status" || q.Action == "precopy-check" || q.Action == "precopy-reserve" || q.Action == "precopy-status" {
+		result.PoolAdmission = s.config.HAHost != s.config.HA.Witness.Name
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(result)
 }
@@ -117,7 +120,8 @@ func (q HARequest) validate(h *config.HA, node int) error {
 	} else if q.TakeoverBoot != "" {
 		return errors.New("unexpected HA takeover boot")
 	}
-	if q.Generation <= 0 || q.Action == "reserve" && q.Generation != 1 {
+	placement := q.Action == "reserve" || q.Action == "reserve-status" || q.Action == "reserve-cancel"
+	if q.Generation <= 0 || placement && q.Generation != 1 {
 		return errors.New("invalid HA generation")
 	}
 	if !canonicalColdUUID(set.ResourceID) || !canonicalColdUUID(set.RequestID) || !canonicalColdUUID(q.OperationID) || set.Topology != h.Digest() || set.Source < 0 || set.Source > 1 || len(set.Sizes) == 0 || len(set.Sizes) > 65535 {
@@ -152,7 +156,7 @@ func (q HARequest) validate(h *config.HA, node int) error {
 		}
 	}
 	for i, p := range set.Nodes {
-		if q.Action == "reserve" && p.Port == 0 && len(p.Minors) == 0 {
+		if placement && p.Port == 0 && len(p.Minors) == 0 {
 			continue
 		}
 		if p.Port < h.PortMin || p.Port > h.PortMax || len(p.Minors) != len(set.Sizes) {
@@ -245,11 +249,111 @@ func (s *Server) reserveHA(ctx context.Context, node int, q HARequest, dir strin
 		return HAResult{}, err
 	}
 	defer lock.Close()
+	if q.Action != "reserve" {
+		return s.readHAReservation(ctx, node, q, dir, nil)
+	}
 	result, err := s.reserveHALocked(ctx, node, q, dir, nil)
-	if err == nil && node != 2 {
+	if err == nil && result.Step == "reserved" && node != 2 {
 		err = s.changeRoundSpace(ctx, node, q, false)
 	}
 	return result, err
+}
+
+// The HA root lock serializes this read with publication of both the
+// placement and the hold. A placement alone cannot attest to admission.
+func (s *Server) readHAReservation(ctx context.Context, node int, q HARequest, dir string, job *HARequest) (HAResult, error) {
+	lock, err := lockHADir(ctx, dir)
+	if err != nil {
+		return HAResult{}, err
+	}
+	defer lock.Close()
+	var target *haTargetState
+	if job != nil {
+		unlock, err := s.lockTargetJob(ctx, node, *job, "")
+		if err != nil {
+			return HAResult{}, err
+		}
+		defer unlock()
+		target = &haTargetState{Capacity: node != 2}
+	}
+	r, err := readHARecord(dir)
+	if err != nil {
+		return HAResult{}, err
+	}
+	cancel := q.Action == "reserve-cancel"
+	q.Action = "reserve"
+	if !cancel && q.Set.Nodes[node].Port == 0 {
+		q.Set.Nodes[node] = r.Request.Set.Nodes[node]
+	}
+	if q.OperationID != q.Set.RequestID || !reflect.DeepEqual(q, r.Request) || !reflect.DeepEqual(target, r.RoundTarget) || r.Step != "reserved" || r.Pending != "" || len(r.LVs) != 0 {
+		return HAResult{}, errors.New("unconfirmed HA reservation")
+	}
+	if node != 2 && target == nil {
+		if err := s.matchHAFence(q); err != nil {
+			return HAResult{}, err
+		}
+	}
+	if cancel {
+		boot, err := hostBootID()
+		if err != nil || boot != r.BootID || node != q.Set.Source || target != nil || r.RetainedLocal ||
+			q.Set.Nodes[node].Port == 0 || q.Set.Nodes[1-node].Port != 0 || q.Set.Nodes[2].Port != 0 {
+			return HAResult{}, errors.New("not a local HA placement")
+		}
+		unlock, err := s.lockNameContext(ctx, q.Name)
+		if err != nil {
+			return HAResult{}, err
+		}
+		defer unlock()
+		if err := s.checkPreCopyFence(q.Name); err != nil {
+			return HAResult{}, err
+		}
+		if err := s.storageIdleLocked(q.Name); err != nil {
+			return HAResult{}, err
+		}
+		path := s.haFencePath(q.Name)
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || s.matchHAFence(q) != nil {
+			return HAResult{}, errors.New("unconfirmed HA placement fence")
+		}
+		// Reject delayed allocation before releasing capacity or local starts.
+		r.Step = "purged"
+		if err := r.write(dir); err != nil {
+			return HAResult{}, err
+		}
+		if err := s.updateRoundSpace(ctx, s.haRecoveryRegistry, node, q, true); err != nil {
+			return HAResult{}, err
+		}
+		if err := os.Remove(path); err != nil {
+			return HAResult{}, err
+		}
+		if err := syncDirectory(filepath.Dir(path)); err != nil {
+			return HAResult{}, err
+		}
+		// Older runners returned purged without releasing the start fence.
+		return HAResult{Set: q.Set, Step: "reserve-cancelled", BootID: r.BootID}, nil
+	}
+	// A failed directory sync after rename leaves a visible but uncertain
+	// receipt. Finish publication even on the diskless witness.
+	boot, err := hostBootID()
+	if err != nil || r.BootID != boot || q.Set.Nodes[node].Port == 0 || q.validate(s.config.HA, node) != nil {
+		return HAResult{}, errors.Join(err, errors.New("invalid or stale HA placement"))
+	}
+	if err := errors.Join(syncColdStateDir(dir), syncColdStateDir(s.haRoot())); err != nil {
+		return HAResult{}, err
+	}
+	if node != 2 {
+		if err := syncColdStateDir(s.receiptDir(q.Name)); err != nil {
+			return HAResult{}, err
+		}
+		if job != nil {
+			q.PreCopy = job.PreCopy
+		}
+		q.Action = "reserve-status"
+		if err := s.updateRoundSpace(ctx, s.haRecoveryRegistry, node, q, false); err != nil {
+			return HAResult{}, err
+		}
+	}
+	return r.result(), nil
 }
 
 var reserveHAPlacement = haReserve
@@ -294,6 +398,26 @@ func (s *Server) reserveHALocked(ctx context.Context, node int, q HARequest, dir
 	}
 	p, err := reserveHAPlacement(ctx, s.config.HA, node, q.Set, others)
 	if err != nil {
+		if node == 1-q.Set.Source {
+			result := HAResult{Set: q.Set, Step: "reserve-rejected", Rejection: err.Error()}
+			if target == nil {
+				if q.Set.Nodes[q.Set.Source].Port == 0 || q.Set.Nodes[node].Port != 0 || q.Set.Nodes[2].Port != 0 {
+					return HAResult{}, errors.New("not a fresh HA standby placement")
+				}
+				// Cold enable has no later abort round. Persist the refusal
+				// before acknowledging it so a delayed reserve cannot win.
+				boot, err := hostBootID()
+				if err != nil {
+					return HAResult{}, err
+				}
+				r := haRecord{Request: q, Step: "purged", BootID: boot}
+				if err := s.rejectHAPlacement(ctx, r, dir); err != nil {
+					return HAResult{}, err
+				}
+				result.BootID = boot
+			}
+			return result, nil
+		}
 		return HAResult{}, err
 	}
 	q.Set.Nodes[node] = p
@@ -692,7 +816,7 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 		return s.applyPreCopy(ctx, node, q)
 	}
 	dir := filepath.Join(s.haRoot(), q.Set.ResourceID)
-	if q.Action == "reserve" {
+	if q.Action == "reserve" || q.Action == "reserve-status" || q.Action == "reserve-cancel" {
 		return s.reserveHA(ctx, node, q, dir)
 	}
 	lock, err := lockHADir(ctx, dir)
@@ -860,6 +984,12 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 	// before and after the copy, including under the exclusive pins.
 	if q.Action != "allocate" && proof == nil {
 		if err := r.verifyLVs(ctx, d); err != nil {
+			return HAResult{}, err
+		}
+	}
+	// A pending handoff may already have released the staging hold.
+	if q.Action == "copy" || r.Pending == "" && (q.Action == "owned" || q.Action == "standby") {
+		if err := d.checkRoundCapacity(ctx); err != nil {
 			return HAResult{}, err
 		}
 	}

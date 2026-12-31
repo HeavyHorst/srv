@@ -417,22 +417,6 @@ func (claims blockClaims) available(c blockClaim) error {
 // Caller holds the VM lifecycle lock. Serialize registry mutations across
 // names and runner processes, but not filesystem tools or HTTP copies.
 func blockLocked(ctx context.Context, q BlockRequest) (BlockVolume, io.ReadCloser, error) {
-	if q.Action == "root-capacity" {
-		var b BlockVolume
-		policy, err := readBlockPolicy()
-		if err != nil {
-			return b, nil, err
-		}
-		target, err := policy.target(BlockVolume{Storage: q.Storage})
-		if err != nil {
-			return b, nil, err
-		}
-		if err := admitPoolSpace(ctx, blockDir, target, q.SizeBytes); err != nil {
-			return b, nil, err
-		}
-		c := blockClaim{Target: target}
-		return b, nil, c.rootCapacity(ctx, q.SizeBytes)
-	}
 	if q.Action == "copy-root" {
 		return q.Block, nil, copyRoot(ctx, q)
 	}
@@ -474,11 +458,15 @@ func (r blockRegistry) apply(ctx context.Context, q BlockRequest) (BlockVolume, 
 		defer pin.Close()
 		return b, nil, rootFilesystem(storage.WithInheritedLock(ctx, write.lock), pin, q.Action == "grow")
 	}
-	// Both offline copies and pinned snapshots read the claimed pool.
-	return b, struct {
+	return b, blockReader(ctx, pin, b.Storage), nil
+}
+
+// Both offline copies and pinned snapshots read the claimed pool.
+func blockReader(ctx context.Context, pin *os.File, pool string) io.ReadCloser {
+	return struct {
 		io.Reader
 		io.Closer
-	}{transfer.Reader(ctx, pin, transfer.Read, b.Storage), pin}, nil
+	}{transfer.Reader(ctx, pin, transfer.Read, pool), pin}
 }
 
 func withBlockRegistry(ctx context.Context, lock int, policy bool, fn func(context.Context, blockPolicy, blockClaims) error) error {
@@ -516,6 +504,9 @@ func (r blockRegistry) withLock(ctx context.Context, lock int, policy bool, fn f
 	if err != nil {
 		return err
 	}
+	if policy {
+		ctx = withPoolPolicy(ctx, p)
+	}
 	return fn(ctx, p, claims)
 }
 
@@ -527,10 +518,16 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 	var c blockClaim
 	var err error
 	switch q.Action {
+	case "root-capacity":
+		target, err := p.target(BlockVolume{Storage: q.Storage})
+		if err != nil {
+			return empty, nil, err
+		}
+		return empty, nil, (blockClaim{Target: target}).rootCapacity(ctx, filepath.Dir(registry), q.SizeBytes)
 	case "claim", "create", "cancel":
 		b, err := claims.provision(ctx, p, q, registry)
 		return b, nil, err
-	case "grow", "inspect-grow", "release", "copy", "snapshot", "check", "verify-root":
+	case "grow", "inspect-grow", "release", "copy", "check", "verify-root":
 		if q.Action == "release" && q.OperationID != "" {
 			// Restore may leave another claim in the very same pool. Even
 			// on a lost reply, prove the successor is a different allocation.
@@ -589,7 +586,7 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 				allocated = 0
 			}
 			if q.SizeBytes > allocated {
-				if err := admitPoolSpace(ctx, filepath.Dir(registry), c.Target, q.SizeBytes-allocated); err != nil {
+				if err := c.admitLV(ctx, filepath.Dir(registry), q.SizeBytes-allocated); err != nil {
 					return empty, nil, err
 				}
 			}
@@ -598,10 +595,6 @@ func (claims blockClaims) apply(ctx context.Context, p blockPolicy, q BlockReque
 			if err := claims.removeSnapshot(ctx, &c, registry, false); err != nil {
 				return empty, nil, err
 			}
-		}
-		if q.Action == "snapshot" {
-			f, err := claims.createSnapshot(ctx, c, registry, true)
-			return c.Block, f, err
 		}
 		if q.Action == "check" {
 			pin, err := c.pinRoot(ctx)
@@ -728,7 +721,7 @@ func (claims blockClaims) provision(ctx context.Context, p blockPolicy, q BlockR
 		if err := checkHAPoolFence(filepath.Dir(registry), target); err != nil {
 			return empty, err
 		}
-		if err := admitPoolSpace(ctx, filepath.Dir(registry), target, q.SizeBytes); err != nil {
+		if err := c.admitLV(ctx, filepath.Dir(registry), q.SizeBytes); err != nil {
 			return empty, err
 		}
 		// A missing pool must not create an intent that needs that same
@@ -737,9 +730,6 @@ func (claims blockClaims) provision(ctx context.Context, p blockPolicy, q BlockR
 			return empty, err
 		} else if present {
 			return empty, errors.New("LV name already exists")
-		}
-		if err := c.checkPool(ctx, q.SizeBytes); err != nil {
-			return empty, err
 		}
 		c.State = "creating"
 		claims[b.Token] = c

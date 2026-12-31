@@ -72,7 +72,9 @@ func (r blockRegistry) reserveCapacity(ctx context.Context, pool string, inv *HA
 			return err
 		}
 		inv.FreeBytes, inv.AllocationUnit = inv.space.Free, inv.space.Unit
-		inv.space.observeWrites(ctx)
+		if err := inv.space.prepare(ctx, true); err != nil {
+			return err
+		}
 		holds, err := readPoolHolds(r.dir)
 		inv.subtractHolds(holds, target, false)
 		for _, h := range holds {
@@ -167,9 +169,9 @@ func haPlacementFor(h *config.HA, node int, set HASet, others []HASet, inv HAInv
 			}
 		}
 		if inv.space.Unit != 0 {
-			inv.space.Budget.compare(inv.space.Target, allowed)
-			if !allowed {
-				return HAPlacement{}, fmt.Errorf("insufficient HA replica capacity: %s", inv.space.Budget)
+			inv.space.limits.Budget = inv.space.Budget
+			if err := inv.space.limits.Admit(inv.space.VG); err != nil {
+				return HAPlacement{}, fmt.Errorf("insufficient HA replica capacity: %w", err)
 			}
 		}
 		if !allowed {
@@ -239,14 +241,25 @@ func (r blockRegistry) allocateReplicaWithIntent(ctx context.Context, pool strin
 			return errors.New("missing or changed HA pool reservation")
 		}
 		space.hold(holds[owner].Sources[c.Target])
-		space.observeWrites(ctx)
+		if err := space.prepare(ctx, true); err != nil {
+			return err
+		}
 		space.hold(math.MaxInt64 - holds.available(math.MaxInt64, c.Target, owner, true))
 		c.Block.SizeBytes, err = haReplicaSize(set.Sizes[index], space.Unit)
 		if err != nil {
 			return err
 		}
-		if !space.charge(c.Block.SizeBytes, 1) {
-			return fmt.Errorf("insufficient HA replica capacity: %s", space.Budget)
+		// Earlier disks are now visible in LVM. Keep the entire unallocated
+		// suffix covered, not only this lvcreate.
+		for _, size := range set.Sizes[index:] {
+			need, err := haReplicaSize(size, space.Unit)
+			if err != nil {
+				return err
+			}
+			space.charge(need, 1)
+		}
+		if err := space.admit(ctx); err != nil {
+			return fmt.Errorf("insufficient HA replica capacity: %w", err)
 		}
 		args := []string{"-y", "-n", filepath.Base(c.lv()), "--addtag", "srv." + c.Block.Token, "--addtag", "srv.request." + set.RequestID}
 		amount := fmt.Sprintf("%dB", c.Block.SizeBytes)

@@ -176,6 +176,12 @@ func (s *Store) beginHA(ctx context.Context, q HAEnableRequest, resource string,
 		return op, false, nil
 	}
 	if standby {
+		// The active-resource index excludes failures. A rejected placement
+		// still consumes its runner journal, even under a different ID.
+		var rejected bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM ha_operations WHERE resource_id=? AND action='enable' AND phase='failed')`, resource).Scan(&rejected); err != nil || rejected {
+			return HAOperation{}, false, errors.Join(err, errors.New("HA resource already rejected"))
+		}
 		// A materialized standby already holds its guest claims and disks.
 		// Transfer its fence without ever exposing an unbound local VM.
 		var previous string

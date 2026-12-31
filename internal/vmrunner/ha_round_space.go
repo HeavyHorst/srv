@@ -69,35 +69,132 @@ func (holds haPoolHolds) available(free int64, target, except string, includeRep
 	return free
 }
 
-// Registry lock held. Ordinary allocations may only use the unpromised
-// remainder, including data volumes whose normal policy permits overcommit.
-func admitPoolSpace(ctx context.Context, dir, target string, size int64) error {
+type poolServerKey struct{}
+
+// Only an ordinary virtual data LV may overcommit, never a physical write.
+func admitVirtualSpace(ctx context.Context, dir, target string, size int64) error {
+	return admitAllocation(ctx, dir, target, true, nil, size)
+}
+
+func admitPoolSpace(ctx context.Context, dir, target string, sizes ...int64) error {
+	return admitAllocation(ctx, dir, target, false, nil, sizes...)
+}
+
+// Registry lock held. The HA pool remains protected after handoff, when
+// the staging hold is gone but the live replicas can still be rewritten.
+func admitAllocation(ctx context.Context, dir, target string, virtual bool, rewrite *blockClaim, sizes ...int64) error {
+	if len(sizes) == 0 {
+		return errors.New("invalid allocation size")
+	}
 	holds, err := readPoolHolds(dir)
 	if err != nil {
 		return err
 	}
 	owner, _ := ctx.Value(haSnapshotOwner{}).(string)
-	promised := math.MaxInt64 - holds.available(math.MaxInt64, target, owner, true)
-	if promised == 0 {
-		observeAllocation(ctx, dir, target, size, 0).compare(target, true)
-		return nil
+	promised := math.MaxInt64 - holds.sourceAvailable(math.MaxInt64, target, owner)
+	shared := promised != 0 || owner != ""
+	if s, ok := ctx.Value(poolServerKey{}).(*Server); ok {
+		node, err := s.haNode()
+		if err != nil {
+			return err
+		}
+		if node != 2 {
+			p, _ := ctx.Value(poolPolicyKey{}).(blockPolicy)
+			pool, err := p.target(BlockVolume{Storage: s.config.HA.Data[node].Pool})
+			if err != nil {
+				return err
+			}
+			shared = shared || target == pool
+		}
 	}
 	c, err := checkPoolSpace(ctx, dir, target, nil)
 	if err != nil {
 		return err
 	}
 	c.hold(promised)
-	c.observeWrites(ctx)
-	allowed := size > 0 && (size-1)/c.Unit+1 <= c.Free/c.Unit
-	c.account(&c.Budget, &c.Budget.Demand, size, c.Unit)
-	c.Budget.compare(target, allowed)
-	if !allowed {
-		return fmt.Errorf("insufficient capacity after HA reservations on %s: %s", target, c.Budget)
+	unit := c.Unit
+	// Local physical writes map chunks. Keep the common extent/chunk unit
+	// for HA cuts and virtual lvcreate/lvextend that LVM may round up.
+	if c.Thin != nil && !virtual && owner == "" {
+		unit = c.Thin.Chunk
+		if rewrite != nil && rewrite.Target == target && sizes[0] >= rewrite.Block.SizeBytes {
+			if key := rewrite.rewriteKey(); key != "" {
+				c.rewrites[key] = rewrite.Block.SizeBytes
+			}
+		}
+	}
+	if err := c.prepare(ctx, shared); err != nil {
+		return err
+	}
+	for _, size := range sizes {
+		if size <= 0 {
+			return errors.New("invalid allocation size")
+		}
+		if !virtual || shared || c.Thin == nil {
+			c.account(&c.Budget, &c.Budget.Demand, size, unit)
+		}
+	}
+	if err := c.admit(ctx); err != nil {
+		return fmt.Errorf("insufficient capacity after HA reservations on %s: %w", target, err)
 	}
 	return nil
 }
 
 type haSnapshotOwner struct{}
+
+// Only after verifyLVs: every local replica is already allocated. Count its
+// full thin rewrite via inventory, not again from the staging hold. Keep all
+// source promises until handoff releases them.
+func (d haDRBD) checkRoundCapacity(ctx context.Context) error {
+	return (blockRegistry{blockDir, loadBlockState}).checkReplicaCapacity(ctx, d, true)
+}
+
+func (r blockRegistry) checkReplicaCapacity(ctx context.Context, d haDRBD, staged bool) error {
+	if d.node == 2 {
+		return nil
+	}
+	return r.withLock(ctx, unix.LOCK_SH, true, func(ctx context.Context, p blockPolicy, _ blockClaims) error {
+		target, err := p.target(BlockVolume{Storage: d.h.Data[d.node].Pool})
+		if err != nil {
+			return err
+		}
+		holds, err := readPoolHolds(r.dir)
+		if err != nil {
+			return err
+		}
+		pools := map[string]int64{target: 0}
+		if staged {
+			key := haSpaceKey(d.set)
+			h := holds[key]
+			if h.Pool != target {
+				return errors.New("missing or changed HA pool reservation")
+			}
+			h.Replica = 0
+			holds[key] = h
+			pools = h.Sources
+			if _, ok := pools[target]; !ok {
+				pools[target] = 0
+			}
+		}
+		for pool := range pools {
+			if err := checkHAPoolFence(r.dir, pool); err != nil {
+				return err
+			}
+			c, err := checkPoolSpace(ctx, r.dir, pool, nil)
+			if err != nil {
+				return err
+			}
+			if err := c.prepare(ctx, true); err != nil {
+				return err
+			}
+			c.hold(math.MaxInt64 - holds.available(math.MaxInt64, pool, "", true))
+			if err := c.admit(ctx); err != nil {
+				return fmt.Errorf("HA round capacity on %s: %w", pool, err)
+			}
+		}
+		return nil
+	})
+}
 
 // Images in different subvolumes may still share the same free space.
 type haDiskDemand map[string]int64
@@ -157,6 +254,9 @@ func (s *Server) changeRoundSpace(ctx context.Context, node int, q HARequest, re
 }
 
 func (s *Server) updateRoundSpace(ctx context.Context, registry blockRegistry, node int, q HARequest, release bool) error {
+	// Rebuild exactly the same charges on a lost reply, but never repair a
+	// missing receipt or overwrite a conflicting one during a status read.
+	status := q.Action == "reserve-status"
 	key := haSpaceKey(q.Set)
 	data := filepath.Dir(s.config.InstancesDir)
 	var jobs storage.DiskReservations
@@ -191,13 +291,17 @@ func (s *Server) updateRoundSpace(ctx context.Context, registry blockRegistry, n
 			if err != nil {
 				return err
 			}
-			if old := jobs[key]; old != nil && !reflect.DeepEqual(old, charge) {
+			if old := jobs[key]; (status || old != nil) && !reflect.DeepEqual(old, charge) {
 				return errors.New("HA filesystem reservation changed")
 			}
 			jobs[key] = charge
 		}
 	}
-	return registry.withLock(ctx, unix.LOCK_EX, !release, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+	lock := unix.LOCK_EX
+	if status {
+		lock = unix.LOCK_SH
+	}
+	return registry.withLock(ctx, lock, !release, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
 		holds, err := readPoolHolds(registry.dir)
 		if err != nil {
 			return err
@@ -228,10 +332,17 @@ func (s *Server) updateRoundSpace(ctx context.Context, registry blockRegistry, n
 			if err != nil {
 				return err
 			}
-			if old, ok := holds[key]; ok && !reflect.DeepEqual(old, h) {
+			if old, ok := holds[key]; (status || ok) && !reflect.DeepEqual(old, h) {
 				return errors.New("HA pool reservation changed")
 			}
 			holds[key] = h
+		}
+		if status {
+			// withLock already synced the registry after taking the flock.
+			if jobs != nil {
+				return syncColdStateDir(filepath.Dir(storage.DiskReservationPath(data)))
+			}
+			return nil
 		}
 		// Both checks finish before either publication. An uncertain rename
 		// leaves the placement journal as cleanup authority, never a new LV.
@@ -282,7 +393,6 @@ func (registry blockRegistry) settleReplica(ctx context.Context, set HASet, lvs 
 // outstanding thin replica promise instead.
 func haPoolBudget(ctx context.Context, dir string, available func(int64, string) int64) (charge func(string, int64, bool) (int64, error), finish func() error) {
 	remaining := make(map[string]poolCheck)
-	var failed, reason string
 	charge = func(target string, size int64, snapshot bool) (int64, error) {
 		cap, ok := remaining[target]
 		if !ok {
@@ -295,7 +405,9 @@ func haPoolBudget(ctx context.Context, dir string, available func(int64, string)
 				return 0, err
 			}
 			cap.hold(math.MaxInt64 - available(math.MaxInt64, target))
-			cap.observeWrites(ctx)
+			if err := cap.prepare(ctx, true); err != nil {
+				return 0, err
+			}
 		}
 		n, err := haReplicaSize(size, cap.Unit)
 		if err != nil {
@@ -303,29 +415,25 @@ func haPoolBudget(ctx context.Context, dir string, available func(int64, string)
 		}
 		// Thin mappings can diverge for live, parent and candidate. Thick
 		// keeps only one COW snapshot and the previous verified index.
-		copies, kind := int64(1), "replica"
-		if snapshot {
-			kind = "thick COW"
-			if strings.Contains(target, "/") {
-				copies, kind = 3, "thin data or metadata"
-			}
+		copies := int64(1)
+		if snapshot && cap.Thin != nil {
+			copies = 3
 		}
-		allowed := cap.charge(n, copies)
+		cap.charge(n, copies)
 		remaining[target] = cap
-		if !allowed && failed == "" {
-			failed, reason = target, kind
-		}
-		if failed != "" {
-			// Keep computing the deficit, but don't accumulate a receipt.
-			return 0, nil
+		if cap.Budget.Overflow {
+			return 0, errors.New("HA pool reservation overflow")
 		}
 		return copies * n, nil
 	}
 	return charge, func() error {
-		if failed != "" {
-			return fmt.Errorf("insufficient combined HA %s capacity on %s: %s", reason, failed, remaining[failed].Budget)
+		var failures []error
+		for target, cap := range remaining {
+			if err := cap.admit(ctx); err != nil {
+				failures = append(failures, fmt.Errorf("insufficient combined HA capacity on %s: %w", target, err))
+			}
 		}
-		return nil
+		return errors.Join(failures...)
 	}
 }
 

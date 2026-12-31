@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"time"
 
@@ -86,10 +87,10 @@ func (a *App) handleHAApply(s gssh.Session, args []string) {
 		audit.name, audit.id, audit.generation = q.Name, q.OperationID, q.Generation
 		switch q.Action {
 		case "rejoin-preflight", "rejoin-probe", "rejoin-isolate", "rejoin-resume", "rejoin-connect", "rejoin-link", "rejoin-finish",
-			"takeover-check", "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge",
+			"takeover-check", "reserve", "reserve-status", "prepare-status", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge",
 			"switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby", "link", "acquire",
 			"confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "disable-cancel", "recover-reserve",
-			"precopy-check", "precopy-reserve", "precopy-abort", "precopy-release":
+			"replica-check", "precopy-check", "precopy-reserve", "precopy-status", "precopy-abort", "precopy-release":
 			audit.action = q.Action
 		}
 		res, err := a.applyPeerHA(ctx, b)
@@ -124,7 +125,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 			return res, errors.New("invalid remote HA round")
 		}
 		switch b.Round.Action {
-		case "probe", "commit-probe", "adopt", "activate", "reserve", "allocate", "configure", "link", "ready", "synced", "check", "down", "purge":
+		case "probe", "commit-probe", "adopt", "activate", "reserve", "reserve-status", "allocate", "configure", "link", "ready", "synced", "check", "down", "purge":
 		default:
 			return res, errors.New("source-only HA round action")
 		}
@@ -154,10 +155,10 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		if !a.cfg.IsWitness() || h.ManagementNodeID == "" {
 			return res, errors.New("takeover requires a configured witness")
 		}
-	case "reserve", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge":
+	case "reserve", "reserve-status", "allocate", "configure", "ready", "synced", "standby", "down", "retire", "purge":
 	case "switch-check", "switch-standby", "recover-up", "recover-check", "recover-standby":
 	case "link", "acquire", "confirm-owner", "confirm-release", "standby-preflight", "switch-preflight", "disable-reserve", "disable-cancel", "recover-reserve",
-		"precopy-check", "precopy-reserve", "precopy-abort", "precopy-release":
+		"prepare-status", "replica-check", "precopy-check", "precopy-reserve", "precopy-status", "precopy-abort", "precopy-release":
 		if a.cfg.IsWitness() {
 			return res, errors.New("data host required")
 		}
@@ -169,6 +170,17 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 			return res, errors.New("unexpected witness payload")
 		}
 		return runner.ApplyHA(ctx, q)
+	}
+	if q.Action == "replica-check" {
+		op, err := a.store.HAForName(ctx, q.Name)
+		var local haBinding
+		if err != nil || op.Source != source.Name || op.Target != a.cfg.Hostname || op.InstanceID != q.InstanceID || op.ID != q.OperationID || op.Generation != q.Generation || op.ResourceID != q.Set.ResourceID || op.Topology != q.Set.Topology || op.Phase != "completed" || op.Step != "standby" || json.Unmarshal([]byte(op.Payload), &local) != nil || !reflect.DeepEqual(local.Request.Set, q.Set) {
+			return res, errors.New("HA replica binding changed")
+		}
+		if err := a.admitHAReplica(ctx, 1-q.Set.Source); err != nil {
+			return res, err
+		}
+		return vmrunner.HAResult{Step: "replica-ready", Set: q.Set, Previous: op.ID}, nil
 	}
 	var identity struct {
 		store.HAStandbyIdentity
@@ -193,6 +205,13 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	}
 	defer unlock()
 	actor := "node:" + source.NodeID
+	// Acquire follows release. Only the runner knows whether adoption
+	// has already been decided and must be allowed to finish.
+	if q.Action == "synced" || q.Action == "standby" {
+		if err := a.admitHAReplica(ctx, 1-haSender(q)); err != nil {
+			return res, err
+		}
+	}
 	if q.PreCopy != nil && q.Action != "precopy-release" {
 		return a.peerPreCopy(ctx, b, actor, identity.HAStandbyIdentity)
 	}
@@ -204,9 +223,9 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	}
 	var op store.HAOperation
 	switch q.Action {
-	case "standby-preflight", "switch-preflight", "switch-check", "disable-reserve", "recover-reserve", "acquire", "recover-up", "recover-check", "recover-standby":
+	case "prepare-status", "standby-preflight", "switch-preflight", "switch-check", "disable-reserve", "recover-reserve", "acquire", "recover-up", "recover-check", "recover-standby":
 		return a.peerTransition(ctx, b, "node:"+h.Data[haSender(q)].NodeID)
-	case "reserve", "allocate", "configure", "link", "ready", "synced", "standby":
+	case "reserve", "reserve-status", "allocate", "configure", "link", "ready", "synced", "standby":
 		if q.Generation != 1 || q.Set.RequestID != q.OperationID {
 			return res, errors.New("wrong enable operation")
 		}
@@ -273,6 +292,12 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		q.Disks = local.Request.Disks
 		b.Request = q
 	}
+	if q.Action == "reserve-status" {
+		if op.Action != "enable" || op.Step != "reserved" || op.Phase != "running" {
+			return res, errors.New("missing standby placement")
+		}
+		return runner.ApplyHA(ctx, q)
+	}
 	if op.Phase == "pending" {
 		if err = a.advanceHA(ctx, &op, b, op.Step, "running"); err != nil {
 			return res, err
@@ -289,8 +314,24 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		}
 	}
 	res, err = runner.ApplyHA(ctx, q)
+	if q.Action == "reserve" && err != nil {
+		q.Action = "reserve-status"
+		res, err = runner.ApplyHA(ctx, q)
+	}
 	if err != nil {
 		return res, err
+	}
+	if res.Step == "reserve-rejected" {
+		if q.Action != "reserve" || res.BootID == "" || res.Rejection == "" || res.Digest != "" || !reflect.DeepEqual(res.Set, q.Set) {
+			return res, errors.New("unconfirmed HA placement rejection")
+		}
+		if err := a.store.RejectHAEnable(ctx, op, &identity.HAStandbyIdentity); err != nil {
+			return res, err
+		}
+		// Distinguish a released binding from a legacy peer forwarding the
+		// runner's rejection while keeping the standby in recovery.
+		res.Step = "reserve-refused"
+		return res, nil
 	}
 	b.Request.Set = res.Set
 	if q.Action == "link" || q.Action == "synced" {

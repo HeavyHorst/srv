@@ -489,6 +489,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST "+haUnboundEndpoint+"{name}", s.handleHAUnbound)
 	mux.HandleFunc(blockEndpoint, s.handleBlockVolume)
 	mux.HandleFunc(snapshotBlocksEndpoint, s.handleSnapshotBlocks)
+	mux.HandleFunc(checkSnapshotBlocksEndpoint, s.handleSnapshotBlocks)
 	mux.HandleFunc(backupBlocksEndpoint, s.handleBackupBlocks)
 	mux.HandleFunc(confirmBackupEndpoint, s.handleBackupBlocks)
 	mux.HandleFunc(releaseBackupEndpoint, s.handleReleaseBackup)
@@ -506,7 +507,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/pool/delete", s.handleDeleteMemoryPool)
 	mux.HandleFunc("/pool/resize", s.handleResizeMemoryPool)
 	mux.HandleFunc(transferPath, s.handleTransfer)
-	return s.withTransfers(mux)
+	handler := s.withTransfers(mux)
+	if s.config.HA == nil {
+		return handler
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), poolServerKey{}, s)))
+	})
 }
 
 func (s *Server) ServeUnix(ctx context.Context, socketPath, clientGroup string) error {

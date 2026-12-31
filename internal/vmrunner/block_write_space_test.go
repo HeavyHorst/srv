@@ -3,6 +3,7 @@ package vmrunner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,12 +15,7 @@ import (
 
 func TestGrowAdmissionBeforeLVOpen(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("PATH", dir)
-	for name, report := range map[string]string{"lvm": "1048576:99:512:a", "lvs": "a:p:m:pool:twi-aotz--:0:0:65536:104857600:67108864"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+report+"\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
+	installAdmissionLVM(t, dir, 1<<20, 110, 256, "a:p:m:pool:twi-aotz--:0:0:65536:104857600:67108864")
 	// Both pools have room for the 32 MiB extension, but not a 64 MiB rewrite.
 	holds := haPoolHolds{receiptKey("job"): {Pool: "vg", Replica: 50 << 20, Sources: map[string]int64{"vg/pool": 50 << 20}}}
 	if err := atomicColdJSON(poolHoldsPath(dir), holds, 0600); err != nil {
@@ -47,7 +43,7 @@ func TestGrowAdmissionBeforeLVOpen(t *testing.T) {
 			c.SnapshotToken = uuid.NewString()
 		}
 		p := blockPolicy{Pools: map[string]string{b.Storage: tc.target}}
-		_, _, err := (blockClaims{b.Token: c}).apply(t.Context(), p, q, filepath.Join(dir, "claims.json"))
+		_, _, err := (blockClaims{b.Token: c}).apply(withPoolPolicy(t.Context(), p), p, q, filepath.Join(dir, "claims.json"))
 		if tc.reject {
 			if err == nil || !strings.Contains(err.Error(), "after HA reservations") {
 				t.Errorf("%+v: expected rejection before open, got %v", tc, err)
@@ -61,13 +57,170 @@ func TestGrowAdmissionBeforeLVOpen(t *testing.T) {
 func thinWriteTestDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	t.Setenv("PATH", dir)
-	for name, report := range map[string]string{"lvm": "1048576:0:512:a", "lvs": "a:p:m:pool:twi-aotz--:0:0:65536:104857600:67108864"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+report+"\n"), 0700); err != nil {
+	installAdmissionLVM(t, dir, 1<<20, 0, 512, "a:p:m:pool:twi-aotz--:0:0:65536:104857600:67108864")
+	return dir
+}
+
+func TestThinWriteHAWithoutStagingHold(t *testing.T) {
+	dir := thinWriteTestDir(t)
+	s := newColdFixture(t).s
+	s.config.HA = testDRBD(t, 0).h
+	s.config.HAHost, s.config.HA.Data[0].Name = "a", "a"
+	s.config.JailerBaseDir = dir
+	s.config.HA.Data[0].Pool = "replica"
+	const target = "vg/pool"
+	p := blockPolicy{Pools: map[string]string{"data": target, "replica": target}}
+	ctx := withPoolPolicy(t.Context(), p)
+	if err := admitVirtualSpace(ctx, dir, target, 128<<20); err != nil {
+		t.Fatal("local overcommit", err)
+	}
+	ctx = context.WithValue(ctx, poolServerKey{}, s)
+	if err := admitVirtualSpace(ctx, dir, target, 128<<20); err == nil || !strings.Contains(err.Error(), "data needs") {
+		t.Fatal("HA alias overcommit", err)
+	}
+	if err := admitVirtualSpace(ctx, dir, target, 80<<20); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSharedThinRewriteAdmission(t *testing.T) {
+	dir := thinWriteTestDir(t)
+	const target = "vg/pool"
+	const id = "Other1-0000-1111-2222-3333-4444-555555"
+	c := blockClaim{ID: RootClaimID("vm"), Target: target, Block: BlockVolume{Storage: "data", Token: uuid.NewString(), SizeBytes: 48 << 20},
+		Identity: "dm/uuid:LVM-" + strings.ReplaceAll(captureVG+id, "-", "")}
+	s := newColdFixture(t).s
+	s.config.HA = testDRBD(t, 0).h
+	s.config.HAHost, s.config.HA.Data[0].Name, s.config.HA.Data[0].Pool = "a", "a", "replica"
+	s.config.JailerBaseDir = dir
+	ctx := context.WithValue(t.Context(), poolServerKey{}, s)
+	r := blockRegistry{dir, func(bool) (blockPolicy, blockClaims, error) {
+		return blockPolicy{Pools: map[string]string{"data": target, "replica": target}}, blockClaims{}, nil
+	}}
+	check := func(fn func(context.Context) error) error {
+		return r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, _ blockPolicy, _ blockClaims) error { return fn(ctx) })
+	}
+	if err := check(func(ctx context.Context) error { return c.rootCapacity(ctx, dir, c.Block.SizeBytes) }); err != nil {
+		t.Fatal("pre-create", err)
+	}
+	// lvcreate and lvextend change the inventory before the hydration or
+	// filesystem lease is acquired. Include a foreign LV in both reports.
+	inventory := func(size int64) {
+		script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+*lv_descendants*) echo '%[1]s:3:pool:%[2]s::104857600:twi-aotz--:::'
+echo '%[1]s:3:srv-%[3]s:%[4]s:pool:%[5]d:Vwi-aotz--::srv.%[3]s:'
+echo '%[1]s:3:foreign:%[1]s:pool:8388608:Vwi-aotz--:::';;
+*) echo '%[1]s:%[2]s:Meta01-0000-1111-2222-3333-4444-555555:pool:twi-aotz--:0:0:65536:104857600:67108864';; esac
+`, captureVG, captureID, c.Block.Token, id, size)
+		if err := os.WriteFile(filepath.Join(dir, "lvs"), []byte(script), 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return dir
+	inventory(c.Block.SizeBytes)
+	var writer thinWrite
+	defer writer.close()
+	begin := func(claim blockClaim) error {
+		return check(func(ctx context.Context) error { return writer.begin(ctx, dir, claim) })
+	}
+	for _, change := range []func(*blockClaim){
+		func(b *blockClaim) { b.Identity += "x" }, func(b *blockClaim) { b.Block.Token = uuid.NewString() },
+		func(b *blockClaim) { b.Block.SizeBytes -= 1 << 20 },
+	} {
+		bad := c
+		change(&bad)
+		if err := begin(bad); err == nil {
+			t.Fatal("credited an unverified rewrite", bad)
+		}
+	}
+	if err := check(func(ctx context.Context) error { return writer.beginSnapshot(ctx, dir, c) }); err == nil {
+		t.Fatal("credited an additional snapshot as an origin rewrite")
+	}
+	if err := begin(c); err != nil {
+		t.Fatal("post-create hydration", err)
+	}
+	for _, size := range []int64{33 << 20, 34 << 20} {
+		var other thinWrite
+		err := check(func(ctx context.Context) error {
+			return other.begin(ctx, dir, blockClaim{Target: target, Block: BlockVolume{SizeBytes: size}})
+		})
+		other.close()
+		if (err == nil) != (size == 33<<20) {
+			t.Fatal("concurrent allocation must count the writer and foreign LV once each", size, err)
+		}
+	}
+	inventory(c.Block.SizeBytes + 1<<20)
+	if err := check(func(ctx context.Context) error { return admitPoolSpace(ctx, dir, target, 512) }); err == nil {
+		t.Fatal("credited an active lease against a changed LV")
+	}
+	writer.close()
+	inventory(c.Block.SizeBytes)
+	if err := check(func(ctx context.Context) error { return c.rootCapacity(ctx, dir, 64<<20) }); err != nil {
+		t.Fatal("pre-grow", err)
+	}
+	c.Block.SizeBytes = 64 << 20
+	inventory(c.Block.SizeBytes)
+	if err := begin(c); err != nil {
+		t.Fatal("post-grow rewrite", err)
+	}
+}
+
+func TestLocalThinChunkAdmission(t *testing.T) {
+	dir := t.TempDir()
+	// Six 3 MiB chunks, five free after the LVM rounding guard. Two 4 MiB
+	// roots cost four chunks, not two 12 MiB HA units or three packed chunks.
+	installAdmissionLVM(t, dir, 4<<20, 0, 64, "a:p:m:pool:twi-aotz--:0:0:3145728:18874368:1048576")
+	c := blockClaim{Target: "vg/pool", Block: BlockVolume{SizeBytes: 4 << 20}}
+	ctx := withPoolPolicy(t.Context(), blockPolicy{Pools: map[string]string{"data": c.Target}})
+	var w thinWrite
+	defer w.close()
+	if err := w.begin(ctx, dir, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.rootCapacity(ctx, dir, 4<<20); err != nil {
+		t.Fatal("writer and root fit", err)
+	}
+	if c.rootCapacity(ctx, dir, 3<<20) == nil || admitPoolSpace(ctx, dir, c.Target, 4<<20, 512) == nil {
+		t.Fatal("lost extent alignment or per-write chunk rounding")
+	}
+}
+
+func TestSnapshotAndWriterShareAdmission(t *testing.T) {
+	dir := thinWriteTestDir(t)
+	c := blockClaim{Target: "vg/pool", Block: BlockVolume{SizeBytes: 48 << 20}}
+	p := blockPolicy{Pools: map[string]string{"data": c.Target, "root": c.Target}}
+	r := blockRegistry{dir, func(bool) (blockPolicy, blockClaims, error) { return p, blockClaims{}, nil }}
+	begin := func(fn func(context.Context, string, blockClaim) error) error {
+		return r.withLock(t.Context(), unix.LOCK_EX, true, func(ctx context.Context, _ blockPolicy, _ blockClaims) error {
+			return fn(ctx, dir, c)
+		})
+	}
+	var cut, writer, next thinWrite
+	defer writer.close()
+	defer next.close()
+	if err := begin(cut.beginSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	if err := begin(next.beginSnapshot); err == nil {
+		t.Error("snapshot reused another cut's space")
+	}
+	if err := begin(writer.begin); err == nil {
+		t.Error("writer reused snapshot space")
+	}
+	q := BlockRequest{Action: "root-capacity", Name: "vm", Storage: "root", SizeBytes: c.Block.SizeBytes}
+	if _, _, err := r.apply(t.Context(), q); err == nil {
+		t.Error("root preflight ignored snapshot")
+	}
+	cut.close()
+	if _, _, err := r.apply(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	if err := begin(writer.begin); err != nil {
+		t.Fatal(err)
+	}
+	if err := begin(next.beginSnapshot); err == nil {
+		t.Error("snapshot reused writer space")
+	}
 }
 
 func TestThinWritePublication(t *testing.T) {
@@ -86,9 +239,10 @@ func TestThinWritePublication(t *testing.T) {
 	var w thinWrite
 	defer w.close()
 	done := make(chan error, 1)
-	go func() { done <- w.begin(t.Context(), dir, c) }()
+	ctx := withPoolPolicy(t.Context(), blockPolicy{Pools: map[string]string{"data": c.Target}})
+	go func() { done <- w.begin(ctx, dir, c) }()
 	for len(done) == 0 {
-		sizes, err := thinWrites(dir, c.Target, false)
+		sizes, err := thinWrites(dir, c.Target, false, nil)
 		if err != nil || len(sizes) > 1 || len(sizes) == 1 && sizes[0] != c.Block.SizeBytes {
 			t.Error("invalid concurrent observation", sizes, err)
 			break
@@ -102,7 +256,7 @@ func TestThinWritePublication(t *testing.T) {
 	if err != nil || !strings.HasPrefix(unix.ByteSliceToString(event[unix.SizeofInotifyEvent:n]), "thin-write-"+receiptKey(c.Target)+"-") {
 		t.Fatal("reservation was not atomically renamed into place", err)
 	}
-	if sizes, err := thinWrites(dir, c.Target, false); err != nil || len(sizes) != 1 || sizes[0] != c.Block.SizeBytes {
+	if sizes, err := thinWrites(dir, c.Target, false, nil); err != nil || len(sizes) != 1 || sizes[0] != c.Block.SizeBytes {
 		t.Fatal("observer missed active write", sizes, err)
 	}
 }
@@ -114,11 +268,11 @@ func TestThinWriteRoundAdmission(t *testing.T) {
 	if err := os.MkdirAll(s.haRoot(), 0700); err != nil {
 		t.Fatal(err)
 	}
-	// 99 whole units free. The peer requires 38 MiB and the already
-	// allocated data target needs 62 after rounding, not 61.
+	// The peer needs 38 MiB in whole HA units. A local write one sector
+	// into the last 64 KiB chunk of 52 MiB takes the pair to the stop level.
 	dir := thinWriteTestDir(t)
 	const target = "vg/pool"
-	b := BlockVolume{Storage: "data", Token: uuid.NewString(), SizeBytes: 61<<20 + 512}
+	b := BlockVolume{Storage: "data", Token: uuid.NewString(), SizeBytes: 52<<20 - 65536 + 512}
 	q := BlockRequest{Action: "target", Name: "other", ID: "db", OperationID: uuid.NewString(), Block: b, Storage: b.Storage, SizeBytes: b.SizeBytes}
 	c := blockClaim{Name: q.Name, ID: q.ID, Target: target, Identity: "lv", Block: b, OperationID: q.OperationID}
 	r := blockRegistry{dir, func(bool) (blockPolicy, blockClaims, error) {
@@ -163,13 +317,14 @@ func TestThinWriteRoundAdmission(t *testing.T) {
 	}
 	// A smaller write may use the unpromised remainder, but a second
 	// writer must not be admitted against the same headroom.
-	c.Block.SizeBytes = 61 << 20
+	c.Block.SizeBytes = 51<<20 + 512
 	var smaller thinWrite
 	defer smaller.close()
 	if err := begin(&smaller, c); err != nil {
 		t.Fatal(err)
 	}
-	if err := admitPoolSpace(t.Context(), dir, target, 512); err == nil || !strings.Contains(err.Error(), "after HA reservations") {
+	ctx := withPoolPolicy(t.Context(), blockPolicy{Pools: map[string]string{"data": target}})
+	if err := admitPoolSpace(ctx, dir, target, 1<<20); err == nil || !strings.Contains(err.Error(), "after HA reservations") {
 		t.Fatal("reused headroom", err)
 	}
 }

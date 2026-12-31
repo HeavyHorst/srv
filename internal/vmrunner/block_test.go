@@ -129,9 +129,11 @@ func TestBlockRecovery(t *testing.T) {
 	t.Setenv("PATH", dir)
 	t.Setenv("REG", registry)
 	t.Setenv("LOG", log)
+	t.Setenv("GROUP", captureVG)
+	t.Setenv("POOL", captureID)
 	for name, body := range map[string]string{
-		"lvm":      `test "$1" = vgs || exit 1; echo "$VG"`,
-		"lvs":      `case "$*" in *lv_name,lv_attr*) echo pool:twi-a-tz--;; *lv_tags*) echo "253:1:srv.$TOKEN";; *) echo "$ROWS";; esac`,
+		"lvm":      `test "$1" = vgs || exit 1; case "$*" in *vg_extent_size*) echo "1048576:0:512:$GROUP";; *) echo "$VG";; esac`,
+		"lvs":      `case "$*" in *metadata_lv_uuid*) echo "$GROUP:$POOL:Meta01-0000-1111-2222-3333-4444-555555:pool:twi-a-tz--:0:0:65536:104857600:67108864";; *lv_tags*) echo "253:1:srv.$TOKEN";; *) echo "$ROWS";; esac`,
 		"lvcreate": `read -r state < "$REG"; echo "create $* $state" >> "$LOG"; exit 1`,
 		"lvremove": `read -r state < "$REG"; echo "remove $* $state" >> "$LOG"; exit "${FAIL:-0}"`,
 	} {
@@ -156,9 +158,10 @@ func TestBlockRecovery(t *testing.T) {
 		return claims
 	}
 	p := blockPolicy{Pools: map[string]string{"fast": "fakevg/pool"}}
+	ctx := withPoolPolicy(t.Context(), p)
 	q := BlockRequest{Name: "vm", ID: "db", Action: "create", Storage: "fast", SizeBytes: 512, FS: "ext4", OperationID: uuid.NewString()}
 	t.Setenv("VG", "fakevg:0")
-	if _, _, err := (blockClaims{}).apply(t.Context(), p, q, registry); err == nil {
+	if _, _, err := (blockClaims{}).apply(ctx, p, q, registry); err == nil {
 		t.Fatal("lvcreate failure ignored")
 	}
 	var intent blockClaim
@@ -215,7 +218,7 @@ func TestBlockRecovery(t *testing.T) {
 	t.Setenv("FAIL", "0")
 	q.Action = "create"
 	before = read(log)
-	if _, _, err := (blockClaims{token: intent}).apply(t.Context(), p, q, registry); err == nil {
+	if _, _, err := (blockClaims{token: intent}).apply(ctx, p, q, registry); err == nil {
 		t.Fatal("expected stub creation failure")
 	}
 	commands := strings.TrimPrefix(read(log), before)
@@ -424,6 +427,7 @@ func TestBlockClaims(t *testing.T) {
 
 func TestBlockGrowFlushRetry(t *testing.T) {
 	dir := t.TempDir()
+	installAdmissionLVM(t, dir, 4096, 10, 20, "")
 	registry := filepath.Join(dir, "claims.json")
 	b := BlockVolume{Token: "test", Storage: "fast", SizeBytes: 4096}
 	c := blockClaim{Name: "vm", ID: "db", Target: "vg", Block: b, Identity: "dm/uuid:LVM-test"}
@@ -448,7 +452,7 @@ func TestBlockGrowFlushRetry(t *testing.T) {
 		return os.CreateTemp(dir, "lv")
 	}
 	for i, want := range []int64{b.SizeBytes, q.SizeBytes} {
-		_, _, err := claims.apply(t.Context(), p, q, registry)
+		_, _, err := claims.apply(withPoolPolicy(t.Context(), p), p, q, registry)
 		if i == 0 && !errors.Is(err, unix.EINVAL) || i == 1 && err != nil {
 			t.Fatalf("attempt %d: %v", i, err)
 		}

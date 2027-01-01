@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -60,9 +61,12 @@ func (b PoolBudget) String() string {
 
 type poolCheck struct {
 	poolSample
-	Budget   PoolBudget
-	limits   PoolObservation
-	rewrites map[string]int64
+	dir       string
+	inventory map[string]haCaptureLV
+	confirmed map[string]haRecord
+	Budget    PoolBudget
+	limits    PoolObservation
+	rewrites  map[string]int64
 }
 
 type poolPolicyKey struct{}
@@ -98,14 +102,29 @@ func (c *poolCheck) prepare(ctx context.Context, full bool) error {
 	if alias == "" {
 		return errors.New("pool no longer configured")
 	}
-	var volumes map[string]haCaptureLV
-	if c.Thin == nil || full {
-		vg, pool, _ := strings.Cut(c.Target, "/")
+	volumes := c.inventory
+	vg, pool, _ := strings.Cut(c.Target, "/")
+	if c.Thin == nil && volumes == nil || c.Thin != nil && full {
 		var err error
 		volumes, err = readVGInventory(ctx, vg, strings.ReplaceAll(c.VG.UUID, "-", ""), c.Thin == nil)
 		if err != nil {
 			return err
 		}
+	}
+	if s, ok := ctx.Value(poolServerKey{}).(*Server); ok {
+		holds, err := readPoolHolds(c.dir)
+		if err != nil {
+			return err
+		}
+		records, err := s.reconcilePool(ctx, p, c.poolSample, holds, volumes)
+		if err != nil {
+			return err
+		}
+		if c.inventory != nil || c.Thin != nil && full {
+			c.confirmed = records
+		}
+	}
+	if c.Thin == nil || full {
 		// Keep the full lease (or the larger post-grow demand), not a
 		// second rewrite of the same LV. Never credit a name alone.
 		if len(c.rewrites) != 0 {
@@ -125,6 +144,7 @@ func (c *poolCheck) prepare(ctx context.Context, full bool) error {
 		}
 	}
 	c.limits = PoolObservation{Thin: c.Thin, Unit: c.Unit}
+	c.Free = c.Budget.Remaining
 	return c.limits.observeLimits(p.Options[alias], volumes)
 }
 
@@ -175,6 +195,8 @@ func (o PoolObservation) Admit(g VGCapacity) error {
 func checkPoolSpace(ctx context.Context, dir, target string, groups map[string]VGCapacity) (poolCheck, error) {
 	var sizes []int64
 	var rewrites map[string]int64
+	var inventory map[string]haCaptureLV
+	var id string
 	if strings.Contains(target, "/") {
 		var err error
 		rewrites = make(map[string]int64)
@@ -182,11 +204,22 @@ func checkPoolSpace(ctx context.Context, dir, target string, groups map[string]V
 		if err != nil {
 			return poolCheck{}, err
 		}
+	} else if groups == nil && ctx.Value(poolServerKey{}) != nil {
+		// The report samples once per VG itself. For admission, establish
+		// which thick allocations exist before reading free extents.
+		var err error
+		id, inventory, err = thickInventory(ctx, target)
+		if err != nil {
+			return poolCheck{}, err
+		}
 	}
 	s, err := samplePool(ctx, target, groups)
-	c := poolCheck{poolSample: s, rewrites: rewrites}
+	c := poolCheck{poolSample: s, rewrites: rewrites, dir: dir, inventory: inventory}
 	if err != nil {
 		return c, err
+	}
+	if id != "" && id != s.VG.UUID {
+		return c, errors.New("VG changed during inventory")
 	}
 	c.account(&c.Budget, &c.Budget.Promised, 0, c.Unit)
 	for _, size := range sizes {
@@ -194,6 +227,24 @@ func checkPoolSpace(ctx context.Context, dir, target string, groups map[string]V
 	}
 	c.Free = c.Budget.Remaining // Round the remainder to HA units only once.
 	return c, nil
+}
+
+// The VG sample excludes allocated extents. A full thin projection already
+// charges the entire LV, including the overhead left after settlement.
+func (c *poolCheck) outstanding(holds haPoolHolds) haPoolHolds {
+	if len(c.confirmed) == 0 {
+		return holds
+	}
+	out := maps.Clone(holds)
+	for key, h := range out {
+		if h.Pool == c.Target && h.Replica != 0 {
+			for _, lv := range c.confirmed[key].LVs {
+				h.Replica = max(0, h.Replica-lv.Size)
+			}
+			out[key] = h
+		}
+	}
+	return out
 }
 
 func (c *poolCheck) hold(amount int64) {

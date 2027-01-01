@@ -199,9 +199,7 @@ func (r *haRoundSources) pinLVs(ctx context.Context, p blockPolicy, claims block
 		return err
 	}
 	owner, _ := ctx.Value(haSnapshotOwner{}).(string)
-	charge, finish := haPoolBudget(ctx, filepath.Dir(backupRegistry), func(free int64, target string) int64 {
-		return holds.sourceAvailable(free, target, owner)
-	})
+	charge, finish := haPoolBudget(ctx, filepath.Dir(backupRegistry), holds, owner, true)
 	cow := make(map[string]int64)
 	for _, d := range r.lvs {
 		c, err := claims.haSnapshotOrigin(p, d.request)

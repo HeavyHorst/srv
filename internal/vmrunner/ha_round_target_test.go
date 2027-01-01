@@ -184,7 +184,42 @@ func TestHARoundTargetWitnessIsolation(t *testing.T) {
 		t.Fatal("ordinary HA advanced witness target")
 	}
 	req := HARoundRequest{Job: job, Set: q.Set, ID: uuid.NewString(), Action: "allocate"}
-	for range 2 {
+	if _, err := s.applyHARound(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	allocated, err := readHARecord(dir)
+	if err != nil || allocated.RoundTarget.AllocationID != req.ID {
+		t.Fatal("missing durable sync identity", allocated, err)
+	}
+	pending := allocated
+	pending.Step, pending.Pending = "reserved", "allocate"
+	for _, record := range []haRecord{pending, allocated} {
+		record.RoundTarget.AllocationID = ""
+		if err := record.write(dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.applyHARound(t.Context(), req); err == nil {
+			t.Fatal("legacy allocation accepted", record.Step)
+		}
+		record.RoundTarget.AllocationID = req.ID
+		if err := record.write(dir); err != nil {
+			t.Fatal(err)
+		}
+		for field, change := range map[string]func(*HARoundRequest){
+			"id":     func(q *HARoundRequest) { q.ID = uuid.NewString() },
+			"round":  func(q *HARoundRequest) { q.Round++ },
+			"parent": func(q *HARoundRequest) { q.Parent = uuid.NewString() },
+			"digest": func(q *HARoundRequest) { q.Digest = strings.Repeat("a", 64) },
+		} {
+			bad := req
+			change(&bad)
+			if _, err := s.applyHARound(t.Context(), bad); err == nil {
+				t.Fatal(record.Step, "accepted changed", field)
+			}
+		}
+		if current, err := readHARecord(dir); err != nil || !reflect.DeepEqual(current, record) {
+			t.Fatal("changed allocation receipt", current, err)
+		}
 		got, err := s.applyHARound(t.Context(), req)
 		if err != nil || got.Step != "allocated" || !reflect.DeepEqual(got.Set, q.Set) {
 			t.Fatal(got, err)

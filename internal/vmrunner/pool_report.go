@@ -8,7 +8,6 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -129,6 +128,21 @@ func (s *Server) handlePoolReport(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(report)
 }
 
+func thickInventory(ctx context.Context, vg string) (string, map[string]haCaptureLV, error) {
+	id, count, err := vgIdentityAndCount(ctx, vg)
+	if err != nil {
+		return "", nil, err
+	}
+	volumes := make(map[string]haCaptureLV)
+	if count != "0" {
+		volumes, err = readVGInventory(ctx, vg, strings.ReplaceAll(id, "-", ""), true)
+		if err != nil || strconv.Itoa(len(volumes)) != count {
+			return "", nil, errors.Join(err, errors.New("inconsistent HA VG inventory"))
+		}
+	}
+	return id, volumes, nil
+}
+
 func (s *Server) poolReport(ctx context.Context, p blockPolicy, dir string) (PoolReport, error) {
 	r := PoolReport{Measured: time.Now(), Aliases: p.Pools, Groups: make(map[string]VGCapacity), Pools: make(map[string]PoolObservation)}
 	var replicaTarget string
@@ -165,18 +179,11 @@ func (s *Server) poolReport(ctx context.Context, p blockPolicy, dir string) (Poo
 	// already visible BEFORE measuring free extents, even with VG aliases.
 	var replicaVG string
 	if replicaTarget != "" && !strings.Contains(replicaTarget, "/") {
-		id, count, err := vgIdentityAndCount(ctx, replicaTarget)
+		id, volumes, err := thickInventory(ctx, replicaTarget)
 		if err != nil {
 			return PoolReport{}, err
 		}
 		replicaVG = id
-		volumes := make(map[string]haCaptureLV)
-		if count != "0" {
-			volumes, err = readVGInventory(ctx, replicaTarget, strings.ReplaceAll(id, "-", ""), true)
-			if err != nil || strconv.Itoa(len(volumes)) != count {
-				return PoolReport{}, errors.Join(err, errors.New("inconsistent HA VG inventory"))
-			}
-		}
 		inventories[replicaTarget] = inventory{volumes: volumes}
 	}
 	for alias := range p.Pools {
@@ -202,7 +209,7 @@ func (s *Server) poolReport(ctx context.Context, p blockPolicy, dir string) (Poo
 			err = inv.err
 		}
 		if err == nil {
-			err = s.projectWrites(&c, holds, inv.volumes, target == replicaTarget)
+			err = s.projectWrites(ctx, p, &c, holds, inv.volumes)
 		}
 		if err == nil && !c.Budget.Overflow {
 			err = o.observeLimits(p.Options[alias], inv.volumes)
@@ -241,40 +248,20 @@ func (c *poolCheck) projectThin(volumes map[string]haCaptureLV) error {
 	return nil
 }
 
-func (s *Server) projectWrites(c *poolCheck, holds haPoolHolds, volumes map[string]haCaptureLV, replica bool) error {
+func (s *Server) projectWrites(ctx context.Context, p blockPolicy, c *poolCheck, holds haPoolHolds, volumes map[string]haCaptureLV) error {
 	if err := c.projectThin(volumes); err != nil {
 		return err
 	}
-	seen := make(map[string]bool)
-	if replica {
-		entries, err := os.ReadDir(s.haRoot())
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if s.config.HA != nil {
+		var err error
+		c.confirmed, err = s.reconcilePool(ctx, p, c.poolSample, holds, volumes)
+		if err != nil {
 			return err
 		}
-		for _, entry := range entries {
-			r, err := readHARecord(filepath.Join(s.haRoot(), entry.Name()))
-			if err != nil {
-				return err
-			}
-			if r.Step == "retired" || r.Step == "purged" {
-				continue
-			}
-			set := r.Request.Set
-			key := haSpaceKey(set)
-			if set.Topology != s.config.HA.Digest() || len(set.Sizes) == 0 || holds[key].Pool != "" && holds[key].Pool != c.Target {
-				return errors.New("unknown HA storage promise")
-			}
-			need, err := r.outstandingReplica(c.poolSample, volumes)
-			if err != nil {
-				return err
-			}
-			c.hold(need)
-			seen[key] = true
-		}
 	}
-	for key, h := range holds {
+	for _, h := range c.outstanding(holds) {
 		c.hold(h.Sources[c.Target])
-		if !seen[key] && h.Pool == c.Target {
+		if h.Pool == c.Target {
 			c.hold(h.Replica)
 		}
 	}

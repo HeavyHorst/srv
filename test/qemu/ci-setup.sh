@@ -16,6 +16,9 @@ if [[ $1 == backup || $1 == ha-restore ]]; then
 fi
 
 case "$1" in
+    capacity)
+        apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools
+        ;;
     backup|lifecycle|orb-cold|cluster|btrfs|all)
         apt-get install -y --no-install-recommends openssh-client openssh-server
         if [[ $1 == btrfs || $1 == all ]]; then

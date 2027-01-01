@@ -36,6 +36,33 @@ import (
 	"tailscale.com/tsnet"
 )
 
+func TestHAInventoryLostHold(t *testing.T) {
+	resource := os.Getenv("HA_HOLD_RESOURCE")
+	if resource == "" {
+		t.Skip("HA host only")
+	}
+	c := vmrunner.NewClient("/run/runner.sock")
+	check := func(blocked bool) {
+		t.Helper()
+		inv, err := c.HAInventory(t.Context(), "thin")
+		if err != nil || inv.AllocationUnit <= 0 || (inv.FreeBytes == 0) != blocked || len(inv.Resources) != 1 || inv.Resources[0].ManagedID() != resource {
+			t.Fatal("unexpected HA inventory", blocked, inv, err)
+		}
+	}
+	check(false)
+	const path = "/disk/srv-block/ha-space-v1.json"
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Rename(path+".saved", path); err != nil {
+			t.Fatal(err)
+		}
+		check(false)
+	}()
+	check(true)
+}
+
 func TestHARoundInterval(t *testing.T) {
 	job := os.Getenv("HA_INTERVAL_JOB")
 	if job == "" {
@@ -590,11 +617,15 @@ exec /sbin/lvcreate "$@"
 func reverseRound(t *testing.T, c *vmrunner.Client, b vmrunner.HALiveBackup, mac string, hook []string, mode string) {
 	ctx := t.Context()
 	sizes := b.Binding.Set.Sizes
-	if len(sizes) != 2 || len(b.Binding.Disks) != 2 || b.Binding.Disks[1].ID != "db" || !b.Binding.Disks[1].Attached {
-		t.Fatal("expected root and attached db")
+	disks := b.Binding.Disks
+	if len(sizes) != 4 || len(disks) != 4 || disks[1].ID != "archive" || disks[1].Attached ||
+		disks[2].ID != "db" || !disks[2].Attached || disks[3].ID != "scratch" || disks[3].Attached {
+		t.Fatal("expected root, attached db and detached archive and scratch")
 	}
 	var dst []*os.File
-	for i, name := range []string{"root.raw", "db.raw"} {
+	var total int64
+	for i, name := range []string{"root.raw", "archive.raw", "db.raw", "scratch.raw"} {
+		total += sizes[i]
 		f, err := os.OpenFile(filepath.Join(os.Getenv("HA_CANDIDATE"), name), os.O_RDWR|unix.O_NOFOLLOW, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -621,7 +652,7 @@ func reverseRound(t *testing.T, c *vmrunner.Client, b vmrunner.HALiveBackup, mac
 	}
 	start := time.Now()
 	if mode == "precopy-final" {
-		// The stopped-owner API pins and rechecks both DRBD minors.
+		// The stopped-owner API pins and rechecks all DRBD minors.
 		if err := c.BackupHA(ctx, b.Binding, consume); err != nil {
 			t.Fatal(err)
 		}
@@ -645,7 +676,7 @@ func reverseRound(t *testing.T, c *vmrunner.Client, b vmrunner.HALiveBackup, mac
 			break
 		}
 	}
-	fmt.Println("HA-PRECOPY", written, sizes[0]+sizes[1], time.Since(start))
+	fmt.Println("HA-PRECOPY", written, total, time.Since(start))
 }
 
 // Only the disposable cluster fixture may clear an orphan after accounting

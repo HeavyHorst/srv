@@ -83,6 +83,7 @@ The storage models check generated operations against expected data or ownership
 | `TestHAPreCopyStateMachine` | Roll either journal back and replay abort twice. In both directions reopen the source twice at `stopping`, `stopped`, `finalizing`, `verified` and `committing`. Recovery must preserve the receipt, block automatic starts and reject rollback after the decision. |
 | `TestHABackupStateMachine` | Interrupt capture and cleanup at eleven boundaries. Replay recovery twice. An empty snapshot inventory alone cannot prove that the guest resumed writes. |
 | `TestHAPublicationStateMachine` | Interrupt publication at five boundaries. Reconcile the journal against the actual manifest bytes and replay the same policy slot without publishing twice. |
+| `TestPoolStateMachine` | Reopen the journal and block ledger at seven points on both Thick and Thin. Charge each confirmed LV once and refuse ambiguous ownership after a crash or alias change. |
 
 The models use small local files, SQLite and a simulated block runner. They
 exercise operation order. QEMU covers real device access, process death and
@@ -97,7 +98,7 @@ on failure. To repeat the inputs, use the same revision and seed:
 ```bash
 SRV_LIFECYCLE_SEED=20261211 go test -v -count=1 -timeout=55m \
   ./internal/{store,service,provision,offsite,vmrunner} \
-  -run '^Test((Lifecycle|Restore|Volume|Migration|BackupGC|HA|HABackup|HAPublication|HAPreCopy)StateMachine|ConcurrentCacheStopLifecycle)$'
+  -run '^Test((Lifecycle|Restore|Volume|Migration|BackupGC|HA|HABackup|HAPublication|HAPreCopy|Pool)StateMachine|ConcurrentCacheStopLifecycle)$'
 ```
 
 The seed controls generated inputs, not goroutine scheduling. The workflow
@@ -130,10 +131,10 @@ check that the standby cannot claim the next backup slot.
 
 Use one unchanged checkout and record the revision, local diff, kernel, DRBD
 and Firecracker versions with the logs. Run the Go suite, vet, race detector,
-the ten nightly models with a recorded seed, `python3 test/mutation_audit.py`,
+the eleven nightly models with a recorded seed, `python3 test/mutation_audit.py`,
 `go test -tags srv_qemu_ha_runner ./test/qemu` and
 `promtool test rules contrib/prometheus/ha.test.yml contrib/prometheus/pools.test.yml`.
-The capacity guest needs `dm_snapshot` for the classic COW check. The HA cluster
+The capacity guest needs `dm_snapshot`, ext4, `mkfs.ext4` and `fsfreeze`. The HA cluster
 checks cached pool measurements on both data hosts. Check the event coverage
 in the nightly workflow. `TestHAStateMachine` reopens both stores twice and
 checks journal ownership and pending fences. It cannot prove a kernel decision.
@@ -147,7 +148,7 @@ contents. A missing observation is not a successful check.
 
 The nested CI jobs and local drills share [ha-matrix.sh](../../test/qemu/ha-matrix.sh).
 With the QEMU prerequisites below, set `kernel`, `modules`, `fc` (Firecracker
-binary) and `guest_kernel` to absolute paths. Use a fresh directory per attempt:
+binary), `guest_kernel` and `upgrade_kernel` to absolute paths. Use a fresh directory per attempt:
 
 ```bash
 set -euo pipefail
@@ -163,8 +164,10 @@ check() {
 # Disposable LVM PV, no DRBD or nested guest required. Compare the pool
 # report with dmsetup and time 30 reports each at 1, 10 and 100 thin LVs.
 # Then check a sparse 1 TiB pool and a separate pool above 90% metadata
-# usage. The scratch filesystem must allow sparse files larger than 1 TiB.
+# usage. The scratch filesystem must allow a sparse 1200 GiB file.
 check capacity capacity "${base[@]}"
+check lifecycle lifecycle "${nested[@]}" --upgrade-kernel "$upgrade_kernel"
+check migration cluster "${nested[@]}"
 check drbd drbd "${base[@]}"
 check runner drbd-runner "${base[@]}"
 check stress drbd-runner --init-stress 100 "${base[@]}"
@@ -188,6 +191,56 @@ per case and a separate directory of guest logs. Keep failed attempts. Check
 For timeouts correlate `HA-TIME`, serial logs and `diagnostics.log` before
 retrying. A successful restore proves the recorded backup cut, not the last
 write before failover. QEMU cannot certify [physical fencing or authorize a pilot](../tasks/drbd-ha.md#vom-labor-zum-einzelpilot).
+
+### Pool capacity and alert delivery (6.6.6)
+
+On an 8 GiB host, run the mutation audit separately from QEMU. Check the
+workload cgroup's `memory.events` and the guest serial logs if a backup
+misses its thaw deadline. In one concurrent run the guest reported an RCU
+stall and waited 102 s for DRBD metadata. The same S3 test passed in isolation
+with unchanged deadlines. Do not count a missing thaw receipt as success.
+
+In `cluster`, look for `PRESSURE target=b` for both data and metadata,
+`PRESSURE neighbor` with an advancing counter, `PRESSURE source=a` and
+`PRESSURE before-freeze`. In `reverse precopy`, expect six `PASS HA pressure`
+lines: before and during enable on A, then before and during disable on each
+owner. The 1280 MiB pool leaves room for the initial return cut. Filling it
+before the copy starts would only test admission. Both live takeover runs
+must report `PASS HA resync pressure` before the final cluster result.
+
+Run `capacity` on a disposable guest. It calls `lvextend --usepolicies` directly:
+the 128 MiB pool must stay blocked with autoextend disabled, fail to extend
+with no free extents and admit the same write after growing to 192 MiB.
+The independent pool must remain writable throughout. This tests the LVM
+policy action, not whether `dmeventd` is running on a particular host.
+The metadata fixture used 936 of 1024 metadata blocks with 192512 of 524288
+data chunks in use. The sparse 1 TiB geometry check is not a 1 TiB load test.
+
+Each arm writes 128 × 64 KiB on fresh ext4, freezes, snapshots, thaws and
+overwrites the same offsets, with `fsync` after each write. Monitoring runs
+back-to-back to expose contention. The guest checks that reports overlap
+registry acquisition, writes, snapshot creation and thaw. The counters exclude
+the two untimed forecasts. One KVM run on Linux 6.12.122 gave:
+
+| Monitoring | Reports | LVM calls incl. snapshot | Max registry wait | fsync p95 / p99 | Freeze through thaw |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 0 | 1 | 7.1 µs | 18.96 / 23.84 ms | 233.65 ms |
+| Continuous | 42 | 127 | 5.7 µs | 23.11 / 27.14 ms | 238.32 ms |
+
+Both arms sampled the same peak increases. Before and including the cut,
+data grew by 8,585,216 bytes and metadata by 16 KiB against 128 MiB and
+128 KiB forecast. After the cut they grew by 9,043,968 bytes and 4 KiB
+against 256 MiB and 256 KiB. The test fails if either sampled increase
+exceeds its own forecast. These timings describe one virtualized run, not
+a latency guarantee or the cost at the usual sampling interval.
+
+With `prometheus` on `PATH`, run `python3 -u test/pool_alerts.py`. Prometheus
+2.53.3 delivered the firing alert to the loopback receiver 41.747 s after
+the simulated threshold crossing. It delivered the resolution 341.743 s
+after the first healthy scrape, including 329.996 s until the first scrape
+that cleared the five-minute hold. The fixture simulates the sampler and
+implements the Alertmanager receive API. Check actual LVM sampling, routing
+and pager latency separately on the deployment hosts.
 
 For the [pre-copy recovery drill](../tasks/drbd-ha.md#antwortverlust-oder-neustart-bei-pre-copy),
 match the original commit ID and requested round to the interrupted job in
@@ -394,7 +447,7 @@ To enable nested tests:
    when `contrib/firecracker/revision` changes. CI mounts this directory
    read-only and checks the binary hashes before each test.
 3. Set the repository Actions variable `SRV_NESTED_KVM` to `true` and run
-   **Nightly QEMU** on `main`. Check that all ten suites ran.
+   **Nightly QEMU** on `main`. Check the `capacity` job and both `ha-restore` modes as well as the cluster jobs.
 
 To run the software-emulated suites locally:
 

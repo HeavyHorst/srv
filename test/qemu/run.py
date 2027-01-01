@@ -216,6 +216,7 @@ def initramfs(args, base, mode):
         for name in ('vgcreate', 'lvs', 'lvcreate', 'lvextend', 'lvremove', 'lvchange'):
             (root / 'sbin' / name).symlink_to('lvm')
     if mode == 'capacity':
+        binaries.update({name: tool(name) for name in ('mkfs.ext4', 'fsfreeze')})
         (root / 'sbin/vgs').symlink_to('lvm')
         copy(REPO / 'test/qemu/capacity.sh', root / 'capacity.sh')
     if mode == 'lifecycle':
@@ -327,7 +328,7 @@ def initramfs(args, base, mode):
     if args.mode in ('lifecycle', 'cluster'):
         drivers += ('dm_thin_pool', 'dm_snapshot')
     if mode == 'capacity':
-        drivers += ('virtio_pci', 'virtio_blk', 'dm_snapshot')
+        drivers += ('virtio_pci', 'virtio_blk', 'dm_snapshot', 'ext4')
     if ha_runner or mode == 'capacity':
         drivers += ('dm_mod', 'dm_thin_pool')
     if args.live_snapshot or args.precopy:
@@ -448,7 +449,7 @@ def cluster_slots():
 
 @contextmanager
 def cluster_slot(mode):
-    if mode not in ('drbd', 'drbd-runner', 'drbd-vm', 'cluster', 'ha-cluster', 'lifecycle', 'backup', 'orb-cold'):
+    if mode not in ('capacity', 'drbd', 'drbd-runner', 'drbd-vm', 'cluster', 'ha-cluster', 'lifecycle', 'backup', 'orb-cold'):
         yield
         return
     # Linux abstract sockets vanish on process exit, even after SIGKILL.
@@ -1302,7 +1303,7 @@ def main():
 
     # Keep sparse raw images off the orb's small /tmp tmpfs. Keep paths short
     # for the cluster's Unix network sockets and clean up on exit as usual.
-    scratch = '/var/tmp' if args.mode in ('capacity', 'drbd', 'drbd-runner', 'drbd-vm', 'ha-cluster', 'lifecycle') or args.migration_large == '102400' else '/tmp'
+    scratch = '/var/tmp' if args.mode in ('capacity', 'cluster', 'drbd', 'drbd-runner', 'drbd-vm', 'ha-cluster', 'lifecycle') else '/tmp'
     # Share cluster's host image, nested guest and private network setup.
     args.ha_cluster = args.mode == 'ha-cluster'
     if args.ha_bench:
@@ -1406,10 +1407,17 @@ def main():
                 disk = base / 'capacity-pv'
                 log = base / 'capacity.log'
                 with disk.open('xb') as f:
-                    f.truncate(1060 << 30)
+                    # Keep VG usage below 90% until the deliberate exhaustion.
+                    f.truncate(1200 << 30)
                 with guest(args, archive, log, 'capacity', extra_disks=(disk,)) as console:
-                    for _ in range(5):
+                    for _ in range(6):
                         console.until('--- PASS: TestPoolCapacityLab (', timeout=900)
+                    for _ in range(2):
+                        console.until('--- PASS: TestPoolLoadLab (', timeout=300)
+                    console.until('SRV-PASS pool-load', timeout=300)
+                    for _ in range(3):
+                        console.until('--- PASS: TestPoolPressureLab (', timeout=300)
+                    console.until('SRV-PASS pool-extend', timeout=300)
                     console.until('SRV-PASS capacity')
                 print(log.read_text(errors='replace'))
             if args.mode in ('net', 'all'):

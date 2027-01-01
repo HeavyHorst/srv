@@ -33,6 +33,11 @@ def prepare_cluster(base, root, bench, large, *, ha=False):
                         witness=node('witness', 3), port_min=7700, port_max=7710, minor_min=0, minor_max=15)
         (root / 'ha.template').write_text(json.dumps(topology))
     else:
+        if not bench:
+            # Static BusyBox builds do not always include the flock applet.
+            from run import libraries, tool
+            shutil.copy2(tool('flock'), root / 'sbin/flock')
+            libraries(root / 'sbin/flock', root)
         hosts = [dict(name=h, address=f'node-{h}.srv.test:22', host_key=(root / f'node-{h}.pub').read_text())
                  for h in ('a', 'b')]
         (root / 'migration.json').write_text(json.dumps([hosts[1]]))
@@ -782,7 +787,16 @@ def run(base, guest, args, archive):
         # First measure a true no-op. Then change the root alone. Switching
         # images to full must not disable a Thin reference on either disk.
         def manual_series():
-            return backup_id(ssh('backup create series --store shared --wait', 'node-b'))
+            # A scheduler tick can hold the instance lock. Only this exact
+            # rejection precedes any work, so never replay other errors.
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    return backup_id(ssh('backup create series --store shared --wait', 'node-b'))
+                except RuntimeError as exc:
+                    if 'status 1: instance is busy; retry backup operation later\n' not in str(exc) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.25)
 
         action('b', 'disk-only-store ' + store_id)
         delta = dict(target, id=manual_series())
@@ -818,6 +832,88 @@ def run(base, guest, args, archive):
         inventory(target, delta, latest, full)
         restore(latest)
         action('a', 'end-isolation')
+
+        # The destination can afford this root until another local VM writes
+        # to the same pool. Keep the foreign LV through the positive control.
+        for host, name in (('a', 'pressure'), ('b', 'neighbor')):
+            ssh(f'new {name} {shape} --host {host} --storage thin --rootfs-size 80M')
+        expected = proof('a/pressure')
+        neighbor = proof('b/neighbor')
+        before = online('pressure', expected)
+        progress = action('b', 'probe')
+        require(progress and progress[0] == neighbor[1], progress)
+        action('b', 'thin-fill')
+        command = 'migrate a/pressure --to b --prepare --storage thin'
+
+        def refused_target(resource, previous):
+            error = ssh(command, fail=True)
+            limits = re.findall(r'\b(data|metadata|vg) needs \d+ free bytes', error)
+            require('migration placement failed (source not prepared)' in error and limits == [resource]
+                    and not generations(error), error)
+            action('b', 'writes-clean')
+            name = resource + '-control'
+            ssh(f'new {name} {shape} --host b --storage control --rootfs-size 80M')
+            require(inspect('b/' + name)['rootfs_storage'] == 'control', 'wrong control pool')
+            proof('b/' + name, root_bytes=80 << 20)
+            ssh('delete b/' + name)
+            print('PRESSURE target=b', resource, error, flush=True)
+            return online('pressure', expected, after=previous)
+
+        action('b', 'control-pool')
+        before = refused_target('data', before)
+        current = action('b', 'probe')
+        require(current and current[0] == neighbor[1] and int(current[1]) > int(progress[1]), current)
+        print('PRESSURE neighbor', progress, current, flush=True)
+        ssh('delete b/neighbor')
+
+        # The same filler now leaves room for the root. Limit only the
+        # metadata headroom, then retry without changing the LV inventory.
+        action('b', 'metadata-floor')
+        before = refused_target('metadata', before)
+        action('b', 'verify shadow')
+        prepared = ssh(command)
+        confirmed = generations(prepared)[0][1]
+        retained = action('a', 'lv-parent ' + confirmed)
+        action('b', 'control-remove')
+        action('b', 'filler-free')
+
+        # Now B has room, but A cannot promise another full origin rewrite.
+        # A failed live delta must leave the confirmed parent retryable.
+        action('a', 'thin-fill')
+        error = ssh('migrate sync a/pressure', fail=True)
+        require('pre-copy failed (source not prepared)' in error and 'limit=data ' in error, error)
+        pending = generations(error)[0][1]
+        require(action('a', 'lv-parent ' + confirmed) == retained, 'lost source parent')
+        before = online('pressure', expected, after=before)
+        print('PRESSURE source=a', error, flush=True)
+        ssh('migrate abort a/pressure')
+        clean_generations([confirmed, pending])
+        action('a', 'pressure-store')
+        # Store errors are deliberately redacted. Run the identical command
+        # after relief to prove it reaches the non-acknowledging hook then.
+        backup = 'backup create pressure --store load --freeze --wait'
+        error = ssh(backup, 'node-a', fail=True)
+        require('offsite backup create failed' in error, error)
+        action('a', 'pressure-unfrozen')
+        before = online('pressure', expected, after=before)
+        print('PRESSURE before-freeze', error, flush=True)
+        for host in ('a', 'b'):
+            action(host, 'writes-clean')
+        action('a', 'filler-free')
+        error = ssh(backup, 'node-a', fail=True)
+        require('guest filesystem thaw not confirmed' in error, error)
+        action('a', 'pressure-hook-called')
+        rows = json.loads(ssh('--json backup list pressure --store load', 'node-a'))['backups']
+        require(not rows, rows)
+        online('pressure', expected, after=before)
+        result = ssh('migrate a/pressure --to b --pre-copy --storage thin')
+        clean_generations([token for _, token in generations(result)])
+        proof('b/pressure', expected, root_bytes=80 << 20)
+        check_load('pressure', expected, action('a', 'shutdown-load pressure'))
+        for host in ('a', 'b'):
+            ssh(f'delete {host}/pressure')
+            action(host, 'lv-clean')
+            action(host, 'writes-clean')
 
         # Each frontend invocation uses a new SSH session. Only the source
         # can own the timer or authenticate a sync against the staged parent.
@@ -1122,8 +1218,9 @@ def run(base, guest, args, archive):
                 # disk (WAL) needs fresh VG space for its COW snapshot.
                 action('a', 'vg-fill')
                 error = ssh(f'migrate sync a/{name}', 'router', fail=True)
-                action('a', 'vg-free')
-                require('volume-wal' in error and 'lvcreate' in error and ': prepare' not in error, error)
+                require('volume-wal' in error and 'limit=vg' in error and ': prepare' not in error, error)
+                action('a', 'writes-clean')
+                action('a', 'filler-free')
                 pending = generations(error)[0][1]
                 status = ssh(f'migrate status a/{name}', 'router')
                 require(f'generation=1 confirmed={confirmed} ' in status and f'pending={pending} ' in status, status)

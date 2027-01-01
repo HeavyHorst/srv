@@ -317,7 +317,7 @@ func TestHARoundSchedulerProbeFailures(t *testing.T) {
 	}
 }
 
-func preparedHAEnable(t *testing.T, a *App, name string, i int) (store.HAOperation, haBinding) {
+func runningHAEnable(t *testing.T, a *App, name string, i int) (store.HAOperation, haBinding) {
 	t.Helper()
 	ctx := t.Context()
 	vm := serviceTestInstance(name, model.StateReady, time.Now())
@@ -327,10 +327,10 @@ func preparedHAEnable(t *testing.T, a *App, name string, i int) (store.HAOperati
 		t.Fatal(err)
 	}
 	key := store.HAEnableRequest{ID: uuid.NewString(), Actor: "ops", InstanceID: vm.ID, Name: name, Source: "a", Target: "b", Topology: a.cfg.HA.Digest()}
-	b := haBinding{Interval: time.Second}
+	b := haBinding{Interval: time.Second, Config: []byte(fmt.Sprintf(`{"name":%q,"instance_id":%q,"root_bytes":4096,"backup_series":"db","cidr":%q,"mac":%q}`, name, vm.ID, vm.NetworkCIDR, vm.GuestMAC))}
 	b.bindEnable(vm, key.ID, 0, key.Topology, []provision.VolumeInfo{{ID: "root", SizeBytes: 4096}})
 	b.Request.Set.ResourceID = uuid.NewString()
-	b.Request.PreCopy = &vmrunner.HAPreCopy{Version: 1, Direction: "enable", Actor: key.Actor}
+	b.Request.PreCopy = &vmrunner.HAPreCopy{Version: 1, Direction: "enable", Actor: key.Actor, Series: "db"}
 	set := b.Request.Set
 	payload, _ := json.Marshal(b)
 	op := store.HAOperation{HAEnableRequest: key, ResourceID: set.ResourceID, Generation: 1, Phase: "pending", Step: "preparing", Action: "precopy-enable", Payload: string(payload)}
@@ -341,12 +341,19 @@ func preparedHAEnable(t *testing.T, a *App, name string, i int) (store.HAOperati
 		t.Fatal(err)
 	}
 	op.Phase = "running"
+	return op, b
+}
+
+func preparedHAEnable(t *testing.T, a *App, name string, i int) (store.HAOperation, haBinding) {
+	t.Helper()
+	ctx := t.Context()
+	op, b := runningHAEnable(t, a, name, i)
 	id := uuid.NewString()
-	op, err := a.store.BeginHARound(ctx, op, id, key.Actor, 0)
+	op, err := a.store.BeginHARound(ctx, op, id, op.Actor, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, _ := json.Marshal(haRoundState{Set: set, Parent: id, Started: time.Now().Add(-time.Hour), FullPass: time.Minute, Boots: [3]string{"original", "b", "w"}, Result: &vmrunner.HADataResult{}})
+	state, _ := json.Marshal(haRoundState{Set: b.Request.Set, Parent: id, Started: time.Now().Add(-time.Hour), FullPass: time.Minute, Boots: [3]string{"original", "b", "w"}, Result: &vmrunner.HADataResult{}})
 	for _, step := range []string{"copying", "dirty", "prepared"} {
 		op, err = a.store.SaveHARound(ctx, op, id, step, string(state))
 		if err != nil {
@@ -354,6 +361,212 @@ func preparedHAEnable(t *testing.T, a *App, name string, i int) (store.HAOperati
 		}
 	}
 	return op, b
+}
+
+func TestHARoundAllocationRetry(t *testing.T) {
+	for _, lost := range []string{"allocate-0", "allocate-1", "allocate-2", "configure-2"} {
+		t.Run(lost, func(t *testing.T) {
+			ctx := t.Context()
+			a := App{cfg: loadServiceTestConfig(t, nil), store: newServiceTestStore(t), log: slog.Default(), migrationDial: (&net.Dialer{}).DialContext}
+			a.cfg.Hostname = "a"
+			a.cfg.HA = &config.HA{Data: [2]config.HANode{{Name: "a"}, {Name: "b"}}, Witness: config.HANode{Name: "w"}}
+			id := uuid.NewString()
+			placements := [3]vmrunner.HAPlacement{}
+			for i := range placements {
+				placements[i] = vmrunner.HAPlacement{Port: 7789 + i, Minors: []int{i}}
+			}
+			var dropped, reboot atomic.Bool
+			var reserves, allocations, configures, copies atomic.Int32
+			reply := func(node int, q vmrunner.HARoundRequest) *vmrunner.HAResult {
+				if q.ID != id || q.Round != 0 || q.Digest != "" || q.Action != "check" && q.Parent != "" {
+					t.Error("unexpected round", q)
+				}
+				steps := map[string]string{"probe": "supported", "reserve": "reserved", "allocate": "allocated", "configure": "configured", "link": "linked", "ready": "ready", "bootstrap": "initialized", "synced": "synced", "check": "checked", "copy": "prepared"}
+				r := vmrunner.HAResult{Step: steps[q.Action], RoundID: q.ID, RoundAction: q.Action, Set: q.Set, BootID: fmt.Sprint(node), PoolAdmission: true, WitnessFirst: true}
+				switch q.Action {
+				case "probe":
+					if reboot.Load() && node == 2 {
+						r.BootID = "restarted"
+					}
+				case "reserve":
+					reserves.Add(1)
+					r.Set.Nodes[node] = placements[node]
+				case "allocate":
+					allocations.Add(1)
+					if !reflect.DeepEqual(q.Set.Nodes, placements) {
+						t.Error("lost saved placement", q.Set)
+					}
+				case "configure":
+					configures.Add(1)
+				case "copy":
+					copies.Add(1)
+					r.Data = &vmrunner.HADataResult{Digest: strings.Repeat("a", 64), Disks: []vmrunner.HADataDisk{{ID: "root", WrittenBytes: 4096, ReadBytes: 4096, VerifiedBytes: 4096}}}
+				}
+				if fmt.Sprintf("%s-%d", q.Action, node) == lost && !dropped.Swap(true) {
+					return nil
+				}
+				return &r
+			}
+			standby := App{cfg: a.cfg, store: newServiceTestStore(t)}
+			standby.cfg.Hostname = "b"
+			var peerCalls atomic.Int32
+			var badBoot, badJournal atomic.Bool
+			standby.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+				peerCalls.Add(1)
+				var q vmrunner.HARoundRequest
+				if json.NewDecoder(r.Body).Decode(&q) != nil {
+					t.Error("unexpected standby request")
+					return
+				}
+				if badJournal.Load() && q.Action == "allocate" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "HA allocation receipt mismatch"})
+					return
+				}
+				if res := reply(1, q); res != nil {
+					if badBoot.Load() {
+						res.BootID = "restarted"
+					}
+					_ = json.NewEncoder(w).Encode(res)
+				}
+			})
+			for i, peer := range []*config.HANode{&a.cfg.HA.Data[1], &a.cfg.HA.Witness} {
+				testHAPeer(t, peer, func(s gssh.Session) {
+					var b haBinding
+					if json.NewDecoder(s).Decode(&b) != nil || b.Round == nil {
+						t.Error("unexpected peer request")
+						return
+					}
+					if i == 0 {
+						r, err := standby.applyPeerHA(ctx, b)
+						if err == nil {
+							_ = json.NewEncoder(s).Encode(r)
+						} else {
+							t.Log(err)
+							_ = s.Exit(1)
+						}
+						return
+					}
+					if r := reply(i+1, *b.Round); r != nil {
+						_ = json.NewEncoder(s).Encode(r)
+					}
+				})
+			}
+			a.cfg.VMRunnerSocketPath = serviceTestColdRunner(t, func(w http.ResponseWriter, r *http.Request) {
+				var q vmrunner.HARoundRequest
+				if json.NewDecoder(r.Body).Decode(&q) != nil {
+					t.Error("unexpected runner request")
+					return
+				}
+				if res := reply(0, q); res != nil {
+					_ = json.NewEncoder(w).Encode(res)
+				}
+			})
+			op, b := runningHAEnable(t, &a, "db", 0)
+			peer := op
+			peer.Actor, peer.Phase = "node:", "pending"
+			var identity store.HAStandbyIdentity
+			if err := json.Unmarshal(b.Config, &identity); err != nil {
+				t.Fatal(err)
+			}
+			if err := standby.store.BeginHAPreCopy(ctx, peer, "", nil, &identity); err != nil {
+				t.Fatal(err)
+			}
+			if err := standby.store.SetHAPreCopyPhase(ctx, peer, "running"); err != nil {
+				t.Fatal(err)
+			}
+			run := func(request string) error {
+				_, err := a.cmdHAPreCopy(ctx, op.Actor, commandRequest{args: []string{"ha", "sync", op.ID, "--round", "0", "--request-id", request}})
+				return err
+			}
+			if err := run(id); err == nil || !dropped.Load() {
+				t.Fatal("expected lost reply", err)
+			}
+			if err := standby.store.InterruptHA(ctx); err != nil {
+				t.Fatal(err)
+			}
+			before := allocations.Load()
+			if err := run(uuid.NewString()); err == nil {
+				t.Fatal("new sync accepted")
+			}
+			if lost == "configure-2" {
+				if err := run(id); err == nil || configures.Load() != 1 || allocations.Load() != before || reserves.Load() != 3 {
+					t.Fatal("retried beyond allocation", err)
+				}
+				return
+			}
+			interrupted, err := standby.store.HAForName(ctx, op.Name)
+			if err != nil || interrupted.Phase != "recovery_required" || interrupted.RoundData == "" {
+				t.Fatal("missing interrupted standby", interrupted, err)
+			}
+			b.Request.Action = "precopy-reserve"
+			round := vmrunner.HARoundRequest{ID: id, Action: "allocate", Set: b.Request.Set}
+			round.Set.Nodes = placements
+			for _, field := range []string{"job", "sync", "placement", "round", "parent", "digest", "reserve", "configure", "check"} {
+				bad, q := b, round
+				bad.Round = &q
+				switch field {
+				case "job":
+					bad.Interval++
+				case "sync":
+					q.ID = uuid.NewString()
+				case "placement":
+					q.Set.Nodes[2].Port++
+				case "round":
+					q.Round++
+				case "parent":
+					q.Parent = id
+				case "digest":
+					q.Digest = strings.Repeat("a", 64)
+				default:
+					q.Action = field
+				}
+				calls := peerCalls.Load()
+				if _, err := standby.applyPeerHA(ctx, bad); err == nil || calls != peerCalls.Load() {
+					t.Fatal("invalid standby replay reached runner", field, err)
+				}
+			}
+			b.Round = &round
+			badJournal.Store(true)
+			if _, err := standby.applyPeerHA(ctx, b); err == nil || !strings.Contains(err.Error(), "receipt mismatch") {
+				t.Fatal("ignored target journal", err)
+			}
+			badJournal.Store(false)
+			badBoot.Store(true)
+			round.Action = "probe"
+			if _, err := standby.applyPeerHA(ctx, b); err == nil {
+				t.Fatal("changed standby boot accepted")
+			}
+			badBoot.Store(false)
+			reboot.Store(true)
+			if err := run(id); err == nil || !strings.Contains(err.Error(), "host restarted") || allocations.Load() != before {
+				t.Fatal("changed boot accepted", err)
+			}
+			if got, err := standby.store.HAForName(ctx, op.Name); err != nil || got != interrupted {
+				t.Fatal("probe or failed allocation unfenced standby", got, err)
+			}
+			reboot.Store(false)
+			for range 2 {
+				if err := run(id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, err := a.store.HAOperation(ctx, id); err != nil || got.Phase != "completed" || got.Step != "prepared" || got.Round != 1 || reserves.Load() != 3 || allocations.Load() != before+3 || configures.Load() != 3 || copies.Load() != 1 {
+				t.Fatal("unexpected sync replay", got, err, reserves.Load(), allocations.Load(), configures.Load(), copies.Load())
+			}
+			if got, err := standby.store.HAForName(ctx, op.Name); err != nil || got.Phase != "running" || got.RoundData != "" {
+				t.Fatal("standby allocation window not closed", got, err)
+			}
+			if err := standby.store.InterruptHA(ctx); err != nil {
+				t.Fatal(err)
+			}
+			round.Action = "allocate"
+			if _, err := standby.applyPeerHA(ctx, b); err == nil || allocations.Load() != before+3 {
+				t.Fatal("reopened configured standby", err)
+			}
+		})
+	}
 }
 
 func TestHACommitLegacySource(t *testing.T) {

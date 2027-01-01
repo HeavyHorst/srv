@@ -18,13 +18,71 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+LEGACY_ALLOCATE = (
+    r"missing capability not rejected at reserve HA operation ([0-9a-f-]+) stopped at reserved; "
+    r"inspect ha operation \1: allocate node 0: Process exited with status 1"
+)
 
 MUTANTS = [
     {
+        "name": "pool-lost-replica",
+        "file": "internal/vmrunner/pool_report.go",
+        "old": "c.hold(h.Replica)",
+        "new": "c.hold(0)",
+        "package": "./internal/vmrunner",
+        "test": "TestPoolStateMachine",
+        "assertion": r"lost pool promise: got 0 want [1-9]\d*",
+    },
+    {
+        "name": "pool-duplicate-replica",
+        "file": "internal/vmrunner/pool_report.go",
+        "old": "c.hold(h.Replica)",
+        "new": "c.hold(2 * h.Replica)",
+        "package": "./internal/vmrunner",
+        "test": "TestPoolStateMachine",
+        "assertion": r"duplicate pool promise: got [1-9]\d* want \d+",
+    },
+    {
+        "name": "pool-ignore-foreign-lv",
+        "file": "internal/vmrunner/pool_report.go",
+        "old": "if lv.pool != pool {",
+        "new": 'if lv.pool != pool || lv.tags == "" {',
+        "package": "./internal/vmrunner",
+        "test": "TestPoolStateMachine",
+        "assertion": r"wrong thin rewrite charge: got \d+ want [1-9]\d*",
+    },
+    {
+        "name": "pool-unconfirmed-allocation",
+        "file": "internal/vmrunner/pool_recovery.go",
+        "old": "if found {",
+        "new": "if false {",
+        "package": "./internal/vmrunner",
+        "test": "TestPoolStateMachine",
+        "assertion": r"unproven pool charge after (first|second)-created: <nil>",
+    },
+    {
+        "name": "pool-lost-local-writer",
+        "file": "internal/vmrunner/pool_budget.go",
+        "old": "c.account(&c.Budget, &c.Budget.Promised, size, c.Thin.Chunk)",
+        "new": "c.account(&c.Budget, &c.Budget.Promised, 0*size, c.Thin.Chunk)",
+        "package": "./internal/vmrunner",
+        "test": "TestThinWriteRoundAdmission",
+        "assertion": "HA ignored an in-flight writer <nil>",
+    },
+    {
+        "name": "pool-admit-at-stop",
+        "file": "internal/vmrunner/pool_budget.go",
+        "old": "max(size/10+1, minimum)",
+        "new": "max(size/10, minimum)",
+        "package": "./internal/vmrunner",
+        "test": "TestPoolResourceLimits/metadata",
+        "assertion": "90% boundary 0 <nil>",
+    },
+    {
         "name": "ha-precopy-stale-writer",
         "file": "internal/store/ha_precopy_round.go",
-        "old": "if err := currentHAPreCopy(ctx, tx, op); err != nil {",
-        "new": "if err := currentHAPreCopy(ctx, tx, op); false && err != nil {",
+        "old": "if err := currentHAPreCopy(ctx, tx, op); err != nil {\n\t\treturn op, err\n\t}\n\tif err := checkHAPreCopyStart",
+        "new": "if err := checkHAPreCopyStart",
         "package": "./internal/store",
         "test": "TestHACommitCompetingActions",
         "assertion": "sync displaced active commit",
@@ -102,7 +160,16 @@ MUTANTS = [
         "new": "false",
         "package": "./internal/service",
         "test": "TestHACoordination/failure-old-peer",
-        "assertion": "missing witness-first capability not rejected at reserve",
+        "assertion": LEGACY_ALLOCATE,
+    },
+    {
+        "name": "ha-init-legacy-pool-runner",
+        "file": "internal/service/ha_change.go",
+        "old": "node != 2 && !res.PoolAdmission",
+        "new": "false",
+        "package": "./internal/service",
+        "test": "TestHACoordination/failure-old-pool-peer",
+        "assertion": LEGACY_ALLOCATE,
     },
     {
         "name": "ha-init-skip-link",

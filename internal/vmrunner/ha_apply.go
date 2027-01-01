@@ -553,6 +553,10 @@ func (r haRecord) takeoverReceipt(node int) bool {
 		r.Step == "owned" && r.Pending == "" && !r.TakeoverRechecked)
 }
 
+func (r haRecord) retryAllocation(q HARequest) bool {
+	return r.Step == "reserved" && r.Pending == "allocate" && q.Action == "allocate" && reflect.DeepEqual(r.Request, q)
+}
+
 // A new operation ID is mandatory at each destructive operation boundary.
 // The allocation's request ID and local disk descriptors never change.
 func (r haRecord) next(q HARequest, node int) (string, error) {
@@ -579,8 +583,11 @@ func (r haRecord) next(q HARequest, node int) (string, error) {
 		}
 		return "", errors.New("HA takeover requires exact reconciliation")
 	}
-	if r.Pending != "" {
+	if r.Pending != "" && !r.retryAllocation(q) {
 		return "", errors.New("unfinished HA action requires recovery")
+	}
+	if q.Action == "allocate" && (r.Pending == "" || node == 2) && len(r.LVs) != 0 {
+		return "", errors.New("unexpected HA allocation receipts")
 	}
 	switch r.Step {
 	case "owned":
@@ -747,6 +754,8 @@ func (r haRecord) replayPhase(q HARequest, node int) string {
 	}
 	source := node == q.Set.Source
 	switch r.Step + "/" + q.Action {
+	case "allocated/allocate":
+		return "allocated"
 	case "restored/restore":
 		if source {
 			return "primary-idle"
@@ -980,6 +989,11 @@ func (s *Server) applyHARequest(ctx context.Context, q HARequest, displaced *HAR
 		}
 		return r.result(), s.finishDisable(r, journal)
 	}
+	if r.retryAllocation(q) && node != 2 {
+		if err := s.haRecoveryRegistry.recoverReplicaReceipts(ctx, d.h.Data[node].Pool, &r, dir); err != nil {
+			return HAResult{}, err
+		}
+	}
 	// A sealed restore verifies the replica LVs together with the Primary
 	// before and after the copy, including under the exclusive pins.
 	if q.Action != "allocate" && proof == nil {
@@ -1143,6 +1157,16 @@ var inspectHAReplay = func(ctx context.Context, r haRecord, d haDRBD, phase stri
 var replayLocalDigest = (*Server).haLocalDigest
 
 func (s *Server) verifyHAReplay(ctx context.Context, r haRecord, d haDRBD, phase string, j preCopyJournal) error {
+	if phase == "allocated" {
+		// DRBD is not configured yet. Check the allocation receipts instead.
+		if d.node == 2 {
+			if len(r.LVs) != 0 {
+				return errors.New("unexpected witness allocation")
+			}
+			return nil
+		}
+		return s.haRecoveryRegistry.recoverReplicaReceipts(ctx, d.h.Data[d.node].Pool, &r, d.dir)
+	}
 	if r.Step == "owned" && d.node == r.Request.Set.Source {
 		ref, err := s.readHAReference(d.dir, r)
 		if err != nil {
@@ -1180,7 +1204,7 @@ func (s *Server) executeHA(ctx context.Context, r *haRecord, d haDRBD) error {
 	case "allocate":
 		if d.node != 2 {
 			registry := blockRegistry{blockDir, loadBlockState}
-			for i := range q.Set.Sizes {
+			for i := len(r.LVs); i < len(q.Set.Sizes); i++ {
 				var beforeCreate func(string) error
 				if t := r.RoundTarget; t != nil {
 					beforeCreate = func(target string) error {

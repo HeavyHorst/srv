@@ -111,7 +111,6 @@ func admitAllocation(ctx context.Context, dir, target string, virtual bool, rewr
 	if err != nil {
 		return err
 	}
-	c.hold(promised)
 	unit := c.Unit
 	// Local physical writes map chunks. Keep the common extent/chunk unit
 	// for HA cuts and virtual lvcreate/lvextend that LVM may round up.
@@ -126,6 +125,7 @@ func admitAllocation(ctx context.Context, dir, target string, virtual bool, rewr
 	if err := c.prepare(ctx, shared); err != nil {
 		return err
 	}
+	c.hold(math.MaxInt64 - c.outstanding(holds).sourceAvailable(math.MaxInt64, target, owner))
 	for _, size := range sizes {
 		if size <= 0 {
 			return errors.New("invalid allocation size")
@@ -187,7 +187,7 @@ func (r blockRegistry) checkReplicaCapacity(ctx context.Context, d haDRBD, stage
 			if err := c.prepare(ctx, true); err != nil {
 				return err
 			}
-			c.hold(math.MaxInt64 - holds.available(math.MaxInt64, pool, "", true))
+			c.hold(math.MaxInt64 - c.outstanding(holds).available(math.MaxInt64, pool, "", true))
 			if err := c.admit(ctx); err != nil {
 				return fmt.Errorf("HA round capacity on %s: %w", pool, err)
 			}
@@ -309,26 +309,12 @@ func (s *Server) updateRoundSpace(ctx context.Context, registry blockRegistry, n
 		if release {
 			delete(holds, key)
 		} else {
-			// Combine ordinary HA promises with the resolved pre-copy holds.
-			// Do not double charge targets already in the block ledger.
-			entries, err := os.ReadDir(s.haRoot())
-			if err != nil {
-				return err
+			// Reconciliation checks the other journals against holds and LVM.
+			// After handoff the existing LVs already count in the sample.
+			if !status && holds[key].Pool == "" {
+				ctx = context.WithValue(ctx, publishingPoolHold{}, key)
 			}
-			var other []int64
-			for _, e := range entries {
-				if e.Name() == q.Set.ResourceID {
-					continue
-				}
-				r, err := readHARecord(filepath.Join(s.haRoot(), e.Name()))
-				if err != nil {
-					return err
-				}
-				if _, ok := holds[haSpaceKey(r.Request.Set)]; !ok && r.Step != "retired" && r.Step != "purged" {
-					other = append(other, r.Request.Set.Sizes...)
-				}
-			}
-			h, err := holds.plan(ctx, registry.dir, p, claims, s.config.HA.Data[node].Pool, q, source, other)
+			h, err := holds.plan(ctx, registry.dir, p, claims, s.config.HA.Data[node].Pool, q, source)
 			if err != nil {
 				return err
 			}
@@ -391,7 +377,7 @@ func (registry blockRegistry) settleReplica(ctx context.Context, set HASet, lvs 
 // Rebuild the budget under the registry lock before each round. Planning
 // charges replicas explicitly; snapshot creation must retain the owner's
 // outstanding thin replica promise instead.
-func haPoolBudget(ctx context.Context, dir string, available func(int64, string) int64) (charge func(string, int64, bool) (int64, error), finish func() error) {
+func haPoolBudget(ctx context.Context, dir string, holds haPoolHolds, owner string, source bool) (charge func(string, int64, bool) (int64, error), finish func() error) {
 	remaining := make(map[string]poolCheck)
 	charge = func(target string, size int64, snapshot bool) (int64, error) {
 		cap, ok := remaining[target]
@@ -404,9 +390,14 @@ func haPoolBudget(ctx context.Context, dir string, available func(int64, string)
 			if err != nil {
 				return 0, err
 			}
-			cap.hold(math.MaxInt64 - available(math.MaxInt64, target))
 			if err := cap.prepare(ctx, true); err != nil {
 				return 0, err
+			}
+			pending := cap.outstanding(holds)
+			if source {
+				cap.hold(math.MaxInt64 - pending.sourceAvailable(math.MaxInt64, target, owner))
+			} else {
+				cap.hold(math.MaxInt64 - pending.available(math.MaxInt64, target, owner, true))
 			}
 		}
 		n, err := haReplicaSize(size, cap.Unit)
@@ -448,21 +439,14 @@ func (claims blockClaims) haSnapshotOrigin(p blockPolicy, req BlockRequest) (blo
 	return c, nil
 }
 
-func (holds haPoolHolds) plan(ctx context.Context, dir string, p blockPolicy, claims blockClaims, pool string, q HARequest, source bool, other []int64) (haPoolHold, error) {
+func (holds haPoolHolds) plan(ctx context.Context, dir string, p blockPolicy, claims blockClaims, pool string, q HARequest, source bool) (haPoolHold, error) {
 	target, err := p.target(BlockVolume{Storage: pool})
 	h := haPoolHold{Pool: target, Sources: make(map[string]int64)}
 	if err != nil {
 		return h, err
 	}
 	owner := haSpaceKey(q.Set)
-	charge, finish := haPoolBudget(ctx, dir, func(free int64, target string) int64 {
-		return holds.available(free, target, owner, true)
-	})
-	for _, size := range other {
-		if _, err := charge(target, size, false); err != nil {
-			return h, err
-		}
-	}
+	charge, finish := haPoolBudget(ctx, dir, holds, owner, false)
 	for _, size := range q.Set.Sizes {
 		n, err := charge(target, size, false)
 		if err != nil {

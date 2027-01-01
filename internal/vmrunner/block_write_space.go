@@ -58,12 +58,14 @@ func (w *thinWrite) begin(ctx context.Context, dir string, c blockClaim) error {
 	if err := admitAllocation(ctx, dir, c.Target, false, &c, c.Block.SizeBytes); err != nil {
 		return err
 	}
-	if _, err := thinWrites(dir, c.Target, true, nil); err != nil {
+	// Include the proposed rewrite in the conflict check before publication.
+	key := c.rewriteKey()
+	if _, err := thinWrites(dir, c.Target, true, map[string]int64{key: c.Block.SizeBytes}); err != nil {
 		return err
 	}
 	// Readers don't take the registry lock. Keep the name out of their
 	// scan until LOCK_EX prevents them from acquiring LOCK_SH.
-	f, err := os.CreateTemp(dir, fmt.Sprintf(".thin-write-%s-%d-%s-", receiptKey(c.Target), c.Block.SizeBytes, c.rewriteKey()))
+	f, err := os.CreateTemp(dir, fmt.Sprintf(".thin-write-%s-%d-%s-", receiptKey(c.Target), c.Block.SizeBytes, key))
 	if err != nil {
 		return err
 	}
@@ -91,6 +93,9 @@ func thinWrites(dir, target string, reap bool, rewrites map[string]int64) ([]int
 		return nil, err
 	}
 	prefix := "thin-write-" + receiptKey(target) + "-"
+	if rewrites == nil {
+		rewrites = make(map[string]int64)
+	}
 	var sizes []int64
 	for _, e := range entries {
 		suffix, ok := strings.CutPrefix(e.Name(), prefix)
@@ -121,9 +126,12 @@ func thinWrites(dir, target string, reap bool, rewrites map[string]int64) ([]int
 		raw, rest, ok := strings.Cut(suffix, "-")
 		n, err := strconv.ParseInt(raw, 10, 64)
 		if !ok || err != nil || n <= 0 {
-			return nil, errors.New("invalid thin write reservation")
+			return nil, fmt.Errorf("%w: invalid thin write reservation on %s", errPoolReview, target)
 		}
-		if key, _, ok := strings.Cut(rest, "-"); ok && len(key) == 64 && rewrites != nil {
+		if key, _, ok := strings.Cut(rest, "-"); ok && len(key) == 64 {
+			if old, found := rewrites[key]; found && old != n {
+				return nil, fmt.Errorf("%w: conflicting thin write reservations on %s (%d and %d bytes)", errPoolReview, target, old, n)
+			}
 			rewrites[key] = n
 		}
 		sizes = append(sizes, n)
@@ -132,6 +140,26 @@ func thinWrites(dir, target string, reap bool, rewrites map[string]int64) ([]int
 }
 
 func poolCapacity(ctx context.Context, dir, target string) (int64, int64, error) {
+	holds, err := readPoolHolds(dir)
+	if err != nil {
+		s, err := samplePool(ctx, target, nil)
+		return 0, s.Unit, err
+	}
 	c, err := checkPoolSpace(ctx, dir, target, nil)
-	return c.Free, c.Unit, err
+	if err == nil && ctx.Value(poolServerKey{}) != nil {
+		if err := c.prepare(ctx, true); err != nil {
+			return 0, c.Unit, nil
+		}
+	}
+	if errors.Is(err, errPoolReview) {
+		// HA status still needs geometry, but cannot advertise free bytes.
+		s, err := samplePool(ctx, target, nil)
+		return 0, s.Unit, err
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	inv := HAInventory{FreeBytes: c.Free, AllocationUnit: c.Unit}
+	inv.subtractHolds(c.outstanding(holds), target, true)
+	return inv.FreeBytes, inv.AllocationUnit, nil
 }

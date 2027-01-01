@@ -26,6 +26,7 @@ thaw /dev/vdb"
         echo KILLED
         exit 0 ;;
     write-probe)
+        if [ "${3:-}" = trace ]; then echo "WRITING $($bb cat /proc/sys/kernel/random/boot_id)"; fi
         $bb dd if=/dev/urandom of="/$2/write-probe" bs=4096 count=1 conv=fsync 2>/dev/null
         echo "WRITTEN $($bb cat /proc/sys/kernel/random/boot_id)"
         exit 0 ;;
@@ -145,6 +146,9 @@ EOF
         $bb nc -ll -p 7007 -e /bin/busybox sh /boot write-probe db &
         $bb nc -ll -p 7008 -e /bin/busybox sh /boot stream-write &
         $bb nc -ll -p 7009 -e /bin/busybox sh /boot stream-read &
+        if [ -x /sqlite3 ]; then
+            $bb nc -ll -p 7013 -e /bin/busybox sh /boot write-probe db trace &
+        fi
     fi
 fi
 echo "srv-boot: {\"nonce\":\"$nonce\"}"

@@ -158,12 +158,7 @@ func (s *Server) handleHAInventory(w http.ResponseWriter, r *http.Request) {
 	}
 	inv, err := ReadHAInventory(r.Context())
 	if err == nil {
-		inv.FreeBytes, inv.AllocationUnit, err = poolCapacity(r.Context(), blockDir, target)
-	}
-	if err == nil {
-		var holds haPoolHolds
-		holds, err = readPoolHolds(blockDir)
-		inv.subtractHolds(holds, target, true)
+		inv.FreeBytes, inv.AllocationUnit, err = poolCapacity(withPoolPolicy(r.Context(), p), blockDir, target)
 	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err)

@@ -375,6 +375,9 @@ func checkHACapacity(ctx context.Context, root string, set HASet, disks []haCapt
 	if err != nil || strings.ReplaceAll(space.VG.UUID, "-", "") != disks[0].receipt.VG {
 		return errors.Join(err, errors.New("HA capture VG changed or unavailable"))
 	}
+	if space.Thin != nil {
+		space.inventory = volumes
+	}
 	if err := space.prepare(ctx, false); err != nil {
 		return err
 	}

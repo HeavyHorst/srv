@@ -51,7 +51,7 @@ def run(base, guest, args, archive, *, bench=None):
             if epoch == 1:
                 # The pre-copy fixture uses a larger Thin pool and still
                 # needs VG space for the detached Thick disk and its COW.
-                pv_mib = 1280 if precopy else 1024
+                pv_mib = 1664 if precopy else 1024
                 data_mib = 4096
                 if bench:
                     pv_mib = 1024 + 5 * (80 + bench['db_mib'])
@@ -224,7 +224,7 @@ def run(base, guest, args, archive, *, bench=None):
             # Compare persistent state across retries, not sampling times or live DRBD counters.
             return {k: v for k, v in status.items() if k != 'health'}
 
-        def placement(owners, *, volume_count=2):
+        def placement(owners):
             report = query('a', 'ha status')
             require(not report['blockers'] and not report.get('warnings'), report)
             for host in ('a', 'b'):
@@ -236,7 +236,8 @@ def run(base, guest, args, archive, *, bench=None):
                 for resource in node['resources']:
                     volumes = resource['volumes']
                     disk = 'Diskless' if node['host'] == 'witness' else 'UpToDate'
-                    require({v['number'] for v in volumes} == set(range(volume_count)) and
+                    count = 4 if precopy and resource['name'] == 'srv-' + resources.get('alpha', '') else 2
+                    require({v['number'] for v in volumes} == set(range(count)) and
                             all(v['quorum'] == 'yes' and v['disk'] == disk for v in volumes), node)
 
         def backup_id(output):
@@ -275,14 +276,16 @@ def run(base, guest, args, archive, *, bench=None):
                 nodes[host].until('DONE ' + command)
             require(digests[:2] == digests[2:], (name, digests))
 
+        def check_detached_hashes(host, cmd, expected):
+            nodes[host].advance(cmd)
+            actual = read_disk_hashes(nodes[host], cmd, expected)
+            require(actual == expected, (host, cmd, actual, expected))
+
         def check_detached(host, name, expected):
             volumes = query(host, 'volume list ' + name)
             require(len(volumes) == 3 and {v['id']: (v['size_bytes'], v['attached']) for v in volumes} ==
                     {'db': (16 << 20, True), 'archive': (32 << 20, False), 'scratch': (24 << 20, False)}, volumes)
-            cmd = 'ha-detached ' + name
-            nodes[host].advance(cmd)
-            actual = read_disk_hashes(nodes[host], cmd, expected)
-            require(actual == expected, (host, name, actual, expected))
+            check_detached_hashes(host, 'ha-detached ' + name, expected)
 
         def check_return(host, name, stale=None, *, probes=None, detached=None):
             status = query(host, 'ha status ' + name)
@@ -562,18 +565,36 @@ def run(base, guest, args, archive, *, bench=None):
                     require(query(target, cmd) == isolated, isolated)
                     resource = 'srv-' + resources[vm]
                     # Leave time for the service restart, drain and link interruption.
-                    rate = '128K' if live_exit == 'syncing' or fault == 'owner-loss' else '512K'
+                    rate = '512K' if live_exit == 'isolated' else '128K'
                     action(source, f'ha-live-ready {resource} {hosts.index(target)} {rate}')
                     live_cmd = cmd
                     cmd += ' --connect'
                 if running and live_exit != 'isolated':
+                    pressure = not live_exit and not fault
+                    if pressure:
+                        # The returning host must refuse a new data link, even
+                        # though the owner and witness can authorize the boot.
+                        action(source, 'ha-pressure vg')
+                        error = ssh(target, cmd, fail=True)
+                        require(f'rejoin-link on node {hosts.index(source)}' in error, error)
+                        action(source, f'ha-data-isolated {resource} {hosts.index(target)}')
+                        confirmed = progress(progress(confirmed))
+                        action(source, 'ha-relieve')
                     checkpoint = query(target, cmd)
                     require(checkpoint['phase'] in phases and
                             checkpoint == dict(isolated, phase=checkpoint['phase'], step='connecting'), checkpoint)
                     action(source, f'ha-syncing {resource} SyncTarget')
                     action(target, f'ha-syncing {resource} SyncSource')
+                    if pressure:
+                        # A new allocation fence must not stop existing DRBD I/O.
+                        action(source, 'ha-pressure vg')
+                        confirmed = progress(progress(confirmed))
+                        require(query(target, cmd) == checkpoint, checkpoint)
                     live_status(target, request, 'connecting', 'SyncSource')
                     live_status(source, request, 'isolated', 'SyncTarget')
+                    if pressure:
+                        action(source, 'ha-relieve')
+                        print('PASS HA resync pressure', target, source, flush=True)
                     refused_live(target, 'does not grant local ownership')
                     require(query(target, operation) == checkpoint, checkpoint)
                     confirmed = progress(confirmed)
@@ -787,6 +808,15 @@ def run(base, guest, args, archive, *, bench=None):
             stale = ssh(target, f'ha switch alpha --to {source} --generation {generation} --request-id {uuid4()}',
                         fail=True)
             require('generation' in stale or 'HA binding' in stale, stale)
+            if live_rejoin and not live_exit:
+                for node in (target, source):
+                    action(node, 'ha-pressure vg')
+                    error = ssh(target, f'ha switch alpha --to {source} --generation {generation + 1} '
+                                        f'--request-id {uuid4()}', fail=True)
+                    reason = 'vg needs' if node == target else f'switch-preflight node {hosts.index(source)}'
+                    require(reason in error, error)
+                    owned(target, 'alpha', generation + 1)
+                    action(node, 'ha-relieve')
             change(target, 'alpha', f'switch alpha --to {source} --generation {generation + 1}', generation + 2)
             owned(source, 'alpha', generation + 2)
             fenced(target, 'alpha')
@@ -1223,6 +1253,8 @@ def run(base, guest, args, archive, *, bench=None):
                 print('HA-PRECOPY', current + 1, stats, flush=True)
                 sectors = [str(stats[key]['verified_bytes'] // 512) for key in (root, 'archive', 'db', 'scratch')]
                 action('a', ' '.join(['ha-disks-verify', result['resource_id'], *sectors]))
+                if not current:
+                    action('a', 'ha-inventory-lost-hold ' + result['resource_id'])
                 require(query('a', cmd) == result, result)
                 # Neither a fresh ID at the old round nor a reused ID at the
                 # next round may start another copy.
@@ -1271,6 +1303,65 @@ def run(base, guest, args, archive, *, bench=None):
                     require('no rows' in ssh('b', 'ha operation ' + job, fail=True), job)
                 abort_automatic(job, 0, vm['firecracker_pid'])
                 print('PASS automatic enable interruption', cut, flush=True)
+
+        def pressure_round(host, generation, *, enable, during=False):
+            vm = inspect(host, 'alpha', 'ready')
+            cmd = 'ha enable alpha --to b' if enable else f'ha disable alpha --pool local --generation {generation}'
+            receipt = reserve_precopy(cmd, host=host, generation=generation)
+            job = receipt['operation_id']
+            current = 0
+            if enable and not during:
+                # First place all four disks, then lose space between rounds.
+                send(host, f'--json ha sync {job} --round 0 --request-id {uuid4()}')
+                prepared = json.loads(admin_result(False, timeout=620))
+                current = prepared['round']
+                require(current == 1 and prepared['step'] == 'prepared', prepared)
+            before = stream_marker(host, 'before')
+            attempt = str(uuid4())
+            sync = f'ha sync {job} --round {current} --request-id {attempt}'
+            if during:
+                # Enable rechecks both hosts after the runner verifies the copy.
+                # Return monitors the local snapshots until the final probe.
+                pressed = host
+                send(host, sync)
+                resource = receipt['resource_id']
+                action(host, f'ha-pause-enable {resource}' if enable else f'ha-pause-disable {resource} {job}')
+                try:
+                    before = stream_marker(host, 'before', before)
+                finally:
+                    action(host, 'ha-resume-copy')
+                error = admin_result(True, timeout=620)
+                reason = 'HA round check node 0' if enable else 'HA snapshot set or cleanup not confirmed'
+                action(host, ('ha-verified-copy ' if enable else 'ha-dirty-return ') + attempt)
+            else:
+                pressed = 'b' if host == 'a' else 'a'
+                action(pressed, 'ha-pressure thin')
+                error = ssh(host, sync, fail=True)
+                reason = 'HA round check node 1' if enable else 'HA peer replication capacity unconfirmed'
+            require(reason in error, error)
+            failed = query(host, 'ha operation ' + job)
+            child = query(host, 'ha operation ' + attempt)
+            for op in (failed, child):
+                require(op['phase'] == 'recovery_required' and op['round'] == current and
+                        op['step'] == ('copying' if enable and not during else 'dirty') and
+                        (current or not op.get('digest')), op)
+            ssh(host, sync, fail=True)
+            require(query(host, 'ha operation ' + job) == failed and query(host, 'ha operation ' + attempt) == child, child)
+            changed = stream_marker(host, 'before', before)
+            abort = f'ha abort {job} --round {current} --request-id {uuid4()}'
+            aborted = query(host, abort)
+            require(aborted['phase'] == 'aborted' and query(host, abort) == aborted, aborted)
+            require(query(host, 'ha operation ' + attempt) == dict(child, phase='aborted', step='aborted'), child)
+            action(pressed, 'ha-relieve')
+            require(inspect(host, 'alpha', 'ready')['firecracker_pid'] == vm['firecracker_pid'], vm)
+            require(stream_marker(host, 'after') == changed, job)
+            if enable:
+                for data_host in ('a', 'b'):
+                    action(data_host, 'ha-round-clean')
+            else:
+                action(host, 'ha-return-clean ' + job)
+                owned(host, 'alpha', generation)
+            print('PASS HA pressure', cmd, host, pressed, 'during' if during else 'before', flush=True)
 
         def scheduled_enable():
             pid = inspect('a', 'alpha', 'ready')['firecracker_pid']
@@ -1412,7 +1503,7 @@ def run(base, guest, args, archive, *, bench=None):
                 require(inspect('a', 'alpha', 'ready')['firecracker_pid'] == pid, job)
             return refusal
 
-        def handover(host, generation, *, enable):
+        def handover(host, generation, *, enable, detached=None):
             ssh(host, 'start alpha')
             proof(host, 'alpha')
             vm = inspect(host, 'alpha', 'ready')
@@ -1449,7 +1540,6 @@ def run(base, guest, args, archive, *, bench=None):
             commit_id = uuid4() if enable else uuid5(NAMESPACE_OID, 'ha-abort:' + job)
             commit = f'ha commit {job} --round 1 --request-id {commit_id}'
             action(host, f"ha-commit-{cmd.split()[1]} {receipt['resource_id']}")
-            detached = None
             if enable:
                 # The runner sealed the final copy before SQLite lost its receipt.
                 action(host, 'ha-lose-progress -1')
@@ -1538,7 +1628,7 @@ def run(base, guest, args, archive, *, bench=None):
             if enable:
                 resources['alpha'] = op['resource_id']
                 owned(host, 'alpha', generation)
-                placement({'alpha': host}, volume_count=4)
+                placement({'alpha': host})
             else:
                 require(query(host, 'ha status alpha')['phase'] == 'unbound', op)
                 action(host, 'disable-policy')
@@ -1552,13 +1642,27 @@ def run(base, guest, args, archive, *, bench=None):
             resources.pop('alpha')
             placement({} if enable else {'beta': 'b'})
             print('PASS ha handover', host, op['action'], job, flush=True)
+            return detached
 
-        def reverse_pilot(host, generation, previous=None):
+        def reverse_pilot(host, generation, detached, previous=None):
             node = nodes[host]
             vm = inspect(host, 'alpha', 'ready')
             action(host, 'ha-live-before ' + vm['guest_ip'].split('/')[0])
             if previous:
                 require(stream_marker(host, 'after') == previous, 'switch lost acknowledged writes')
+            pressure_round(host, generation, enable=False)
+            pressure_round(host, generation, enable=False, during=True)
+            # A dirty candidate is abort-only. A new job must copy and verify
+            # every disk again on this same owner after relief.
+            retry = reserve_precopy(f'ha disable alpha --pool local --generation {generation}',
+                                    host=host, generation=generation)['operation_id']
+            sync = f'ha sync {retry} --round 0 --request-id {uuid4()}'
+            prepared = query(host, sync)
+            require(prepared['step'] == 'prepared' and prepared['round'] == 1 and
+                    query(host, sync) == prepared, prepared)
+            check_detached_hashes(host, 'ha-return-hashes ' + retry, detached)
+            require(query(host, f'ha abort {retry} --round 1 --request-id {uuid4()}')['phase'] == 'aborted', retry)
+            action(host, 'ha-return-clean ' + retry)
             probes = stream_marker(host, 'before', previous)
             # No registration or handoff: only the external controller knows
             # these private files. A fresh copier cannot inherit a ready set.
@@ -1566,7 +1670,7 @@ def run(base, guest, args, archive, *, bench=None):
                 job = str(uuid4())
                 node.advance('ha-reserve ' + job)
                 ids = node.until('HA-RESERVED ').split()[1]
-                require(re.fullmatch(r'(\d+:\d+,){3}', ids), ids)
+                require(re.fullmatch(r'(\d+:\d+,){5}', ids), ids)
                 node.until('DONE ha-reserve ' + job)
                 initial_bytes = None
                 for number, mode in enumerate(rounds, 1):
@@ -1588,19 +1692,20 @@ def run(base, guest, args, archive, *, bench=None):
                         require(stream_marker(host, 'after') == probes, 'copier death lost acknowledged writes')
                     else:
                         _, written, size, _ = result.split()
-                        require(0 < int(written) <= int(size) == 96 << 20, result)
+                        require(0 < int(written) <= int(size) == 152 << 20, result)
                         if number == 1:
                             initial_bytes = int(written)
                         else:
                             require(int(written) < initial_bytes, (initial_bytes, result))
                         actual = read_ledgers(host, job, probes, candidate=True)
                         require(actual == [ledger_digest('alpha')] * 2, actual)
+                        check_detached_hashes(host, 'ha-candidate-hashes ' + job, detached)
                     if mode == 'final':
                         print(f'HA-PRECOPY {host} stop-to-verified={time.monotonic()-stopping:.3f}s', flush=True)
                     else:
                         probes = stream_marker(host, 'before', probes)
-                directory, root, db, _ = ids.split(',')
-                action(host, f'ha-precopy-refuse {job} {directory},{db},{root},')
+                directory, root, archive_id, db, scratch, _ = ids.split(',')
+                action(host, f'ha-precopy-refuse {job} {directory},{db},{archive_id},{root},{scratch},')
                 for _ in range(2):
                     action(host, f'ha-precopy-clean {job} {ids}')
             return probes
@@ -1617,6 +1722,8 @@ def run(base, guest, args, archive, *, bench=None):
                 if fault in hosts:
                     link = f'srv-{resources["alpha"]} {hosts.index(fault)}'
                     action(host, 'ha-live-disconnect ' + link)
+                elif fault == 'quorum':
+                    action(host, f'ha-stream-quorum {resources["alpha"]} {ledgers["alpha"][-1]}')
                 else:
                     action(host, f'ha-stream-{fault} ' + resources['alpha'])
                 if fault not in ('exhaust', 'quorum'):
@@ -2496,11 +2603,11 @@ def run(base, guest, args, archive, *, bench=None):
             proof(host, name)
             if precopy and name == 'alpha':
                 interrupted_enable()
+                pressure_round('a', 1, enable=True, during=True)
+                pressure_round('a', 1, enable=True)
                 scheduled_enable()
                 precopy_control(enable=True, end='stop')
-                handover('a', 1, enable=True)
-                ssh(host, 'volume delete alpha scratch --confirm')
-                ssh(host, 'volume delete alpha archive --confirm')
+                detached = handover('a', 1, enable=True)
                 # Bind the same trusted hook on both hosts before the next
                 # enable. Changing the policy after the switch is forbidden.
                 for data_host in ('a', 'b'):
@@ -2513,7 +2620,7 @@ def run(base, guest, args, archive, *, bench=None):
                 require(blocked['blockers'] == [peer + ':insufficient_space'], blocked)
                 action(peer, 'ha-free-pool')
             plan = query(host, f'ha plan {name} --to {peer}')
-            require(not plan['blockers'] and len(plan['volumes']) == 2, plan)
+            require(not plan['blockers'] and len(plan['volumes']) == (4 if precopy and name == 'alpha' else 2), plan)
             if name == 'alpha':
                 action(host, 'ha-snapshot')
             change(host, name, f'enable {name} --to {peer}', 1)
@@ -2527,15 +2634,15 @@ def run(base, guest, args, archive, *, bench=None):
             precopy_control(enable=False, end='kill')
             precopy_control(enable=False, end='stop')
             peer_refusal = precopy_control(enable=False)
-            probes = reverse_pilot('a', 1)
+            probes = reverse_pilot('a', 1, detached)
             change('a', 'alpha', 'switch alpha --to b --generation 1', 2)
             owned('b', 'alpha', 2)
             fenced('a', 'alpha')
             placement({'alpha': 'b', 'beta': 'b'})
             ssh('b', 'start alpha')
             proof('b', 'alpha')
-            reverse_pilot('b', 2, probes)
-            handover('b', 2, enable=False)
+            reverse_pilot('b', 2, detached, probes)
+            handover('b', 2, enable=False, detached=detached)
             print('PASS ha-cluster reverse precopy', flush=True)
             return
         first = backup('a')

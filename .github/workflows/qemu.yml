@@ -60,7 +60,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        suite: [backup, lifecycle, orb-cold, cluster, drbd-vm, ha-cluster]
+        suite: [capacity, backup, lifecycle, orb-cold, cluster, drbd-vm, ha-cluster]
         include:
           - suite: ha-restore
             live: 0
@@ -79,6 +79,10 @@ jobs:
         shell: bash
         run: |
           kernel=$(readlink -e /vmlinuz)
+          if [[ '${{ matrix.suite }}' == capacity ]]; then
+            exec python3 -Bu test/qemu/run.py capacity --kernel "$kernel" \
+              --modules "/lib/modules/${kernel##*/vmlinuz-}" --busybox /bin/busybox --logs logs
+          fi
           fc=/opt/srv-ci/$(cat contrib/firecracker/revision)-x86_64
           (cd "$fc" && sha256sum -c SHA256SUMS)
           if [[ '${{ matrix.suite }}' == ha-* ]]; then

@@ -29,6 +29,36 @@ func (s *Store) ScheduledHARounds(ctx context.Context, host string) ([]HAOperati
 	return jobs, rows.Err()
 }
 
+// SaveHAStandbyAllocation also checks the live network claim. Only an exact
+// replay confirmed by the runner can move an interrupted standby to running.
+func (s *Store) SaveHAStandbyAllocation(ctx context.Context, op HAOperation, i HAStandbyIdentity, data string) error {
+	if op.Action != "precopy-enable" || op.Step != "preparing" || op.Round != 0 || op.Generation != 1 ||
+		(op.Phase != "running" && !(op.Phase == "recovery_required" && data != "" && data == op.RoundData)) ||
+		(data != "" && !json.Valid([]byte(data))) || !i.valid() {
+		return errors.New("invalid HA standby allocation")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := currentHAPreCopy(ctx, tx, op); err != nil {
+		return err
+	}
+	if err := i.check(ctx, tx, op.ID); err != nil {
+		return err
+	}
+	identity, err := json.Marshal(haPreCopyIdentity{Version: 1, Standby: &i})
+	if err != nil {
+		return err
+	}
+	var id string
+	if err := tx.QueryRowContext(ctx, `UPDATE ha_operations SET phase='running',round_data=? WHERE id=? AND precopy_identity=? RETURNING id`, data, op.ID, string(identity)).Scan(&id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // BeginHARound grants exactly one writer the current source round. Replays
 // must read the sync receipt instead of starting another copy.
 func (s *Store) BeginHARound(ctx context.Context, op HAOperation, id, actor string, round int64) (HAOperation, error) {
@@ -73,11 +103,19 @@ func (s *Store) beginHACopyStep(ctx context.Context, op, receipt HAOperation, st
 // SaveHARound journals placement before writes and confirms only a dirty
 // round. Losing the source start may prevent progress, never fencing.
 func (s *Store) SaveHARound(ctx context.Context, op HAOperation, id, step, data string) (HAOperation, error) {
-	if !op.isHAPreCopy() || op.Phase != "running" || (op.Step != "copying" && op.Step != "dirty") || !validHAID(id) {
+	resume := step == "resume-allocation"
+	if !op.isHAPreCopy() || (!resume && op.Phase != "running") || (op.Step != "copying" && op.Step != "dirty") || !validHAID(id) {
 		return op, errors.New("no active HA pre-copy round")
 	}
 	next := op
 	switch {
+	case resume:
+		var state struct{ AllocationID string }
+		if op.Action != "precopy-enable" || op.Phase != "recovery_required" || op.Step != "copying" || op.Round != 0 ||
+			json.Unmarshal([]byte(op.RoundData), &state) != nil || state.AllocationID != id {
+			return op, errors.New("no interrupted HA pre-copy allocation")
+		}
+		next.Phase = "running"
 	case step == "recovery_required":
 		next.Phase = step
 	case step == "copying" && op.Step == "copying":
@@ -107,8 +145,8 @@ func (s *Store) SaveHARound(ctx context.Context, op HAOperation, id, step, data 
 	}
 	var bound string
 	err = tx.QueryRowContext(ctx, `UPDATE ha_operations SET phase=?,step=?,round=?,round_data=?
-		WHERE id=? AND previous_id=? AND action='precopy-sync' AND phase='running' AND step=? AND round=? AND round_data=?
-		RETURNING id`, phase, next.Step, next.Round, next.RoundData, id, op.ID, op.Step, op.Round, op.RoundData).Scan(&bound)
+		WHERE id=? AND previous_id=? AND action='precopy-sync' AND phase=? AND step=? AND round=? AND round_data=?
+		RETURNING id`, phase, next.Step, next.Round, next.RoundData, id, op.ID, op.Phase, op.Step, op.Round, op.RoundData).Scan(&bound)
 	if err != nil {
 		return op, fmt.Errorf("save HA pre-copy sync receipt: %w", err)
 	}

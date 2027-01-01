@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -57,7 +58,7 @@ func TestHACoordination(t *testing.T) {
 	storage.SnapshotSubvolume = func(_ context.Context, src, dst string, _ bool) error {
 		return os.CopyFS(dst, os.DirFS(src))
 	}
-	for _, fail := range []string{"", "old-peer", "old-local", "old-pool-peer", "old-pool-local", "reject-placement", "reject-placement-legacy", "lost-placement", "configure", "link", "link-last", "ready", "ready-last", "bootstrap", "copy", "standby", "collision", "precopy", "precopy-ssh", "precopy-stop", "precopy-rollback", "precopy-legacy", "restore", "disable-cancel"} {
+	for _, fail := range []string{"", "old-peer", "old-local", "old-pool-peer", "old-pool-local", "reject-placement", "reject-placement-legacy", "lost-placement", "allocate-peer", "allocate-local", "allocate-last", "allocate-reboot", "configure", "link", "link-last", "ready", "ready-last", "bootstrap", "copy", "standby", "collision", "precopy", "precopy-ssh", "precopy-stop", "precopy-rollback", "precopy-legacy", "restore", "disable-cancel"} {
 		t.Run("failure-"+fail, func(t *testing.T) {
 			ctx := t.Context()
 			h := &config.HA{Data: [2]config.HANode{{Name: "a", NodeID: "id-a"}, {Name: "b", NodeID: "id-b"}}, Witness: config.HANode{Name: "w"}}
@@ -80,6 +81,9 @@ func TestHACoordination(t *testing.T) {
 			var applies atomic.Int32
 			var upgraded atomic.Bool
 			var lostReserve, lostAbort atomic.Bool
+			lostNode, allocationTest := map[string]int{"allocate-peer": 0, "allocate-local": 1, "allocate-last": 2, "allocate-reboot": 0}[fail]
+			var allocations [3]atomic.Pointer[vmrunner.HARequest]
+			var reservations, configurations atomic.Int32
 			var peerAbort atomic.Pointer[string]
 			var backupBlocked atomic.Bool
 			var rejectRestore atomic.Pointer[string]
@@ -159,6 +163,26 @@ func TestHACoordination(t *testing.T) {
 						t.Error("private disk state leaked")
 					}
 					applies.Add(1)
+					if allocationTest {
+						switch q.Action {
+						case "reserve":
+							reservations.Add(1)
+						case "allocate":
+							if prior := allocations[node].Swap(&q); prior != nil {
+								if !reflect.DeepEqual(*prior, q) {
+									t.Error("allocation changed on retry")
+								}
+								if fail == "allocate-reboot" {
+									_ = json.NewEncoder(w).Encode(vmrunner.HAResult{Set: q.Set, Step: "allocated", BootID: "other-boot"})
+									return
+								}
+							} else if node == lostNode {
+								panic(http.ErrAbortHandler)
+							}
+						case "configure":
+							configurations.Add(1)
+						}
+					}
 					if q.PreCopy != nil {
 						step := map[string]string{"precopy-check": "checked", "precopy-reserve": "reserved", "precopy-abort": "aborted", "precopy-abort-check": "abort-checked"}[q.Action]
 						if node == 0 && !upgraded.Load() {
@@ -583,6 +607,46 @@ func TestHACoordination(t *testing.T) {
 			}
 			args := strings.Fields("ha enable db --to a --request-id " + id)
 			op, err := a.changeHA(ctx, "ops", args)
+			if allocationTest {
+				current, readErr := a.store.HAForName(ctx, inst.Name)
+				if err == nil || readErr != nil || current.Step != "reserved" || current.Phase != "recovery_required" || allocations[lostNode].Load() == nil || configurations.Load() != 0 {
+					t.Fatal("missing allocation interruption", current, err, readErr)
+				}
+				standby, readErr := apps[0].store.HAForName(ctx, inst.Name)
+				if readErr != nil || lostNode == 0 && (standby.Step != "reserved" || standby.Phase != "recovery_required") || lostNode != 0 && standby.Step != "allocated" {
+					t.Fatal("unexpected standby allocation receipt", standby, readErr)
+				}
+				if fail == "allocate-last" {
+					if err := apps[0].store.InterruptHA(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var changed haBinding
+				if err := json.Unmarshal([]byte(current.Payload), &changed); err != nil {
+					t.Fatal(err)
+				}
+				changed.Request.Action = "allocate"
+				changed.Request.Set.Nodes[2].Port--
+				before := applies.Load()
+				if _, err := a.callHA(ctx, 0, changed); err == nil || applies.Load() != before {
+					t.Fatal("standby accepted changed witness placement", err)
+				}
+				replay, err := a.changeHA(ctx, "ops", args)
+				peer, readErr := apps[0].store.HAForName(ctx, inst.Name)
+				if readErr != nil || reservations.Load() != 3 {
+					t.Fatal("repeated reservation", readErr, reservations.Load())
+				}
+				if fail == "allocate-reboot" {
+					if err == nil || peer.Phase != "recovery_required" || configurations.Load() != 0 {
+						t.Fatal("accepted changed allocation boot", peer, err)
+					}
+					return
+				}
+				if err != nil || replay.Step != "owned" || peer.Step != "standby" || configurations.Load() != 3 || boots.Load() != 1 {
+					t.Fatal("allocation recovery", replay, peer, err)
+				}
+				return
+			}
 			if fail == "reject-placement-legacy" {
 				current, readErr := a.store.HAForName(ctx, inst.Name)
 				if err == nil || readErr != nil || current.Phase != "recovery_required" || effects.Load() != 1 {

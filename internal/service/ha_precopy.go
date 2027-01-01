@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -117,8 +118,9 @@ func (a *App) cmdHAPreCopy(ctx context.Context, actor string, req commandRequest
 		return commandFailure(1, errPreCopyBusy)
 	}
 	defer unlock()
-	if verb == "abort" || verb == "commit" {
-		// Cancellation can leave a newer placement or a dirty candidate.
+	if op.ID != "" {
+		// A sync can leave a newer allocation checkpoint or dirty candidate
+		// between the initial lookup and acquisition of the instance lock.
 		current, e := a.store.HAOperation(ctx, op.ID)
 		if e != nil || current.HAEnableRequest != op.HAEnableRequest || current.ResourceID != op.ResourceID || current.Payload != op.Payload || current.Action != op.Action {
 			return commandFailure(1, errors.New("HA pre-copy binding changed"))
@@ -489,7 +491,7 @@ func (a *App) peerPreCopy(ctx context.Context, b haBinding, actor string, identi
 		return a.adoptHAStandby(ctx, b, op, old)
 	}
 	if lookup == nil {
-		op.Phase, op.Step = old.Phase, old.Step
+		op.Phase, op.Step, op.RoundData = old.Phase, old.Step, old.RoundData
 		if op != old {
 			// After rollback an unrelated request can own this ID. Never
 			// release it; let the runner verify only our original teardown.
@@ -507,8 +509,14 @@ func (a *App) peerPreCopy(ctx context.Context, b haBinding, actor string, identi
 	if b.Round != nil {
 		// A restored peer may have no reservation in SQLite. Only teardown
 		// can rely on the runner's exact job and target journals alone.
-		if (lookup != nil || op.Phase != "running") && !b.teardownRound() {
+		if b.teardownRound() {
+			return b.applyRound(ctx, runner)
+		}
+		if lookup != nil || op.Step != "preparing" || op.Phase != "running" && op.Phase != "recovery_required" {
 			return res, errors.New("missing HA peer reservation")
+		}
+		if op.RoundData != "" || op.Phase == "recovery_required" || b.Round.Action == "reserve" || b.Round.Action == "reserve-status" || b.Round.Action == "allocate" {
+			return a.standbyAllocation(ctx, b, runner, op, identity)
 		}
 		return b.applyRound(ctx, runner)
 	}
@@ -549,4 +557,87 @@ func (a *App) peerPreCopy(ctx context.Context, b haBinding, actor string, identi
 		err = a.store.SetHAPreCopyPhase(ctx, op, "running")
 	}
 	return res, err
+}
+
+// Reserve binds both data placements; the placed probe adds the witness.
+// A probe alone never unfreezes a job: allocate must also pass the runner's
+// independent boot, target journal and LV receipt checks.
+func (a *App) standbyAllocation(ctx context.Context, b haBinding, runner *vmrunner.Client, op store.HAOperation, identity store.HAStandbyIdentity) (vmrunner.HAResult, error) {
+	var zero vmrunner.HAResult
+	q := b.Round
+	node := 1 - b.Request.Set.Source
+	base := q.Set
+	base.Nodes = [3]vmrunner.HAPlacement{}
+	if !reflect.DeepEqual(base, b.Request.Set) || q.Round != 0 || q.Parent != "" || q.Digest != "" || !haPreCopyID(q.ID) || q.ID == op.ID {
+		return zero, errors.New("invalid standby allocation request")
+	}
+	current, err := a.store.HAForName(ctx, op.Name)
+	if err != nil || current != op {
+		return zero, errors.New("stale HA standby allocation")
+	}
+	want := haRoundState{Set: q.Set, AllocationID: q.ID}
+	step := "reserved"
+	if q.Action == "reserve" || q.Action == "reserve-status" {
+		if op.Phase != "running" || q.Set.Nodes[2].Port != 0 {
+			return zero, errors.New("missing HA peer reservation")
+		}
+	} else {
+		var saved haRoundState
+		if json.Unmarshal([]byte(op.RoundData), &saved) != nil || saved.Boots[node] == "" {
+			return zero, errors.New("invalid standby allocation checkpoint")
+		}
+		want.Boots[node] = saved.Boots[node]
+		for _, p := range q.Set.Nodes {
+			if p.Port == 0 || len(p.Minors) != len(q.Set.Sizes) {
+				return zero, errors.New("incomplete standby placement")
+			}
+		}
+		if saved.Set.Nodes[2].Port == 0 && op.Phase == "running" && q.Action == "probe" {
+			saved.Set.Nodes[2] = q.Set.Nodes[2]
+		}
+		if !reflect.DeepEqual(saved, want) {
+			return zero, errors.New("standby allocation changed")
+		}
+		switch q.Action {
+		case "probe":
+			step = "supported"
+		case "allocate":
+			step = "allocated"
+		case "configure":
+			// Close the replay window before any configuration side effect.
+			if op.Phase != "running" {
+				return zero, errors.New("interrupted standby allocation")
+			}
+			if err := a.store.SaveHAStandbyAllocation(ctx, op, identity, ""); err != nil {
+				return zero, err
+			}
+			return b.applyRound(ctx, runner)
+		default:
+			return zero, errors.New("invalid standby allocation action")
+		}
+	}
+	r, err := b.applyRound(ctx, runner)
+	if step == "reserved" && r.Step == "reserve-rejected" {
+		return r, err // The source handles a proved refusal by tearing down.
+	}
+	if err != nil || r.Step != step || r.BootID == "" || r.Rejection != "" {
+		return zero, errors.Join(err, errors.New("unconfirmed standby allocation"))
+	}
+	if step == "reserved" {
+		want.Set.Nodes[node], want.Boots[node] = r.Set.Nodes[node], r.BootID
+	}
+	if r.BootID != want.Boots[node] || !reflect.DeepEqual(r.Set, want.Set) || step != "allocated" && !r.PoolAdmission {
+		return zero, errors.New("standby allocation receipt changed")
+	}
+	if op.Phase == "recovery_required" && q.Action == "probe" {
+		return r, nil
+	}
+	data, err := json.Marshal(want)
+	if err != nil {
+		return zero, err
+	}
+	if step == "reserved" && op.RoundData != "" && op.RoundData != string(data) {
+		return zero, errors.New("standby reservation changed")
+	}
+	return r, a.store.SaveHAStandbyAllocation(ctx, op, identity, string(data))
 }

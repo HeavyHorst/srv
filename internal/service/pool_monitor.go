@@ -89,6 +89,9 @@ func (m *poolMonitor) update(r vmrunner.PoolReport, err error, now time.Time) {
 			if o.Error != "" {
 				p := old.unavailable("measurement unavailable")
 				p.Aliases, p.Resource = names, resource
+				if strings.HasPrefix(o.Error, vmrunner.PoolReviewRequired) {
+					p.Level, p.Reason = 4, vmrunner.PoolReviewRequired
+				}
 				if unsafe != "" {
 					p.Level, p.Reason = 4, unsafe
 				}

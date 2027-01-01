@@ -24,6 +24,7 @@ import (
 type haRoundState struct {
 	Set                vmrunner.HASet
 	Boots              [3]string
+	AllocationID       string `json:",omitempty"`
 	Parent             string
 	Started, Confirmed time.Time
 	FullPass           time.Duration `json:",omitempty"`
@@ -75,22 +76,37 @@ func (a *App) roundStep(ctx context.Context, b haBinding, node int, action, step
 
 func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id string, round int64) (op store.HAOperation, err error) {
 	op = job
+	state := haRoundState{Set: b.Request.Set}
 	receipt, e := a.store.HAOperation(ctx, id)
-	if e == nil {
-		if !receipt.MatchesPreCopyRequest(job, "sync", round) || receipt.Phase != "completed" || receipt.Step != "prepared" || receipt.Round != round+1 {
+	resume := e == nil
+	if resume {
+		if !receipt.MatchesPreCopyRequest(job, "sync", round) {
 			return op, errors.New("HA sync ID already bound")
 		}
-		op.Phase, op.Step, op.Round, op.RoundData = "running", "prepared", receipt.Round, receipt.RoundData
-		return op, nil
-	}
-	if !errors.Is(e, sql.ErrNoRows) {
+		if receipt.Phase == "completed" && receipt.Step == "prepared" && receipt.Round == round+1 {
+			op.Phase, op.Step, op.Round, op.RoundData = "running", "prepared", receipt.Round, receipt.RoundData
+			return op, nil
+		}
+		var saved haRoundState
+		if round != 0 || job.Round != 0 || job.Action != "precopy-enable" || job.Step != "copying" || job.Phase != "recovery_required" ||
+			receipt.Step != job.Step || receipt.Phase != job.Phase || receipt.Round != round || receipt.RoundData != job.RoundData || json.Unmarshal([]byte(job.RoundData), &saved) != nil {
+			return op, errors.New("HA sync ID already bound")
+		}
+		state.AllocationID, state.Boots, state.Set.Nodes = id, saved.Boots, saved.Set.Nodes
+		if !reflect.DeepEqual(saved, state) {
+			return op, errors.New("invalid HA allocation checkpoint")
+		}
+		for _, p := range state.Set.Nodes {
+			if p.Port == 0 || len(p.Minors) != len(state.Set.Sizes) {
+				return op, errors.New("incomplete HA allocation placement")
+			}
+		}
+	} else if !errors.Is(e, sql.ErrNoRows) {
 		return op, e
-	}
-	if round != op.Round || op.Phase != "running" || (op.Action != "precopy-enable" && op.Action != "precopy-disable") {
+	} else if round != op.Round || op.Phase != "running" || (op.Action != "precopy-enable" && op.Action != "precopy-disable") {
 		return op, errors.New("stale HA pre-copy round or invalid job")
 	}
 	b.Request.Action = "precopy-reserve"
-	state := haRoundState{Set: b.Request.Set}
 	q := &vmrunner.HARoundRequest{ID: id, Round: round}
 	b.Round = q
 	if round > 0 {
@@ -121,14 +137,21 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 			rejected = e
 			break
 		}
-		if r.BootID == "" || round > 0 && state.Boots[node] != r.BootID {
+		if r.BootID == "" || (round > 0 || resume) && state.Boots[node] != r.BootID {
 			rejected = errors.New("HA host restarted")
 			break
 		}
 		state.Boots[node] = r.BootID
 	}
 	cancel()
-	op, err = a.store.BeginHARound(ctx, op, id, job.Actor, round)
+	if resume {
+		if rejected != nil {
+			return op, rejected
+		}
+		op, err = a.store.SaveHARound(ctx, op, id, "resume-allocation", "")
+	} else {
+		op, err = a.store.BeginHARound(ctx, op, id, job.Actor, round)
+	}
 	if err != nil {
 		return op, err
 	}
@@ -153,8 +176,10 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 	source := b.Request.Set.Source
 	var stages []haStage
 	if round == 0 {
-		if err = save("copying"); err != nil {
-			return op, err
+		if !resume {
+			if err = save("copying"); err != nil {
+				return op, err
+			}
 		}
 		if !reverse {
 			// Reserve locally first so the runner can find remote placements
@@ -166,6 +191,22 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 	stages = append(stages, check, haStage{"copy", "prepared", []int{source}}, check)
 	previous := state.Started
 	for _, stage := range stages {
+		if resume && stage.action == "reserve" {
+			continue
+		}
+		if stage.action == "allocate" && !resume {
+			// The witness placed last. Pin its placement on the standby too,
+			// before even the first allocation can lose its acknowledgement.
+			peer := 1 - source
+			r, e := a.roundStep(ctx, b, peer, "probe", "supported")
+			if e != nil || r.BootID != state.Boots[peer] {
+				return op, errors.Join(e, errors.New("unconfirmed HA standby placement"))
+			}
+			state.AllocationID = id
+			if err = save("copying"); err != nil {
+				return op, err
+			}
+		}
 		if stage.action == "copy" {
 			if err = save("dirty"); err != nil {
 				return op, err
@@ -223,6 +264,13 @@ func (a *App) syncHA(ctx context.Context, job store.HAOperation, b haBinding, id
 				// The post-copy check can now settle the replica promise on
 				// both data hosts. The pre-copy check never carries this ID.
 				q.Parent = id
+			}
+		}
+		// Close the retry window durably before configure or any later step.
+		if stage.action == "allocate" {
+			state.AllocationID = ""
+			if err = save("copying"); err != nil {
+				return op, err
 			}
 		}
 	}

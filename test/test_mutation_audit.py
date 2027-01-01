@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import unittest
 
@@ -12,6 +13,19 @@ class MutationAuditTest(unittest.TestCase):
                 source = (ROOT / mutant["file"]).read_text()
                 self.assertIn(mutant["old"], source)
                 self.assertNotEqual(mutant["old"], mutant["new"])
+
+    def test_pool_model_distinguishes_charge_failures(self):
+        cases = {
+            "pool-lost-replica": "lost pool promise: got 0 want 155189248",
+            "pool-duplicate-replica": "duplicate pool promise: got 486539264 want 243269632",
+            "pool-ignore-foreign-lv": "wrong thin rewrite charge: got 0 want 4259840",
+            "pool-unconfirmed-allocation": "unproven pool charge after first-created: <nil>",
+        }
+        for name, failure in cases.items():
+            with self.subTest(name=name):
+                matches = [m["name"] for m in MUTANTS if m["test"] == "TestPoolStateMachine"
+                           and re.fullmatch(m["assertion"], failure)]
+                self.assertEqual(matches, [name])
 
     def check(self, events, baseline=False, code=None, stderr=""):
         output = "\n".join(json.dumps({"Package": "srv/p", "Action": action, "Test": name,

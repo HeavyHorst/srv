@@ -71,10 +71,10 @@ func (r blockRegistry) reserveCapacity(ctx context.Context, pool string, inv *HA
 		if err != nil {
 			return err
 		}
-		inv.FreeBytes, inv.AllocationUnit = inv.space.Free, inv.space.Unit
 		if err := inv.space.prepare(ctx, true); err != nil {
 			return err
 		}
+		inv.FreeBytes, inv.AllocationUnit = inv.space.Free, inv.space.Unit
 		holds, err := readPoolHolds(r.dir)
 		inv.subtractHolds(holds, target, false)
 		for _, h := range holds {
@@ -136,8 +136,6 @@ func haPlacementFor(h *config.HA, node int, set HASet, others []HASet, inv HAInv
 			return HAPlacement{}, errors.New("DRBD resource already exists")
 		}
 	}
-	// HASet has no allocation receipts. Charge every outstanding promise in
-	// full rather than inferring a completed allocation from a name or tag.
 	for _, other := range others {
 		if other.ResourceID == set.ResourceID || other.RequestID == set.RequestID {
 			return HAPlacement{}, errors.New("conflicting HA reservation")
@@ -149,7 +147,12 @@ func haPlacementFor(h *config.HA, node int, set HASet, others []HASet, inv HAInv
 	if node != 2 {
 		allowed := true
 		for _, pending := range slices.Concat(others, []HASet{set}) {
-			for _, size := range pending.Sizes {
+			// Verified LVs already consume extents or a full thin rewrite.
+			confirmed := inv.space.confirmed[haSpaceKey(pending)]
+			for i, size := range pending.Sizes {
+				if pending.ResourceID != set.ResourceID && i < len(confirmed.LVs) && slices.Equal(confirmed.Request.Set.Sizes, pending.Sizes) {
+					continue
+				}
 				need, err := haReplicaSize(size, inv.AllocationUnit)
 				if err != nil {
 					return HAPlacement{}, err
@@ -212,6 +215,103 @@ func haReplicaClaim(p blockPolicy, pool string, set HASet, index int) (blockClai
 	return blockClaim{Block: b, Target: target, Image: true}, err
 }
 
+// Until the first verified copy, the reservation covers the whole disk set,
+// even if some of the LVs already appear in the inventory.
+func (hold haPoolHold) replicaSizes(set HASet, target string, unit int64) ([]int64, error) {
+	sizes := make([]int64, len(set.Sizes))
+	remaining := hold.Replica
+	for i, size := range set.Sizes {
+		n, err := haReplicaSize(size, unit)
+		if err != nil || n > remaining || hold.Pool != target {
+			return nil, errors.New("missing or changed HA pool reservation")
+		}
+		remaining -= n
+		sizes[i] = n
+	}
+	if remaining != 0 {
+		return nil, errors.New("changed HA replica reservation size")
+	}
+	return sizes, nil
+}
+
+var openHAReplicaLV = (*blockClaim).open
+
+// Caller holds the resource lock and has matched the exact pending request.
+// A tagged LV without a durable UUID is not ours to adopt or remove. Only
+// an absent suffix may go through ordinary admission and create-only retry.
+func (r blockRegistry) recoverReplicaReceipts(ctx context.Context, pool string, rec *haRecord, dir string) error {
+	set := rec.Request.Set
+	n := len(rec.LVs)
+	pending := rec.Step == "reserved" && rec.Pending == "allocate" && n <= len(set.Sizes)
+	complete := rec.Step == "allocated" && rec.Pending == "" && n == len(set.Sizes)
+	if filepath.Base(dir) != set.ResourceID || !pending && !complete || rec.Request.Action != "allocate" || len(set.Sizes) == 0 {
+		return errors.New("invalid HA allocation intent")
+	}
+	if t := rec.RoundTarget; t != nil {
+		if !t.Capacity || t.Attempted < n || t.Attempted > min(n+1, len(set.Sizes)) || t.Attempted > 0 && t.Pool == "" || t.Configuring || t.Activating || t.AbortID != "" {
+			return errors.New("invalid HA target allocation intent")
+		}
+	}
+	return r.withLock(ctx, unix.LOCK_EX, true, func(ctx context.Context, p blockPolicy, claims blockClaims) error {
+		target, err := p.target(BlockVolume{Storage: pool})
+		if err != nil {
+			return err
+		}
+		if t := rec.RoundTarget; t != nil && t.Pool != "" && t.Pool != target {
+			return errors.New("HA target pool changed")
+		}
+		holds, err := readPoolHolds(r.dir)
+		if err != nil {
+			return err
+		}
+		// Need geometry, not admission: these extents are already allocated.
+		sample, err := samplePool(ctx, target, nil)
+		if err != nil {
+			return err
+		}
+		sizes, err := holds[haSpaceKey(set)].replicaSizes(set, target, sample.Unit)
+		if err != nil {
+			return err
+		}
+		vg, _, _ := strings.Cut(target, "/")
+		volumes, err := readVGInventory(ctx, vg, strings.ReplaceAll(sample.VG.UUID, "-", ""), true)
+		if err != nil {
+			return err
+		}
+		for i := range set.Sizes {
+			c, err := haReplicaClaim(p, pool, set, i)
+			if err != nil {
+				return err
+			}
+			c.Block.SizeBytes = sizes[i]
+			v, present := volumes[filepath.Base(c.lv())]
+			if i >= n {
+				if present {
+					return fmt.Errorf("unconfirmed HA replica %s; manual recovery required", c.lv())
+				}
+				continue
+			}
+			lv := haLV{Path: "/dev/" + c.lv(), UUID: v.id, Size: v.size}
+			if !present || v.size != c.Block.SizeBytes || lv != rec.LVs[i] {
+				return errors.New("HA replica receipt changed; manual recovery required")
+			}
+			c.Identity = "dm/uuid:LVM-" + strings.ReplaceAll(sample.VG.UUID+v.id, "-", "")
+			f, err := openHAReplicaLV(&c, ctx, false)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if err := claims.available(c); err != nil {
+				return err
+			}
+			if id, err := haReplicaUUID(ctx, c, set.RequestID); err != nil || id != lv.UUID {
+				return errors.Join(err, errors.New("HA replica identity changed; manual recovery required"))
+			}
+		}
+		return nil
+	})
+}
+
 // lvcreate is create-only. A failure (including lost output or a failed
 // postcondition) must leave any LV for recovery, never adopt or remove it.
 func (r blockRegistry) allocateReplica(ctx context.Context, pool string, set HASet, index int) (haLV, error) {
@@ -237,25 +337,19 @@ func (r blockRegistry) allocateReplicaWithIntent(ctx context.Context, pool strin
 			return err
 		}
 		owner := haSpaceKey(set)
-		if holds[owner].Pool != c.Target {
-			return errors.New("missing or changed HA pool reservation")
+		sizes, err := holds[owner].replicaSizes(set, c.Target, space.Unit)
+		if err != nil {
+			return err
 		}
+		c.Block.SizeBytes = sizes[index]
 		space.hold(holds[owner].Sources[c.Target])
 		if err := space.prepare(ctx, true); err != nil {
 			return err
 		}
-		space.hold(math.MaxInt64 - holds.available(math.MaxInt64, c.Target, owner, true))
-		c.Block.SizeBytes, err = haReplicaSize(set.Sizes[index], space.Unit)
-		if err != nil {
-			return err
-		}
+		space.hold(math.MaxInt64 - space.outstanding(holds).available(math.MaxInt64, c.Target, owner, true))
 		// Earlier disks are now visible in LVM. Keep the entire unallocated
 		// suffix covered, not only this lvcreate.
-		for _, size := range set.Sizes[index:] {
-			need, err := haReplicaSize(size, space.Unit)
-			if err != nil {
-				return err
-			}
+		for _, need := range sizes[index:] {
 			space.charge(need, 1)
 		}
 		if err := space.admit(ctx); err != nil {
@@ -322,9 +416,8 @@ func haMatchReplica(c blockClaim, request, report string) (string, error) {
 		c.Identity != "dm/uuid:LVM-"+strings.ReplaceAll(f[0]+f[1], "-", "") || f[5] != "" || f[6] != "" {
 		return "", errors.New("unexpected HA LV identity or snapshot relationship")
 	}
-	tags := strings.Split(f[2], ",")
-	if !slices.Contains(tags, "srv."+c.Block.Token) || !slices.Contains(tags, "srv.request."+request) {
-		return "", errors.New("HA LV ownership mismatch")
+	if !replicaTagsMatch(f[2], c.Block.Token, request) {
+		return "", errors.New("HA LV ownership mismatch; manual recovery required")
 	}
 	_, pool, thin := strings.Cut(c.Target, "/")
 	attr := f[3]
@@ -333,6 +426,16 @@ func haMatchReplica(c blockClaim, request, report string) (string, error) {
 		return "", errors.New("unexpected HA LV type, pool or health")
 	}
 	return f[1], nil
+}
+
+func replicaTagsMatch(raw, token, request string) bool {
+	tags := strings.Split(raw, ",")
+	for _, tag := range tags {
+		if strings.HasPrefix(tag, "srv.") && tag != "srv."+token && tag != "srv.request."+request {
+			return false
+		}
+	}
+	return slices.Contains(tags, "srv."+token) && slices.Contains(tags, "srv.request."+request)
 }
 
 func (c *blockClaim) bindReplica(size int64, lv haLV) error {

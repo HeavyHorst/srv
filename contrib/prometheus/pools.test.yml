@@ -210,3 +210,84 @@ tests:
       - expr: *windows
         eval_time: 134m30s
         exp_samples: [{labels: '{window="15m"}', value: 1}, {labels: '{window="2h"}', value: 1}]
+
+  # After two flat hours, consume 10 B/s. The short window must win even
+  # though the long trend is still mild. At 135m30s add 20000 bytes while
+  # still writing. The sampler starts a new epoch; neither regression may
+  # bridge the resize, and the previous forecast must disappear immediately.
+  - interval: 30s
+    input_series:
+      - {series: 'up{job="srv",instance="a"}', values: '1+0x301'}
+      - {series: 'srv_pool_report_up{job="srv",instance="a"}', values: '1+0x301'}
+      - {series: 'srv_pool_expected_resources{job="srv",instance="a"}', values: '1+0x301'}
+      - {series: 'srv_pool_up{job="srv",instance="a",pool="p",resource="data"}', values: '1+0x301'}
+      - {series: 'srv_pool_epoch_timestamp_seconds{job="srv",instance="a",pool="p",resource="data"}', values: '0+0x270 8130+0x30'}
+      - {series: 'srv_pool_last_success_timestamp_seconds{job="srv",instance="a",pool="p",resource="data"}', values: '0+30x301'}
+      - {series: 'srv_pool_level{job="srv",instance="a",pool="p",resource="data"}', values: '0+0x301'}
+      - {series: 'srv_pool_used_percent{job="srv",instance="a",pool="p",resource="data"}', values: '40+0x240 40.3+0.3x29 41.0833+0.25x30'}
+      - {series: 'srv_pool_size_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '100000+0x270 120000+0x30'}
+      - {series: 'srv_pool_free_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '60000+0x240 59700-300x29 70700-300x30'}
+      - {series: 'srv_pool_promised_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '0+0x301'}
+      - {series: 'srv_pool_allocatable_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '50000+0x240 49700-300x29 60700-300x30'}
+      - {series: 'srv_pool_reserve_bytes{job="srv",instance="a",pool="p",resource="data"}', values: '10000+0x301'}
+    promql_expr_test:
+      - expr: *alerts
+        eval_time: 121m30s
+        exp_samples: []
+      - expr: *alerts
+        eval_time: 122m
+        exp_samples: *warning
+      - expr: *alerts
+        eval_time: 128m
+        exp_samples: *warning
+      - expr: *alerts
+        eval_time: 128m30s
+        exp_samples: *critical
+      - expr: *alerts
+        eval_time: 135m
+        exp_samples: *critical
+      - expr: *windows
+        eval_time: 135m30s
+        exp_samples: []
+      - expr: *alerts
+        eval_time: 135m30s
+        exp_samples: []
+      - expr: *windows
+        eval_time: 150m
+        exp_samples: []
+      - expr: *windows
+        eval_time: 150m30s
+        exp_samples: *short
+      - expr: *alerts
+        eval_time: 150m30s
+        exp_samples: *critical
+
+  # Replay sampler levels on either side of each usage threshold. At 5m
+  # usage falls to 67%; honor the sampler's hold without adding a second one.
+  - interval: 30s
+    input_series:
+      - {series: 'up{job="srv",instance="a"}', values: '1+0x20'}
+      - {series: 'srv_pool_report_up{job="srv",instance="a"}', values: '1+0x20'}
+      - {series: 'srv_pool_expected_resources{job="srv",instance="a"}', values: '1+0x20'}
+      - {series: 'srv_pool_up{job="srv",instance="a",pool="p",resource="snapshot"}', values: '1+0x20'}
+      - {series: 'srv_pool_epoch_timestamp_seconds{job="srv",instance="a",pool="p",resource="snapshot"}', values: '0+0x20'}
+      - {series: 'srv_pool_last_success_timestamp_seconds{job="srv",instance="a",pool="p",resource="snapshot"}', values: '0+30x20'}
+      - series: 'srv_pool_used_percent{job="srv",instance="a",pool="p",resource="snapshot"}'
+        values: '69.99 70 70.01 84.99 85 85.01 89.99 90 90.01 91 67+0x10'
+      - series: 'srv_pool_level{job="srv",instance="a",pool="p",resource="snapshot"}'
+        values: '0 1 1 1 2 2 2 3+0x12 0'
+    promql_expr_test:
+      - {expr: *alerts, eval_time: 0s, exp_samples: []}
+      - {expr: *alerts, eval_time: 30s, exp_samples: *warning}
+      - {expr: *alerts, eval_time: 1m, exp_samples: *warning}
+      - {expr: *alerts, eval_time: 1m30s, exp_samples: *warning}
+      - {expr: *alerts, eval_time: 2m, exp_samples: *critical}
+      - {expr: *alerts, eval_time: 2m30s, exp_samples: *critical}
+      - {expr: *alerts, eval_time: 3m, exp_samples: *critical}
+      - expr: *alerts
+        eval_time: 3m30s
+        exp_samples: &stop [{labels: '{alertname="SrvPoolStop"}', value: 1}]
+      - {expr: *alerts, eval_time: 4m, exp_samples: *stop}
+      - {expr: *alerts, eval_time: 5m, exp_samples: *stop}
+      - {expr: *alerts, eval_time: 9m30s, exp_samples: *stop}
+      - {expr: *alerts, eval_time: 10m, exp_samples: []}

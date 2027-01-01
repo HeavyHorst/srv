@@ -44,6 +44,50 @@ worst case on all pools. The runner reads LVM again for each decision.
 Upgrade the runners on both data hosts before the services. Older runners
 cannot confirm HA admission or check grouped LV snapshots before guest freeze.
 
+### Respond to space pressure or uncertain recovery
+
+A capacity refusal blocks new allocation, not status queries, stopping a guest,
+thaw, confirmed cleanup or recovery. Recovery that needs more space must prove
+an existing reservation or pass a fresh capacity check. A refusal does not mean
+that an existing guest has stopped writing. Do not automatically shut down
+guests or delete backups to clear it.
+
+1. Record the rejecting host, pool alias and underlying VG or thin pool from
+   `/etc/srv/volumes.json`, the VM and disk IDs, operation ID, timestamp and full
+   error. Use `ssh srv volume list demo` to check the disk bindings. Postpone
+   new backups, imports, moves and other allocating jobs on that target,
+   including jobs using another alias of the same pool.
+2. On the affected host, read `sudo vgs` and
+   `sudo lvs -a -o vg_name,lv_name,lv_size,data_percent,metadata_percent`.
+   Check VG extents, thin data and thin metadata separately, alongside the
+   [pool monitor](prometheus.md#monitor-local-and-ha-storage-pools). Spare VG
+   extents are not yet free space inside a thin pool. From an independent
+   client, commit an application write in the guest and read it back. A
+   successful write does not clear an admission refusal or prove spare capacity.
+   For DRBD disks, also follow the [HA pressure procedure](drbd-ha.md#platzdruck-und-wiederanlauf).
+3. Distinguish a transient refusal from contradictory evidence. A busy lock or
+   an unavailable measurement calls for another observation after the cause
+   clears, not deletion. After a crash between allocation and receipt, compare
+   the journal and claims with device UUIDs, tags and ownership before doing
+   anything to the LV. At restart, srv identifies transient write reservations
+   by the file locks actually held and reconciles persistent jobs from journals.
+   A missing reply, an old marker or a matching LV name never proves an orphan.
+   If identities, ownership or receipts disagree, keep new work on that target
+   blocked, preserve all copies and records, and ask the storage operator to
+   reconcile them. Repeated retries are not a repair for contradictory evidence.
+4. The storage operator may release only space whose ownership and completed
+   cleanup are confirmed, or extend the affected storage under the site's LVM
+   procedure. Preserve required backups and unresolved allocations. External
+   LVM autoextend can buy time, but competes with thick LVs for free VG extents.
+   srv does not run `lvextend`; it counts an extension only after a confirmed
+   new measurement. Never stop DRBD replication or count it as released space.
+5. Measure again after the intervention. Check the guest write probe and, for
+   HA, both data hosts and DRBD state. Read the existing operation first, then
+   use that operation's documented retry or recovery procedure. Let srv check
+   capacity again; do not lower reserves or remove locks to force progress.
+   With a peer down, old measurements cannot authorize a new two-sided
+   reservation. Emergency takeover still follows the HA fencing procedure.
+
 ## How transfer budgets work
 
 The runner and service share logical transfer budgets. A backup from `thin` to a local image consumes production reads and default writes. Verification consumes reads. A local copy uses no network budget. The offsite VM backup timer uses `--automatic` for low priority.
@@ -192,7 +236,7 @@ Detaching leaves the disk with its VM. `volume delete` removes the image or mana
 
 You can detach and delete a raw binding even if the device is offline or its alias has been removed from the host configuration.
 
-If the runner stops responding during a block operation, keep the VM stopped and repeat the same command with the same arguments. On startup, srv cancels unpublished allocations and retries pending releases. It blocks boot while cleanup is pending. If srv cannot confirm a VM restore or reports an unexpected staging entry, preserve the operation marker and both disk copies for offline inspection. Do not remove the LV by hand.
+If the runner stops responding during a block operation, keep the VM stopped and check the existing operation and disk identities before repeating the same command with the same arguments. If the evidence disagrees, use the pressure and recovery procedure above instead of retrying. On startup, srv cancels unpublished allocations and retries pending releases. It blocks boot while cleanup is pending. If srv cannot confirm a VM restore or reports an unexpected staging entry, preserve the operation marker and both disk copies for offline inspection. Do not remove the LV by hand.
 
 ### Recover an uncertain thin metadata reservation
 

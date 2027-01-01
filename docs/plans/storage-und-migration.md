@@ -1844,9 +1844,11 @@ Vor einem geplanten Wechsel prüft srv beide Datenhosts vor dem Stoppen und vor 
 
 Eine Sperre betrifft neue Belegung. Status, Stoppen, Thaw, bestätigter Abbau und Recovery bleiben erreichbar. Benötigt die Recovery zusätzlichen Platz, muss sie eine frühere Zusage nachweisen oder neu prüfen. Bei einem ausgefallenen Peer keine neue beidseitige Zusage aus alten Messwerten ableiten. Die manuelle Notübernahme bleibt an ihre bisherigen Nachweise gebunden und darf keine Antwort des abgeschalteten Hosts voraussetzen. Laufende DRBD-Replikation weder stoppen noch als frei gewordenen Platz verbuchen.
 
-Beim Neustart flüchtige Schreibzusagen wie bisher über die tatsächlich gehaltenen Dateisperren erkennen. Persistente Aufträge anhand ihrer Journale abgleichen. Nach Absturz zwischen Zuteilung und Quittung erst Identität prüfen. Fehlende Antwort, hohes Alter oder gleicher LV-Name reichen nie zum Löschen. Bei widersprüchlichen Belegen neue Arbeit am betroffenen Ziel sperren und die nötige Betreiberprüfung anzeigen.
+Der Runner prüft die Belege bei jeder neuen Zuteilung und im Poolbericht, also auch beim ersten Zugriff nach einem Neustart. Eine flüchtige Schreibzusage zählt, solange ein Prozess die Dateisperre hält. Auch ein Kindprozess kann sie nach dem Tod des Runners noch halten. Bei widersprüchlichen Größen, fehlender HA-Reservierung oder abweichender LV-Identität sperrt der Runner neue Belegung am betroffenen Ziel. Der Poolbericht fordert eine Betreiberprüfung an und weist dort keinen freien Platz aus.
 
-Für den Betrieb eine Anleitung in `docs/tasks/volumes.md` und `docs/tasks/drbd-ha.md` ergänzen: betroffenen Host und Ressource ermitteln, weitere Jobs zurückstellen, unabhängige Gast-Schreibprobe und DRBD-Status prüfen, sichere Freigabe oder Erweiterung durch den Betreiber, neu messen und Auftrag fortsetzen. Keine automatische Gastabschaltung oder Löschung von Backups. Externes LVM-Autoextend darf Zeit gewinnen, kann aber mit Thick um Extents konkurrieren. srv führt kein `lvextend` aus und berücksichtigt eine Erweiterung erst nach bestätigter Messung.
+Nach einem Runner-Absturz darf nur derselbe `allocate`-Auftrag auf demselben Host-Boot fortfahren. Der Runner vergleicht die bestätigten LVs mit dem Journal und prüft, dass alle noch ausstehenden Namen frei sind. Vor jedem `lvcreate` prüft er die Kapazität für alle noch fehlenden Disks. Existiert ein LV ohne gespeicherte UUID, bleibt es unangetastet, auch wenn Name und Tags passen.
+
+Die Betriebsanleitungen für [lokale Volumes](../tasks/volumes.md#respond-to-space-pressure-or-uncertain-recovery) und [DRBD-HA](../tasks/drbd-ha.md#platzdruck-und-wiederanlauf) beschreiben die Schreibprobe, die Prüfung der Belege und die Freigabe nach einer neuen Messung. srv schaltet bei Platzdruck keine Gäste ab, löscht keine Backups und erweitert keine Pools selbst.
 
 #### 6.6.6: Abnahme und Einführung
 
@@ -1860,7 +1862,11 @@ Für den Betrieb eine Anleitung in `docs/tasks/volumes.md` und `docs/tasks/drbd-
 
 Zunächst Runner und lesende Anzeige auf beiden Hosts aktualisieren, danach Regeln und Empfänger testen. Neue Prüfungen erst nach dem Vergleich aus 6.6.2 aktivieren. Alte Runner dürfen fehlende Felder nicht als freie Kapazität auslegen. Für neue beidseitige Zusagen vorab die Fähigkeit beider Runner prüfen. Bei Problemen neue Aufträge anhalten, laufende Aufträge mit kompatibler Version abschließen und Zusagen abgleichen. Kein Downgrade mit offenen Aufträgen und keine Rückkehr zu einer schwächeren Platzprüfung.
 
-Zwei unabhängige Reviews prüfen (1) Rechnung, Sperrreihenfolge und Wiederanlauf sowie (2) Messfehler, Alarmzustellung und Lastnachweise. Ergebnisse und Aufrufe in der [Testübersicht](../reference/testing.md) festhalten. 6.6 ist im Labor bestanden, wenn alle Fälle reproduzierbar sind und die bisherigen 6.4-Tests weiter bestehen. 100 GiB und 1 TiB, die tatsächliche Reaktionszeit des Betriebs und die physische Abschaltprobe gehören zur Freigabe auf Zielhardware in 6.8.
+Zwei unabhängige Reviews prüften die Kapazitätsrechnung und den Wiederanlauf sowie die Aussagekraft der Last- und Alarmtests. Die Korrekturen verhindern, dass srv bestätigte Thin-Replikate doppelt anrechnet, nach der Übergabe einen geänderten Pool-Alias akzeptiert oder beim Neustart die Standby-Zuordnung verliert.
+
+Im KVM-Labor bestanden die lokale Migration, sechs Druckfälle bei der HA-Umstellung und der Live-Rejoin in beiden Richtungen. Die sechs Restore-Szenarien für Verzeichnis, SSH und S3 erreichten SQL in 9,38 bis 12,36 Sekunden. Der separate Delta-Test aus 6.4 bestätigte fünf Restores und höchstens 713 ms zwischen extern bestätigten Schreibvorgängen. Die [Testübersicht](../reference/testing.md#pool-capacity-and-alert-delivery-666) enthält die Aufrufe, Messwerte und Grenzen des Versuchs.
+
+Die Freigabe auf Zielhardware folgt in 6.8. Dort fehlen noch Lasttests mit 100 GiB und 1 TiB, die Messung der echten Alarm- und Reaktionszeit und die physische Abschaltprobe.
 
 ### Vorschlag nach der HA-Abnahme: Orb-Start aus dem Objektstore
 

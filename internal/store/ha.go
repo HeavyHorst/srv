@@ -409,6 +409,24 @@ func (op HAOperation) canAdvance(source bool, step, phase, payload string) bool 
 		return !source && op.Phase == "running" && op.Step == "promoting" && payload == op.Payload &&
 			(step == op.Step && phase == "recovery_required" || step == "owned" && phase == "completed")
 	}
+	// Only reopen the same cold allocation. The standby retains the boot
+	// receipt until configure starts, in case its allocated reply was lost.
+	if op.Action == "enable" && op.Phase == "recovery_required" && phase == "running" && step == op.Step && payload == op.Payload {
+		var receipt struct {
+			Boots   [3]string `json:"allocation_boots"`
+			Request struct {
+				Action string `json:"action"`
+			} `json:"request"`
+		}
+		if json.Unmarshal([]byte(payload), &receipt) != nil {
+			return false
+		}
+		if source {
+			return step == "reserved" && receipt.Request.Action == "reserve" && receipt.Boots[0] != "" && receipt.Boots[1] != "" && receipt.Boots[2] != ""
+		}
+		return (receipt.Boots[0] != "" || receipt.Boots[1] != "") &&
+			(step == "reserved" && receipt.Request.Action == "reserve" || (step == "reserved" || step == "allocated") && receipt.Request.Action == "allocate")
+	}
 	// The return peer keeps the same immutable reservation payload. Recovery
 	// may advance it only with the next confirmed runner receipt.
 	if !source && op.Action == "disable" && op.Phase == "recovery_required" && payload == op.Payload {

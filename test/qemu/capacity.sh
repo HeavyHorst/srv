@@ -55,4 +55,39 @@ lvcreate -y -L 64M -n origin vg
 lvcreate -y -s -L 16M -n classic vg/origin
 dd if=/dev/urandom of=/dev/vg/origin bs=1M count=8 conv=fsync status=none
 SRV_CAPACITY_LAB=vg /vmrunner.test -test.run '^TestPoolCapacityLab$' -test.v
+
+# Compare fresh filesystems with identical writes, including a frozen cut.
+/sbin/modprobe ext4
+mkdir /work
+lvcreate -y --type thin-pool -L 512M --chunksize 64K --zero y -n bench vg
+for observe in off on; do
+    lvcreate -y -V 128M -T vg/bench -n writer
+    mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 /dev/vg/writer
+    mount -t ext4 /dev/vg/writer /work
+    SRV_CAPACITY_LOAD=$observe /vmrunner.test -test.run '^TestPoolLoadLab$' -test.v
+    umount /work
+    lvremove -fy vg/cut vg/writer
+done
+echo SRV-PASS pool-load
+
+# Invoke the same LVM policy action as dmeventd, not a background daemon.
+# Leave a separate healthy thin pool available even when VG free reaches 0.
+lvcreate -y --type thin-pool -L 128M --chunksize 64K --zero y -n tight vg
+lvcreate -y -V 128M -T vg/tight -n competitor
+dd if=/dev/zero of=/dev/vg/competitor bs=1M count=118 conv=fsync status=none
+policy() {
+    lvextend --usepolicies --config "activation { thin_pool_autoextend_threshold=$1 thin_pool_autoextend_percent=50 }" vg/tight
+}
+pressure() {
+    SRV_CAPACITY_PRESSURE=$1 /vmrunner.test -test.run '^TestPoolPressureLab$' -test.v
+}
+policy 100
+pressure disabled
+lvcreate -y -Zn -Wn -l 100%FREE -n ballast vg
+if policy 80; then echo 'unexpected autoextend without extents'; exit 1; fi
+pressure exhausted
+lvremove -fy vg/ballast
+policy 80
+pressure extended
+echo SRV-PASS pool-extend
 echo SRV-PASS capacity

@@ -28,6 +28,7 @@ func (a *App) callHA(ctx context.Context, node int, b haBinding) (vmrunner.HARes
 	}
 	peer := h.Witness
 	b.Backup = ""
+	b.AllocationBoots = nil
 	if node == 2 {
 		b = haBinding{Round: b.Round, LiveRejoin: b.LiveRejoin, Request: vmrunner.HARequest{Action: b.Request.Action, Set: b.Request.Set, OperationID: b.Request.OperationID, Generation: b.Request.Generation, Rejoin: b.Request.Rejoin}}
 	} else {
@@ -116,6 +117,9 @@ func haSender(q vmrunner.HARequest) int {
 }
 
 func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResult, err error) {
+	if b.AllocationBoots != nil {
+		return res, errors.New("unexpected local HA allocation evidence")
+	}
 	q := b.Request
 	h := a.cfg.HA
 	source := h.Data[q.Set.Source]
@@ -222,6 +226,7 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		return a.peerRejoin(ctx, b, actor)
 	}
 	var op store.HAOperation
+	var reserved haBinding
 	switch q.Action {
 	case "prepare-status", "standby-preflight", "switch-preflight", "switch-check", "disable-reserve", "recover-reserve", "acquire", "recover-up", "recover-check", "recover-standby":
 		return a.peerTransition(ctx, b, "node:"+h.Data[haSender(q)].NodeID)
@@ -241,17 +246,16 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		}
 		op, err = a.store.HAOperation(ctx, q.OperationID)
 		if err == nil && q.Action != "reserve" {
-			var local haBinding
-			if json.Unmarshal([]byte(op.Payload), &local) != nil || len(local.Request.Disks) != len(q.Disks) {
+			if json.Unmarshal([]byte(op.Payload), &reserved) != nil || len(reserved.Request.Disks) != len(q.Disks) {
 				return res, errors.New("missing reserved HA disks")
 			}
-			for i, d := range local.Request.Disks {
+			for i, d := range reserved.Request.Disks {
 				d.Block = vmrunner.BlockVolume{SizeBytes: d.Block.SizeBytes}
 				if d != q.Disks[i] {
 					return res, errors.New("reserved HA disk changed")
 				}
 			}
-			q.Disks = local.Request.Disks
+			q.Disks = reserved.Request.Disks
 		}
 		b.Request = q
 	case "down", "disable-cancel":
@@ -281,8 +285,35 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 	if err != nil {
 		return res, err
 	}
-	if op.Actor != actor || op.Generation != q.Generation || op.Topology != q.Set.Topology || op.ResourceID != q.Set.ResourceID || op.InstanceID != q.InstanceID || op.Name != q.Name || op.Phase == "completed" || op.Phase == "recovery_required" {
+	if op.Actor != actor || op.Generation != q.Generation || op.Topology != q.Set.Topology || op.ResourceID != q.Set.ResourceID || op.InstanceID != q.InstanceID || op.Name != q.Name || op.Phase == "completed" || op.Phase == "recovery_required" && q.Action != "allocate" {
 		return res, errors.New("stale standby operation")
+	}
+	if q.Action == "allocate" {
+		if op.Action != "enable" || op.Source != source.Name || op.Target != a.cfg.Hostname || op.Step != "reserved" && op.Step != "allocated" ||
+			reserved.AllocationBoots == nil || reserved.AllocationBoots[1-q.Set.Source] == "" {
+			return res, errors.New("missing standby allocation reservation")
+		}
+		// Only the first allocation may supply the witness placement. Bind
+		// the complete request before the runner can create any replica.
+		want := reserved
+		if op.Step == "reserved" && want.Request.Action == "reserve" {
+			want.Request.Action = "allocate"
+			want.Request.Set.Nodes[2] = q.Set.Nodes[2]
+		}
+		b.AllocationBoots = reserved.AllocationBoots
+		if !reflect.DeepEqual(b, want) {
+			return res, errors.New("standby allocation binding changed")
+		}
+		if op.Phase == "recovery_required" {
+			if err = a.advanceHA(ctx, &op, reserved, op.Step, "running"); err != nil {
+				return res, err
+			}
+		}
+		if reserved.Request.Action == "reserve" {
+			if err = a.advanceHA(ctx, &op, b, op.Step, "running"); err != nil {
+				return res, err
+			}
+		}
 	}
 	if q.Action == "down" || q.Action == "retire" || q.Action == "purge" {
 		var local haBinding
@@ -308,6 +339,13 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 			err = a.recoveryHA(op, err)
 		}
 	}()
+	if q.Action == "configure" && op.Step == "allocated" && reserved.AllocationBoots != nil {
+		// Close the retry window before the first destructive configuration call.
+		reserved.AllocationBoots = nil
+		if err = a.advanceHA(ctx, &op, reserved, op.Step, "running"); err != nil {
+			return res, err
+		}
+	}
 	if q.Action == "standby" {
 		if err = a.provisioner.CheckHAConfig(ctx, b.Config); err != nil {
 			return res, err
@@ -332,6 +370,18 @@ func (a *App) applyPeerHA(ctx context.Context, b haBinding) (res vmrunner.HAResu
 		// runner's rejection while keeping the standby in recovery.
 		res.Step = "reserve-refused"
 		return res, nil
+	}
+	if b.Request.Action == "reserve" {
+		b.AllocationBoots = new([3]string)
+		b.AllocationBoots[1-q.Set.Source] = res.BootID
+	}
+	if q.Action == "allocate" {
+		if res.Step != "allocated" || res.Rejection != "" || res.BootID != b.AllocationBoots[1-q.Set.Source] || !reflect.DeepEqual(res.Set, q.Set) {
+			return res, errors.New("inconsistent standby allocation receipt")
+		}
+		if op.Step == "allocated" {
+			return res, nil
+		}
 	}
 	b.Request.Set = res.Set
 	if q.Action == "link" || q.Action == "synced" {

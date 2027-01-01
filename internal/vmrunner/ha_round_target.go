@@ -15,12 +15,13 @@ import (
 // The marker keeps even the diskless witness out of ordinary HA transitions.
 // Attempted includes a possible lvcreate without a durable UUID receipt.
 type haTargetState struct {
-	Capacity    bool `json:",omitempty"`
-	Attempted   int
-	Pool        string
-	Configuring bool
-	Activating  bool
-	AbortID     string
+	Capacity     bool   `json:",omitempty"`
+	AllocationID string `json:",omitempty"`
+	Attempted    int
+	Pool         string
+	Configuring  bool
+	Activating   bool
+	AbortID      string
 }
 
 func (s *Server) haRoundTarget(ctx context.Context, node int, req HARoundRequest) (HAResult, error) {
@@ -129,7 +130,7 @@ func (s *Server) haRoundTarget(ctx context.Context, node int, req HARoundRequest
 		return d.cleanupTarget(ctx, s, req, r)
 	}
 	boot, err := hostBootID()
-	if err != nil || r.BootID != boot || r.Pending != "" || r.RoundTarget.AbortID != "" {
+	if err != nil || r.BootID != boot || r.Pending != "" && !r.retryAllocation(q) || r.RoundTarget.AbortID != "" {
 		return HAResult{}, errors.New("HA pre-copy target requires recovery")
 	}
 	if node != 2 {
@@ -179,7 +180,30 @@ func (s *Server) haRoundTarget(ctx context.Context, node int, req HARoundRequest
 		}
 		return result, syncDirectory(dir)
 	}
-	if reflect.DeepEqual(q, r.Request) {
+	if q.Action == "allocate" {
+		// The flattened HARequest only identifies the job, not this sync.
+		// Bind the sync when publishing the first allocation intent, never
+		// infer it from a retry of a legacy pending or completed record.
+		if req.Round != 0 || req.Parent != "" || req.Digest != "" {
+			return HAResult{}, errors.New("invalid HA allocation round")
+		}
+		if r.Step == "reserved" && r.Pending == "" && r.Request.Action == "reserve" && r.RoundTarget.AllocationID == "" {
+			r.RoundTarget.AllocationID = req.ID
+		} else {
+			completed := r.Step == "allocated" && r.Pending == "" && reflect.DeepEqual(q, r.Request)
+			if r.RoundTarget.AllocationID != req.ID || !completed && !r.retryAllocation(q) || node == 2 && len(r.LVs) != 0 {
+				return HAResult{}, errors.New("HA allocation receipt mismatch")
+			}
+			if node != 2 {
+				if err := s.haRecoveryRegistry.recoverReplicaReceipts(ctx, d.h.Data[node].Pool, &r, dir); err != nil {
+					return HAResult{}, err
+				}
+			}
+			if completed {
+				return r.result(), syncDirectory(dir)
+			}
+		}
+	} else if reflect.DeepEqual(q, r.Request) {
 		// Lost acknowledgement. Never repeat lvcreate, up or --force.
 		return r.result(), syncDirectory(dir)
 	}

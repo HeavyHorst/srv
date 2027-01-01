@@ -13,6 +13,17 @@ permissions:
   contents: read
 
 jobs:
+  pool-alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check firing and resolution at the loopback receiver
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends prometheus
+          python3 -u test/pool_alerts.py
+
   mutation:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -39,7 +50,7 @@ jobs:
         run: |
           models=(TestLifecycleStateMachine TestConcurrentCacheStopLifecycle TestRestoreStateMachine
                   TestVolumeStateMachine TestMigrationStateMachine TestBackupGCStateMachine TestHAStateMachine
-                  TestHABackupStateMachine TestHAPublicationStateMachine TestHAPreCopyStateMachine)
+                  TestHABackupStateMachine TestHAPublicationStateMachine TestHAPreCopyStateMachine TestPoolStateMachine)
           pattern=$(IFS='|'; echo "${models[*]}")
           go test -v -count=1 -timeout=55m ./internal/{store,service,provision,offsite,vmrunner} \
             -run "^($pattern)$" | tee lifecycle.log
@@ -54,8 +65,8 @@ jobs:
         run: |
           grep -E 'Statistics |% of test cases|SRV_LIFECYCLE_SEED=' lifecycle.log >> "$GITHUB_STEP_SUMMARY"
           status=0
-          if [[ $(grep -Fc 'Statistics (over 500 test cases):' lifecycle.log) != 10 ]]; then
-            echo '::error::Expected 500 cases for each of the ten lifecycle models'
+          if [[ $(grep -Fc 'Statistics (over 500 test cases):' lifecycle.log) != 11 ]]; then
+            echo '::error::Expected 500 cases for each of the eleven lifecycle models'
             status=1
           fi
           for event in begin-request-succeeded begin-cache-stop-succeeded commit-succeeded finalize-succeeded interrupt reserve-collision contender/foreign-resume \
@@ -67,6 +78,7 @@ jobs:
                        ha-cut/live/{reserved,peer-reserved,peer-isolated,isolated,connecting,peer-standby} \
                        ha-backup-cut/{empty,reserved,fenced,capturing,partial,complete,streaming,cleanup_pending,cleared,unfenced,removed} \
                        ha-backup-lvs/{0,1,2,3}'->0' ha-backup-lvs/{'1->1','2->2','3->3'} \
+                       vg{,/thin}/{journal,hold,first-created,first-bound,second-created,second-bound,allocated} \
                        ha-reference/{candidate,confirmed} ha-publication-missing-chunk \
                        ha-publication-cut/{missing-release,before-record,publishing,before-unlink,published} ha-publication-delta; do
             if ! grep -Eq "^[[:space:]]+\\* $event: [0-9.]*[1-9][0-9.]*% of test cases$" lifecycle.log; then

@@ -231,9 +231,9 @@ EOF
     if [ ! -d /disk/srv-block ]; then
         vgcreate vg /dev/vdb
         pool_size=384M
-        # Four replicas and two Thin origins, then two HA VMs plus the
-        # reverse pilot's live capture and its full rewrite reserve.
-        if [ -f /ha-precopy ]; then pool_size=896M; fi
+        # Before injecting pressure, allow the return cut to start with
+        # both HA VMs present (720 MiB demand plus usage and headroom).
+        if [ -f /ha-precopy ]; then pool_size=1280M; fi
         if [ -f /ha-bench.sh ]; then pool_size=$(( $(blockdev --getsize64 /dev/vdb) / 1048576 - 512 ))M; fi
         # Charge the 180 MiB replica set, its previous Thin cut, a full
         # rewrite with replica margins and the operating reserve together.
@@ -358,19 +358,20 @@ live_backup_test() {
         /front.test -test.v -test.run '^TestHALiveBackupReservation$' -test.timeout=120s
 }
 candidate_ids() {
-    stat -c '%d:%i' "$1" "$1/root.raw" "$1/db.raw" | tr '\n' ','
+    stat -c '%d:%i' "$1" "$1/root.raw" "$1/archive.raw" "$1/db.raw" "$1/scratch.raw" | tr '\n' ','
 }
 check_candidate() {
     # The controller keeps the reservation across copier deaths. Never
     # follow a replacement or sweep the parent directory on recovery.
-    test ! -L "$1" && test ! -L "$1/root.raw" && test ! -L "$1/db.raw" &&
+    test ! -L "$1" && test ! -L "$1/root.raw" && test ! -L "$1/archive.raw" &&
+        test ! -L "$1/db.raw" && test ! -L "$1/scratch.raw" &&
         test "$(candidate_ids "$1")" = "$2"
 }
 clean_candidate() {
     if [ ! -e "$1" ]; then
         test ! -L "$1"
     else
-        check_candidate "$1" "$2" && rm "$1/root.raw" "$1/db.raw" && rmdir "$1"
+        check_candidate "$1" "$2" && rm "$1/root.raw" "$1/archive.raw" "$1/db.raw" "$1/scratch.raw" && rmdir "$1"
     fi
 }
 capture_inventory() {
@@ -441,6 +442,32 @@ remove_thin_snapshot() {
     id=$(awk -F: -v name="$1" '$7 == "lab." name {print $2}' /run/thin-lvs)
     test -n "$id"
     lvremove -y --select "vg_name=vg && lv_name=$1 && lv_uuid=$id && origin=$lv && lv_tags={lab.$1} && lv_descendants=[]"
+}
+ha_pressure() {
+    if [ "$1" = thin ]; then
+        # Cross the physical stop threshold, leaving room for guest writes.
+        count=$(lvs --noheadings --units m --nosuffix -o lv_size,data_percent vg/pool |
+            awk '{print int($1 * (91 - $2) / 100)}')
+        test "$count" -gt 0
+        lvcreate -y -V "${count}M" -T vg/pool -n pressure
+        dd if=/dev/zero of=/dev/vg/pressure bs=1M count="$count" oflag=direct conv=fsync
+        lvs --noheadings -o data_percent vg/pool >/run/thin-pressure
+        echo HA-THIN-PRESSURE "$(cat /run/thin-pressure)"
+        awk '$1 >= 90 && $1 < 95 {ok=1} END {exit !ok}' /run/thin-pressure
+    else
+        test "$1" = vg
+        lvcreate -y -l 100%FREE -n pressure vg
+        test "$(lvm vgs --noheadings -o vg_free_count vg | awk '{print $1}')" = 0
+    fi
+    lvs --noheadings -o lv_uuid vg/pressure >/run/pressure-id
+}
+ha_relieve() {
+    read -r id </run/pressure-id
+    test -n "$id"
+    test "$(lvs --noheadings -o lv_uuid vg/pressure | awk '{print $1}')" = "$id"
+    lvremove -fy --select "vg_name=vg && lv_name=pressure && lv_uuid=$id && lv_descendants=[]"
+    test ! -e /dev/vg/pressure
+    rm /run/pressure-id
 }
 origin_lv() {
     # Matrix origins have distinct sizes. Ignore retained snapshots and
@@ -562,6 +589,8 @@ EOF
             dd if=/dev/zero of=/dev/vg/filler bs=1M count=384 conv=fsync
             test "$(lvs --noheadings -o data_percent vg/pool | awk '{print $1}')" = 100.00 ;;
         ha-free-pool) lvremove -fy vg/filler ;;
+        ha-pressure\ *) ha_pressure "${action#* }" ;;
+        ha-relieve) ha_relieve ;;
         ha-thin-pair\ *)
             lv=srv-ha-${action#* }-1
             capture_inventory >/run/thin-before
@@ -570,17 +599,9 @@ EOF
             restart_thin_runner reference
             check_thin_restart reference
             remove_thin_snapshot cut
-            # Fill to 90% with the guest stopped; never exhaust the DRBD pool.
-            count=$(lvs --noheadings --units m --nosuffix -o lv_size,data_percent vg/pool |
-                awk '{print int($1 * (90 - $2) / 100)}')
-            test "$count" -gt 0
-            lvcreate -y -V "${count}M" -T vg/pool -n pressure
-            dd if=/dev/zero of=/dev/vg/pressure bs=1M count="$count" conv=fsync
-            lvs --noheadings -o data_percent vg/pool >/run/thin-pressure
-            echo HA-THIN-PRESSURE "$(cat /run/thin-pressure)"
-            awk '$1 >= 89 && $1 < 95 {ok=1} END {exit !ok}' /run/thin-pressure
+            ha_pressure thin
             remove_thin_snapshot reference
-            lvremove -fy vg/pressure
+            ha_relieve
             capture_inventory >/run/thin-after
             cmp /run/thin-before /run/thin-after ;;
         ha-thin-foreign\ *)
@@ -790,7 +811,7 @@ EOF
             lvchange -K -an "vg/$dbcut"
             cmp /disk/data/.ha-round-*/0/disk/rootfs.img /disk/data/instances/alpha/disk/rootfs.img || echo 'HA root changed after cut'
             ) ;;
-        ha-round-allocate\ *|ha-round-resync\ *|ha-round-copy\ *|ha-round-lost\ *)
+        ha-round-allocate\ *|ha-round-resync\ *|ha-round-copy\ *|ha-round-lost\ *|ha-pause-enable\ *)
             resource=${action#* }
             dir=/disk/data/jailer/.ha-v1/$resource
             case "${action%% *}" in
@@ -799,7 +820,7 @@ EOF
                 ha-round-resync)
                     timeout 90 sh -ec 'until drbdsetup events2 --now "$1" 2>/dev/null | grep -q " volume:0 .*replication:SyncSource "; do sleep .03; done' sh "srv-$resource"
                     drbdsetup peer-device-options "srv-$resource" 1 0 --c-plan-ahead=0 --resync-rate=128K ;;
-                ha-round-copy|ha-round-lost)
+                ha-round-copy|ha-round-lost|ha-pause-enable)
                     timeout 150 sh -ec 'until [ -s "$1"/round-*.index ]; do sleep .03; done' sh "$dir"
                     if [ "${action%% *}" = ha-round-lost ]; then
                         # Stop only srv while its request is in flight. Let the
@@ -818,9 +839,46 @@ EOF
                             [ "$sectors" -gt 0 ] && exit 0
                             sleep .02
                         done; exit 1' sh "/sys/block/drbd$minor/stat"
+                        if [ "${action%% *}" = ha-pause-enable ]; then
+                            kill -STOP "$runner"
+                            timeout 3 sh -ec 'until grep -q "^State:.*T (stopped)" "/proc/$1/status"; do sleep .01; done' sh "$runner"
+                            grep -q '"Round":0,' "$dir/copy-v1.json"
+                            # The source VG also backs the thick archive cut.
+                            # Do not exhaust a still-growing thin DRBD target.
+                            ha_pressure vg
+                        fi
                         test ! -e "$dir"/round-*.verified
                     fi ;;
             esac ;;
+        ha-pause-disable\ *)
+            args=${action#* }
+            dir=/disk/data/jailer/.ha-v1/${args%% *}
+            receipts=/disk/data/jailer/.start-receipts/$(printf alpha | sha256sum | cut -d' ' -f1)
+            candidate=$receipts/ha-return-${args#* }
+            # Truncate establishes size, not progress. Wait for the root's
+            # ext4 magic, including writes still in the Btrfs page cache.
+            printf '\123\357' >/run/ext4-magic
+            timeout 45 sh -ec 'until [ -s "$1" ] && dd if="$1" bs=1 skip=1080 count=2 2>/dev/null |
+                cmp - /run/ext4-magic >/dev/null 2>&1; do sleep .01; done' sh "$candidate-0"
+            kill -STOP "$runner"
+            timeout 3 sh -ec 'until grep -q "^State:.*T (stopped)" "/proc/$1/status"; do sleep .01; done' sh "$runner"
+            test "$(stat -c %b "$candidate-3")" = 0
+            grep -q '"Phase":"streaming"' "$dir/backup-v1.json"
+            ha_pressure thin ;;
+        ha-resume-copy) kill -CONT "$runner" ;;
+        ha-verified-copy\ *)
+            test -s "$dir/round-${action#* }.verified"
+            grep -Fq "\"Round\":1,\"Parent\":\"${action#* }\",\"Candidate\":\"\"" "$dir/copy-v1.json" ;;
+        ha-dirty-return\ *)
+            grep -Fq "\"Return\":{\"ID\":\"${action#* }\",\"Parent\":\"\",\"Round\":0,\"Dirty\":true" "$receipts/ha-precopy-v1"
+            test ! -e "$dir/backup-v1.json"
+            test -z "$(find /var/lib/srv-block -name 'ha-capture-*.json')" ;;
+        ha-return-clean\ *)
+            test -z "$(find /disk/data/jailer/.start-receipts -name "ha-return-${action#* }-*")" ;;
+        ha-inventory-lost-hold\ *)
+            HA_HOLD_RESOURCE="${action#* }" /front.test -test.v -test.run '^TestHAInventoryLostHold$' >/run/hold-test || { cat /run/hold-test; exit 1; }
+            cat /run/hold-test
+            grep -q '^--- PASS: TestHAInventoryLostHold ' /run/hold-test ;;
         ha-round-interval\ *)
             HA_INTERVAL_JOB="${action#* }" /front.test -test.v -test.run '^TestHARoundInterval$' ;;
         ha-commit-enable\ *|ha-commit-disable\ *)
@@ -897,15 +955,20 @@ EOF
             done
             rm /run/commit-once/baseline /run/commit-once/fallback /run/lvcreate /run/thin_delta
             ) ;;
-        ha-detached\ alpha|ha-detached\ livecopy)
+        ha-detached\ alpha|ha-detached\ livecopy|ha-candidate-hashes\ *|ha-return-hashes\ *)
             for disk in archive scratch; do
-                # Stopped disable overwrites the original LVs. Never fall
-                # back to them when checking the independent Btrfs import.
-                if [ "$action" = 'ha-detached alpha' ]; then
+                if [ "${action%% *}" = ha-candidate-hashes ]; then
+                    src=/disk/precopy-${action#* }/$disk.raw
+                elif [ "${action%% *}" = ha-return-hashes ]; then
+                    volume=1
+                    if [ "$disk" = scratch ]; then volume=3; fi
+                    src=/disk/data/jailer/.start-receipts/$(printf alpha | sha256sum | cut -d' ' -f1)/ha-return-${action#* }-$volume
+                elif [ "$action" = 'ha-detached alpha' ] && [ "$1" = a ]; then
+                    # Only the original host retained the local LVs.
                     read -r src <"/run/ha-$disk-source"
                     test -b "$src"
                 else
-                    src=/disk/data/instances/livecopy/volumes/$disk/data.img
+                    src=/disk/data/instances/${action#* }/volumes/$disk/data.img
                     test -f "$src"
                 fi
                 ha_detached_hash "$disk" "$src"
@@ -999,6 +1062,9 @@ EOF
             drbdsetup events2 --now "${args% *}" >/run/disconnected
             grep -q " peer-node-id:${args#* } .*connection:StandAlone " /run/disconnected
             test "$(grep -c '^exists connection .* connection:Connected ' /run/disconnected)" = 1 ;;
+        ha-data-isolated\ *)
+            args=${action#* }
+            drbdsetup events2 --now "${args% *}" | grep -q " peer-node-id:${args#* } .*connection:StandAlone " ;;
         ha-manual-connect\ *)
             args=${action#* }
             drbdsetup connect "${args% *}" "${args#* }" ;;
@@ -1079,7 +1145,9 @@ EOF
             candidate=/disk/precopy-${action#* }
             mkdir -m 700 "$candidate"
             truncate -s $((80 << 20)) "$candidate/root.raw"
+            truncate -s $((32 << 20)) "$candidate/archive.raw"
             truncate -s $((16 << 20)) "$candidate/db.raw"
+            truncate -s $((24 << 20)) "$candidate/scratch.raw"
             echo HA-RESERVED "$(candidate_ids "$candidate")" ;;
         ha-precopy-*\ *)
             args=${action#* }
@@ -1343,8 +1411,9 @@ EOF
             # Isolate B from A and the witness, leaving the stalled store
             # session on .2 intact. A graceful disconnect can retain quorum.
             test "$1" = b
-            resource=srv-${action#* }
-            intent=/disk/data/jailer/.ha-v1/${action#* }/backup-v1.json
+            args=${action#* }
+            resource=srv-${args%% *}
+            intent=/disk/data/jailer/.ha-v1/${args%% *}/backup-v1.json
             grep -q '"Phase":"streaming"' "$intent"
             for peer in 192.0.2.3 192.0.2.4; do
                 iptables -I INPUT -p tcp -s "$peer" -j DROP
@@ -1355,10 +1424,19 @@ EOF
                     [ "$(grep -c "^exists device .* quorum:no" /run/lost-quorum)" = 3 ] &&
                     grep -q "suspended:quorum" /run/lost-quorum && [ ! -e "$2" ]; do sleep .1; done
             ' sh "$resource" "$intent"
+            # Positive control: a live Firecracker and a guest response do
+            # not prove write progress. The same fsync must resume on repair.
+            timeout 30 nc "$(cat /run/ha-guest)" 7013 </dev/null >/run/blocked-write & probe_pid=$!
+            timeout 5 sh -ec 'until grep -qx "WRITING $1" /run/blocked-write; do sleep .05; done' sh "${args#* }"
+            sleep 1
+            kill -0 "$probe_pid"
+            test "$(cat /run/blocked-write)" = "WRITING ${args#* }"
             for peer in 192.0.2.3 192.0.2.4; do
                 iptables -D INPUT -p tcp -s "$peer" -j DROP
                 iptables -D OUTPUT -p tcp -d "$peer" -j DROP
-            done ;;
+            done
+            wait "$probe_pid"
+            grep -qx "WRITTEN ${args#* }" /run/blocked-write ;;
         ha-stream-pressure\ *)
             # A foreign thin promise consumes the remaining rewrite budget
             # without allocating guest blocks or forcing real I/O errors.
@@ -1561,8 +1639,59 @@ EOF
         local-disk) test -f /disk/data/instances/cold/disk/rootfs.img ;;
         evicted) test ! -e /disk/data/instances/cold/disk/rootfs.img ;;
         lv-clean) test "$(lvs --noheadings -o lv_name vg | xargs)" = pool ;;
-        vg-fill) lvcreate -y -l 100%FREE -n filler vg ;;
-        vg-free) lvremove -y vg/filler ;;
+        pressure-store)
+            cp /etc/srv/backup-stores.json /run/normal-stores
+            echo '{"load":{"directory":"/disk/backup-load","freeze_command":["/bin/touch","/run/early-freeze"]}}' >/etc/srv/backup-stores.json ;;
+        pressure-unfrozen) test ! -e /run/early-freeze ;;
+        pressure-hook-called)
+            rm /run/early-freeze
+            mv /run/normal-stores /etc/srv/backup-stores.json ;;
+        control-pool)
+            lvcreate -y --type thin-pool -L 128M -n control vg
+            pools='{"thin":"vg/pool","thick":"vg","control":"vg/control"}'
+            configure_volumes shadow ;;
+        metadata-floor)
+            # Reserve all but half the mappings needed for the 80 MiB root.
+            # No metadata churn or real exhaustion on the running guest.
+            lvs --noheadings --units b --nosuffix -o lv_metadata_size,metadata_percent,chunk_size vg/pool >/run/metadata
+            read -r size used chunk </run/metadata
+            floor=$(awk -v size="$size" -v used="$used" -v chunk="$chunk" 'BEGIN {
+                if (size <= 0 || used >= 90 || chunk <= 0) exit 1
+                printf "%.0f", size * (100 - used) / 100 - 40 * 1048576 / chunk * 64
+            }')
+            test "$floor" -gt 0
+            sed "s/^{/{\"pool_options\":{\"thin\":{\"min_metadata_bytes\":$floor}},/" /etc/srv/volumes.json >/etc/srv/volumes.tmp
+            mv /etc/srv/volumes.tmp /etc/srv/volumes.json ;;
+        control-remove)
+            lvs --noheadings -o lv_name -S pool_lv=control vg >/run/control-lvs
+            test ! -s /run/control-lvs
+            pools='{"thin":"vg/pool","thick":"vg"}'
+            configure_volumes shadow
+            lvremove -y vg/control ;;
+        thin-fill|vg-fill)
+            if [ "$action" = thin-fill ]; then
+                # 248 + 80 MiB fits under 90% of 384 MiB, but not with
+                # the running guest's common, bulk and proof files too.
+                lvcreate -y -V 248M -T vg/pool -n filler
+                dd if=/dev/zero of=/dev/vg/filler bs=1M count=248 conv=fsync
+                lvs -o lv_name,lv_size,data_percent vg
+            else
+                lvcreate -y -l 100%FREE -n filler vg
+            fi
+            dd if=/dev/urandom of=/dev/vg/filler bs=4096 count=1 conv=notrunc,fsync
+            lvs --noheadings -o lv_uuid vg/filler >/run/filler-id
+            sha256sum /dev/vg/filler >/run/filler-hash ;;
+        filler-free)
+            lvs --noheadings -o lv_uuid vg/filler >/run/filler-after
+            cmp /run/filler-id /run/filler-after
+            sha256sum -c /run/filler-hash
+            lvremove -y vg/filler ;;
+        writes-clean)
+            # Stale lease files are allowed; live exclusive flocks are not.
+            for lease in /var/lib/srv-block/thin-write-*; do
+                [ -f "$lease" ] || continue
+                /sbin/flock -sn 9 9<"$lease" || { echo "busy thin lease: $lease"; exit 1; }
+            done ;;
         archive-tail\ *)
             # One final sector beyond the ext4 blocks of the detached image.
             image="/disk/data/instances/${action#archive-tail }/volumes/archive/data.img"

@@ -1,6 +1,7 @@
 package vmrunner
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -209,32 +211,119 @@ func TestPoolReportReplica(t *testing.T) {
 	for tool, script := range map[string]string{
 		"lvm": `case "$*" in *vg_uuid,lv_count*) echo "$VG:$COUNT";; *)
 		if test -e "$PATH/allocated"; then echo "4194304:79:100:$VG"; else echo "4194304:100:100:$VG"; fi;; esac`,
-		"lvs": `echo "$VG:1:$LV:$ID::88080384:-wi-a-----::::"; : > "$PATH/allocated"`,
+		"lvs": `echo "$VG:1:$LV:$ID::88080384:-wi-a-----::srv.${LV#srv-},srv.request.` + d.set.RequestID + `::"; : > "$PATH/allocated"`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	volumes := map[string]haCaptureLV{name: {id: captureID, size: 84 << 20}}
-	holds := haPoolHolds{haSpaceKey(d.set): {Pool: "vg", Replica: 232 << 20, Sources: map[string]int64{"vg": 4 << 20}}}
+	registry := t.TempDir()
+	holds := haPoolHolds{haSpaceKey(d.set): {Pool: "vg", Replica: 232 << 20, Sources: map[string]int64{}}}
+	if err := atomicColdJSON(poolHoldsPath(registry), holds, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := blockPolicy{Pools: map[string]string{"local": "vg"}}
+	ctx := withPoolPolicy(context.WithValue(t.Context(), poolServerKey{}, s), p)
 	for _, tc := range []struct {
 		id, count       string
 		want, remaining int64
-	}{{"", "0", 236, 168}, {captureID, "1", 152, 168}, {"changed", "1", 236, 84}} {
+	}{{"", "0", 232, 168}, {captureID, "1", 148, 168}, {"changed", "1", 0, 0}} {
 		if tc.id != "" {
+			r.Pending = "allocate"
 			r.LVs = []haLV{{Path: "/dev/vg/" + name, UUID: tc.id, Size: 84 << 20}}
 		}
 		if err := r.write(dir); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("COUNT", tc.count)
-		report, err := s.poolReport(t.Context(), blockPolicy{Pools: map[string]string{"local": "vg"}}, t.TempDir())
-		if err != nil || report.Pools["vg"].Error != "" || report.Pools["vg"].Budget.Remaining != tc.remaining<<20 {
+		// A 124 MiB allocation leaves 44 MiB. One more extent would
+		// reach the 90% stop. The first lvs makes the allocation visible.
+		if err := admitPoolSpace(ctx, registry, "vg", 128<<20); err == nil {
+			t.Fatal("admitted at 90%", tc)
+		}
+		if err := admitPoolSpace(ctx, registry, "vg", 124<<20); (err != nil) != (tc.id == "changed") {
+			t.Fatal("wrong outstanding replica demand", tc, err)
+		}
+		if free, unit, err := poolCapacity(ctx, registry, "vg"); err != nil || unit != 4<<20 || free != tc.remaining<<20 {
+			t.Fatal("HA inventory", tc, free, unit, err)
+		}
+		report, err := s.poolReport(t.Context(), p, registry)
+		if tc.id == "changed" {
+			if err != nil || !strings.Contains(report.Pools["vg"].Error, "operator review") || report.Pools["vg"].Budget.Remaining != 0 {
+				t.Fatal(tc, report, err)
+			}
+		} else if err != nil || report.Pools["vg"].Error != "" || report.Pools["vg"].Budget.Remaining != tc.remaining<<20 || report.Pools["vg"].Budget.Promised != tc.want<<20 {
 			t.Fatal(tc, report, err)
 		}
-		c := poolCheck{poolSample: poolSample{Target: "vg", Unit: 4 << 20, VG: VGCapacity{Extent: 4 << 20, FreeExtents: 50}}}
-		if err := s.projectWrites(&c, holds, volumes, true); err != nil || c.Budget.Promised != tc.want<<20 || c.Budget.VGLeft != (200-tc.want)<<20 {
-			t.Fatal(tc, c.Budget, err)
+	}
+}
+
+func TestPoolRestartConflicts(t *testing.T) {
+	d := testDRBD(t, 0)
+	d.h.Data[0].Name, d.h.Data[0].Pool = "a", "ha"
+	d.set.Topology = d.h.Digest()
+	s := &Server{config: ServerConfig{HA: d.h, HAHost: "a", JailerBaseDir: t.TempDir()}}
+	dir := t.TempDir()
+	installAdmissionLVM(t, dir, 4<<20, 500, 512, "")
+	p := blockPolicy{Pools: map[string]string{"ha": "vg", "alias": "vg", "bulk": "bulk"}}
+	ctx := withPoolPolicy(context.WithValue(t.Context(), poolServerKey{}, s), p)
+	path := filepath.Join(s.haRoot(), d.set.ResourceID)
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := haRecord{Request: HARequest{Set: d.set}, Step: "reserved"}
+	if err := r.write(path); err != nil {
+		t.Fatal(err)
+	}
+	key := haSpaceKey(d.set)
+	h := haPoolHold{Pool: "vg", Replica: 232 << 20, Sources: map[string]int64{}}
+	check := func(holds haPoolHolds, blocked bool) {
+		t.Helper()
+		if err := atomicColdJSON(poolHoldsPath(dir), holds, 0600); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			err := admitPoolSpace(ctx, dir, "vg", 4<<20)
+			if (err != nil) != blocked || blocked && !strings.Contains(err.Error(), "operator review") {
+				t.Fatalf("blocked=%t: %v", blocked, err)
+			}
+			if err := admitPoolSpace(ctx, dir, "bulk", 4<<20); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := readPoolHolds(dir); err != nil || !reflect.DeepEqual(got, holds) {
+				t.Fatal(got, err)
+			}
+		}
+	}
+	check(haPoolHolds{}, true)
+	check(haPoolHolds{key: h}, false)
+	check(haPoolHolds{key: h, receiptKey("lost"): h}, true)
+	h.Replica -= 4 << 20
+	check(haPoolHolds{key: h}, true)
+	h.Replica += 4 << 20
+	check(haPoolHolds{key: h}, false)
+	r.Step = "purged"
+	if err := r.write(path); err != nil {
+		t.Fatal(err)
+	}
+	check(haPoolHolds{key: h}, true)
+	check(haPoolHolds{}, false)
+
+	r.Step, r.RoundTarget = "reserved", &haTargetState{Capacity: true}
+	r.Request.Disks = []HADisk{{Block: BlockVolume{Token: "source", Storage: "bulk", SizeBytes: 64 << 20}}}
+	if err := r.write(path); err != nil {
+		t.Fatal(err)
+	}
+	registry := blockRegistry{dir, func(bool) (blockPolicy, blockClaims, error) { return p, nil, nil }}
+	for _, amount := range []int64{0, 80 << 20, 84 << 20} {
+		if amount != 0 {
+			h.Sources["bulk"] = amount
+		}
+		if err := atomicColdJSON(poolHoldsPath(dir), haPoolHolds{key: h}, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := registry.checkReplicaCapacity(ctx, d, true); (err == nil) != (amount == 84<<20) {
+			t.Fatal("separate source pool", amount, err)
 		}
 	}
 }
@@ -297,6 +386,21 @@ func TestPoolAdmission(t *testing.T) {
 
 // Opt-in, read-only on an isolated QEMU pool. Count actual commands,
 // including accidental repeats for aliases, and check the kernel independently.
+func countLabCommands(t *testing.T, dir string) string {
+	log := filepath.Join(dir, "commands")
+	for _, name := range []string{"lvm", "lvs", "lvcreate"} {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+name+" >> "+log+"\nexec "+path+" \"$@\"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	return log
+}
+
 func TestPoolCapacityLab(t *testing.T) {
 	target := os.Getenv("SRV_CAPACITY_LAB")
 	if target == "" {
@@ -314,17 +418,7 @@ func TestPoolCapacityLab(t *testing.T) {
 	}
 	p := blockPolicy{Pools: map[string]string{"first": target, "second": target, "thick": vg}}
 	dir := t.TempDir()
-	log := filepath.Join(dir, "commands")
-	for _, name := range []string{"lvm", "lvs"} {
-		path, err := exec.LookPath(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho "+name+" >> "+log+"\nexec "+path+" \"$@\"\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	log := countLabCommands(t, dir)
 	reports, count := 1, 1
 	var demand int64
 	wantFit := true
@@ -417,4 +511,197 @@ func TestPoolCapacityLab(t *testing.T) {
 	}
 	slices.Sort(times)
 	t.Logf("LVs=%d reports=%d commands/report=3 p50=%v p95=%v %s", count, len(times), times[14], times[28], o.Budget)
+}
+
+func capacityGuest(t *testing.T, key string) string {
+	v := os.Getenv(key)
+	if v == "" {
+		t.Skip("run test/qemu/run.py capacity")
+	}
+	cmd, err := os.ReadFile("/proc/cmdline")
+	if err != nil || !slices.Contains(strings.Fields(string(cmd)), "srv.mode=capacity") {
+		t.Fatal("requires disposable capacity guest")
+	}
+	return v
+}
+
+func TestPoolPressureLab(t *testing.T) {
+	stage := capacityGuest(t, "SRV_CAPACITY_PRESSURE")
+	p := blockPolicy{Pools: map[string]string{"test": "vg/tight", "control": "vg/bench", "thick": "vg"}}
+	ctx, dir := withPoolPolicy(t.Context(), p), t.TempDir()
+	r, err := (&Server{}).poolReport(ctx, p, dir)
+	thin := r.Pools["vg/tight"].Thin
+	if err != nil || thin == nil || thin.Data.Bytes != map[string]int64{"disabled": 128, "exhausted": 128, "extended": 192}[stage]<<20 || (thin.Data.UsedPercent >= 90) != (stage != "extended") {
+		t.Fatalf("%s: %+v %v", stage, thin, err)
+	}
+	for target, allow := range map[string]bool{"vg/tight": stage == "extended", "vg/bench": true, "vg": stage != "exhausted"} {
+		err := admitPoolSpace(ctx, dir, target, 4<<20)
+		if (err == nil) != allow {
+			t.Fatalf("%s: %s want allow=%t: %v", stage, target, allow, err)
+		}
+		t.Logf("%s %s: %v", stage, target, err)
+	}
+}
+
+func TestPoolLoadLab(t *testing.T) {
+	mode := capacityGuest(t, "SRV_CAPACITY_LOAD")
+	dir := t.TempDir()
+	lock, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	f, err := os.Create("/work/load")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	p := blockPolicy{Pools: map[string]string{"bench": "vg/bench"}}
+	srv := &Server{}
+	usage := func() (int64, int64) {
+		out, err := blockCommand(t.Context(), "dmsetup", "status", "vg-bench-tpool")
+		var tx, meta, mt, data, dt int64
+		if n, _ := fmt.Sscanf(out, "0 1048576 thin-pool %d %d/%d %d/%d", &tx, &meta, &mt, &data, &dt); n != 5 || err != nil || dt != 8192 || mt <= meta {
+			t.Fatal(out, err)
+		}
+		return data << 16, meta << 12
+	}
+	log := countLabCommands(t, dir)
+	var times []time.Duration
+	var freeze, wait time.Duration
+	var reports, commands int
+	buf := make([]byte, 64<<10)
+	for round := range 2 {
+		// Forecast each topology out of band, even with monitoring off.
+		r, err := srv.poolReport(t.Context(), p, dir)
+		o := r.Pools["vg/bench"]
+		if err != nil || o.Error != "" || o.Thin == nil || !o.Budget.fits() || o.Budget.Demand != int64(round+1)*128<<20 {
+			t.Fatalf("forecast: %+v %v", o, err)
+		}
+		predD := o.Thin.Data.FreeBytes - o.Budget.DataLeft
+		predM := o.Thin.Metadata.FreeBytes - o.Budget.MetadataLeft
+		if err := os.Truncate(log, 0); err != nil {
+			t.Fatal(err)
+		}
+		data, meta := usage()
+		var peakD, peakM int64
+		sample := func() {
+			d, m := usage()
+			peakD = max(peakD, d-data)
+			peakM = max(peakM, m-meta)
+		}
+
+		type interval struct{ start, end time.Time }
+		var calls, writes []interval
+		stop, done := make(chan struct{}), make(chan struct{})
+		if mode == "on" {
+			go func() {
+				defer close(done)
+				for {
+					start := time.Now()
+					r, err := srv.poolReport(t.Context(), p, dir)
+					calls = append(calls, interval{start, time.Now()})
+					obs := r.Pools["vg/bench"]
+					// Inventory can land on either side of lvcreate.
+					postCut := round == 0 && obs.Budget.Demand == 2*o.Budget.Demand
+					if err != nil || obs.Error != "" || obs.Budget.Demand != o.Budget.Demand && !postCut {
+						t.Errorf("invalid report %+v %v", obs, err)
+						return
+					}
+					select {
+					case <-stop:
+						return
+					case <-t.Context().Done():
+						return
+					default:
+					}
+				}
+			}()
+			t.Cleanup(func() { <-done })
+			// Wait for an actual LVM invocation, not just goroutine startup.
+			for {
+				info, err := os.Stat(log)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Size() > 0 {
+					break
+				}
+				select {
+				case <-done:
+					t.Fatal("monitor stopped before invoking LVM")
+				case <-time.After(time.Millisecond):
+				}
+			}
+		}
+		lockStart := time.Now()
+		if err := flockContext(t.Context(), lock, unix.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+		lockEnd := time.Now()
+		wait = max(wait, lockEnd.Sub(lockStart))
+		if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 128 {
+			buf[0] = byte(i + 1 + round)
+			writeStart := time.Now()
+			if _, err := f.WriteAt(buf, int64(i*len(buf))); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			if err := f.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			end := time.Now()
+			times = append(times, end.Sub(start))
+			writes = append(writes, interval{writeStart, end})
+			sample()
+		}
+		var cut, thaw interval
+		if round == 0 {
+			start := time.Now()
+			if out, err := blockCommand(t.Context(), "fsfreeze", "-f", "/work"); err != nil {
+				t.Fatal(out, err)
+			}
+			cut.start = time.Now()
+			out, cutErr := blockCommand(t.Context(), "lvcreate", "-s", "-n", "cut", "vg/writer")
+			cut.end = time.Now()
+			thaw.start = cut.end
+			if msg, err := blockCommand(context.Background(), "fsfreeze", "-u", "/work"); err != nil {
+				t.Fatal(msg, err)
+			}
+			thaw.end = time.Now()
+			freeze = thaw.end.Sub(start)
+			if cutErr != nil {
+				t.Fatal(out, cutErr)
+			}
+			sample()
+		}
+		if mode == "on" {
+			close(stop)
+			<-done
+			overlaps := func(work interval) bool {
+				return slices.ContainsFunc(calls, func(c interval) bool {
+					return c.start.Before(work.end) && c.end.After(work.start)
+				})
+			}
+			if !overlaps(interval{lockStart, lockEnd}) || !slices.ContainsFunc(writes, overlaps) || round == 0 && (!overlaps(cut) || !overlaps(thaw)) {
+				t.Fatalf("phase %d: missing concurrent registry, write, snapshot or thaw report", round)
+			}
+		}
+		b, err := os.ReadFile(log)
+		n := len(strings.Fields(string(b)))
+		if err != nil || n != 3*len(calls)+1-round || strings.Count(string(b), "lvcreate\n") != 1-round {
+			t.Fatalf("phase %d: reports=%d commands=%s %v", round, len(calls), b, err)
+		}
+		reports += len(calls)
+		commands += n
+		t.Logf("observe=%s phase=%d reports=%d predicted_data=%d peak_data=%d margin_data=%d predicted_meta=%d peak_meta=%d margin_meta=%d", mode, round, len(calls), predD, peakD, predD-peakD, predM, peakM, predM-peakM)
+		if peakD < 8<<20 || peakD > predD || peakM > predM {
+			t.Fatalf("phase %d: unexpected allocation for 8 MiB write: %s", round, o.Budget)
+		}
+	}
+	slices.Sort(times)
+	t.Logf("observe=%s reports=%d monitor_commands=%d lvm_commands=%d max_lock=%v fsync95=%v fsync99=%v freeze=%v", mode, reports, 3*reports, commands, wait, times[243], times[253], freeze)
 }

@@ -84,6 +84,13 @@ def run(base, guest, args, archive):
             a.until(f'--- PASS: TestRestoreCrashRecovery/{cut} (')
         for pool in ('thin', 'fast'):
             a.until(f'--- PASS: TestQEMULifecycle/rootfs-{pool} (')
+        # A failed move alone isn't evidence of admission. The thin source
+        # boots again with the same ext4 UUID and proof after this refusal.
+        rejection = next((line for line in (base / 'volumes.log').read_bytes().splitlines()
+                          if b'full VG:' in line), b'')
+        if b'limit=vg' not in rejection or b'lvcreate' in rejection:
+            raise RuntimeError(f'expected VG preflight refusal before lvcreate: {rejection!r}')
+        print('PRESSURE lifecycle', rejection.decode(), flush=True)
         for stage in ('live-1', 'live-2', 'offline', 'restore'):
             for disk in ('db', 'thin', 'raw') if stage == 'offline' else ('db', 'thin'):
                 a.until(f'LV-MIXED stage={stage} disk={disk} ')

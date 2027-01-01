@@ -1,6 +1,7 @@
 package vmrunner
 
 import (
+	"context"
 	"math"
 	"os"
 	"path/filepath"
@@ -117,6 +118,107 @@ func TestHAReplicaCreateFailureNeverAdoptsOrRemoves(t *testing.T) {
 	}
 }
 
+func TestHAReplicaRecoverReceiptsUnderPressure(t *testing.T) {
+	set := HASet{RequestID: "00000000-0000-4000-8000-000000000001", ResourceID: "00000000-0000-4000-8000-000000000002", Sizes: []int64{1 << 30, 1 << 30}}
+	dir := filepath.Join(t.TempDir(), set.ResourceID)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	installAdmissionLVM(t, dir, 4194304, 0, 4096, "")
+	p := blockPolicy{Pools: map[string]string{"bulk": "vg"}}
+	r := blockRegistry{dir, func(bool) (blockPolicy, blockClaims, error) { return p, nil, nil }}
+	c, err := haReplicaClaim(p, "bulk", set, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := haLV{Path: "/dev/" + c.lv(), UUID: captureID, Size: 1044 << 20}
+	t.Setenv("LOG", filepath.Join(dir, "mutations"))
+	t.Setenv("REQUEST", set.RequestID)
+	t.Setenv("ID", captureID)
+	for name, script := range map[string]string{
+		"lvs": `case "$*" in
+			*vg_uuid,lv_count*) echo '` + captureVG + `:1:` + filepath.Base(c.lv()) + `:` + captureID + `::1094713344:-wi-a-----::::';;
+			*) echo "` + captureVG + `:$ID:srv.request.$REQUEST,srv.` + c.Block.Token + `:-wi-a-----:::";;
+		esac`,
+		"lvremove": `echo remove >> "$LOG"`,
+		"lvcreate": `echo create >> "$LOG"`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldOpen := openHAReplicaLV
+	t.Cleanup(func() { openHAReplicaLV = oldOpen })
+	opens := 0
+	openHAReplicaLV = func(claim *blockClaim, _ context.Context, writable bool) (*os.File, error) {
+		opens++
+		if writable || claim.Identity != "dm/uuid:LVM-"+strings.ReplaceAll(captureVG+captureID, "-", "") || claim.Block.SizeBytes != want.Size {
+			t.Fatal("missing identity or size pin", claim)
+		}
+		return os.Open(os.DevNull)
+	}
+	rec := haRecord{Request: HARequest{Action: "allocate", Set: set}, Step: "reserved", Pending: "allocate"}
+	recoverLV := func() error { return r.recoverReplicaReceipts(t.Context(), "bulk", &rec, dir) }
+	for _, amount := range []int64{want.Size, 2 * want.Size} {
+		holds := haPoolHolds{haSpaceKey(set): {Pool: "vg", Replica: amount, Sources: map[string]int64{}}}
+		if err := atomicColdJSON(poolHoldsPath(dir), holds, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if amount == want.Size {
+			if err := recoverLV(); err == nil || !strings.Contains(err.Error(), "reservation") {
+				t.Fatal("accepted partial hold", err)
+			}
+		}
+	}
+	for range 2 {
+		if err := recoverLV(); err == nil || !strings.Contains(err.Error(), "manual recovery") || opens != 0 || len(rec.LVs) != 0 {
+			t.Fatal("unreceipted LV must be left untouched", err, rec.LVs, opens)
+		}
+	}
+	rec.LVs = []haLV{want}
+	if err := rec.write(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"REQUEST", "ID"} {
+		old := os.Getenv(key)
+		t.Setenv(key, captureVG)
+		if err := recoverLV(); err == nil {
+			t.Fatal("accepted conflicting LV", key)
+		}
+		t.Setenv(key, old)
+	}
+	for range 2 {
+		if err := recoverLV(); err != nil {
+			t.Fatal(err)
+		}
+		rec, err = readHARecord(dir)
+		if err != nil || !slices.Equal(rec.LVs, []haLV{want}) {
+			t.Fatal(rec.LVs, err)
+		}
+		if _, err := r.allocateReplica(t.Context(), "bulk", set, len(rec.LVs)); err == nil || !strings.Contains(err.Error(), "insufficient HA replica capacity") {
+			t.Fatal("missing disk needs fresh admission", err)
+		}
+	}
+	rec.Step, rec.Pending = "allocated", ""
+	if err := recoverLV(); err == nil {
+		t.Fatal("accepted incomplete allocation as completed")
+	}
+	rec.Request.Set.Sizes = set.Sizes[:1]
+	if err := atomicColdJSON(poolHoldsPath(dir), haPoolHolds{haSpaceKey(set): {Pool: "vg", Replica: want.Size, Sources: map[string]int64{}}}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverLV(); err != nil {
+		t.Fatal(err)
+	}
+	rec.LVs[0].UUID = captureVG
+	if err := recoverLV(); err == nil {
+		t.Fatal("accepted changed receipt")
+	}
+	if _, err := os.Stat(os.Getenv("LOG")); !os.IsNotExist(err) {
+		t.Fatal("created or removed an LV during recovery", err)
+	}
+}
+
 func TestHAReplicaOwnership(t *testing.T) {
 	const vg = "GrOuP1-0000-1111-2222-3333-4444-555555"
 	const lv = "VoLuMe-0000-1111-2222-3333-4444-555555"
@@ -152,6 +254,7 @@ func TestHAReplicaOwnership(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{
+		strings.Replace(report, ":srv.request.", ":srv.request.foreign,srv.request.", 1),
 		strings.Replace(report, lv, vg, 1), strings.Replace(report, set.RequestID, set.ResourceID, 1),
 		strings.Replace(report, c.Block.Token, c.Block.Token+"0", 1), strings.Replace(report, "thin", "other", 1),
 		strings.Replace(report, "tz", "t-", 1), report + "snapshot", report + "\n" + report,

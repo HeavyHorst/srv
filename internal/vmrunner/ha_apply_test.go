@@ -428,10 +428,20 @@ func TestHAInterruptedSteps(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := loaded.next(q, node); err == nil {
+			if _, err := loaded.next(bad, node); err == nil {
+				t.Fatal("replayed interrupted action with changed generation", action)
+			}
+			if retry, err := loaded.next(q, node); action == "allocate" {
+				if err != nil || retry != "allocated" {
+					t.Fatal("cannot reconcile interrupted allocation", retry, err)
+				}
+			} else if err == nil {
 				t.Fatal("replayed interrupted action", action)
 			}
 			r.Step, r.Pending = step, ""
+			if action == "allocate" && (r.replayPhase(q, node) != "allocated" || r.replayPhase(bad, node) != "") {
+				t.Fatal("lost allocation reply must match the exact request", node)
+			}
 			if action == "copy" {
 				r.Digest = "verified"
 			}

@@ -49,6 +49,17 @@ func recoverySamples(t *testing.T, m *poolMonitor, g *vmrunner.VGCapacity, reser
 	}
 }
 
+func TestPoolReviewReason(t *testing.T) {
+	var m poolMonitor
+	now := time.Now()
+	m.update(vmrunner.PoolReport{Measured: now, Aliases: map[string]string{"fast": "vg"},
+		Pools: map[string]vmrunner.PoolObservation{"vg": {Error: vmrunner.PoolReviewRequired + ": private resource ID"}}}, nil, now)
+	p := m.status(now).Resources[0]
+	if p.Level != 4 || p.Reason != vmrunner.PoolReviewRequired || p.poolBytes != nil {
+		t.Fatal(p)
+	}
+}
+
 func TestPoolRecovery(t *testing.T) {
 	var m poolMonitor
 	g := vmrunner.VGCapacity{UUID: "one", Extent: 1, TotalExtents: 100}

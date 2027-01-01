@@ -21,6 +21,8 @@ import (
 )
 
 type haBinding struct {
+	AllocationBoots *[3]string `json:"allocation_boots,omitempty"` // local journal only
+
 	PoolPreflight  bool                     `json:"pool_preflight,omitempty"`
 	SealBeforeBind bool                     `json:"seal_before_bind,omitempty"`
 	ReturnCommit   string                   `json:"return_commit,omitempty"`
@@ -137,6 +139,28 @@ func (a *App) changeHA(ctx context.Context, actor string, args []string) (op sto
 		}
 		if action == "switch" && old.Phase == "recovery_required" && old.Step == "released" {
 			return a.confirmSwitch(ctx, old)
+		}
+		if action == "enable" && old.Phase == "recovery_required" && old.Step == "reserved" {
+			var b haBinding
+			if inst.State != model.StateStopped || inst.FirecrackerPID != 0 || json.Unmarshal([]byte(old.Payload), &b) != nil || b.AllocationBoots == nil {
+				return old, errors.New("missing stopped HA allocation reservation")
+			}
+			q := b.Request
+			config, err := a.provisioner.HAConfig(ctx, inst, true)
+			want := haBinding{AllocationBoots: b.AllocationBoots, Config: config, Request: vmrunner.HARequest{
+				Action: "reserve", OperationID: id, Name: name, InstanceID: inst.ID, Generation: gen, Disks: q.Disks,
+				Set: vmrunner.HASet{RequestID: id, ResourceID: old.ResourceID, Source: source, Topology: old.Topology,
+					ConfigHash: fmt.Sprintf("%x", sha256.Sum256(config)), Nodes: q.Set.Nodes, Sizes: q.Set.Sizes},
+			}}
+			if err != nil || !reflect.DeepEqual(b, want) || len(q.Disks) == 0 || len(q.Disks) != len(q.Set.Sizes) {
+				return old, errors.Join(err, errors.New("HA allocation binding changed"))
+			}
+			for i, p := range q.Set.Nodes {
+				if b.AllocationBoots[i] == "" || p.Port == 0 || len(p.Minors) != len(q.Disks) {
+					return old, errors.New("incomplete HA allocation reservation")
+				}
+			}
+			return a.coordinateHA(ctx, old, b)
 		}
 		if action == "disable" && (old.Phase != "completed" || old.Step != "retired") {
 			return old, fmt.Errorf("HA disable %s not completed (%s); inspect ha operation %s", old.ID, old.Phase, old.ID)
@@ -346,6 +370,12 @@ func (a *App) coordinateHA(ctx context.Context, op store.HAOperation, b haBindin
 	}
 	stages := haStages(op.Action, b.Request.Set.Source)
 	for i, stage := range stages {
+		if stage.action == "reserve" {
+			if op.Step == "reserved" {
+				continue // Resume only allocation, never negotiate placements again.
+			}
+			b.AllocationBoots = new([3]string)
+		}
 		b.Request.Action = stage.action
 		if stage.action == "bootstrap" || stage.action == "restore" {
 			step := "bootstrap"
@@ -386,8 +416,9 @@ func (a *App) coordinateHA(ctx context.Context, op store.HAOperation, b haBindin
 					return op, fmt.Errorf("node %d: HA runner lacks pool admission", node)
 				}
 				b.Request.Set.Nodes[node] = res.Set.Nodes[node]
+				b.AllocationBoots[node] = res.BootID
 			}
-			if res.BootID == "" || !reflect.DeepEqual(res.Set, b.Request.Set) {
+			if res.BootID == "" || stage.action == "allocate" && res.BootID != b.AllocationBoots[node] || !reflect.DeepEqual(res.Set, b.Request.Set) {
 				return op, errors.New("inconsistent HA receipt")
 			}
 			if stage.action == "restore" && res.Step == "restore-rejected" && res.RestoreID == op.ID && res.Previous == b.Previous && res.Rejection != "" && res.Digest == "" {
@@ -416,6 +447,9 @@ func (a *App) coordinateHA(ctx context.Context, op store.HAOperation, b haBindin
 		}
 		if stage.action == "link" || stage.action == "bootstrap" || stage.action == "standby" {
 			continue
+		}
+		if stage.action == "allocate" {
+			b.AllocationBoots = nil
 		}
 		phase := "running"
 		if i == len(stages)-1 {

@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
+	"srv/internal/storage"
 )
 
 func TestGrowAdmissionBeforeLVOpen(t *testing.T) {
@@ -261,6 +264,45 @@ func TestThinWritePublication(t *testing.T) {
 	}
 }
 
+func TestThinWriteConflictingLeases(t *testing.T) {
+	dir := thinWriteTestDir(t)
+	const target = "vg/pool"
+	ctx := withPoolPolicy(t.Context(), blockPolicy{Pools: map[string]string{"data": target, "other": "other/pool"}})
+	c := blockClaim{Target: target, Identity: "dm/uuid:LVM-test", Block: BlockVolume{Token: uuid.NewString(), SizeBytes: 1 << 20}}
+	var first, next thinWrite
+	defer first.close()
+	defer next.close()
+	if err := first.begin(ctx, dir, c); err != nil {
+		t.Fatal(err)
+	}
+	c.Block.SizeBytes *= 2
+	if err := next.begin(ctx, dir, c); !errors.Is(err, errPoolReview) {
+		t.Fatal("published conflicting rewrite", err)
+	}
+	// Simulate a conflict already published before restart.
+	f, err := os.CreateTemp(dir, fmt.Sprintf("thin-write-%s-%d-%s-", receiptKey(target), c.Block.SizeBytes, c.rewriteKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if err := admitPoolSpace(ctx, dir, target, 512); !errors.Is(err, errPoolReview) || !strings.Contains(err.Error(), target) {
+		t.Fatal("conflicting active sizes", err)
+	}
+	if free, unit, err := poolCapacity(ctx, dir, target); err != nil || unit <= 0 || free != 0 {
+		t.Fatal("HA status during conflict", free, unit, err)
+	}
+	if err := admitPoolSpace(ctx, dir, "other/pool", 512); err != nil {
+		t.Fatal("unrelated pool blocked", err)
+	}
+	f.Close()
+	if err := admitPoolSpace(ctx, dir, target, 512); err != nil {
+		t.Fatal("stale conflicting name still blocked admission", err)
+	}
+}
+
 func TestThinWriteRoundAdmission(t *testing.T) {
 	s := newColdFixture(t).s
 	s.config.HA = testDRBD(t, 0).h
@@ -293,20 +335,49 @@ func TestThinWriteRoundAdmission(t *testing.T) {
 	if err := begin(&write, c); err != nil {
 		t.Fatal(err)
 	}
-	dup, err := unix.Dup(int(write.lock.Fd()))
-	write.close()
+	defer write.close()
+	child := exec.CommandContext(t.Context(), "/bin/sh", "-c", "read line")
+	storage.InheritLocks(storage.WithInheritedLock(t.Context(), write.lock), child)
+	in, err := child.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = reserve()
-	unix.Close(dup)
-	if err == nil || !strings.Contains(err.Error(), "insufficient combined") {
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer child.Wait()
+	defer in.Close()
+	write.close()
+	r = blockRegistry{dir, r.load}
+	if err := reserve(); err == nil || !strings.Contains(err.Error(), "insufficient combined") {
 		t.Fatal("HA ignored an in-flight writer", err)
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Wait(); err == nil || child.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatal("expected killed writer", err)
 	}
 	// No cleanup callback or journal removal on crash. The leftover name
 	// alone must not prevent admission after the last descriptor closes.
 	if err := reserve(); err != nil {
 		t.Fatal(err)
+	}
+	path := filepath.Join(dir, strings.TrimPrefix(filepath.Base(write.lock.Name()), "."))
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("admission reaped stale lease", err)
+	}
+	for range 2 {
+		err := r.withLock(t.Context(), unix.LOCK_EX, true, func(context.Context, blockPolicy, blockClaims) error {
+			_, err := thinWrites(dir, target, true, nil)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("stale lease not removed", err)
+		}
 	}
 
 	// HA first: a retry on the pre-existing alias must fail before open.
